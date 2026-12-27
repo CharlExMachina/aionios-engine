@@ -1,0 +1,131 @@
+namespace aion.player.metal
+
+const PROBES: str = "aion.shaders.probe"
+
+@derive(Copy)
+struct Round { touches: bool, first: u64, end: u64 }
+
+linear struct Tallied {
+    ids: aion.metal.Texture
+    depth: aion.metal.Depth
+    counts: aion.metal.Buffer<aion.shaders.probe.Count>
+    each: aion.metal.Buffer<aion.shaders.probe.Each>
+    touched: aion.metal.Buffer<u32>
+    owners: aion.metal.Buffer<u32>
+}
+
+fn Tallied.new(mut gpu: aion.metal.Gpu, size: (u32, u32), samples: u32, task: aion.player.screen.Tally) -> Tallied needs { aion.metal.Live } fails { aion.metal.Error } {
+    let (width, height) = size
+    let ids = gpu.texture(aion.metal.Shape { width, height, format: .Rg16Uint, samples })?
+    errdefer ids.release()
+    let depth = gpu.depth(width, height, samples)?
+    errdefer depth.release()
+    let counts = gpu.buffer_of<aion.shaders.probe.Count, [u32; 4]>(task.numbers)?
+    errdefer counts.release()
+    let each = gpu.buffer_of<aion.shaders.probe.Each, [u32; 4]>([[samples, 0, 0, 0]])?
+    errdefer each.release()
+    let touched = gpu.zeroed<u32>(task.triangles / 32 + 1)?
+    errdefer touched.release()
+    Tallied { owners: gpu.zeroed<u32>(width.to_u64() * height.to_u64() * samples.to_u64())?, ids, depth, counts, each, touched }
+}
+
+fn Tallied.release(move t: Tallied) needs { aion.metal.Live } {
+    let Tallied { ids, depth, counts, each, touched, owners } = t
+    ids.release()
+    depth.release()
+    counts.release()
+    each.release()
+    touched.release()
+    owners.release()
+}
+
+fn Mold.counted(m: Mold, touches: bool) -> Mold {
+    if m.cut.mask { return Mold { cut: Cut { format: .Rg16Uint, ..m.cut.clone() }, ..m.clone() } }
+    Mold {
+        home: aion.scene.probed(m.home)
+        fragments: PROBES
+        uses: aion.scene.EVERYTHING
+        still: m.still
+        cut: Cut { vertex: "numbered_${m.cut.vertex}", fragment: if touches { "touch_fragment" } else { "owner_fragment" }, format: .Rg16Uint, blend: .None, depth: if touches { .Some(.Ignore) } else { m.cut.depth }, covers: false, mask: touches, ..m.cut.clone() }
+    }
+}
+
+fn Offscreen.plates(mut stage: Offscreen, frame: aion.scene.Frame, round: Round) -> Vec<u64> needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let out: Vec<u64> = []
+    for i in round.first..round.end {
+        let mold = stage.resources.look[0].molds[stage.resources.look[0].fits.paint(frame.draws[i])].counted(round.touches)
+        out.push(stage.resources.stock.forge.order(stage.gpu, mold)?)
+    }
+    out
+}
+
+fn Look.tally(
+    look: Look,
+    mut to: aion.metal.RenderPass,
+    from: Wardrobe,
+    frame: aion.scene.Frame,
+    round: Round,
+    plates: [u64],
+    counts: [[u32; 4]],
+    tallied: Tallied,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    for i in round.first..round.end {
+        let draw = frame.draws[i]
+        let mold: view Mold = look.molds[look.fits.paint(draw)]
+        if !mold.cut.mask && counts[i][1] == 0 || mold.cut.mask && round.touches { continue }
+        to.pipeline(from.forge.plate(plates[i - round.first]))?
+        look.dip(mut to, from.textures, look.fits.paint(draw), if draw.part is .Loose { first, .. } { first.to_u64() } else { 0 })?
+        to.vertex_buffer(aion.shaders.probe.COUNT, tallied.counts, i)?
+        if round.touches { to.fragment_buffer(aion.shaders.probe.TOUCHED, tallied.touched, 0)? }
+        look.lay_out(mut to, from, frame, i, .None)?
+    }
+}
+
+fn Offscreen.count(mut stage: Offscreen, frame: aion.scene.Frame, task: aion.player.screen.Tally, mut touched: Vec<u32>, mut owners: Vec<u32>)
+    needs { aion.metal.Live, aion.scene.Kernels, aion.shade.Shaders }
+    fails { aion.metal.Error, aion.scene.Error }
+{
+    if stage.resources.look.is_empty() { fail aion.scene.Error { reason: "only a scene with a look is counted" } }
+    let _ = stage.ready(frame)?
+    let (first, pass) = (0u64, task.pass.to_u64())
+    while first < frame.draws.len() && stage.resources.look[0].brush(frame.draws[first]).pass < pass { first += 1 }
+    let (samples, end) = (if stage.resources.look[0].passes[pass].smooth { stage.canvas.samples } else { 1 }, stage.resources.look[0].past(frame, pass, first))
+    let (owns, touches) = (Round { touches: false, first, end }, Round { touches: true, first, end })
+    let (owning, touching) = (stage.plates(frame, owns)?, stage.plates(frame, touches)?)
+    let stone = stage.resources.stock.forge.grind(stage.gpu, PROBES, if samples > 1 { "owners_kernel" } else { "lone_owners_kernel" }, false)?
+    let (wanted, launched): (Vec<bool>, Vec<bool>) = (Vec.filled(stage.resources.stock.forge.count(), false), Vec.filled(stage.resources.stock.forge.stones.len_linear(), false))
+    for plate in owning { wanted[plate] = true }
+    for plate in touching { wanted[plate] = true }
+    launched[stone] = true
+    stage.resources.stock.forge.heat(stage.gpu, wanted, launched)?
+    let tallied = Tallied.new(mut stage.gpu, stage.canvas.size, samples, task)?
+    defer tallied.release()
+    let look: view Look = stage.resources.look[0]
+    let from: view Wardrobe = stage.resources.stock
+    let encoder = stage.gpu.encoder()?
+    {
+        errdefer stage.gpu.discard(encoder)
+        encoder.render(aion.metal.Pass { color: tallied.ids.stored(.Clear([0.0; 4])), depth: .Some(tallied.depth), reversed: look.passes[pass].reversed }) { mut to =>
+            look.tally(mut to, from, frame, owns, owning, task.numbers, tallied)?
+            look.tally(mut to, from, frame, touches, touching, task.numbers, tallied)?
+        }?
+        encoder.compute() { mut to =>
+            to.pipeline(from.forge.kernel(stone))?
+            to.texture(aion.shaders.probe.IDS, tallied.ids)?
+            if samples > 1 { to.buffer(aion.shaders.probe.EACH, tallied.each, 0)? }
+            to.buffer(aion.shaders.probe.OWNERS, tallied.owners, 0)?
+            to.dispatch([stage.canvas.size.0, stage.canvas.size.1], [8, 8])?
+        }?
+    }
+    stage.gpu.wait(stage.gpu.submit(encoder)?)?
+    taken(tallied.touched, mut stage.gpu, mut touched)?
+    taken(tallied.owners, mut stage.gpu, mut owners)?
+}
+
+fn taken(from: aion.metal.Buffer<u32>, mut gpu: aion.metal.Gpu, mut out: Vec<u32>) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let bytes: Vec<u8> = Vec.filled(from.bytes(), 0)
+    from.read(mut gpu, 0, mut bytes)?
+    out.clear()
+    out.reserve(from.count())
+    for i in 0..from.count() { out.push(bytes[i * 4].to_u32() | bytes[i * 4 + 1].to_u32() << 8 | bytes[i * 4 + 2].to_u32() << 16 | bytes[i * 4 + 3].to_u32() << 24) }
+}

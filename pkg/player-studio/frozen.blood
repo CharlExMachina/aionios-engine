@@ -1,0 +1,269 @@
+namespace aion.player.studio
+
+const PIXEL: u64 = 8
+const MOST_STILLING: u64 = 60
+const SETTLING: u64 = 3
+const EDITS: [aion.scene.Edit; 5] = [.Flat, .Opaque, .Solid, .Outside, .Gone]
+
+@derive(Copy)
+struct Row { draw: u64, first: u64, each: u64, count: u64, form: Option<u32>, is_mask: bool }
+
+struct Census { rows: Vec<Row>, numbers: Vec<[u32; 4]>, triangles: u64, skipped: u64 }
+
+struct Tallied { covering: Vec<u32>, visible: Vec<u32> }
+
+fn Board.lay(b: Board, frame: aion.scene.Frame) -> Census fails { aion.scene.Error } {
+    let out = Census { rows: [], numbers: [], triangles: 0, skipped: 0 }
+    for i in 0..frame.draws.len() {
+        let draw = frame.draws[i]
+        let paint: view aion.scene.Paint = b.probed.paints[draw.paint.to_u64()]
+        out.numbers.push([0; 4])
+        if paint.pass != b.main { continue }
+        let is_mask = paint.fill == .Mask
+        if !is_mask && (!paint.fill.is_solid() || paint.blend) {
+            out.skipped += 1
+            continue
+        }
+        let each = match draw.part {
+            .Loose { count, .. } | .Net { count, .. } => count.to_u64() / 3
+            _ => b.triangles[(draw.part.mesh() ?? 0).to_u64()]
+        }
+        let row = Row { draw: i, first: out.triangles, each, count: draw.part.instances(), form: b.form(draw.part.mesh()), is_mask }
+        if !is_mask {
+            if out.rows.find_index({ known => !known.is_mask && frame.draws[known.draw].part == draw.part }) is .Some(at) { row.first = out.rows[at].first } else { out.triangles += row.each * row.count }
+        }
+        require(out.triangles < std.u32.MAX.to_u64(), "a frame of more than 4 billion triangles is not counted")?
+        out.numbers[i] = [row.first.to_u32(), each.to_u32(), 0, 0]
+        out.rows.push(row)
+    }
+    for i in 0..out.rows.len() {
+        let own = out.rows[i]
+        if !own.is_mask { continue }
+        if out.rows.find_index({ other => !other.is_mask && frame.draws[other.draw].part == frame.draws[own.draw].part }) is .Some(at) { out.rows[i].first = out.rows[at].first }
+    }
+    out
+}
+
+fn Board.form(b: Board, mesh: Option<u32>) -> Option<u32> {
+    let .Some(mesh) = mesh else { return .None }
+    if b.forms.get_cloned(mesh.to_u64()) is .Some(form) { form } else { .None }
+}
+
+fn learn_forms(pieces: aion.scene.Pieces, meshes: u64) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = [.Some(mesh.to_u32()) for mesh in 0..meshes]
+    for form in 0..pieces.of.len() {
+        for piece in pieces.of[form].of(pieces.each) {
+            for mesh in piece.meshes {
+                while out.len() <= mesh.to_u64() { out.push(.None) }
+                out[mesh.to_u64()] = .Some(form.to_u32())
+            }
+        }
+    }
+    out
+}
+
+fn ones(bits: [u32], from: u64, to: u64) -> u64 {
+    let (sum, at) = (0u64, from)
+    while at < to {
+        let (word, low) = (bits[at / 32], at % 32)
+        let high = std.num.min(32, low + to - at)
+        let kept = word >> low.to_u32()
+        if high - low < 32 { kept &= (1u32 << (high - low).to_u32()) - 1 }
+        sum += kept.popcount().to_u64()
+        at += high - low
+    }
+    sum
+}
+
+fn Census.count(c: Census, arm: u64, frame: aion.scene.Frame, pass: u32) -> Tallied needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    let (covering, owners): (Vec<u32>, Vec<u32>) = ([], [])
+    aion.player.screen.Races.count(arm, frame, aion.player.screen.Tally { pass, numbers: c.numbers, triangles: c.triangles }, mut covering, mut owners)?
+    let visible: Vec<u32> = Vec.filled(covering.len(), 0)
+    for owner in owners { if owner > 0 { visible[((owner - 1) / 32).to_u64()] |= 1 << ((owner - 1) % 32) } }
+    Tallied { covering, visible }
+}
+
+fn Row.seen(row: Row, tallied: Tallied) -> Vec<u32> {
+    [i.to_u32() for i in 0..row.count if ones(tallied.visible, row.first + i * row.each, row.first + (i + 1) * row.each) > 0]
+}
+
+fn Census.models(c: Census, tallied: Tallied, items: [aion.profile.Item]) -> Vec<aion.profile.Model> {
+    let out: Vec<aion.profile.Model> = []
+    for i in 0..c.rows.len() {
+        let row = c.rows[i]
+        let item: Option<u64> = if row.form is .Some(form) { items.find_index({ item => item.kind is .Mesh && item.number == form }) } else { .None }
+        let key: Option<u32> = if item is .Some(at) { .Some(at.to_u32()) } else { .None }
+        let at = out.find_index({ model => model.item == key }) ?? {
+            out.push(aion.profile.Model { item: key, instances: 0, hidden: 0, submitted: 0, triangles: 0, covering: 0, visible: 0 })
+            out.len() - 1
+        }
+        let end = row.first + row.each * row.count
+        out[at].submitted += row.each * row.count
+        if row.is_mask || c.rows[..i].any({ known => !known.is_mask && known.first == row.first }) { continue }
+        out[at].instances += row.count
+        out[at].hidden += row.count - row.seen(tallied).len()
+        out[at].triangles += row.each * row.count
+        out[at].covering += ones(tallied.covering, row.first, end)
+        out[at].visible += ones(tallied.visible, row.first, end)
+    }
+    out.sort_by_key() { model => std.u64.MAX - model.submitted }
+    out
+}
+
+fn is_whole(part: aion.scene.Part) -> bool { part is .Loose { .. } | .Net { .. } | .Moved { .. } }
+
+fn Census.without_hidden(c: Census, tallied: Tallied, frame: aion.scene.Frame) -> aion.scene.Frame {
+    let kept = [row.seen(tallied) for row in c.rows]
+    let fates: Vec<aion.scene.Fate> = Vec.filled(frame.draws.len(), .Same)
+    for i in 0..c.rows.len() { fates[c.rows[i].draw] = c.fate(i, kept[i], frame) }
+    frame.under(fates)
+}
+
+fn Census.fate(c: Census, i: u64, kept: Vec<u32>, frame: aion.scene.Frame) -> aion.scene.Fate {
+    if kept.is_empty() { return .Gone }
+    if is_whole(frame.draws[c.rows[i].draw].part) || kept.len() == c.rows[i].count { .Same } else { .Kept(kept.clone()) }
+}
+
+struct Pictures { size: (u32, u32), whole: Vec<u8>, held: Vec<u8> }
+
+fn Pictures.take(mut p: Pictures, arm: u64, frame: aion.scene.Frame) -> bool needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    p.whole = Vec.filled(p.size.0.to_u64() * p.size.1.to_u64() * PIXEL, 0)
+    p.held = p.whole.clone()
+    for _ in 0..MOST_STILLING {
+        std.mem.swap(mut p.whole, mut p.held)
+        aion.player.screen.Races.picture(arm, frame, mut p.whole)?
+        if p.whole == p.held { return true }
+    }
+    false
+}
+
+fn Pictures.changed(mut p: Pictures, arm: u64, frame: aion.scene.Frame) -> u64 needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    aion.player.screen.Races.picture(arm, frame, mut p.held)?
+    if p.held == p.whole { return 0 }
+    let count = 0u64
+    for at in 0..p.whole.len() / PIXEL { if p.whole[at * PIXEL..(at + 1) * PIXEL] != p.held[at * PIXEL..(at + 1) * PIXEL] { count += 1 } }
+    count
+}
+
+@derive(Copy)
+struct State { arm: u64, frame: u64 }
+
+fn timed(states: [State], frames: [aion.scene.Frame], rounds: u64, mut seed: u64) -> Vec<Vec<f64>> needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    let (out, gpu): (Vec<Vec<f64>>, Vec<u64>) = ([[] for _ in states], [])
+    let order = [i for i in 0..states.len]
+    for _ in 0..rounds {
+        for i in 1..order.len() { order.swap(i, aion.core.random_word(mut seed) % (i + 1)) }
+        for i in order {
+            aion.player.screen.Races.draw(states[i].arm, frames[states[i].frame])?
+            gpu.clear()
+            aion.player.screen.Races.wait(states[i].arm, 0, mut gpu)?
+            require(gpu.len() == 1 && gpu[0] > 0, "the GPU gave no time for a frame")?
+            out[i].push(gpu[0].to_f64() / MS)
+        }
+    }
+    out
+}
+
+fn wins(whole: [f64], less: [f64]) -> Vec<f64> { [whole[i] - less[i] for i in 0..whole.len] }
+
+struct Sighted {
+    models: Vec<aion.profile.Model>
+    hidden: Option<aion.scene.Frame>
+    cuts: Cuts
+    changed: Vec<(aion.profile.Change, u64)>
+    untold: Vec<str>
+}
+
+fn play_on(arm: u64, frames: [aion.scene.Frame]) needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    let gpu: Vec<u64> = []
+    for frame in frames {
+        aion.player.screen.Races.draw(arm, frame)?
+        aion.player.screen.Races.wait(arm, 0, mut gpu)?
+    }
+}
+
+fn total(bits: [u32]) -> u64 { ones(bits, 0, bits.len * 32) }
+
+fn Stand.sight(s: Stand, mut board: Board, frames: [aion.scene.Frame], items: [aion.profile.Item]) -> Sighted needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    let frozen = frames[frames.len - 1].clone()
+    let out = Sighted { models: [], hidden: .None, cuts: Cuts { shapes: [], frame: frozen.clone() }, changed: [], untold: [] }
+    play_on(s.arm, frames)?
+    let census = board.lay(frozen)?
+    let tallied = census.count(s.arm, frozen, board.main)?
+    out.models = census.models(tallied, items)
+    if census.skipped > 0 { out.untold.push("${census.skipped} blended draws are in no triangle count: every one of their triangles ends in the image.") }
+    let pictures = Pictures { size: s.size, whole: [], held: [] }
+    let is_still = pictures.take(s.arm, frozen)?
+    if !is_still { out.untold.push("The image keeps changing while the game stands still, so no change is compared with it.") }
+    if out.models.any({ model => model.hidden > 0 }) {
+        let less = census.without_hidden(tallied, frozen)
+        let again = board.lay(less)?
+        if total(again.count(s.arm, less, board.main)?.visible) == total(tallied.visible) {
+            if is_still { out.changed.push((.HiddenModels, pictures.changed(s.arm, less)?)) }
+            out.hidden = .Some(less)
+        } else { out.untold.push("Leaving out the hidden models changed what is visible, so that change has no price.") }
+    }
+    let cuts = census.in_groups(mut board, tallied, frozen)
+    if !cuts.shapes.is_empty() {
+        aion.player.screen.Races.extend(s.arm, [shape.mesh() for shape in cuts.shapes])?
+        let again = board.lay(cuts.frame)?
+        if total(again.count(s.arm, cuts.frame, board.main)?.visible) == total(tallied.visible) {
+            if is_still { out.changed.push((.HiddenGroups, pictures.changed(s.arm, cuts.frame)?)) }
+            out.cuts = cuts
+        } else { out.untold.push("Leaving out the hidden groups of triangles changed what is visible, so that change has no price.") }
+    }
+    if is_still && census.rows.any({ row => row.is_mask }) { out.changed.push((.DrawnOnce, pictures.changed(s.arm, frozen.edited(board.probed, .Once))?)) }
+    if is_still { out.changed.push((.FlatColor, pictures.changed(s.arm, frozen.edited(board.probed, .Flat))?)) }
+    out
+}
+
+struct Bout { states: Vec<State>, frames: Vec<aion.scene.Frame>, tries: Vec<(aion.profile.Change, u64)> }
+
+fn Bout.add(mut b: Bout, arm: u64, move frame: aion.scene.Frame) -> u64 {
+    b.frames.push(frame)
+    b.states.push(State { arm, frame: b.frames.len() - 1 })
+    b.states.len() - 1
+}
+
+fn between(laps: Vec<Vec<f64>>, from: u64, to: u64) -> aion.profile.Price { aion.profile.Price.ranked(wins(laps[from], laps[to])) }
+
+fn Stand.price(s: Stand, board: Board, frozen: aion.scene.Frame, plain: Option<(u64, aion.scene.Frame)>, sighted: Sighted, tick: u64) -> aion.profile.Frozen needs { aion.player.screen.Races } fails { aion.scene.Error } {
+    let bout = Bout { states: [State { arm: s.arm, frame: 0 }, State { arm: s.arm, frame: 0 }], frames: [frozen.clone()], tries: [] }
+    let edited = [bout.add(s.arm, frozen.edited(board.probed, edit)) for edit in EDITS]
+    let (flat, opaque, solid, outside, gone) = (edited[0], edited[1], edited[2], edited[3], edited[4])
+    bout.tries.push((.FlatColor, flat))
+    if sighted.models.any({ model => model.submitted > model.triangles }) { bout.tries.push((.DrawnOnce, bout.add(s.arm, frozen.edited(board.probed, .Once)))) }
+    if sighted.hidden is .Some(less) { bout.tries.push((.HiddenModels, bout.add(s.arm, less.clone()))) }
+    if !sighted.cuts.shapes.is_empty() {
+        aion.player.screen.Races.extend(s.arm, [shape.mesh() for shape in sighted.cuts.shapes])?
+        bout.tries.push((.HiddenGroups, bout.add(s.arm, sighted.cuts.frame.clone())))
+    }
+    if plain is .Some((arm, frame)) { bout.tries.push((.OneSample, bout.add(arm, frame.clone()))) }
+    let seed = tick
+    let _ = timed(bout.states, bout.frames, SETTLING, mut seed)?
+    let laps = timed(bout.states, bout.frames, aion.profile.RANKING, mut seed)?
+    let none = [0.0f64 for _ in 0..aion.profile.RANKING]
+    let whole = aion.profile.Price.ranked(laps[0])
+    let out = aion.profile.Frozen {
+        tick, gpu: whole, models: sighted.models.clone(), tries: [], control: between(laps, 0, 1), untold: sighted.untold.clone()
+        layers: [
+            aion.profile.Layer { step: .FlatColor, gpu: between(laps, 0, flat), elsewhere: .Some(between(laps, opaque, solid)) }
+            aion.profile.Layer { step: .DrawnOnce, gpu: between(laps, flat, solid), elsewhere: .Some(between(laps, 0, opaque)) }
+            aion.profile.Layer { step: .OutsideTheView, gpu: between(laps, solid, outside), elsewhere: .None }
+            aion.profile.Layer { step: .NothingInTheMainPass, gpu: between(laps, outside, gone), elsewhere: .None }
+            aion.profile.Layer { step: .OtherPasses, gpu: aion.profile.Price.ranked(wins(laps[gone], none)), elsewhere: .None }
+        ]
+    }
+    for (change, at) in bout.tries {
+        let win = between(laps, 0, at)
+        out.tries.push(aion.profile.Try { change, frame_ms: whole.ms - win.ms, win, changed_pixels: if sighted.changed.find_index({ known => known.0 == change }) is .Some(k) { .Some(sighted.changed[k].1) } else { .None } })
+    }
+    out.tries.sort_by_key() { try_ => (try_.win.ms * -1e6).to_i64() }
+    for i in 0..std.num.min(out.tries.len(), aion.profile.PROVED) {
+        let .Some(k) = bout.tries.find_index({ known => known.0 == out.tries[i].change }) else { continue }
+        let pair = timed([State { arm: s.arm, frame: 0 }, bout.states[bout.tries[k].1]], bout.frames, aion.profile.PROVING, mut seed)?
+        out.tries[i].win = aion.profile.Price.proved(wins(pair[0], pair[1]))
+        out.tries[i].frame_ms = whole.ms - out.tries[i].win.ms
+    }
+    out
+}

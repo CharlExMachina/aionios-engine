@@ -1,0 +1,155 @@
+namespace aion.shade
+
+const PROBES: str = ".probes"
+pub const PROBE: str = "aion.shaders.probe"
+const ROW4: str = "simd<f32, 4>"
+
+pub fn Tree.probed(move tree: Tree) -> Tree fails { Error } {
+    let files = tree.files.clone()
+    try {
+        for record in mut tree.records { for field in mut record.fields { field.sealed = false } }
+        for i in 0..tree.fns.len() {
+            let at = tree.fns[i].at
+            let made = tokens(tree.twins(tree.fns[i])?, at.file)?
+            for token in mut made { token.offset = at.offset }
+            tree = tree.read(made, at.file)?
+        }
+    } catch { Refusal { at, message } => fail locate(files, Refusal { at, message }) }
+    tree
+}
+
+priv fn Tree.twins(t: Tree, f: FnDecl) -> str fails { Refusal } {
+    let .Some(gives) = f.gives else { return "" }
+    match stage_of(f.name) {
+        .Some(.Vertex) => if f.params.any({ p => p.writable }) { "" } else { t.vertices(f, gives)? }
+        .Some(.Fragment) => "${t.flattened(f, gives)}${t.once(f, gives)?}"
+        _ => ""
+    }
+}
+
+priv fn Tree.vertices(t: Tree, f: FnDecl, gives: u64) -> str fails { Refusal } {
+    let result = t.told(f.space, gives)
+    let place = if result == ROW4 { "v" } else { "v.position" }
+    let (takes, given, slots): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for p in f.params {
+        let type = t.told(f.space, p.spelled)
+        takes.push("${p.name}: $type")
+        given.push(p.name.clone())
+        if p.name != "vertex_index" && p.name != "instance_index" && !t.records.any({ r => r.path == type && (r.kit || r.fixed) }) { slots.push(p.name.clone()) }
+    }
+    let numbers = if f.params.any({ p => p.name == "instance_index" }) { "" } else { "instance_index: u32, " }
+    let (takes, v) = (std.text.join(takes, ", "), "let v = ${f.path}(${std.text.join(given, ", ")})")
+    "namespace ${f.space}$PROBES
+${t.slots(f.space, slots, f.at)?}${t.slots(PROBE, ["count"], f.at)?}pub fn outside_${f.name}($takes) -> $result {
+    $v
+    ${if result == ROW4 { "$PROBE.outside(v)" } else { t.moved(result) }}
+}
+pub fn numbered_${f.name}($takes, ${numbers}count: $PROBE.Count) -> $PROBE.Numbered {
+    $v
+    $PROBE.numbered($place, instance_index, count)
+}
+"
+}
+
+priv fn Tree.moved(t: Tree, result: str) -> str {
+    let .Some(r) = t.records.find_index({ r => r.path == result }) else { return "v" }
+    let parts = [if field.name == "position" { "position: $PROBE.outside(v.position)" } else { "${field.name}: v.${field.name}" } for field in t.records[r].fields]
+    "$result { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn Tree.flattened(t: Tree, f: FnDecl, gives: u64) -> str {
+    let (result, colors) = (t.told(f.space, gives), t.colors(f.space, gives))
+    if colors.is_empty() { return "" }
+    for p in f.params {
+        let type = t.told(f.space, p.spelled)
+        if p.name == "position" { return flat(f, "position: $type", "position", "0.0", result, colors) }
+        let .Some(r) = t.records.find_index({ r => r.path == type && r.varying }) else { continue }
+        let reads = [t.reading(field) for field in t.records[r].fields if field.name != "position" && field.only == ""]
+        reads.retain({ read => read != "" })
+        return flat(f, "v: $type", "v.position", if reads.is_empty() { "0.0" } else { std.text.join(reads, " + ") }, result, colors)
+    }
+    ""
+}
+
+priv fn Tree.once(t: Tree, f: FnDecl, gives: u64) -> str fails { Refusal } {
+    let (colors, out) = (t.colors(f.space, gives), "")
+    if colors.len() != 1 || f.params.is_empty() { return out }
+    let seen = t.told(f.space, f.params[0].spelled)
+    let color = if t.told(f.space, gives) == ROW4 { "seen" } else { "seen.${colors[0]}" }
+    for cut in t.fns {
+        if stage_of(cut.name) != .Some(.Fragment) || !t.is_mask(cut) || t.told(cut.space, cut.params[0].spelled) != seen { continue }
+        let (takes, given, slots): (Vec<str>, Vec<str>, Vec<str>) = (["${p.name}: ${t.told(f.space, p.spelled)}" for p in f.params], [], [])
+        for p in cut.params {
+            let type = t.told(cut.space, p.spelled)
+            if given.is_empty() { given.push(f.params[0].name.clone()) } else if t.held(f, p.name, type) is .Some(there) { given.push(there) } else {
+                takes.push("${p.name}: $type")
+                given.push(p.name.clone())
+                slots.push(p.name.clone())
+            }
+        }
+        let own = [p.name.clone() for p in f.params[1..] if !t.records.any({ r => r.path == t.told(f.space, p.spelled) && (r.kit || r.fixed) })]
+        out.push("namespace ${f.space}$PROBES
+${t.slots(f.space, own, f.at)?}${t.slots(cut.space, slots, f.at)?}pub fn once_${f.name}(${std.text.join(takes, ", ")}) -> $PROBE.Once {
+    let seen = ${f.path}(${std.text.join([p.name.clone() for p in f.params], ", ")})
+    let mask = ${cut.path}(${std.text.join(given, ", ")})
+    $PROBE.Once { color: $color, sample_mask: mask.sample_mask }
+}
+")
+        return out
+    }
+    out
+}
+
+priv fn Tree.is_mask(t: Tree, f: FnDecl) -> bool {
+    let .Some(gives) = f.gives else { return false }
+    let type = t.told(f.space, gives)
+    !f.params.is_empty() && t.records.any({ r => r.path == type && !r.varying && r.fields.len() == 1 && r.fields[0].name == "sample_mask" })
+}
+
+priv fn Tree.held(t: Tree, f: FnDecl, name: str, type: str) -> Option<str> {
+    for p in f.params {
+        let own = t.told(f.space, p.spelled)
+        if p.name == name && own == type { return .Some(name.clone()) }
+        let .Some(r) = t.records.find_index({ r => r.path == own && r.kit }) else { continue }
+        if t.records[r].fields.any({ field => field.name == name && t.told(t.records[r].space, field.spelled) == type }) { return .Some("${p.name}.$name") }
+    }
+    .None
+}
+
+priv fn flat(f: FnDecl, takes: str, position: str, reads: str, result: str, colors: Vec<str>) -> str {
+    let all = std.text.join(["$color: color" for color in colors], ", ")
+    "namespace ${f.space}$PROBES
+pub fn flat_${f.name}($takes) -> $result {
+    let color = $PROBE.flat($position, $reads)
+    ${if result == ROW4 { "color" } else { "$result { $all }" }}
+}
+"
+}
+
+priv fn Tree.colors(t: Tree, space: str, gives: u64) -> Vec<str> {
+    let type = t.told(space, gives)
+    if type == ROW4 { return [type] }
+    let .Some(r) = t.records.find_index({ r => r.path == type && !r.varying }) else { return [] }
+    if t.records[r].fields.any({ field => t.told(t.records[r].space, field.spelled) != ROW4 }) { return [] }
+    [field.name.clone() for field in t.records[r].fields]
+}
+
+priv fn Tree.reading(t: Tree, field: FieldDecl) -> str {
+    let name = "v.${field.name}"
+    let (row, width) = match t.spelled[field.spelled] {
+        .Named(type) => return match type { "f32" => name, "u32" => "$name.to_f32()", _ => "" }
+        .Lanes { lane: "f32", width } => (name, width)
+        .Fixed { element, length } => if t.spelled[element] is .Named("f32") && length > 1 && length <= 4 { ("shade.unpack$length($name)", length) } else { return "" }
+        _ => return ""
+    }
+    std.text.join(["$row.lane($i)" for i in 0..width], " + ")
+}
+
+priv fn Tree.told(t: Tree, space: str, spelled: u64) -> str {
+    match t.spelled[spelled] {
+        .Named(name) => if t.find_record(space, name) is .Some(r) { t.records[r].path.clone() } else { name.clone() }
+        .Lanes { lane, width } => "simd<$lane, $width>"
+        .Fixed { element, length } => "[${t.told(space, element)}; $length]"
+        .Slice(element) => "[${t.told(space, element)}]"
+    }
+}
