@@ -34,6 +34,9 @@ pub enum Cover { Whole, Tiles, Kept, Mended }
 pub fn Cover.lasts(c: Cover) -> bool { c is .Kept | .Mended }
 
 @derive(Copy, Eq, Show)
+pub enum DepthResolve { FirstSample, Farthest }
+
+@derive(Copy, Eq, Show)
 pub struct Pass {
     pub into: Target
     pub clear: [f32; 4]
@@ -45,6 +48,7 @@ pub struct Pass {
     pub paints_every_point: bool = false
     pub clamps: bool = false
     pub depths: Option<u32> = .None
+    pub depth_resolve: DepthResolve = .FirstSample
 }
 
 @derive(Copy, Eq, Show)
@@ -185,6 +189,7 @@ pub struct Pipeline {
     pub vertex: str
     pub fragment: str
     pub body: Option<Body> = .None
+    pub told: Option<u32> = .None
     pub buffers: Vec<BufferBinding> = []
     pub uniforms: Vec<UniformBlock> = []
     pub textures: Vec<TextureBinding> = []
@@ -251,6 +256,7 @@ struct Brush {
     blocks: Span
     vertices: u64
     body: Option<Body>
+    told: Option<u32>
 }
 
 @derive(Copy)
@@ -269,6 +275,7 @@ struct Run {
 
 pub const LONGEST_SIDE: u32 = 4096
 pub const TABLE_ROWS: u64 = 4096
+pub const TOLD: u64 = 5
 const MOST_ROWS: u32 = 1024
 const MOST_BLOCKS: u64 = 8
 pub const MOST_ART: u64 = 16
@@ -451,7 +458,7 @@ pub fn RenderGraph.outline(l: RenderGraph, textures: u64, joints: [u32], streams
         if Kernels.are_kept() && paint.textures.any({ art => art.step().is_some() }) { fail Error { reason: "Pipeline $i of the render graph reads one level of a texture, and only a kernel does. Read the whole texture, and name the level in `sample_level`" } }
         if !l.can_paint(paint, textures, streams) || !l.can_wait(paint) { fail wrong("paint", i) }
         let vertices = std.u32.MAX.to_u64()
-        if streams && paint.body.is_none() {
+        if streams && paint.body.is_none() && (!Kernels.are_kept() || paint.told.is_none()) {
             for lane in paint.buffers { if !lane.table { vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices) } }
         }
         brushes.push(Brush {
@@ -460,6 +467,7 @@ pub fn RenderGraph.outline(l: RenderGraph, textures: u64, joints: [u32], streams
             tiled: l.tiled(l.passes[paint.pass.to_u64()])
             blocks: Span { start: rows.len(), count: paint.uniforms.len() }
             body: paint.body
+            told: paint.told
         })
         for block in paint.uniforms {
             rows.push(block.rows)
@@ -521,6 +529,7 @@ fn RenderGraph.cells(l: RenderGraph, paint: Pipeline) -> u64 {
 fn RenderGraph.draws_into(l: RenderGraph, pass: Pass) -> bool {
     if pass.cover != .Whole && !(pass.keep && !pass.smooth && l.tiled(pass).is_some()) { return false }
     if pass.depths is .Some(i) && (!pass.smooth || !pass.depth || l.render_targets.get_cloned(i.to_u64()) != .Some(RenderTarget { format: .Depth, size: .Screen })) { return false }
+    if pass.depth_resolve == .Farthest && !(pass.depths.is_some() && pass.reversed) { return false }
     if pass.clamps && !l.is_cast(pass) { return false }
     match pass.into {
         .Screen => true,
@@ -563,6 +572,8 @@ fn RenderGraph.can_paint(l: RenderGraph, paint: Pipeline, textures: u64, streams
     if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
     if paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
+    if paint.told is .Some(list) && (paint.body.is_some() || !Kernels.are_kept() || !l.tells(list)) { return false }
+    let told = Kernels.are_kept() && paint.told.is_some()
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
     if streams {
         for lane in paint.buffers {
@@ -574,19 +585,23 @@ fn RenderGraph.can_paint(l: RenderGraph, paint: Pipeline, textures: u64, streams
                 } else if stream.bytes() > TABLE_ROWS * 16 || !(stream.data is .F32x4(_)) { return false }
             } else if paint.body.is_some() {
                 if stream.words() != 4 { return false }
-            } else if stream.grows { return false }
+            } else if stream.grows && !told { return false }
         }
-        if paint.body.is_none() && l.cells(paint) > MOST_CELLS { return false }
+        if if told { paint.buffers.len() > MOST_LISTS } else { paint.body.is_none() && l.cells(paint) > MOST_CELLS } { return false }
     } else if !paint.buffers.is_empty() { return false }
     if paint.uniforms.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.uniforms.len() > MOST_BLOCKS || paint.textures.len() > MOST_ART { return false }
     let done = Done { passes: paint.pass.to_u64(), kernels: if Kernels.are_kept() { l.kernels.count({ k => k.before <= paint.pass }) } else { 0 } }
     paint.textures.all { art => match art.from {
-        .Mesh => paint.body is .Some(_),
+        .Mesh => paint.body is .Some(_) || told,
         .Worn(i) => paint.body is .Some(_) && i.to_u64() < WORN,
         .RenderTarget(i) => pass.into != .RenderTarget(i) && l.can_see(art, done, textures),
         .Texture(_) | .DataTexture(_) | .PreviousFrame(_) => l.can_see(art, done, textures),
     } }
+}
+
+fn RenderGraph.tells(l: RenderGraph, stream: u32) -> bool {
+    l.buffers.get_view(stream.to_u64()) is .Some(told) && told.words() == 1 && told.grows && l.kernels.any({ kernel => kernel.writes.any({ list => list.stream == stream }) })
 }
 
 fn RenderGraph.can_see(l: RenderGraph, art: TextureBinding, done: Done, textures: u64) -> bool needs { Kernels } {
@@ -606,7 +621,7 @@ fn RenderGraph.can_wait(l: RenderGraph, paint: Pipeline) -> bool {
     if other.meanwhile.is_some() || other.uniforms.len() > paint.uniforms.len() { return false }
     for k in 0..other.uniforms.len() { if other.uniforms[k].slot != paint.uniforms[k].slot || other.uniforms[k].rows != paint.uniforms[k].rows { return false } }
     if other.buffers != paint.buffers && other.buffers != [lane for lane in paint.buffers if !lane.table] { return false }
-    other.pass == paint.pass && other.body == paint.body && other.depth == paint.depth && other.blend == paint.blend
+    other.pass == paint.pass && other.body == paint.body && other.told == paint.told && other.depth == paint.depth && other.blend == paint.blend
         && other.cull_back == paint.cull_back && other.fill == paint.fill && other.display.is_some() == paint.display.is_some()
 }
 
@@ -689,9 +704,9 @@ fn Outline.fits_sheet(o: Outline, r: Repaint) -> bool {
 
 fn stray(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index in the frame" } }
 
-fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
+fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool needs { Kernels } {
     let fits = match brush.body {
-        .None => part is .Loose { .. } | .Net { .. }
+        .None => if Kernels.are_kept() && brush.told.is_some() { part is .Told { .. } } else { part is .Loose { .. } | .Net { .. } }
         .Some(Body { places: .None, .. }) => part is .Moved { .. }
         .Some(Body { bends: .None, .. }) => part is .Many { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
@@ -714,6 +729,7 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
             .None => false,
         },
+        .Told { net, call, mesh, .. } => Kernels.are_kept() && net.to_u64() < o.nets.len() && mesh.to_u64() < o.joints.len() && brush.told is .Some(told) && (call.to_u64() + 1) * TOLD <= std.num.max(o.runs[told.to_u64()].vertices, f.room_of(told)),
     }
 }
 
@@ -742,3 +758,5 @@ fn are_below(numbers: [u32], count: u64) -> bool {
     let (one, two) = (actor.clips[0].to_u64(), actor.clips[1].to_u64())
     one < o.clips.len() && two < o.clips.len() && o.clips[one] == joints && o.clips[two] == joints
 }
+
+fn Frame.room_of(f: Frame, stream: u32) -> u64 { if f.rooms.find_index({ room => room.0 == stream }) is .Some(i) { f.rooms[i].1 } else { 0 } }
