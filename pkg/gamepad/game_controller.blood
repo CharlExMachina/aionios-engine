@@ -47,6 +47,9 @@ pub extern service GameController {
     @objc("dpad") priv fn dpad(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.objc.Ref<GcDirectionPad>;
     @objc("leftThumbstick")
     priv fn left_stick(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.objc.Ref<GcDirectionPad>;
+    @objc("rightThumbstick")
+    priv fn right_stick(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.objc.Ref<GcDirectionPad>;
+    @objc("value") priv fn pressure(button: aion.objc.Ref<GcButton>) -> f32;
     @objc("buttonA") priv fn button_a(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.objc.Ref<GcButton>;
     @objc("buttonB") priv fn button_b(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.objc.Ref<GcButton>;
     @objc("buttonX") priv fn button_x(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.objc.Ref<GcButton>;
@@ -87,6 +90,7 @@ pub extern service GameController {
     @objc("pressedInput") priv fn pressed_input(button: aion.objc.Ref<GcButton>) -> aion.objc.Ref<GcButton>;
 
     @c_symbol("GCInputLeftThumbstick") priv fn left_stick_name() -> std.ffi.Ptr<aion.objc.Ref<NsString>>;
+    @c_symbol("GCInputRightThumbstick") priv fn right_stick_name() -> std.ffi.Ptr<aion.objc.Ref<NsString>>;
     @c_symbol("GCInputDirectionPad") priv fn dpad_name() -> std.ffi.Ptr<aion.objc.Ref<NsString>>;
     @c_symbol("GCInputButtonA") priv fn button_a_name() -> std.ffi.Ptr<aion.objc.Ref<NsString>>;
     @c_symbol("GCInputButtonB") priv fn button_b_name() -> std.ffi.Ptr<aion.objc.Ref<NsString>>;
@@ -120,6 +124,8 @@ const QUEUE_DEPTH: u64 = 64
 pub fn state_ready(_: aion.objc.Block, _: aion.objc.Ref<GcLiveInput>) {}
 
 struct Names {
+    inputs: aion.input.Inputs
+    right: aion.objc.Ref<NsString>
     stick: aion.objc.Ref<NsString>
     dpad: aion.objc.Ref<NsString>
     south: aion.objc.Ref<NsString>
@@ -132,8 +138,10 @@ fn name(constant: std.ffi.Ptr<aion.objc.Ref<NsString>>) -> aion.objc.Ref<NsStrin
     text
 }
 
-fn Names.read() -> Names needs { GameController } {
+fn Names.read(inputs: aion.input.Inputs) -> Names needs { GameController } {
     Names {
+        inputs
+        right: name(GameController.right_stick_name())
         stick: name(GameController.left_stick_name())
         dpad: name(GameController.dpad_name())
         south: name(GameController.button_a_name())
@@ -172,11 +180,24 @@ fn read_state(state: aion.objc.Ref<GcInputState>, names: Names) -> Option<aion.i
     let .Some(dpad) = named_axes(state, names.dpad) else { return .None }
     let .Some(south) = named_press(state, names.south) else { return .None }
     let pressed: u32 = if south { aion.input.Pad.SOUTH } else { 0 }
-    for (name, mask) in names.others { if named_press(state, name) ?? false { pressed |= mask } }
-    .Some(pad_of(stick, dpad, pressed))
+    let (left, right) = (0.0f32, 0.0f32)
+    let buttons = GameController.buttons(state)
+    for (name, mask) in names.others {
+        let .Some(button) = GameController.button_named(buttons, name) else { continue }
+        let input = GameController.pressed_input(button)
+        if GameController.is_pressed(input).yes() { pressed |= mask }
+        if names.inputs.triggers {
+            if mask == aion.input.Pad.L2 { left = GameController.pressure(input) }
+            if mask == aion.input.Pad.R2 { right = GameController.pressure(input) }
+        }
+    }
+    let pad = pad_of(stick, dpad, pressed)
+    if names.inputs.right_stick && named_axes(state, names.right) is .Some((x, y)) { pad.right_stick(x, -y) }
+    if names.inputs.triggers { pad.triggers(left, right) }
+    .Some(pad)
 }
 
-fn read_profile(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.input.Pad needs { GameController } {
+fn read_profile(profile: aion.objc.Ref<GcExtendedGamepad>, inputs: aion.input.Inputs) -> aion.input.Pad needs { GameController } {
     let buttons: [(aion.objc.Ref<GcButton>, u32); 9] = [
         (GameController.button_a(profile), aion.input.Pad.SOUTH),
         (GameController.button_b(profile), aion.input.Pad.EAST),
@@ -196,7 +217,13 @@ fn read_profile(profile: aion.objc.Ref<GcExtendedGamepad>) -> aion.input.Pad nee
     let pressed: u32 = 0
     for (button, mask) in buttons { if GameController.is_pressed(button).yes() { pressed |= mask } }
     for (extra, mask) in extras { if extra is .Some(button) && GameController.is_pressed(button).yes() { pressed |= mask } }
-    pad_of(axes(GameController.left_stick(profile)), axes(GameController.dpad(profile)), pressed)
+    let pad = pad_of(axes(GameController.left_stick(profile)), axes(GameController.dpad(profile)), pressed)
+    if inputs.right_stick {
+        let (x, y) = axes(GameController.right_stick(profile))
+        pad.right_stick(x, -y)
+    }
+    if inputs.triggers { pad.triggers(GameController.pressure(GameController.left_trigger(profile)), GameController.pressure(GameController.right_trigger(profile))) }
+    pad
 }
 
 fn wake_on_state(input: aion.objc.Ref<GcLiveInput>) needs { Kit } {
@@ -224,7 +251,7 @@ linear struct Device {
 fn Device.open(controller: aion.objc.Ref<GcController>, names: Names) -> Option<Device> needs { Kit } {
     let .Some(profile) = GameController.extended_gamepad(controller) else { return .None }
     let queue = open_queue(GameController.live_input(controller), names)
-    .Some(Device { motor: .None, controller: controller.retain(), profile: profile.retain(), queue, state: read_profile(profile) })
+    .Some(Device { motor: .None, controller: controller.retain(), profile: profile.retain(), queue, state: read_profile(profile, names.inputs) })
 }
 
 fn Device.close(move d: Device) needs { aion.objc.Runtime } {
@@ -237,7 +264,7 @@ fn Device.close(move d: Device) needs { aion.objc.Runtime } {
 
 fn Device.drain(mut d: Device, slot: u64, names: Names, mut events: Vec<aion.input.PadEvent>) needs { GameController } {
     let .Some(queue) = d.queue else {
-        let pad = read_profile(d.profile.borrow())
+        let pad = read_profile(d.profile.borrow(), names.inputs)
         return report(mut d.state, slot, Queued { pad, age_us: 0, lost_history: false }, mut events)
     }
     for _ in 0..QUEUE_DEPTH {
@@ -258,10 +285,10 @@ pub linear struct AppleControllers {
     priv names: Names
 }
 
-fn AppleControllers.new(slots: u64) -> AppleControllers needs { Kit } {
+fn AppleControllers.new(slots: u64, inputs: aion.input.Inputs) -> AppleControllers needs { Kit } {
     let empty: Vec<Option<Device>> = Vec.with_capacity(slots)
     for _ in 0..slots { empty.push(.None) }
-    AppleControllers { slots: empty, listed: Vec.with_capacity(slots), names: Names.read() }
+    AppleControllers { slots: empty, listed: Vec.with_capacity(slots), names: Names.read(inputs) }
 }
 
 fn AppleControllers.list(mut c: AppleControllers) needs { GameController } {
@@ -321,9 +348,9 @@ fn close_apple(move all: std.sync.Shared<std.sync.Mutex<Vec<Vec<AppleControllers
 pub layer Devices.Apple: Devices needs { Kit, Motors } {
     let all: std.sync.Shared<std.sync.Mutex<Vec<Vec<AppleControllers>>>> = std.sync.Shared.new_mutex(Vec.new_linear())
     defer close_apple(move all)
-    fn open(slots: u64, mut _trouble: Option<str>) -> u64 {
+    fn open(slots: u64, inputs: aion.input.Inputs, mut _trouble: Option<str>) -> u64 {
         let set: Vec<AppleControllers> = Vec.new_linear()
-        set.push(AppleControllers.new(slots))
+        set.push(AppleControllers.new(slots, inputs))
         all.with_mutex() { mut sets =>
             sets.push(move set)
             sets.len() - 1
