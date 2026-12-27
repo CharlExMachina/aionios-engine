@@ -460,6 +460,7 @@ fn Raster.of(look: aion.scene.RenderGraph, paint: aion.scene.Pipeline, samples: 
         blend: if paint.fill.is_glass() { if tints { .Glass } else { .Gray } } else if paint.fill == .Stain { .Stain } else if paint.blend { .Premultiplied } else { .Off }
         samples: if pass.smooth { grid(samples) } else { aion.vk.SampleCountFlags.COUNT_1 }
         format: match pass.into { .Screen => COLOR_FORMAT, .Overlay => PRINT.format, .RenderTarget(i) => native(look.render_targets[i.to_u64()].format) }
+        motion: if pass.motion is .None { .Absent } else if paint.motion { .Written } else { .Kept }
         cull: if paint.fill == .Far { .Front } else if paint.fill == .Near { .Back } else if !paint.cull_back { .Neither } else if paint.body.is_some() { .Asked } else { .Back }
         covers: paint.fill == .Cut
         mask: paint.fill == .Mask
@@ -866,7 +867,7 @@ fn Look.divide(mut look: Look, frame: aion.scene.Frame) needs { aion.scene.Kerne
         let start = end
         while end < frame.draws.len() && look.brush(frame.draws[end]).pass == i { end += 1 }
         look.runs.push(aion.scene.Span { start, count: end - start })
-        look.settles.push(look.passes[i].depths is .Some(k) && look.is_read(frame, k))
+        look.settles.push(look.passes[i].depths is .Some(k) && (look.is_read(frame, k) || frame.draws[end..].any({ draw => look.passes[look.brush(draw).pass].depths == .Some(k) })))
     }
     look.plan_launches(frame)
 }
@@ -895,7 +896,7 @@ fn Look.sees(look: Look, pass: u64, picture: u32) -> bool {
 }
 
 fn fills(pass: aion.scene.Pass, into: aion.scene.Target) -> bool {
-    pass.into == into || (into is .RenderTarget(k) && pass.depths == .Some(k))
+    pass.into == into || (into is .RenderTarget(k) && (pass.depths == .Some(k) || pass.motion == .Some(k)))
 }
 
 fn turn_of(passes: Vec<aion.scene.Pass>, first: u64, last: u64) -> Turn {
@@ -948,6 +949,7 @@ fn Look.resize(mut look: Look, mut gpu: Gpu, size: (u32, u32), target: Canvas) n
 fn Look.unroll(mut look: Look, mut gpu: Gpu, screen: (u32, u32)) needs { Live } fails { aion.vk.Refused, Error } {
     for i in 0..look.passes.len() {
         if look.passes[i].depths is .Some(k) { look.stretch(mut gpu, k, look.settles[i] || !look.passes[i].smooth, screen)? }
+        if look.passes[i].motion is .Some(k) { look.stretch(mut gpu, k, true, screen)? }
         if look.passes[i].into is .RenderTarget(k) { look.stretch(mut gpu, k, !look.rests(i), screen)? }
     }
     look.unroll_canvases(mut gpu, screen)?
@@ -1159,14 +1161,15 @@ fn Look.draw(
         if pass.into is .RenderTarget(k) && look.plans[k.to_u64()].keeps_previous && !look.leaf(k, !look.late).seen { work = look.empty(mut gpu, work, k, !look.late) }
         gpu.stack.clear()
         let (image, view, extent) = look.target(target, pass.into)
+        let adds = pass.cover.lasts() || aion.scene.continues(look.passes, i)
         let again = look.passes[0..i].any({ earlier => earlier.into == pass.into }) || pass.into is .RenderTarget(k) && look.is_painted(k)
         let shown = look.meets(pass.into)
         let far: f32 = if pass.reversed { 0.0 } else { 1.0 }
         let (light, floor) = (aion.vk.RenderingAttachmentInfo.Ref {}, aion.vk.RenderingAttachmentInfo.Ref {})
         let casts = look.casts(pass)
-        let (to, reused) = if casts { (DEPTH_USE, RECAST) } else { (if pass.cover.lasts() { ADDED_TO } else { COLOR }, REUSED) }
+        let (to, reused) = if casts { (DEPTH_USE, RECAST) } else { (if adds { ADDED_TO } else { COLOR }, REUSED) }
         let whole = face(if casts { RELIEF } else { COLOR_FORMAT })
-        let lasts = pass.cover.lasts() && look.is_seen(pass.into)
+        let lasts = adds && look.is_seen(pass.into)
         if look.lodges(target, pass.into) { work.take(image, whole, to) } else { work.barrier(image, whole, if lasts { shown } else if again { Use { stages: reused.stages.with(shown.stages), ..reused } } else { FRESH }, to) }
         if casts {
             let bed = ground(view, far)
@@ -1179,17 +1182,23 @@ fn Look.draw(
             }
             let sheet = lit(pass, look.runs[i].count > 0, view, target)
             if lasts { sheet.load_op = aion.vk.AttachmentLoadOp.LOAD }
-            light = aion.vk.RenderingAttachmentInfo.place([sheet], mut gpu.stack)
+            light = if pass.motion is .Some(k) {
+                let (raw, face_of) = look.held(k)
+                work.barrier(raw, whole, FRESH, COLOR)
+                aion.vk.RenderingAttachmentInfo.place([sheet, wiped(face_of, [0.0; 4])], mut gpu.stack)
+            } else { aion.vk.RenderingAttachmentInfo.place([sheet], mut gpu.stack) }
         }
         if pass.depth && !casts {
+            let resumes: Option<u32> = if aion.scene.goes_on(look.passes, i) { pass.depths } else { .None }
             let own = look.depths.view_linear()[i].image
             let kept = (own.raw, own.view)
             if pass.depths is .Some(k) { kept = look.held(k) }
             let (raw, view) = if pass.smooth { (target.depth.raw, target.depth.view) } else { kept }
             if !pass.smooth && own.lodges() { work.take(raw, face(DEPTH), DEPTH_USE) } else {
-                work.barrier(raw, face(DEPTH), if pass.smooth && smoothed { REUSED_DEPTH } else { FRESH }, DEPTH_USE)
+                work.barrier(raw, face(DEPTH), if pass.smooth && smoothed { REUSED_DEPTH } else if resumes is .Some(k) { look.shows(k) } else { FRESH }, DEPTH_USE)
             }
             let bed = ground(view, far)
+            if resumes is .Some(_) { bed.load_op = aion.vk.AttachmentLoadOp.LOAD }
             if look.settles[i] && !pass.smooth { bed.store_op = aion.vk.AttachmentStoreOp.STORE }
             if look.settles[i] && pass.smooth {
                 work.barrier(kept.0, face(DEPTH), FRESH, SETTLED)
@@ -1201,7 +1210,7 @@ fn Look.draw(
         }
         smoothed = smoothed || pass.smooth
         let area = below(extent, 0)
-        let on = work.begin(look.layout, area, light, floor)
+        let on = work.begin(look.layout, area, light, floor, if pass.motion is .Some(_) { 2 } else { 1 })
         on.view(upward(area))
         for draw in look.runs[i].of(frame.draws) {
             if !draws_any(draw.part, meshes) { continue }
@@ -1214,6 +1223,10 @@ fn Look.draw(
             work.barrier(look.held(k).0, face(DEPTH), if pass.smooth { SETTLED } else { DEPTH_USE }, look.shows(k))
         }
         if pass.into is .Overlay { look.overlay.seen = true }
+        if pass.motion is .Some(k) {
+            look.see(k, look.late)
+            work.barrier(look.held(k).0, one(0), COLOR, look.meets(.RenderTarget(k)))
+        }
         if pass.into is .RenderTarget(k) {
             look.see(k, look.late)
             let levels = look.pictures.view_linear()[k.to_u64()].levels
