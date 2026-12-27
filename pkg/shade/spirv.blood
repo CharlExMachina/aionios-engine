@@ -56,6 +56,7 @@ const PUSH: u32 = 9
 const STORAGE: u32 = 12
 priv const PUSH_LIMIT: u32 = 128
 priv const ROW: u32 = 16
+priv const WORD: u32 = 4
 priv const NUMBERS: Type = .Lanes { lane: .U32, width: 4 }
 priv const LAID: u32 = 1
 priv const WRITTEN: u32 = 2
@@ -294,7 +295,7 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, runs: bool,
             let list = m.list(u, U4, false)
             m.held_at(STORAGE, list, slot)
         }
-        .Shared if runs => {
+        .Atomics if runs => {
             let list = m.list(u, U1, true)
             m.held_at(STORAGE, list, slot)
         }
@@ -305,10 +306,11 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, runs: bool,
         .Slice { element, writable: false } => match u.nested[element] {
             .Matrix(_) => refuse<Held>(input.at, "Vulkan shaders take no list of matrices")?
             .Record(r) if input.listed => {
-                if u.layout(.Record(r), .C).size % ROW != 0 || !u.records[r].fields.all({ f => f.type is .Lanes { .. } | .Packed { .. } }) {
-                    refuse<()>(input.at, "a list of `${u.records[r].name}` holds only numbers and vectors in rows of $ROW bytes on this target")?
+                let size = u.layout(.Record(r), .C).size
+                if size % WORD != 0 || !u.records[r].fields.all({ f => f.type is .Lanes { .. } | .Packed { .. } }) {
+                    refuse<()>(input.at, "a list of `${u.records[r].name}` holds only numbers and vectors in words of $WORD bytes on this target")?
                 }
-                let list = m.list(u, NUMBERS, false)
+                let list = m.list(u, held_in(size), false)
                 .List(m.bound_at(STORAGE, list, slot))
             }
             .Record(r) => .Rows([m.attribute(u, f.type, mut location) for f in u.records[r].fields])
@@ -506,32 +508,35 @@ priv fn Module.literal(mut m: Module, tree: Tree, u: Unit, k: Marks, e: u64) -> 
     m.fixed(44, joined([type], parts))
 }
 
+priv fn held_in(size: u32) -> Type { if size % ROW == 0 { NUMBERS } else { U1 } }
+
 priv fn Module.record(mut m: Module, u: Unit, mut f: Routine, list: u32, r: u32, index: u32) -> u32 {
-    let (one, four) = (m.lane(.U32), m.type(u, NUMBERS))
-    let pointer = m.kind(POINTER, [STORAGE, four])
-    let count = u.layout(.Record(r), .C).size / ROW
+    let size = u.layout(.Record(r), .C).size
+    let (one, held) = (m.lane(.U32), m.type(u, held_in(size)))
+    let pointer = m.kind(POINTER, [STORAGE, held])
+    let count = size / (if held_in(size) == NUMBERS { ROW } else { WORD })
     let first = m.gives(mut f, 132, one, [index, m.whole(count)])
     let rows: Vec<u32> = []
     for i in 0..count {
         let at = m.gives(mut f, 128, one, [first, m.whole(i)])
         let from = m.gives(mut f, 65, pointer, [list, m.whole(0), at])
-        rows.push(m.gives(mut f, 61, four, [from]))
+        rows.push(m.gives(mut f, 61, held, [from]))
     }
     let offsets = u.offsets(r, .C)
     let fields: Vec<u32> = []
-    for i in 0..offsets.len() { fields.push(m.member(u, mut f, rows, u.records[r].fields[i].type, offsets[i])) }
+    for i in 0..offsets.len() { fields.push(m.member(u, mut f, rows, held_in(size) == NUMBERS, u.records[r].fields[i].type, offsets[i])) }
     let type = m.type(u, .Record(r))
     m.gives(mut f, 80, type, fields)
 }
 
-priv fn Module.member(mut m: Module, u: Unit, mut f: Routine, rows: Vec<u32>, type: Type, offset: u32) -> u32 {
+priv fn Module.member(mut m: Module, u: Unit, mut f: Routine, rows: Vec<u32>, wide: bool, type: Type, offset: u32) -> u32 {
     let (lane, width): (Lane, u32) = if type is .Lanes { lane, width } | .Packed { lane, width } { (lane, width) } else { (.U32, 1) }
     let one = m.lane(.U32)
     let bytes: u32 = if lane is .U8 { 1 } else { 4 }
     let parts: Vec<u32> = []
     for i in 0..width {
         let at = offset + i * bytes
-        let word = m.gives(mut f, 81, one, [rows[at / ROW], at % ROW / 4])
+        let word = if wide { m.gives(mut f, 81, one, [rows[at / ROW], at % ROW / WORD]) } else { rows[at / WORD] }
         if lane is .U8 {
             let down = m.gives(mut f, 194, one, [word, m.whole(at % 4 * 8)])
             word = m.gives(mut f, 199, one, [down, m.whole(255)])
@@ -661,7 +666,7 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             ids.push(m.gives(mut f, 61, image, [held]))
             continue
         }
-        if k.type(given[i]) is .Shared {
+        if k.type(given[i]) is .Atomics {
             ids.push(if k.sense(given[i]) is .Input(n) && m.held[n] is .Block { pointer, .. } { pointer } else { 0u32 })
             continue
         }
@@ -703,18 +708,11 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             f.op(99, ids)
             0
         }
-        "raise" => {
+        "load" | "add" | "or" | "max" if k.type(given[0]) == .Atomics => {
             let whole = m.lane(.U32)
             let (zero, device, pointer) = (m.whole(0), m.whole(1), m.kind(POINTER, [STORAGE, whole]))
             let cell = m.gives(mut f, 65, pointer, [ids[0], zero, ids[1]])
-            m.gives(mut f, 239, whole, [cell, device, zero, ids[2]])
-            0
-        }
-        "take" => {
-            let whole = m.lane(.U32)
-            let (zero, device, pointer) = (m.whole(0), m.whole(1), m.kind(POINTER, [STORAGE, whole]))
-            let cell = m.gives(mut f, 65, pointer, [ids[0], zero, ids[1]])
-            m.gives(mut f, 234, whole, [cell, device, zero, ids[2]])
+            if w.name == "load" { m.gives(mut f, 227, whole, [cell, device, zero]) } else { m.gives(mut f, match w.name { "add" => 234, "or" => 241, _ => 239 }, whole, [cell, device, zero, ids[2]]) }
         }
         "sample" => m.gives(mut f, 87, type, [ids[0], ids[2]])
         "lit" => {
