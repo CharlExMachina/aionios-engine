@@ -40,6 +40,7 @@ pub fn Submission.of(frame: aion.scene.Frame, id: u64, cpu_ns: u64) -> Submissio
 @std.Json(rename_all: "camelCase")
 pub struct StreamBarrier {
     pub kernel: str
+    pub kernel_index: u32
     pub stream: u32
     pub name: str
     pub writes: bool
@@ -95,6 +96,7 @@ pub struct MeshDraws {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Work {
+    pub kernel_index: Option<u32> = .None
     pub pass: u64
     pub shader: str
     pub active_frames: u64 = 0
@@ -140,7 +142,24 @@ pub struct StageTime {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+pub struct PassSample {
+    pub submission: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub vertex: Option<GpuSpan> = .None
+    pub fragment: Option<GpuSpan> = .None
+    pub calls: u64 = 0
+    pub threads: u64 = 0
+    pub mesh_triangles: u64 = 0
+    pub culled_triangles: u64 = 0
+    pub indirect_triangles_at_end: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct Interval {
+    pub kernel_index: Option<u32> = .None
+    pub history: Vec<PassSample> = []
     pub vertex: Option<StageTime> = .None
     pub fragment: Option<StageTime> = .None
     pub pass: u64
@@ -156,6 +175,7 @@ pub struct Interval {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Timed {
+    pub kernel_index: Option<u32> = .None
     pub pass: u64
     pub stage: str
     pub kernel: Option<str> = .None
@@ -165,9 +185,9 @@ pub struct Timed {
     pub outside_stages_ns: Option<u64> = .None
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct StageGap {
+pub struct GpuSpan {
     pub start_ns: u64
     pub end_ns: u64
 }
@@ -179,7 +199,7 @@ pub struct Timeline {
     pub span_ns: u64
     pub outside_stages_ns: u64 = 0
     pub overlapping_stages_ns: u64 = 0
-    pub longest_stage_gap: Option<StageGap> = .None
+    pub longest_stage_gap: Option<GpuSpan> = .None
     pub events: Vec<Timed> = []
     pub work: Vec<Work> = []
 }
@@ -264,7 +284,7 @@ fn Timeline.gap(mut t: Timeline, start: u64, end: u64) {
         event.outside_stages_ns = .Some((event.outside_stages_ns ?? 0) + overlap)
     }
     if t.longest_stage_gap is .Some(had) && length <= had.end_ns - had.start_ns { return }
-    t.longest_stage_gap = .Some(StageGap { start_ns: start, end_ns: end })
+    t.longest_stage_gap = .Some(GpuSpan { start_ns: start, end_ns: end })
 }
 
 fn Timed.is_stage(event: Timed) -> bool {
@@ -303,9 +323,9 @@ pub fn Timeline.in_order(mut t: Timeline) {
     t.overlapping_stages_ns = t.span_ns - t.outside_stages_ns - single
 }
 
-pub fn Workload.job(mut w: Workload, pass: u64, shader: str) -> u64 {
-    if w.work.find_index({ job => job.pass == pass && job.shader == shader }) is .Some(i) { return i }
-    w.work.push(Work { pass, shader: shader.clone() })
+pub fn Workload.job(mut w: Workload, pass: u64, shader: str, kernel_index: Option<u32> = .None) -> u64 {
+    if w.work.find_index({ job => job.pass == pass && job.kernel_index == kernel_index && job.shader == shader }) is .Some(i) { return i }
+    w.work.push(Work { pass, kernel_index, shader: shader.clone() })
     w.work.len() - 1
 }
 
@@ -353,7 +373,7 @@ fn Workload.lamp(mut w: Workload, face: LampFace) {
 pub fn Workload.add(mut w: Workload, now: Workload) {
     for face in now.lamp_faces { w.lamp(face) }
     for item in now.work {
-        let i = w.job(item.pass, item.shader)
+        let i = w.job(item.pass, item.shader, item.kernel_index)
         w.work[i].active_frames += 1
         w.work[i].calls += item.calls
         w.work[i].threads += item.threads
@@ -384,11 +404,13 @@ pub fn Workload.add(mut w: Workload, now: Workload) {
     }
 }
 
-fn measured(mut stage: Option<StageTime>, id: u64, ns: Option<u64>, peak: bool) {
-    if stage.is_none() && ns.is_none() { return }
+fn measured(mut stage: Option<StageTime>, id: u64, time: Option<GpuSpan>, peak: bool) {
+    if stage.is_none() && time.is_none() { return }
     let span = stage ?? StageTime { peak_submission: id }
-    if peak { span.at_pass_peak_ns = ns }
-    if ns is .Some(elapsed) {
+    if peak { span.at_pass_peak_ns = .None }
+    if time is .Some(known) {
+        let elapsed = known.end_ns - known.start_ns
+        if peak { span.at_pass_peak_ns = .Some(elapsed) }
         span.total_ns += elapsed
         span.samples += 1
         if elapsed > span.peak_ns {
@@ -399,23 +421,30 @@ fn measured(mut stage: Option<StageTime>, id: u64, ns: Option<u64>, peak: bool) 
     stage = .Some(span)
 }
 
-pub fn Workload.record(mut w: Workload, pass: u64, compute: bool, kernel: Option<str>, id: u64, ns: u64, work: [Work], vertex: Option<u64> = .None, fragment: Option<u64> = .None) {
-    let at = w.intervals.find_index({ row => row.pass == pass && row.compute == compute && row.kernel == kernel }) ?? w.intervals.len()
-    if at == w.intervals.len() { w.intervals.push(Interval { pass, compute, kernel: kernel.clone(), peak_submission: id }) }
+pub fn Workload.record(mut w: Workload, pass: u64, compute: bool, kernel: Option<str>, kernel_index: Option<u32>, move sample: PassSample, work: [Work]) {
+    let at = w.intervals.find_index({ row => row.pass == pass && row.compute == compute && row.kernel_index == kernel_index && row.kernel == kernel }) ?? w.intervals.len()
+    let (id, ns) = (sample.submission, sample.end_ns - sample.start_ns)
+    if at == w.intervals.len() { w.intervals.push(Interval { pass, compute, kernel: kernel.clone(), kernel_index, peak_submission: id }) }
     w.intervals[at].samples += 1
     w.intervals[at].total_ns += ns
     let peak = w.intervals[at].samples == 1 || ns > w.intervals[at].peak_ns
     if !compute {
-        measured(mut w.intervals[at].vertex, id, vertex, peak)
-        measured(mut w.intervals[at].fragment, id, fragment, peak)
+        measured(mut w.intervals[at].vertex, id, sample.vertex, peak)
+        measured(mut w.intervals[at].fragment, id, sample.fragment, peak)
     }
     if peak {
         w.intervals[at].peak_ns = ns
         w.intervals[at].peak_submission = id
         w.intervals[at].peak_work.clear()
-        for item in work {
-            if item.pass != pass || kernel is .Some(name) && name != item.shader { continue }
-            w.intervals[at].peak_work.push(Work { active_frames: 1, ..item.clone() })
-        }
     }
+    for item in work {
+        if item.pass != pass || kernel_index.is_some() && kernel_index != item.kernel_index { continue }
+        sample.calls += item.calls
+        sample.threads += item.threads
+        sample.mesh_triangles += item.mesh_triangles
+        sample.culled_triangles += item.culled_triangles
+        sample.indirect_triangles_at_end += item.indirect_triangles_at_end
+        if peak { w.intervals[at].peak_work.push(Work { active_frames: 1, ..item.clone() }) }
+    }
+    w.intervals[at].history.push(sample)
 }
