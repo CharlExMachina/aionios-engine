@@ -28,7 +28,7 @@ pub const GUIDE_4: u64 = 13
 pub const GUIDE_5: u64 = 14
 pub const GUIDE_6: u64 = 15
 pub const ASKED: u64 = 4
-pub const PICKED: u64 = 4
+pub const PICKED: u64 = 2
 pub const TRACED: u64 = 1
 pub const GROUP: [u32; 2] = [16, 16]
 pub const STUFFS: u64 = 6
@@ -352,11 +352,13 @@ fn asked_for(quad: simd<u32, 4>, guides: shade.Texture) -> simd<u32, 4> {
 
 fn tamed(light: simd<f32, 4>) -> simd<f32, 4> { shade.with_w(shade.xyz(light) * (BRIGHTEST / aion.world.light.highest(shade.xyz(light)).max(BRIGHTEST)), 1.0) }
 
-fn is_bumpy(own: simd<f32, 4>) -> bool { own.lane(2) >= 1.0 }
+fn is_bumpy(own: simd<f32, 4>) -> bool { own.lane(2) >= aion.world.light.BUMPS }
 
-fn softness(own: simd<f32, 4>) -> f32 { if is_bumpy(own) { own.lane(2) / aion.world.light.BUMPS } else { own.lane(2).abs() } }
+fn softness(own: simd<f32, 4>) -> f32 { if is_bumpy(own) { own.lane(2) - aion.world.light.BUMPS } else { own.lane(2).abs() } }
 
 fn is_curved(own: simd<f32, 4>) -> bool { own.lane(2) < 0.0 && own.lane(2) > -SATIN }
+
+fn is_polished(own: simd<f32, 4>, small: f32) -> bool { own.lane(3) > 0.0 && !is_curved(own) && 2.0 * softness(own) * softness(own) < SHARP * small }
 
 fn is_rough(own: simd<f32, 4>) -> bool { own.lane(3) > 0.0 && softness(own) >= ROUGHER }
 
@@ -378,7 +380,7 @@ fn askers(block: simd<u32, 4>, gloss: shade.Texture) -> u32 {
             if is_curved(own) || shade.dot(off, off) > (if is_bumpy(own) { EVENLY } else { ROUND }) * a * a { is_even = false }
         } else if own.lane(3) > 0.0 { smooth |= 1 << k }
     }
-    if is_even { rough &= 0 - rough } else if is_textured && rough == 15 { rough = 9 }
+    if is_even || is_textured && rough == 15 { rough &= 0 - rough }
     smooth | rough
 }
 
@@ -443,12 +445,16 @@ fn asking(tile: simd<u32, 4>, nth: u32, asked: shade.Numbers) -> simd<u32, 4> {
     shade.uvec4(0, 0, 0, 0)
 }
 
-pub fn pick_kernel(gloss: shade.Texture, mut picked: shade.NumberCanvas, thread: simd<u32, 4>) {
+pub fn pick_kernel(gloss: shade.Texture, air: aion.world.light.Air, mut picked: shade.NumberCanvas, thread: simd<u32, 4>) {
     let masks = shade.uvec4(0, 0, 0, 0)
     for i in 0u32..8 {
         let block = shade.uvec2(thread.lane(0) * 4 + (i & 3), thread.lane(1) * 2 + (i >> 2))
         let asks = if (block.lane(0) * 4).to_f32() < gloss.size().lane(0) && (block.lane(1) * 4).to_f32() < gloss.size().lane(1) { askers(block, gloss) } else { 0 }
         for k in 0u32..4 {
+            for j in 0u32..4 {
+                let pixel = within(within(block, k), j)
+                if is_polished(gloss.read(pixel), air.ground.lane(3)) { masks = masks | mark_of(pixel) }
+            }
             if (asks >> k & 1) != 0 {
                 let pixel = chosen(within(block, k), gloss)
                 let own = gloss.read(pixel)
@@ -485,8 +491,7 @@ pub fn scout_kernel(
     let found = asking(seat, n, asked)
     while found.lane(3) > 0 {
         let pixel = shade.uvec2(found.lane(0), found.lane(1))
-        let one = mirrored(gloss.read(pixel), middle_of(pixel), world, grounds, soft, nearer, stuffs, air, dress, lit)
-        mirror.write(pixel, shade.with_w(shade.xyz(tamed(one)), one.lane(3)))
+        mirror.write(pixel, mirrored(gloss.read(pixel), middle_of(pixel), world, grounds, soft, nearer, stuffs, air, dress, lit))
         n += seat.lane(3)
         found = asking(seat, n, asked)
     }
@@ -504,7 +509,7 @@ pub fn meet_kernel(gloss: shade.Texture, traced: shade.Texture, asked: shade.Num
                 let own = gloss.read(pixel)
                 guide = shade.vec4(own.lane(0), own.lane(1), one.lane(3), own.lane(3))
             }
-            light = light + shade.with_w(shade.xyz(one), 1.0)
+            light = light + tamed(one)
         }
     }
     half_light.write(quad, light / light.lane(3).max(1.0))
@@ -741,15 +746,17 @@ pub fn join_kernel(gloss: shade.Texture, halves: Halves, soft: shade.Sampler, ai
     for k in 0u32..4 {
         let pixel = within(half, k)
         let light = evened(pixel, halves, soft)
-        if is_plain(light) { light = light / light.lane(3).max(0.000001) } else {
+        if is_plain(light) { mirror.write(pixel, light / light.lane(3).max(0.000001)) } else {
             let own = gloss.read(pixel)
-            let all = joined(pixel, own, gloss, halves)
-            light = all.light
-            if needs_own(pixel, own, all.least, gloss, halves, small) {
-                light = if k == 0 { blended(shade.with_w(shade.xyz(halves.first_light.read(half)), halves.first_guide.read(half).lane(2)), all, pixel, own, gloss, small) } else { shade.with_w(shade.xyz(light), OWN) }
+            if !is_polished(own, small) {
+                let all = joined(pixel, own, gloss, halves)
+                light = all.light
+                if needs_own(pixel, own, all.least, gloss, halves, small) {
+                    light = if k == 0 { blended(shade.with_w(shade.xyz(halves.first_light.read(half)), halves.first_guide.read(half).lane(2)), all, pixel, own, gloss, small) } else { shade.with_w(shade.xyz(light), OWN) }
+                }
+                mirror.write(pixel, light)
             }
         }
-        mirror.write(pixel, light)
     }
 }
 
