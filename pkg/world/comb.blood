@@ -22,6 +22,9 @@ priv const FAR_OFF: f32 = 4.0
 priv const STRETCHED: f32 = 1.25
 priv const MOVED_ON: f32 = 0.5
 priv const STILL_HIDDEN: f32 = 8.0
+priv const ALONG: f32 = 0.006
+priv const REVISIT: u32 = 4
+priv const RIM_PIXELS: f32 = 28.0
 const LEVELS_OF_HAIR: u64 = 33
 priv const FULL_MAP: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
 const NET: [u32; 96] = [
@@ -64,33 +67,164 @@ struct Locks {
     held: Vec<[f32; 4]> = []
     joints: Vec<[f32; 4]> = []
     laid: Vec<(Posture, u32)> = []
-    stood: Stood = Stood {}
+    cast: Vec<Performer> = []
     late: bool = false
+    in_view: Option<Gaze> = .None
+    step: Step = .Cut
+    settled: bool = false
+    can_roll: bool = false
+    uncovered: Opening = Opening {}
 }
 
-struct Stood {
-    places: Vec<aion.scene.Transform> = []
-    figures: Vec<aion.scene.Figure> = []
-    bones: Vec<aion.scene.Bone> = []
-    actors: Vec<aion.scene.Actor> = []
+@derive(Copy, Eq)
+enum Step { Still, Slow, Cut }
+
+@derive(Copy, Eq)
+enum Together { Shift([f32; 3]), Pose(u32) }
+
+@derive(Copy)
+struct Performer { actor: aion.scene.Actor, form: u32, ball: [f32; 4] }
+
+struct Opening {
+    low: [f32; 2] = [1.0; 2]
+    high: [f32; 2] = [-1.0; 2]
+    nearest: f32 = std.f32.MAX
+    along: Option<Together> = .None
 }
 
-fn Stood.keeps(mut s: Stood, out: aion.scene.Frame) -> bool {
-    if s.places == out.places() && s.figures == out.figures() && s.bones == out.bones && s.actors == out.actors { return true }
-    s.places = out.places().to_vec()
-    s.figures = out.figures().to_vec()
-    s.bones.clear()
-    s.bones.append_copy(out.bones)
-    s.actors.clear()
-    s.actors.append_copy(out.actors)
-    false
+fn Opening.add(mut o: Opening, ball: [f32; 4], glance: Glance, along: Option<Together>) {
+    let at = glance.see([ball[0], ball[1], ball[2]])
+    let r = ball[3]
+    if at[3] + r <= 0.0 { return }
+    let near = at[3] - r
+    let (low, high) = ([-1.0f32; 2], [1.0f32; 2])
+    if near > 0.0 {
+        let scales = [glance.wide, glance.high]
+        for k in 0u64..2 {
+            let center = at[k] / at[3]
+            let reach = r * (scales[k] + center.abs()) / near
+            low[k] = center - reach
+            high[k] = center + reach
+            if low[k] > 1.0 || high[k] < -1.0 { return }
+        }
+    }
+    if o.nearest == std.f32.MAX { o.along = along } else if o.along != along { o.along = .None }
+    o.nearest = o.nearest.min(near)
+    for k in 0u64..2 {
+        o.low[k] = o.low[k].min(low[k])
+        o.high[k] = o.high[k].max(high[k])
+    }
+}
+
+fn World.hair_step(w: World, out: aion.scene.Frame, mut opened: Opening) -> Step {
+    let old: view Locks = w.locks.fur_type[0]
+    let .Some(viewed) = old.in_view else { return .Cut }
+    if old.was.is_empty() { return .Cut }
+    let glance = Glance { clip: [old.was[0], old.was[1], old.was[2], old.was[3]], wide: 1.0 / viewed.wide, high: 1.0 / viewed.high, cell: viewed.pixel, lean: 1.0, deep: 0.0, least: 0.0 }
+    if !out.reshapes.is_empty() || !out.loads.is_empty() || out.restands {
+        opened = Opening { nearest: 0.0, low: [-1.0; 2], high: [1.0; 2] }
+        return .Cut
+    }
+    let step = if w.past.still { Step.Still } else { Step.Slow }
+    if aion.world.uses.FIGURES && (!old.cast.is_empty() || !out.actors.is_empty()) {
+        let i: u64 = 0
+        let regroup = false
+        for form in 0..w.casts.len() {
+            let cast: view aion.scene.Cast = w.casts[form]
+            for at in 0..cast.actors.len() {
+                if i >= old.cast.len() || old.cast[i].form != form.to_u32() { regroup = true }
+                else if old.cast[i].actor != out.actors[cast.actors[at].to_u64()] {
+                    opened.add(old.cast[i].ball, glance, if cast.actors.len() == 1 { .Some(.Pose(form.to_u32())) } else { .None })
+                    step = .Cut
+                }
+                i += 1
+            }
+        }
+        if i != old.cast.len() || regroup {
+            for was in old.cast { opened.add(was.ball, glance, .None) }
+            step = .Cut
+        }
+    }
+    if w.past.still { return step }
+    for form in 0..w.used.len() {
+        let s: view Shift = w.shifts[form]
+        let (was, now) = (w.held[form], w.used[form])
+        if now == was && s.moved.is_empty() && s.jumped.is_empty() && s.from.is_empty() { continue }
+        if was != now || !s.from.is_empty() { step = .Cut }
+        for i in 0..was {
+            let then = w.before[form][i]
+            let along: Option<Together> = .None
+            if s.now(i, now) is .Some(at) {
+                let here = w.now[form][at]
+                if here == then { continue }
+                if w.bends(form.to_u32()) {
+                    if now == 1 && was == 1 { along = .Some(.Pose((form - w.troupes.len()).to_u32())) }
+                    step = .Cut
+                } else if here.stance == then.stance {
+                    let off = sum(here.position, w.eye, -1.0)
+                    let moved = sum(here.position, then.position, -1.0)
+                    if dot(moved, moved) <= dot(off, off) * (ALONG * ALONG) { along = .Some(.Shift(moved)) }
+                }
+            }
+            if along.is_none() { step = .Cut }
+            for piece in w.pieces.of[form].of(w.pieces.each) { opened.add(bounds(piece.ball, then), glance, along) }
+        }
+    }
+    step
+}
+
+fn Locks.compare(mut l: Locks, gaze: Gaze, eye: [f32; 3], casts: [aion.scene.Cast], actors: [aion.scene.Actor], step: Step, move opened: Opening) {
+    if aion.world.uses.FIGURES && step == .Cut {
+        l.cast.clear()
+        for form in 0..casts.len {
+            let cast: view aion.scene.Cast = casts[form]
+            for at in 0..cast.actors.len() {
+                l.cast.push(Performer { form: form.to_u32(), actor: actors[cast.actors[at].to_u64()], ball: seat_at(cast, at) })
+            }
+        }
+    }
+    let viewing = l.in_view == .Some(gaze) && l.eye == eye
+    let now = if viewing { step } else { Step.Cut }
+    l.uncovered = opened
+    l.in_view = .Some(gaze)
+    l.settled = l.step == .Still && now == .Still
+    l.can_roll = l.step != .Cut && now == .Slow
+    l.late = !l.was.is_empty() && now != .Still
+    l.step = now
 }
 
 @derive(Copy)
 struct Glance { clip: [[f32; 4]; 4], cell: f32, lean: f32, deep: f32, wide: f32, high: f32, least: f32, window: [f32; 4] = FULL_MAP }
 
 @derive(Copy)
-struct Combing { block: u32, rows: u32, bends: bool, stirs: bool, part: aion.scene.Part }
+struct Combing { block: u32, rows: u32, bends: bool, stirs: bool, part: aion.scene.Part, key: Selection, repeat: bool }
+
+@derive(Copy)
+struct Selection { retain: bool, tuft: u32, link: u64, room: u64, slots: u32, cell: f32, spread: f32, stance: [u32; 4], sun: bool }
+
+fn Locks.can_hold(l: Locks, here: Selection, run: u64, turn: u32) -> bool {
+    if run >= l.runs.len() { return false }
+    let was = l.runs[run].key
+    if !was.retain || here.tuft != was.tuft || here.sun != was.sun || here.link != was.link || here.room != was.room { return false }
+    if here.slots != was.slots || here.cell != was.cell || here.spread != was.spread || here.stance != was.stance { return false }
+    if here.sun || l.settled { return true }
+    l.can_roll && run.to_u32() % REVISIT != turn % REVISIT
+}
+
+fn Locks.reserve(l: Locks, run: u64, need: u64, keep: bool) -> u64 {
+    let batch = aion.world.fleece.AT_ONCE.to_u64()
+    let extra = if keep { need / 16 } else { 0 }
+    if keep && run < l.runs.len() {
+        let had = l.runs[run].key.room
+        if had >= need && had <= need + extra * 4 + batch { return had }
+    }
+    (need + extra + batch - 1) / batch * batch
+}
+
+fn Glance.contains(g: Glance, middle: [f32; 3], reach: f32) -> bool {
+    let at = g.see(middle)
+    (at[0] - g.window[0]).abs() + g.wide * reach < g.window[2] && (at[1] - g.window[1]).abs() + g.high * reach < g.window[3]
+}
 
 fn Locks.count(l: Locks) -> u32 { if l.follow.is_empty() { 0 } else if l.bends { BENT_COMB + 2 } else { COMB + 2 } }
 
@@ -165,7 +299,7 @@ fn combs(farthest: u32, bends: bool, first: u32) -> Vec<aion.scene.Kernel> {
         writes: [told.clone(), links.clone()]
     }
     let all = [
-        aion.scene.Kernel { before: 0, shaders: HOME, name: "begin_kernel", group: [16, 1], writes: [told.clone()] }
+        aion.scene.Kernel { before: 0, shaders: HOME, name: "begin_kernel", apart: true, group: [1, 1], blocks: [block.clone()], writes: [told.clone()] }
         comb.clone()
     ]
     if bends {
@@ -395,6 +529,7 @@ fn Locks.begin(mut l: Locks, is_new: bool) {
     if is_new {
         l.was.clear()
         l.wore.clear()
+        l.runs.clear()
         l.held.clear()
     }
     l.late = false
@@ -403,9 +538,8 @@ fn Locks.begin(mut l: Locks, is_new: bool) {
     l.laid.clear()
 }
 
-fn Locks.end(mut l: Locks, clip: [[f32; 4]], eye: [f32; 3], out: aion.scene.Frame) {
+fn Locks.end(mut l: Locks, clip: [[f32; 4]], eye: [f32; 3]) {
     l.eye = eye
-    l.late = !l.was.is_empty() && !(l.was == clip && l.stood.keeps(out))
     l.was.clear()
     for line in clip { l.was.push(line) }
     let shift = l.held.len().to_u32()
@@ -431,6 +565,9 @@ fn Locks.before(l: Locks, wearer: Wearer) -> Option<Wearer> {
 fn World.comb_out(mut w: World, gaze: Gaze, air: u32, full: bool, joins: bool, mut out: aion.scene.Frame) {
     if w.locks.fur_type[0].follow.is_empty() { return }
     w.locks.fur_type[0].begin(full)
+    let opened = Opening {}
+    let step = w.hair_step(out, mut opened)
+    w.locks.fur_type[0].compare(gaze, w.eye, w.casts.view_of(), out.actors.view_of(), step, opened)
     let kernel = w.combs()
     let draws = std.mem.take(mut out.draws)
     let uses = out.uses
@@ -452,16 +589,20 @@ fn World.comb_out(mut w: World, gaze: Gaze, air: u32, full: bool, joins: bool, m
         out.rooms.push((w.locks.fur_type[0].first + TOLD, runs.len() * aion.world.fleece.CALL.to_u64()))
         out.rooms.push((w.locks.fur_type[0].first + LINKS, links * 2))
         w.locks.fur_type[0].feed(mut out)
-        out.run(kernel + BEGIN, [], .Of { wide: runs.len().to_u32(), high: 1 })
+        let old: view Vec<Combing> = w.locks.fur_type[0].runs
+        let moved = runs.len() > old.len() || links > (if old.is_empty() { 0 } else { old[old.len() - 1].key.link + old[old.len() - 1].key.room })
+        let jobs = [r for r in runs if moved || !r.repeat]
+        for r in jobs { out.run(kernel + BEGIN, [r.block], .Of { wide: 1, high: 1 }) }
         for bends in [false, true] {
-            for run in runs { if run.bends == bends { out.run(kernel + if bends { BENT_COMB } else { COMB }, [run.block], .Of { wide: aion.world.fleece.IN_TUFT, high: run.rows }) } }
+            for run in jobs { if run.bends == bends { out.run(kernel + if bends { BENT_COMB } else { COMB }, [run.block], .Of { wide: aion.world.fleece.IN_TUFT, high: run.rows }) } }
         }
         let seal = kernel + w.locks.fur_type[0].count() - 1
-        for run in runs { out.run(seal, [run.block], .Of { wide: 1, high: 1 }) }
+        for run in jobs { out.run(seal, [run.block], .Of { wide: 1, high: 1 }) }
     }
     let first = air.to_u64() + aion.world.light.FrameUniforms_ROW.view_projection
-    w.locks.fur_type[0].runs = runs.clone()
-    if runs.is_empty() { w.locks.fur_type[0].begin(true) } else { w.locks.fur_type[0].end(out.rows[first..first + 4], w.eye, out) }
+    let bare = runs.is_empty()
+    w.locks.fur_type[0].runs = std.mem.take(mut runs)
+    if bare { w.locks.fur_type[0].begin(true) } else { w.locks.fur_type[0].end(out.rows[first..first + 4], w.eye) }
 }
 
 fn World.leave_trails(w: World, air: u32, mut out: aion.scene.Frame) {
@@ -494,9 +635,16 @@ fn World.lay_out(w: World, i: u64, own: Follower, draw: aion.scene.Draw, glance:
     while next < wearers.len() {
         let some = wearers[next..std.num.min(next + each, wearers.len())]
         next += each
-        let (pieces, kept) = w.locks.fur_type[0].room(tress, glance, some, spread)
-        let room = pieces.ceil().to_u64()
-        if room == 0 { continue }
+        let retain = some.len == 1 && !bends && (own.viewer is .Eye || own.viewer is .Sun(_) && glance.contains(w.locks.fur_type[0].middle(some[0], tress.whole), tress.whole.ball[3] * some[0].place.rotation_scale().size()))
+        let prior: view Locks = w.locks.fur_type[0]
+        let spread = spread
+        if retain && own.viewer is .Eye && runs.len() < prior.runs.len() {
+            let had = prior.runs[runs.len()].key
+            if had.tuft == tress.first && !had.sun && (spread - had.spread).abs() < 0.004 { spread = had.spread }
+        }
+        let (pieces, kept) = prior.room(tress, glance, some, spread)
+        if pieces <= 0.0 { continue }
+        let room = prior.reserve(runs.len(), pieces.ceil().to_u64(), retain)
         let slots = std.num.min((kept * aion.world.fleece.IN_TUFT.to_f32()).to_u32() + 1, aion.world.fleece.IN_TUFT)
         let bunches = (room + aion.world.fleece.AT_ONCE.to_u64() - 1) / aion.world.fleece.AT_ONCE.to_u64()
         let (at, stance, before) = (aion.world.fleece.Comb_ROW, aion.world.fleece.STANCE.to_u64(), aion.world.fleece.WAS.to_u64())
@@ -510,8 +658,10 @@ fn World.lay_out(w: World, i: u64, own: Follower, draw: aion.scene.Draw, glance:
         rows[at.range] = [number(tress.first), number(tress.tufts), number(runs.len().to_u32()), number(links.to_u32())]
         rows[at.room] = [number(room.to_u32()), number(some.len.to_u32()), number(tress.unrooted ?? 0), number(slots)]
         rows[at.window] = glance.window
+        if retain && own.viewer is .Eye { rows[at.window] = [0.0, 0.0, 1.0 + RIM_PIXELS * glance.cell * glance.wide, 1.0 + RIM_PIXELS * glance.cell * glance.high] }
         rows[at.view] = [glance.wide, glance.high, glance.least, if hides { long(row(sum(w.eye, w.locks.fur_type[0].eye, -1.0), 0.0)) * STILL_HIDDEN } else { 0.0 }]
         let stirs = false
+        let opens = own.viewer is .Eye && prior.uncovered.nearest < std.f32.MAX
         for k in 0..some.len {
             let first = at.wearers + k * aion.world.fleece.WEARER.to_u64()
             rows[first] = row(some[k].place.position, (some[k].joints ?? 0).to_f32())
@@ -522,14 +672,19 @@ fn World.lay_out(w: World, i: u64, own: Follower, draw: aion.scene.Draw, glance:
             rows[first + before] = row(was.place.position, (was.joints ?? 0).to_f32())
             rows[first + before + stance] = stance_of(was.place)
             stirs = stirs || was.joints.is_some() || was.place != some[k].place
+            if retain && prior.uncovered.along == .Some(.Shift(sum(some[k].place.position, was.place.position, -1.0))) { opens = false }
+            if bends && some.len == 1 && prior.uncovered.along == .Some(.Pose(form)) { opens = false }
         }
-        rows[at.stirs] = [if stirs { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+        rows[at.stirs] = [if stirs { 1.0 } else { 0.0 }, if opens { prior.uncovered.nearest } else { std.f32.MAX }, 0.0, 0.0]
+        if opens { rows[at.opened] = [prior.uncovered.low[0], -prior.uncovered.high[1], prior.uncovered.high[0], -prior.uncovered.low[1]] }
         let blocks = [out.blocks[k] for k in draw.blocks.start..draw.blocks.start + draw.blocks.count]
         blocks.push(block)
         if joins && own.viewer is .Eye { blocks.push(w.past.row) }
+        let key = Selection { retain, tuft: tress.first, link: links, room, slots, cell: glance.cell, spread, stance: some[0].place.stance, sun: own.viewer is .Sun(_) }
+        let repeat = retain && !opens && w.locks.fur_type[0].can_hold(key, runs.len(), w.turn)
         let part = aion.scene.Part.Told { net: 0, call: runs.len().to_u32() * aion.world.fleece.CALL / aion.scene.TOLD.to_u32(), most: bunches.to_u32(), mesh: form }
         if draw.tile is .Some(tile) { out.draw_in(tile, own.paint, blocks, part) } else { out.draw(own.paint, blocks, part) }
-        runs.push(Combing { block, rows: aion.scene.parts(tress.tufts * some.len.to_u32() * slots, aion.world.fleece.IN_TUFT), bends, stirs, part })
+        runs.push(Combing { block, rows: aion.scene.parts(tress.tufts * some.len.to_u32() * slots, aion.world.fleece.IN_TUFT), bends, stirs, part, key, repeat })
         links += bunches * aion.world.fleece.AT_ONCE.to_u64()
     }
 }
