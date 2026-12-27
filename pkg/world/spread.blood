@@ -21,10 +21,10 @@ struct Spread {
     prices: [u64; 4]
     sizes: Vec<u32>
     worn: f32
-    landed: u32
+    patches: Vec<Region>
 }
 
-fn Spread.new() -> Spread { Spread { is_on: false, level: 0, serves: .Left, first: [], later: [], places: [], chosen: [], at: 0, drawn: 0, left: 0, prices: [0; 4], sizes: [], worn: 0.0, landed: NEVER } }
+fn Spread.new() -> Spread { Spread { is_on: false, level: 0, serves: .Left, first: [], later: [], places: [], chosen: [], at: 0, drawn: 0, left: 0, prices: [0; 4], sizes: [], worn: 0.0, patches: [] } }
 
 fn spare_of(level: u64) -> u32 { if level < 2 { SPARE_NEAR } else { SPARE_FAR } }
 
@@ -46,16 +46,20 @@ fn Spread.triangles(s: Spread, part: aion.scene.Part) -> u64 {
     }
 }
 
-fn World.price_level(mut w: World, k: u64, first: u64, out: aion.scene.Frame) -> u64 {
-    let all: u64 = 0
-    for draw in out.draws[first..] { all += w.spread.triangles(draw.part) }
-    w.spread.prices[k] = all
-    all
-}
+fn Spread.wear(mut s: Spread, level: Level, low: [f32; 2], high: [f32; 2]) { if s.is_on && level.area(s.level, low, high) is .Some(area) { let _ = wear_in(mut s.patches, s.level, area) } }
+
+fn World.is_spreading(w: World, k: u64) -> bool { w.spread.is_on && (k == w.spread.level || w.spread.prices[k] > AT_ONCE) }
 
 fn World.can_complete(w: World, k: u64, step: f32) -> bool { w.spread.prices[k] > AT_ONCE && w.spread.prices[k].to_f32() * step <= AT_ONCE.to_f32() * LAGS[k] }
 
-fn World.put_off(mut w: World, k: u64, was: (Level, Rays, Served), first: u64, mut out: aion.scene.Frame) {
+fn World.completes(w: World, k: u64, waits: bool, step: f32) -> bool { if waits { w.can_complete(k, step) } else { !w.levels[k].stale && w.turn - w.levels[k].drawn < HASTY } }
+
+fn World.puts_off(mut w: World, k: u64, was: (Level, Rays, Served), waits: bool, first: u64, mut out: aion.scene.Frame) -> bool {
+    let price: u64 = 0
+    for draw in out.draws[first..] { price += w.spread.triangles(draw.part) }
+    w.spread.prices[k] = price
+    if w.spread.is_on && w.spread.level == k { w.spread.is_on = false }
+    if !waits || w.spread.is_on || price <= AT_ONCE { return false }
     let by = spare_of(k) - (STANDING + k.to_u32())
     w.spread.is_on = true
     w.spread.level = k
@@ -64,9 +68,10 @@ fn World.put_off(mut w: World, k: u64, was: (Level, Rays, Served), first: u64, m
     w.spread.later.clear()
     w.spread.places.clear()
     w.spread.chosen.clear()
+    w.spread.patches.clear()
     w.spread.at = 0
     w.spread.drawn = 0
-    w.spread.left = w.spread.prices[k]
+    w.spread.left = price
     w.spread.worn = 1.0
     for i in first..out.draws.len() {
         let draw = out.draws[i]
@@ -90,30 +95,29 @@ fn World.put_off(mut w: World, k: u64, was: (Level, Rays, Served), first: u64, m
     out.draws.truncate(first)
     w.levels[SPARE_LEVEL] = w.levels[k]
     w.lights[SPARE_LEVEL] = w.lights[k]
-    w.levels[k] = was.0
+    w.levels[k] = Level { is_used: true, ..was.0 }
     w.lights[k] = was.1
     w.serves[k] = was.2
+    true
 }
 
 fn World.pace(mut w: World, now: Rays, step: f32) -> u64 {
     let (level, light, all) = (w.levels[w.spread.level], w.lights[w.spread.level], 0u64)
     for price in w.spread.prices { all += price }
-    let worn = (light.turned(now) / LEAP).max(level.strayed(light, w.eye))
+    let worn = (light.turned(now) / LEAP).max(if w.is_landed() { level.strayed(light, w.eye) } else { 0.0 })
     let pace = worn - std.mem.replace(mut w.spread.worn, worn)
     let frames = if pace > 0.0 { ((1.0 - worn) / pace * IN_TIME).max(1.0) } else { 1e9 }
     std.num.max(AT_ONCE, std.num.max((w.spread.left.to_f32() / frames).to_u64(), (all.to_f32() * step / (LEAP * IN_TIME)).to_u64()))
 }
 
-fn World.spread_out(mut w: World, now: Rays, step: f32, mut out: aion.scene.Frame) {
+fn World.spread_out(mut w: World, now: Rays, step: f32, fresh: bool, mut out: aion.scene.Frame) {
     if !w.spread.is_on { return }
-    if w.levels[SPARE_LEVEL].stale {
-        w.spread.is_on = false
-        return
-    }
-    let map = ShadowMap.whole(spare_of(w.spread.level))
     let (level, light) = (w.levels[SPARE_LEVEL], w.lights[SPARE_LEVEL])
-    let sheet = out.block(level.sheet(light, aion.world.light.DEPTHS))
-    if w.spread.first.is_empty() { w.receive(SPARE_LEVEL, true, mut out) }
+    let on = Sheet { block: out.block(level.sheet(light, aion.world.light.DEPTHS)), ..Sheet.over(ShadowMap.whole(spare_of(w.spread.level)), level, light) }
+    if w.spread.first.is_empty() {
+        if w.receives(SPARE_LEVEL) { let _ = w.cast(on, .Arriving, mut out) }
+        if fresh { let _ = w.cast_kept(on, .Fresh(if w.spread.serves is .Seen(fall) { .Some(fall) } else { .None }), mut out) }
+    }
     for draw in w.spread.first { out.draws.push(draw) }
     w.spread.first.clear()
     let room = w.pace(now, step)
@@ -138,7 +142,7 @@ fn World.spread_out(mut w: World, now: Rays, step: f32, mut out: aion.scene.Fram
             }
             part = .Kept { mesh, shelf, chosen }
         }
-        shed(map, one.paint - map.pass, [sheet], part, mut out)
+        shed(on, one.paint - on.map.pass, [on.block], part, mut out)
         room = room.saturating_sub(count * each)
         w.spread.left = w.spread.left.saturating_sub(count * each)
         w.spread.drawn += count
@@ -150,13 +154,14 @@ fn World.spread_out(mut w: World, now: Rays, step: f32, mut out: aion.scene.Fram
 }
 
 fn World.trade_levels(mut w: World, mut out: aion.scene.Frame) {
+    if w.levels[SPARE_LEVEL].stale { w.spread.is_on = false }
     if !w.spread.is_on || w.spread.at < w.spread.later.len() || !w.spread.first.is_empty() { return }
     w.spread.is_on = false
-    if w.levels[SPARE_LEVEL].stale { return }
     let k = w.spread.level
     out.trade(STANDING + k.to_u32(), spare_of(k))
     w.levels[k] = w.levels[SPARE_LEVEL]
     w.lights[k] = w.lights[SPARE_LEVEL]
     w.serves[k] = w.spread.serves
-    w.spread.landed = w.turn
+    w.levels[k].changed = w.turn
+    for patch in w.spread.patches { w.levels[k].is_worn = wear_in(mut w.mending, k, patch.area) || w.levels[k].is_worn }
 }
