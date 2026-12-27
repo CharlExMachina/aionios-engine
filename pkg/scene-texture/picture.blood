@@ -34,8 +34,8 @@ struct Piece { strips: Strips, last: Vec<u8> }
 @derive(Copy)
 struct Wear { worn: bool = false, holes: bool = false, colors: bool = true }
 
-fn Picture.of(size: (u32, u32), packed: bool, colors: bool) -> Picture {
-    Picture { size, levels: if halves_evenly(size) && !packed { 1 } else { levels(size) }, packed, colors }
+fn Picture.of(size: (u32, u32), packed: bool, colors: bool, mended: bool = false) -> Picture {
+    Picture { size, levels: if halves_evenly(size) && !packed && !mended { 1 } else { levels(size) }, packed, colors }
 }
 
 fn Strips.new(bytes: u64) -> Strips { Strips { texels: aion.scene.room(bytes), places: [] } }
@@ -60,6 +60,21 @@ fn Strips.chain(mut s: Strips, first: u32, size: (u32, u32), move texels: Vec<u8
         }
         if packs { pack(texels, side, mut s.texels) } else { s.texels.push_bytes(texels) }
         s.close(level, 0)
+    }
+}
+
+fn Strips.mended(mut s: Strips, size: (u32, u32), move texels: Vec<u8>, packs: bool, colors: bool, light: aion.color.Srgb, used: Used) needs { std.tasks.Tasks } {
+    let (sheets, side): (Vec<Vec<u8>>, (u32, u32)) = ([texels], size)
+    for level in 1..levels(size).to_u64() {
+        sheets.push(below(sheets[level - 1], side, colors, light))
+        side = halved(side)
+    }
+    used.mend(mut sheets)
+    side = size
+    for level in 0..levels(size) {
+        if packs { pack(sheets[level.to_u64()], side, mut s.texels) } else { s.texels.push_bytes(sheets[level.to_u64()]) }
+        s.close(level, 0)
+        side = halved(side)
     }
 }
 
@@ -109,7 +124,7 @@ fn stored(kept: aion.scene.Stored, part: u64, feed: Feed) -> Strips needs { aion
     strips
 }
 
-fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: aion.color.Srgb, cut: Option<Cut>, part: u64, feed: Feed) -> Piece needs { std.tasks.Tasks, aion.scene.Shelves } fails { aion.scene.Error } {
+fn read(index: u64, texture: aion.scene.Texture, wear: Wear, used: Option<Used>, light: aion.color.Srgb, cut: Option<Cut>, part: u64, feed: Feed) -> Piece needs { std.tasks.Tasks, aion.scene.Shelves } fails { aion.scene.Error } {
     if texture is .Radiance(sky) {
         let _ = measure(index, texture)?
         let strips = Strips { texels: sky.blocks.to_vec(), places: [] }
@@ -133,6 +148,11 @@ fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: aion.color.S
     let texels = aion.scene.room(if packs { size.0.to_u64() * size.1.to_u64() * 4 } else { bytes(size) })
     aion.scene.pixels.decode(index, texture, mut texels)?
     if wear.holes { bleed(mut texels, size, wear.colors, light) }
+    if used is .Some(own) {
+        let strips = Strips.new(if packs { packed_bytes(size, levels(size)) } else { all_bytes(size, 4) })
+        strips.mended(size, texels, packs, wear.colors, light, own)
+        return Piece { strips, last: [] }
+    }
     Piece { strips: if packs { all_packed(size, texels, wear.colors, light) } else { all_levels(size, texels, wear.colors, light) }, last: [] }
 }
 
@@ -151,6 +171,10 @@ fn wear(assets: aion.scene.RenderAssets) -> Vec<Wear> {
         }
     }
     wear
+}
+
+fn used(assets: aion.scene.RenderAssets, wear: Vec<Wear>) -> Vec<Option<Used>> {
+    [if wear[i].holes && !(assets.textures[i] is .Stored(_)) && (try measure(i, assets.textures[i])) is .Ok(size) { Triangles.of(assets, i.to_u32()).used(size) } else { .None } for i in 0..assets.textures.len()]
 }
 
 fn weight(size: (u32, u32), packed: bool) -> u64 { if packed { all_bytes(size, 1) } else { bytes(size) } }
@@ -180,9 +204,9 @@ fn parts(texture: aion.scene.Texture, cut: Option<Cut>) -> u64 {
 
 fn load(texture: aion.scene.Texture, part: u64, size: (u32, u32)) -> u64 { if texture is .Stored(kept) { kept.parts[part].size } else { bytes(size) } }
 
-fn begun(texture: aion.scene.Texture, wear: Wear, size: (u32, u32)) -> Picture {
+fn begun(texture: aion.scene.Texture, wear: Wear, size: (u32, u32), mended: bool) -> Picture {
     if texture is .Radiance(sky) { return Picture { size, levels: sky.levels(), packed: true, sky: true } }
-    if texture is .Stored(kept) { Picture { size, levels: kept.pane.levels(), packed: kept.pane.packed, pairs: kept.pane.pairs, colors: wear.colors } } else { Picture.of(size, packs(texture, wear, size), wear.colors) }
+    if texture is .Stored(kept) { Picture { size, levels: kept.pane.levels(), packed: kept.pane.packed, pairs: kept.pane.pairs, colors: wear.colors } } else { Picture.of(size, packs(texture, wear, size), wear.colors, mended) }
 }
 
 pub fn Feed.new() -> Feed { Feed { news: std.sync.Channel.new(1), spare: std.sync.Mutex.new([]) } }
@@ -227,7 +251,8 @@ pub fn deliver(assets: aion.scene.RenderAssets, ready: Feed) needs { std.tasks.T
     defer ready.close()
     try {
         let light = aion.color.Srgb.new()
-        files(assets.textures, wear(assets), light, ready)?
+        let wear = wear(assets)
+        files(assets.textures, wear, used(assets, wear), light, ready)?
         if assets.render_graph is .Some(look) {
             let numbers = assets.numbers()
             for i in 0..look.data_textures.len() {
@@ -242,7 +267,7 @@ pub fn deliver(assets: aion.scene.RenderAssets, ready: Feed) needs { std.tasks.T
     } catch { std.sync.ChannelClosed => return }
 }
 
-fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: aion.color.Srgb, ready: Feed) needs { std.tasks.Tasks, aion.scene.Shelves } fails { std.sync.ChannelClosed } {
+fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, used: Vec<Option<Used>>, light: aion.color.Srgb, ready: Feed) needs { std.tasks.Tasks, aion.scene.Shelves } fails { std.sync.ChannelClosed } {
     let cuts: Vec<Option<Cut>> = [if wear[index].holes { .None } else { Cut.of(textures[index]) } for index in 0..textures.len()]
     let (files, pieces): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
     for index in 0..textures.len() {
@@ -260,17 +285,17 @@ fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: aion.color.S
         defer cutting.drain_with() { move task => task.cancel() }
         for index in 0..textures.len() {
             let measured = try measure(index, textures[index])
-            if measured is .Ok(size) { say(ready, .Begun(begun(textures[index], wear[index], size)))? }
+            if measured is .Ok(size) { say(ready, .Begun(begun(textures[index], wear[index], size, used[index].is_some())))? }
             let last: Vec<u8> = []
             for _ in 0..parts(textures[index], cuts[index]) {
                 while ahead.may_begin(file_weights, READ) {
                     let (file, part) = files[ahead.begun]
-                    reading.push_linear(fork { read(file, textures[file], wear[file], light, .None, part, ready)? })
+                    reading.push_linear(fork { read(file, textures[file], wear[file], used[file], light, .None, part, ready)? })
                     ahead.begun += 1
                 }
                 while along.may_begin(piece_weights, HELD) {
                     let (file, part) = pieces[along.begun]
-                    cutting.push_linear(fork { read(file, textures[file], wear[file], light, cuts[file], part, ready)? })
+                    cutting.push_linear(fork { read(file, textures[file], wear[file], .None, light, cuts[file], part, ready)? })
                     along.begun += 1
                 }
                 let task = if cuts[index].is_none() { ahead.takes(mut reading) } else { along.takes(mut cutting) }
@@ -308,13 +333,13 @@ pub fn strips(ready: Feed) -> Option<Strips> fails { aion.scene.Error } {
     }
 }
 
-pub fn prepared(index: u64, texture: aion.scene.Texture, size: (u32, u32), packed: bool, colors: bool, light: aion.color.Srgb, mend: (mut Vec<u8>) -> ()) -> Vec<u8> needs { std.tasks.Tasks } fails {
+pub fn prepared(index: u64, texture: aion.scene.Texture, size: (u32, u32), packed: bool, colors: bool, light: aion.color.Srgb, mend: (mut Vec<u8>) -> Option<Used>) -> Vec<u8> needs { std.tasks.Tasks } fails {
     aion.scene.Error,
 } {
     let texels = aion.scene.room(size.0.to_u64() * size.1.to_u64() * 4)
     aion.scene.pixels.decode(index, texture, mut texels)?
-    mend(mut texels)
+    let used = mend(mut texels)
     let strips = Strips.new(if packed { packed_bytes(size, levels(size)) } else { all_bytes(size, 4) })
-    strips.chain(0, size, texels, packed, colors, light)
+    if used is .Some(own) { strips.mended(size, texels, packed, colors, light, own) } else { strips.chain(0, size, texels, packed, colors, light) }
     strips.texels
 }

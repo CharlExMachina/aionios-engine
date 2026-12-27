@@ -1,0 +1,197 @@
+namespace aion.scene.texture
+
+const FARTHEST: f64 = 16_777_216.0
+const WORD: u64 = 64
+
+@derive(bind.Pack)
+pub struct Triangles { priv each: Vec<(u64, u64, u64)>, priv known: bool }
+
+pub fn Triangles.new() -> Triangles { Triangles { each: [], known: true } }
+
+pub fn Triangles.of(assets: aion.scene.RenderAssets, texture: u32) -> Triangles {
+    let (all, repeats) = (Triangles.new(), repeats(assets))
+    for i in 0..assets.meshes.len() {
+        let mesh = assets.meshes[i]
+        if mesh.material_textures.any({ worn => worn == .Some(texture) }) { all.known = false }
+        if mesh.texture != .Some(texture) { continue }
+        if mesh.dynamic || mesh.kept.is_some() || (try mesh.shape(i, assets.textures.len())) is .Err(_) { all.known = false } else { all.add(mesh.vertices, mesh.indices, repeats) }
+    }
+    all.settle()
+    all
+}
+
+fn repeats(assets: aion.scene.RenderAssets) -> bool {
+    let .Some(look) = assets.render_graph else { return false }
+    let joined = if look.joined is .Some(route) { all_repeat(route.paints) } else { true }
+    joined && all_repeat(look.pipelines)
+}
+
+fn all_repeat(paints: Vec<aion.scene.Pipeline>) -> bool {
+    paints.all { paint => paint.textures.all { art => art.from != .Mesh || (if art.sampler is .Some(sampler) { sampler.wrap == .Repeat } else { false }) } }
+}
+
+pub fn Triangles.add(mut t: Triangles, vertices: [aion.scene.Vertex], indices: [u32], repeats: bool) {
+    for i in 0..indices.len / 3 {
+        let corners = [vertices[indices[i * 3].to_u64()].uv, vertices[indices[i * 3 + 1].to_u64()].uv, vertices[indices[i * 3 + 2].to_u64()].uv]
+        if !repeats && corners.any({ uv => !uv.all({ at => at >= 0.0 && at <= 1.0 }) }) { t.known = false }
+        t.each.push((code(corners[0]), code(corners[1]), code(corners[2])))
+    }
+}
+
+pub fn Triangles.join(mut t: Triangles, more: Triangles) {
+    t.known = t.known && more.known
+    for corners in more.each { t.each.push(corners) }
+}
+
+pub fn Triangles.settle(mut t: Triangles) {
+    t.each.sort()
+    t.each.dedup()
+}
+
+fn code(uv: [f32; 2]) -> u64 { uv[0].to_bits().to_u64() << 32 | uv[1].to_bits().to_u64() }
+
+fn spot(code: u64, size: (u32, u32)) -> [f64; 2] {
+    [std.f32.from_bits((code >> 32).to_u32()).to_f64() * size.0.to_f64(), std.f32.from_bits((code & std.u32.MAX.to_u64()).to_u32()).to_f64() * size.1.to_f64()]
+}
+
+pub fn Triangles.mark(t: Triangles, seed: u64) -> u64 {
+    let bytes: Vec<u8> = Vec.with_capacity(t.each.len() * 24 + 1)
+    bytes.push(if t.known { 1 } else { 0 })
+    for corners in t.each { for at in [corners.0, corners.1, corners.2] { bytes.push_u64_le(at) } }
+    std.hash.xxh64(bytes, seed)
+}
+
+pub struct Used { priv size: (u32, u32), priv across: u64, priv bits: Vec<u64>, priv left: u64 }
+
+pub fn Triangles.used(t: Triangles, size: (u32, u32)) -> Option<Used> {
+    if !t.known || t.each.is_empty() { return .None }
+    let (wide, high) = (size.0.to_u64(), size.1.to_u64())
+    let across = (wide + WORD - 1) / WORD
+    let used = Used { size, across, bits: Vec.filled(across * high, 0), left: wide * high }
+    for (a, b, c) in t.each {
+        let corners = [spot(a, size), spot(b, size), spot(c, size)]
+        if corners.any({ corner => !corner.all({ at => at.abs() < FARTHEST }) }) { return .None }
+        used.draw(corners)
+        if used.left == 0 { return .None }
+    }
+    .Some(used)
+}
+
+fn Used.draw(mut u: Used, corners: [[f64; 2]; 3]) {
+    let (low, high) = (corners[0][1].min(corners[1][1]).min(corners[2][1]), corners[0][1].max(corners[1][1]).max(corners[2][1]))
+    let found = false
+    for y in center_from(low)..center_from(high) {
+        let (at, left, right) = (y.to_f64() + 0.5, FARTHEST, -FARTHEST)
+        for k in 0u64..3 {
+            let (from, to) = (corners[k], corners[(k + 1) % 3])
+            if (from[1] <= at) == (to[1] <= at) { continue }
+            let x = from[0] + (at - from[1]) * (to[0] - from[0]) / (to[1] - from[1])
+            left = left.min(x)
+            right = right.max(x)
+        }
+        let (first, end) = (center_from(left), center_from(right))
+        if first >= end { continue }
+        u.fill(y, first, (end - first).to_u64())
+        found = true
+    }
+    if found { return }
+    for k in 0u64..3 {
+        let (from, to) = (corners[k], corners[(k + 1) % 3])
+        let steps = (to[0] - from[0]).abs().max((to[1] - from[1]).abs()).ceil().max(1.0)
+        for step in 0..steps.to_u64() + 1 {
+            let part = step.to_f64() / steps
+            u.fill((from[1] + (to[1] - from[1]) * part).floor().to_i64(), (from[0] + (to[0] - from[0]) * part).floor().to_i64(), 1)
+        }
+    }
+}
+
+fn center_from(at: f64) -> i64 { (at - 0.5).ceil().to_i64() }
+
+fn wrapped(at: i64, side: u32) -> u64 {
+    let rest = at % side.to_i64()
+    (if rest < 0 { rest + side.to_i64() } else { rest }).to_u64()
+}
+
+fn Used.fill(mut u: Used, row: i64, first: i64, count: u64) {
+    let (wide, y) = (u.size.0.to_u64(), wrapped(row, u.size.1))
+    if count >= wide { return u.span(y, 0, wide) }
+    let from = wrapped(first, u.size.0)
+    u.span(y, from, std.num.min(from + count, wide))
+    if from + count > wide { u.span(y, 0, from + count - wide) }
+}
+
+fn Used.span(mut u: Used, row: u64, from: u64, end: u64) {
+    let at = from
+    while at < end {
+        let (word, bit) = (row * u.across + at / WORD, at % WORD)
+        let count = std.num.min(WORD - bit, end - at)
+        let fresh = (std.u64.MAX >> (WORD - count).to_u32() << bit.to_u32()) & ~u.bits[word]
+        u.bits[word] |= fresh
+        u.left -= fresh.popcount()
+        at += count
+    }
+}
+
+fn Used.share(u: Used, x: u64, y: u64) -> f32 { (u.bits[y * u.across + x / WORD] >> (x % WORD).to_u32() & 1).to_f32() }
+
+struct Shares { wide: u64, each: Vec<[f32; 2]> }
+
+fn Shares.below(above: (u32, u32), read: (u64, u64) -> [f32; 2]) -> Shares {
+    let below = halved(above)
+    let across = [tap(x, above.0, below.0) for x in 0..below.0]
+    let each: Vec<[f32; 2]> = Vec.with_capacity(below.0.to_u64() * below.1.to_u64())
+    for y in 0..below.1 {
+        let down = tap(y, above.1, below.1)
+        for side in across {
+            let sum = [0.0f32; 2]
+            for (row, part) in [(down.low, down.near), (down.high, down.far)] {
+                for (column, share) in [(side.low, side.near), (side.high, side.far)] {
+                    let own = read(column, row)
+                    for k in 0u64..2 { sum[k] += own[k] * share * part }
+                }
+            }
+            each.push(sum)
+        }
+    }
+    Shares { wide: below.0.to_u64(), each }
+}
+
+fn Used.shares(u: Used, alpha: (u64, u64) -> f32) -> Vec<Shares> {
+    let all: Vec<Shares> = [Shares.below(u.size, { x, y => {
+        let share = u.share(x, y)
+        [alpha(x, y) * share, share]
+    } })]
+    let side = halved(u.size)
+    while side != (1, 1) {
+        let above = all[all.len() - 1]
+        let next = Shares.below(side, { x, y => above.each[y * above.wide + x] })
+        all.push(next)
+        side = halved(side)
+    }
+    all
+}
+
+pub fn Used.sheets(u: Used) -> Vec<Vec<u8>> {
+    let (wide, high) = (u.size.0.to_u64(), u.size.1.to_u64())
+    let first: Vec<u8> = [(u.share(i % wide, i / wide) * 255.0).to_u8() for i in 0..wide * high]
+    let sheets: Vec<Vec<u8>> = [first]
+    for shares in u.shares({ _, _ => 0.0 }) { sheets.push([(own[1] * 255.0).ceil().to_u8() for own in shares.each]) }
+    sheets
+}
+
+fn Used.mend(u: Used, mut sheets: Vec<Vec<u8>>) {
+    if sheets.len() == 1 { return }
+    let shares = u.shares({ x, y => sheets[0][(y * u.size.0.to_u64() + x) * 4 + 3].to_f32() })
+    for k in 0..shares.len() {
+        let level = shares.len() - k
+        let (wide, each) = (shares[level - 1].wide, shares[level - 1].each.len())
+        for i in 0..each {
+            let (sum, share) = (shares[level - 1].each[i][0], shares[level - 1].each[i][1])
+            if share > 0.0 { sheets[level][i * 4 + 3] = (sum / share + 0.5).to_u8() } else if level < shares.len() {
+                let above = shares[level]
+                let row = std.num.min(i / wide / 2, above.each.len() / above.wide - 1)
+                sheets[level][i * 4 + 3] = sheets[level + 1][(row * above.wide + std.num.min(i % wide / 2, above.wide - 1)) * 4 + 3]
+            }
+        }
+    }
+}
