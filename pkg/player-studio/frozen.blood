@@ -237,13 +237,61 @@ fn Bout.add(mut b: Bout, arm: u64, move frame: aion.scene.Frame) -> u64 {
     b.states.len() - 1
 }
 
+fn layer(step: aion.profile.Step, gpu: aion.profile.Price, elsewhere: Option<aion.profile.Price>) -> aion.profile.Layer { aion.profile.Layer { step, pass: .None, pixels: .None, gpu, elsewhere } }
+
+struct Leg { name: str, passes: Vec<u32> }
+
+fn Board.pass(b: Board, draw: aion.scene.Draw) -> u32 { b.probed.paints[draw.paint.to_u64()].pass }
+
+fn Board.legs(b: Board, frame: aion.scene.Frame, wanted: |u32| -> bool) -> Vec<Leg> {
+    let out: Vec<Leg> = []
+    for i in 0..frame.draws.len() {
+        let draw = frame.draws[frame.draws.len() - 1 - i]
+        let pass = b.pass(draw)
+        if !wanted(pass) || !out.is_empty() && out[out.len() - 1].passes.contains(pass) { continue }
+        let name: view str = b.steps[draw.paint.to_u64()]
+        if !out.is_empty() && out[out.len() - 1].name == name { out[out.len() - 1].passes.push(pass) } else { out.push(Leg { name: name.to_owned(), passes: [pass] }) }
+    }
+    out
+}
+
+fn Board.pixels(b: Board, frame: aion.scene.Frame, leg: Leg) -> Option<u64> {
+    let sum = 0u64
+    for draw in frame.draws {
+        let pass = b.pass(draw)
+        if !leg.passes.contains(pass) { continue }
+        if !(draw.part is .Loose { count: 3, .. }) { return .None }
+        let .Some((width, height)) = b.areas[pass.to_u64()] else { return .None }
+        sum += if draw.tile is .Some(tile) { tile.width.to_u64() * tile.height.to_u64() } else { width.to_u64() * height.to_u64() }
+    }
+    .Some(sum)
+}
+
+struct Walk { frame: aion.scene.Frame, at: u64, seen: Vec<(aion.profile.Layer, u64, u64)> }
+
+fn Walk.leave(mut w: Walk, mut bout: Bout, board: Board, arm: u64, legs: Vec<Leg>) {
+    for leg in legs {
+        let pixels = board.pixels(w.frame, leg)
+        w.frame.draws.retain() { draw => !leg.passes.contains(board.pass(draw)) }
+        let next = bout.add(arm, w.frame.clone())
+        w.seen.push((aion.profile.Layer { step: .WithoutThePass, pass: .Some(leg.name.clone()), pixels, gpu: aion.profile.Price { ms: 0.0, uncertainty: 0.0 }, elsewhere: .None }, w.at, next))
+        w.at = next
+    }
+}
+
 fn between(laps: Vec<Vec<f64>>, from: u64, to: u64) -> aion.profile.Price { aion.profile.Price.ranked(wins(laps[from], laps[to])) }
 
 fn Stand.price(s: Stand, board: Board, frozen: aion.scene.Frame, plain: Option<(u64, aion.scene.Frame)>, sighted: Sighted, tick: u64) -> aion.profile.Frozen needs { aion.player.screen.Races } fails { aion.scene.Error } {
     let bout = Bout { states: [State { arm: s.arm, frame: 0 }, State { arm: s.arm, frame: 0 }], frames: [frozen.clone()], tries: [] }
-    let edited = [bout.add(s.arm, frozen.edited(board.probed, edit)) for edit in EDITS]
+    let walk = Walk { frame: frozen.clone(), at: 0, seen: [] }
+    walk.leave(mut bout, board, s.arm, board.legs(frozen, { pass => pass > board.main }))
+    let (base, late) = (walk.at, walk.frame.clone())
+    let edited = [bout.add(s.arm, late.edited(board.probed, edit)) for edit in EDITS]
     let (flat, opaque, solid, outside, gone) = (edited[0], edited[1], edited[2], edited[3], edited[4])
-    bout.tries.push((.FlatColor, flat))
+    walk.at = gone
+    walk.frame.draws.retain() { draw => board.pass(draw) != board.main }
+    walk.leave(mut bout, board, s.arm, board.legs(frozen, { pass => pass < board.main }))
+    bout.tries.push((.FlatColor, bout.add(s.arm, frozen.edited(board.probed, .Flat))))
     if sighted.models.any({ model => model.submitted > model.triangles }) { bout.tries.push((.DrawnOnce, bout.add(s.arm, frozen.edited(board.probed, .Once)))) }
     if sighted.hidden is .Some(less) { bout.tries.push((.HiddenModels, bout.add(s.arm, less.clone()))) }
     if !sighted.cuts.shapes.is_empty() {
@@ -259,13 +307,14 @@ fn Stand.price(s: Stand, board: Board, frozen: aion.scene.Frame, plain: Option<(
     let out = aion.profile.Frozen {
         tick, gpu: whole, models: sighted.models.clone(), tries: [], control: between(laps, 0, 1), untold: sighted.untold.clone()
         layers: [
-            aion.profile.Layer { step: .FlatColor, gpu: between(laps, 0, flat), elsewhere: .Some(between(laps, opaque, solid)) }
-            aion.profile.Layer { step: .DrawnOnce, gpu: between(laps, flat, solid), elsewhere: .Some(between(laps, 0, opaque)) }
-            aion.profile.Layer { step: .OutsideTheView, gpu: between(laps, solid, outside), elsewhere: .None }
-            aion.profile.Layer { step: .NothingInTheMainPass, gpu: between(laps, outside, gone), elsewhere: .None }
-            aion.profile.Layer { step: .OtherPasses, gpu: aion.profile.Price.ranked(wins(laps[gone], none)), elsewhere: .None }
+            layer(.FlatColor, between(laps, base, flat), .Some(between(laps, opaque, solid)))
+            layer(.DrawnOnce, between(laps, flat, solid), .Some(between(laps, base, opaque)))
+            layer(.OutsideTheView, between(laps, solid, outside), .None)
+            layer(.NothingInTheMainPass, between(laps, outside, gone), .None)
         ]
     }
+    for (own, from, to) in walk.seen { out.layers.push(aion.profile.Layer { gpu: between(laps, from, to), ..own.clone() }) }
+    out.layers.push(layer(.NothingDrawn, aion.profile.Price.ranked(wins(laps[walk.at], none)), .None))
     for (change, at) in bout.tries {
         let win = between(laps, 0, at)
         out.tries.push(aion.profile.Try { change, frame_ms: whole.ms - win.ms, win, changed_pixels: if sighted.changed.find_index({ known => known.0 == change }) is .Some(k) { .Some(sighted.changed[k].1) } else { .None } })
