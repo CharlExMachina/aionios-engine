@@ -25,6 +25,7 @@ pub struct RenderTarget {
 pub enum Target {
     Screen
     Overlay
+    Depth
     RenderTarget(u32)
 }
 
@@ -175,6 +176,7 @@ pub struct Body {
     pub points: u64
     pub places: Option<u64> = .None
     pub bends: Option<Bends> = .None
+    pub listing: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -288,7 +290,7 @@ pub struct Outline {
     priv brushes: Vec<Brush>
     priv drills: Vec<Drill>
     priv turning: Vec<Turning>
-    priv pictures: u64
+    priv pictures: Vec<RenderTarget>
     priv rows: Vec<u32>
     priv nets: Vec<Net>
     priv runs: Vec<Run>
@@ -397,11 +399,20 @@ pub fn RenderAssets.gathered(a: RenderAssets, look: RenderGraph, rows: [Vec<[f32
 }
 
 pub fn RenderAssets.drawn_with(a: RenderAssets, edges: aion.present.Antialiasing) -> RenderAssets from { a } {
-    if edges == .Taa && a.render_graph is .Some(look) && look.joined is .Some(route) {
-        let Route { pictures, passes, paints, kernels } = route.clone()
-        return RenderAssets { render_graph: .Some(RenderGraph { render_targets: pictures, passes, pipelines: paints, kernels, ..look.clone() }), ..a.clone() }
+    let .Some(look) = a.render_graph else { return RenderAssets { ..a.clone() } }
+    let own = if edges == .Taa && look.joined is .Some(route) { route.clone() } else { Route { pictures: look.render_targets.clone(), passes: look.passes.clone(), paints: look.pipelines.clone(), kernels: look.kernels.clone() } }
+    if edges.samples() == 1 { own.share_depth() }
+    let Route { pictures, passes, paints, kernels } = own
+    RenderAssets { render_graph: .Some(RenderGraph { render_targets: pictures, passes, pipelines: paints, kernels, ..look.clone() }), ..a.clone() }
+}
+
+fn Route.share_depth(mut r: Route) {
+    let .Some(early) = r.passes.find_index({ pass => pass.into is .Depth }) else { return }
+    let (farthest, own) = (r.passes[early].depths, r.passes[early + 1].depths)
+    r.passes[early].depths = own
+    if farthest is .Some(from) && own is .Some(to) {
+        for kernel in mut r.kernels { for art in mut kernel.art { if art.from == .RenderTarget(from) { art.from = .RenderTarget(to) } } }
     }
-    RenderAssets { ..a.clone() }
 }
 
 pub fn RenderGraph.turns(look: RenderGraph, all: Vec<TextureBinding>) -> bool {
@@ -429,7 +440,7 @@ pub fn RenderGraph.outline(l: RenderGraph, textures: u64, joints: [u32], streams
         sheets.push(bytes)
     }
     for i in 0..l.render_targets.len() { if !l.render_targets[i].is_drawable(Kernels.are_kept() && l.climbs(i.to_u32())) { fail wrong("picture", i) } }
-    for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) { fail wrong("pass", i) } }
+    for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) || l.passes[i].into is .Depth && !l.continues(i + 1) { fail wrong("pass", i) } }
     if !l.passes.any({ pass => pass.into == .Screen }) { fail Error { reason: "A render graph draws to the screen in at least one pass" } }
     let runs: Vec<Run> = []
     if !streams && !l.buffers.is_empty() { fail wrong("stream", 0) }
@@ -484,7 +495,7 @@ pub fn RenderGraph.outline(l: RenderGraph, textures: u64, joints: [u32], streams
     hold("pictures", art, MOST_SEEN)?
     for i in 0..l.clips.len() { if !l.clips[i].is_whole() { fail wrong("clip", i) } }
     if l.clipped() > MOST_CLIPPED { fail Error { reason: "The clips of a render graph hold ${l.clipped()} rows, and $MOST_CLIPPED is the most" } }
-    Outline { brushes, drills, turning: l.turning(), pictures: l.render_targets.len(), rows, nets, runs, sheets, joints: joints.to_vec(), clips: [clip.joints for clip in l.clips] }
+    Outline { brushes, drills, turning: l.turning(), pictures: l.render_targets.clone(), rows, nets, runs, sheets, joints: joints.to_vec(), clips: [clip.joints for clip in l.clips] }
 }
 
 fn Clip.is_whole(c: Clip) -> bool { c.joints > 0 && c.bones.len() % c.joints.to_u64() == 0 && c.bones.len() / c.joints.to_u64() > 1 }
@@ -534,6 +545,7 @@ fn RenderGraph.draws_into(l: RenderGraph, pass: Pass) -> bool {
     match pass.into {
         .Screen => true,
         .Overlay => !pass.smooth && !pass.depth,
+        .Depth => pass.smooth && pass.depth && pass.depths.is_some() && !pass.keep,
         .RenderTarget(i) => match l.render_targets.get_cloned(i.to_u64()) {
             .Some(RenderTarget { format: .Relief, extra_mip_levels: smaller, .. }) => pass.depth && pass.reversed && !pass.smooth && smaller == 0,
             .Some(RenderTarget { format: .Depth, .. }) => false,
@@ -543,6 +555,8 @@ fn RenderGraph.draws_into(l: RenderGraph, pass: Pass) -> bool {
         },
     }
 }
+
+fn RenderGraph.continues(l: RenderGraph, at: u64) -> bool { l.passes.get_cloned(at) is .Some(pass) && pass.smooth && pass.depth && pass.reversed && pass.depths.is_some() && !(pass.into is .Depth) }
 
 fn RenderGraph.tiled(l: RenderGraph, pass: Pass) -> Option<(u32, u32)> {
     if pass.cover != .Whole && pass.into is .RenderTarget(i) && l.render_targets[i.to_u64()].size is .Fixed { .. } { .Some(l.render_targets[i.to_u64()].on((1, 1), true)) } else { .None }
@@ -569,9 +583,11 @@ fn RenderGraph.can_paint(l: RenderGraph, paint: Pipeline, textures: u64, streams
     if paint.uses != 0 && (paint.display.is_some() || paint.fragment.is_empty()) { return false }
     if paint.depth && !pass.depth || paint.display is .Some(display) && !l.can_show(paint, display) { return false }
     if l.holds_numbers(pass.into) && paint.mixes() { return false }
-    if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
+    let deep = l.is_cast(pass) || pass.into is .Depth
+    if paint.fragment.is_empty() && !deep || deep && !paint.depth || pass.into is .Depth && !(paint.fill == .Whole || paint.fill == .Mask) { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
     if paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
+    if paint.body is .Some(Body { places, bends, listing: .Some(_), .. }) && (places.is_none() || bends.is_some()) { return false }
     if paint.told is .Some(list) && (paint.body.is_some() || !Kernels.are_kept() || !l.tells(list)) { return false }
     let told = Kernels.are_kept() && paint.told.is_some()
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
@@ -661,6 +677,10 @@ pub fn Outline.check(o: Outline, f: Frame) needs { Kernels } fails { Error } {
         pass = brush.pass
     }
     o.launches(f)?
+    for (a, b) in f.trades {
+        let pair = (o.pictures.get_cloned(a.to_u64()), o.pictures.get_cloned(b.to_u64()))
+        if a == b || pair.0 != pair.1 || pair.0.is_none() || pair.0 is .Some(picture) && picture.keeps_previous { fail Error { reason: "The frame trades picture $a for picture $b. Trade two pictures of one format and size, and no picture that keeps its past" } }
+    }
     for (stream, words) in f.rooms {
         let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { fail stray("stream", stream.to_u64()) }
         if !run.grows || words == 0 || !fits(words) || words % run.words != 0 { fail stray("stream", stream.to_u64()) }
@@ -708,7 +728,8 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool needs {
     let fits = match brush.body {
         .None => if Kernels.are_kept() && brush.told.is_some() { part is .Told { .. } } else { part is .Loose { .. } | .Net { .. } }
         .Some(Body { places: .None, .. }) => part is .Moved { .. }
-        .Some(Body { bends: .None, .. }) => part is .Many { .. }
+        .Some(Body { listing: .Some(_), .. }) => part is .Listed { .. }
+        .Some(Body { bends: .None, .. }) => part is .Many { .. } | .Counted { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
         .Some(Body { bends: .Some(.Played { .. }), .. }) => part is .Played { .. }
         .Some(Body { bends: .Some(.Kept { .. }), .. }) => part is .Kept { .. }
@@ -716,6 +737,8 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool needs {
     if !fits { return false }
     match part {
         .Many { mesh, places } => mesh.to_u64() < o.joints.len() && places.start + places.count <= f.places().len(),
+        .Counted { mesh, places, arguments } => mesh.to_u64() < o.joints.len() && places.start + places.count <= f.places().len() && o.has_room(arguments.stream, arguments.at.to_u64() + TOLD, f)
+        .Listed { mesh, listing, indices, arguments } => mesh.to_u64() < o.joints.len() && listing.to_u64() < f.rows.len() && indices.to_u64() < o.runs.len() && o.has_room(arguments.stream, arguments.at.to_u64() + TOLD, f)
         .Moved { mesh, .. } => mesh.to_u64() < o.joints.len(),
         .Bent { mesh, figures } => bends((o.joints.get_cloned(mesh.to_u64()) ?? 0).to_u64(), figures, f)
         .Played { mesh, chosen } => o.casts(o.joints.get_cloned(mesh.to_u64()) ?? 0, chosen, f)
@@ -731,6 +754,11 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool needs {
         },
         .Told { net, call, mesh, .. } => Kernels.are_kept() && net.to_u64() < o.nets.len() && mesh.to_u64() < o.joints.len() && brush.told is .Some(told) && (call.to_u64() + 1) * TOLD <= std.num.max(o.runs[told.to_u64()].vertices, f.room_of(told)),
     }
+}
+
+fn Outline.has_room(o: Outline, stream: u32, words: u64, f: Frame) -> bool {
+    let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { return false }
+    words <= run.vertices * run.words || run.grows && f.rooms.any({ room => room.0 == stream && words <= room.1 })
 }
 
 fn Span.fits(s: Span, count: u64) -> bool { s.start <= count && s.count <= count - s.start }

@@ -15,6 +15,7 @@ pub struct Pass {
     depth: Option<view Depth> = .None
     relief: Option<view Texture> = .None
     reversed: bool = false
+    continues: bool = false
     resolve_farthest: bool = false
 }
 
@@ -23,6 +24,7 @@ pub struct Cast {
     relief: view Texture
     load: Lay
     clamps: bool = false
+    farthest: Option<view Texture> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -64,6 +66,7 @@ pub struct ComputePass {
     priv owner: u64
     priv order: Order
     priv begun: bool = false
+    priv apart: bool = false
     priv threads: u64 = 0
     priv holes: Option<aion.objc.Ref<MTLIntersectionFunctionTable>> = .None
     priv stage: Stage = Stage {}
@@ -75,6 +78,7 @@ const CLEAR: u64 = 2
 const DISCARD: u64 = 0
 const STORE: u64 = 1
 const RESOLVE: u64 = 2
+const STORE_AND_RESOLVE: u64 = 3
 const LOWEST: u64 = 1
 const COUNTER_CLOCKWISE: u64 = 1
 const CULL_BACK: u64 = 2
@@ -115,7 +119,7 @@ pub fn Encoder.render(
             let at = Mtl.depth_attachment(d)
             encoder.order.writes(depth.texture)
             Mtl.set_target(at, depth.texture.raw.borrow())
-            Mtl.set_load(at, CLEAR)
+            Mtl.set_load(at, if pass.continues { LOAD } else { CLEAR })
             Mtl.set_clear_depth(at, if pass.reversed { 0.0 } else { 1.0 })
             Mtl.set_store(at, DISCARD)
             if pass.relief is .Some(into) {
@@ -145,6 +149,10 @@ pub fn Encoder.cast(
     owned(encoder.owner, cast.relief.owner)?
     let shape = cast.relief.shape
     if !shape.format.is_depth() { fail Error { text: "a ${shape.format.name()} texture takes no cast" } }
+    if cast.farthest is .Some(into) {
+        owned(encoder.owner, into.owner)?
+        if shape.samples == 1 || into.shape != (Shape { samples: 1, ..shape }) { fail Error { text: "the farthest depths do not match a depth target of several samples" } }
+    }
     encoder.order.advance()
     encoder.order.writes(cast.relief)
     let descriptor = Mtl.new_descriptor(Mtl.pass_class())
@@ -161,9 +169,15 @@ pub fn Encoder.cast(
             .Keep => Mtl.set_load(at, LOAD)
         }
         Mtl.set_store(at, STORE)
+        if cast.farthest is .Some(into) {
+            encoder.order.writes(into)
+            Mtl.set_resolve(at, into.raw.borrow())
+            Mtl.set_depth_resolve(at, LOWEST)
+            Mtl.set_store(at, STORE_AND_RESOLVE)
+        }
         encoder.start(d)?
     }
-    let target = Target { format: .None, width: shape.width, height: shape.height, samples: 1, depth: .Some(shape.format) }
+    let target = Target { format: .None, width: shape.width, height: shape.height, samples: shape.samples, depth: .Some(shape.format) }
     if cast.clamps { Mtl.use_clip(raw, CLAMP) }
     encoder.fill(raw, target, body)?
 }
@@ -275,6 +289,7 @@ fn Encoder.fits(encoder: Encoder, pass: Pass) fails { Error } {
         if depth.texture.shape != (Shape { format: .Depth32Float, mips: 1, ..color.shape }) {
             fail Error { text: "depth target does not match its color target" }
         }
+        if depth.texture.passing && pass.continues && !(color.shape.samples == 1 && pass.relief is .Some(_)) { fail Error { text: "only a kept depth lives on from one pass to the next" } }
     }
     if pass.relief is .Some(into) {
         owned(encoder.owner, into.owner)?
@@ -484,6 +499,17 @@ pub fn RenderPass.draw_indexed_told(
     Mtl.draw_indexed_told(pass.raw, TRIANGLES, kind, indices.address, indices.count.to_u64() * bytes, told.now.address + first * 4)
 }
 
+pub fn RenderPass.draw_listed(mut pass: RenderPass, indices: Buffer<u32>, told: Buffer<u32>, first: u64, vertices: u32) needs { Live } fails { Error } {
+    owned(pass.owner, indices.owner)?
+    owned(pass.owner, told.owner)?
+    pass.check(vertices.to_u64(), 1)?
+    if first > told.count || told.count - first < aion.scene.TOLD { fail Error { text: "a draw is told in ${aion.scene.TOLD} numbers, and the buffer holds ${told.count} with the first at $first" } }
+    pass.order.vertices_wait(indices.read_by_vertices(pass.order.now), pass.raw)
+    pass.order.vertices_wait(told.read_by_vertices(pass.order.now), pass.raw)
+    pass.settle()
+    Mtl.draw_indexed_told(pass.raw, TRIANGLES, INDEX_U32, indices.now.address, indices.bytes(), told.now.address + first * 4)
+}
+
 pub fn RenderPass.draw_indexed_part(
     mut pass: RenderPass,
     indices: Indices,
@@ -604,12 +630,39 @@ pub fn ComputePass.dispatch(mut pass: ComputePass, grid: [u32; 2], group: [u32; 
     let count = grid[0].to_u64() * grid[1].to_u64()
     if count == 0 { fail Error { text: "an empty ${grid[0]}x${grid[1]} grid" } }
     pass.stage.check(pass.bound, Counts { threads: count }, "")?
-    if pass.begun { Mtl.dispatch_after(pass.raw, DISPATCH, DISPATCH, DEVICE) }
-    pass.begun = true
+    pass.follow()
     Mtl.dispatch(
         pass.raw,
         Extent { width: grid[0].to_u64(), height: grid[1].to_u64() },
         Extent { width: group[0].to_u64(), height: group[1].to_u64() },
     )
+    if !pass.apart { pass.order.advance() }
+}
+
+fn ComputePass.follow(mut pass: ComputePass) needs { Live } {
+    if pass.begun { Mtl.dispatch_after(pass.raw, DISPATCH, DISPATCH, DEVICE) }
+    pass.begun = !pass.apart
+}
+
+pub fn ComputePass.dispatch_told(mut pass: ComputePass, told: Buffer<u32>, first: u64, group: [u32; 2]) needs { Live } fails { Error } {
+    owned(pass.owner, told.owner)?
+    if pass.threads == 0 { fail Error { text: "dispatch before a pipeline was bound" } }
+    let threads = group[0].to_u64() * group[1].to_u64()
+    if threads == 0 || threads > pass.threads { fail Error { text: "threadgroups of ${group[0]}x${group[1]} threads: this kernel takes 1 to ${pass.threads}" } }
+    if first > told.count || told.count - first < 3 { fail Error { text: "a dispatch is told in 3 numbers, and the buffer holds ${told.count} with the first at $first" } }
+    pass.stage.check(pass.bound, Counts { threads }, "")?
+    pass.order.dispatches_wait(told.marks.reads(pass.order.now), pass.raw)
+    pass.follow()
+    Mtl.dispatch_told(pass.raw, told.now.address + first * 4, Extent { width: group[0].to_u64(), height: group[1].to_u64() })
+    if !pass.apart { pass.order.advance() }
+}
+
+pub fn ComputePass.side_by_side(mut pass: ComputePass, body: (mut ComputePass) -> () fails E) needs { Live } fails { E, Error } {
+    if pass.begun { Mtl.dispatch_after(pass.raw, DISPATCH, DISPATCH, DEVICE) }
+    pass.begun = false
+    pass.apart = true
+    body(mut pass)?
+    pass.apart = false
+    pass.begun = true
     pass.order.advance()
 }
