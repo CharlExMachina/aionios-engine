@@ -17,6 +17,16 @@ fn Geometry.add(mut g: Geometry, submission: u64, job: u64, mesh: u32, count: u6
     g.draws.insert(key, part)
 }
 
+fn direct(part: aion.scene.Part) -> Option<(u32, u64)> {
+    match part {
+        .Many { mesh, places } => .Some((mesh, places.count)),
+        .Bent { mesh, figures } => .Some((mesh, figures.count)),
+        .Kept { mesh, chosen, .. } | .Played { mesh, chosen } => .Some((mesh, chosen.count)),
+        .Moved { mesh, count } => .Some((mesh, count)),
+        _ => .None,
+    }
+}
+
 fn Meshes.cost(meshes: Meshes, mesh: u32) -> u64 {
     let .Some(shape) = meshes.each[mesh.to_u64()] else { return 0 }
     meshes.indices[shape.indices].count().to_u64() / 3
@@ -177,6 +187,20 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
         }
     }
     let dispatches = now.work.len()
+    let lamps: Map<(u64, aion.scene.Tile), u64> = Map.new()
+    for face in frame.shadow_faces {
+        lamps.insert((face.pass.to_u64(), face.tile), now.lamp_faces.len())
+        now.lamp_faces.push(aion.player.screen.LampFace {
+            lamp: face.lamp
+            face: face.face
+            pass: face.pass.to_u64()
+            side: face.tile.width
+            moved_frames: if face.moved { 1 } else { 0 }
+            peak_submission: id
+        })
+    }
+    let faces = Geometry {}
+    let tiles: Set<(u64, aion.scene.Tile)> = Set.new()
     let geometry = Geometry {}
     let fallback = 0u64
     for draw in frame.draws {
@@ -185,16 +209,29 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
         let cut: view Cut = look.molds[paint].cut
         let job = if cut.fragment.is_empty() { now.job(brush.pass, cut.vertex) } else { now.job(brush.pass, "${cut.vertex} ${cut.fragment}") }
         now.work[job].calls += 1
-        if draw.tile is .Some(tile) { now.work[job].tile_pixels += tile.width.to_u64() * tile.height.to_u64() }
+        let shadow: Option<u64> = .None
+        if draw.tile is .Some(tile) {
+            shadow = lamps.lookup((brush.pass, tile))
+            if shadow is .Some(index) { now.lamp_faces[index].calls += 1 }
+            let area = tile.width.to_u64() * tile.height.to_u64()
+            now.work[job].tile_pixels += area
+            if tiles.insert((job, tile)) {
+                now.work[job].distinct_tiles += 1
+                now.work[job].distinct_tile_pixels += area
+            }
+        }
+        if direct(draw.part) is .Some((mesh, count)) {
+            geometry.add(id, job, mesh, count)
+            if shadow is .Some(index) { faces.add(id, index, mesh, count) }
+            continue
+        }
         match draw.part {
-            .Many { mesh, places } => geometry.add(id, job, mesh, places.count),
-            .Bent { mesh, figures } => geometry.add(id, job, mesh, figures.count),
-            .Kept { mesh, chosen, .. } | .Played { mesh, chosen } => geometry.add(id, job, mesh, chosen.count),
-            .Moved { mesh, count } => geometry.add(id, job, mesh, count),
             .Told { call, most, net, .. } => {
                 let .Some(stream) = brush.told else { continue }
                 let (indices, instances, _) = look.arguments(mut gpu, stream, call.to_u64() * aion.scene.TOLD)?
-                now.work[job].indirect_triangles_at_end += indices / 3 * instances
+                let triangles = indices / 3 * instances
+                now.work[job].indirect_triangles_at_end += triangles
+                if shadow is .Some(index) { now.lamp_faces[index].indirect_triangles_at_end += triangles }
                 if brush.generated is .Some(counts) && counts.net == net {
                     let capacity = look.nets[net.to_u64()].count().to_u64() / 3 * most.to_u64()
                     let at = call.to_u64() * aion.scene.TOLD + counts.totals_at.to_u64()
@@ -212,13 +249,17 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
                 let (indices, instances, _) = look.arguments(mut gpu, arguments.stream.to_u64(), arguments.at.to_u64())?
                 let triangles = indices / 3 * instances
                 now.work[job].indirect_triangles_at_end += triangles
+                if shadow is .Some(index) { now.lamp_faces[index].indirect_triangles_at_end += triangles }
                 if draw.part is .Counted { .. } && triangles > 0 {
                     now.work[job].whole_mesh_draws += 1
                     fallback += triangles
                 }
             },
-            .Loose { .. } | .Net { .. } => {},
+            _ => {},
         }
+    }
+    for (key, group) in faces.draws.entries() {
+        now.lamp_faces[key >> 32].count_mesh(aion.player.screen.MeshDraws { triangles: group.instances * meshes.cost(group.mesh), ..group })
     }
     for (key, group) in geometry.draws.entries() {
         let triangles = meshes.cost(group.mesh)
