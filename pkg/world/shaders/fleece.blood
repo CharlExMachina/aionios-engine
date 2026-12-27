@@ -39,8 +39,8 @@ pub const HAIR: u32 = 3
 pub const CALL: u32 = 10
 pub const COUNTED: u32 = 5
 pub const AT_ONCE: u32 = 8
-pub const CORNERS: u32 = 6
-pub const NET: u32 = 12
+pub const CORNERS: u32 = 4
+pub const NET: u32 = 6
 pub const MOST_PIECES: u32 = 32
 priv const LOOKS: u32 = 32
 pub const FINEST: f32 = 24.0
@@ -55,6 +55,10 @@ priv const GRAIN: f32 = 16.0
 priv const WINDOW: u32 = 9
 priv const MIDDLE: f32 = 0.55
 priv const MITRE: f32 = 0.4
+priv const REACH: f32 = 0.5
+priv const BASE: f32 = 0.75
+priv const OPEN: f32 = 0.875
+priv const SHADE: f32 = 1.15
 priv const SHORTEST: f32 = 0.000000000001
 priv const ENDS: f32 = 4095.0
 priv const LIVE: u32 = 1 << 31
@@ -75,7 +79,7 @@ struct Gaze { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, base: simd<f32,
 struct Look { now: Gaze, was: Gaze, near: f32, size: f32 }
 
 @derive(Copy)
-struct Link { hair: u32, wearer: u32, piece: u32, pieces: u32, end: f32 }
+struct Link { hair: u32, wearer: u32, piece: u32, pieces: u32, end: f32, shape: u32 }
 
 @derive(Copy)
 struct Joint { at: simd<f32, 4>, way: simd<f32, 4>, wide: f32 }
@@ -161,7 +165,26 @@ fn point(at: f32, s: Strand, knots: [u32]) -> simd<f32, 4> {
     shade.mix(knot(low, s, knots), knot(low + 1, s, knots), at - low.to_f32())
 }
 
-fn place_of(l: Link, corner: u32, s: Strand) -> f32 { stop_of(l.piece * 2 + corner / 2, l.end * s.last.to_f32(), l.pieces) }
+fn lens(l: Link, corner: u32, s: Strand, knots: [u32]) -> Joint {
+    let end = l.end * s.last.to_f32()
+    let first = stop_of(l.piece * 2, end, l.pieces)
+    let last = stop_of(l.piece * 2 + 2, end, l.pieces)
+    let middle = stop_of(l.piece * 2 + 1, end, l.pieces)
+    if middle >= last { middle = 0.5 * (first + last) }
+    let inner = corner == 1 || corner == 2
+    let quad = l.shape != 0
+    let low = if l.shape == 2 { middle } else { first }
+    let high = if l.shape == 1 { middle } else { last }
+    let own = joint(if quad { if corner < 2 { low } else { high } } else if inner { middle } else if corner == 0 { first } else { last }, s, knots)
+    if quad || inner || (corner == 3 && l.piece + 1 == l.pieces) { return own }
+    Joint { at: own.at + (own.at - shade.with_w(point(middle, s, knots), 1.0)) * REACH, way: own.way, wide: own.wide }
+}
+
+fn side_of(l: Link, corner: u32) -> f32 {
+    if l.shape != 0 { return if corner % 2 == 0 { -0.5 } else { 0.5 } }
+    let half: f32 = if l.piece + 1 == l.pieces { OPEN } else { BASE }
+    if corner == 1 { half } else if corner == 2 { -half } else { 0.0 }
+}
 
 fn joint(at: f32, s: Strand, knots: [u32]) -> Joint {
     let low = least(at.to_u32(), s.last - 1)
@@ -242,8 +265,9 @@ fn is_covered(at: simd<f32, 4>, reach: f32, slack: f32, comb: Comb, pyramid: sha
 
 fn combed(thread: simd<u32, 4>, comb: Comb) -> simd<u32, 4> {
     let at = thread.lane(1) * IN_TUFT + thread.lane(0)
-    let tuft = at / comb.room.lane(3)
-    shade.uvec4(comb.range.lane(0) + tuft % comb.range.lane(1), at % comb.room.lane(3), tuft / comb.range.lane(1), 0)
+    let slots = comb.room.lane(3) & 65535
+    let tuft = at / slots
+    shade.uvec4(comb.range.lane(0) + tuft % comb.range.lane(1), at % slots, tuft / comb.range.lane(1), 0)
 }
 
 pub fn comb_kernel(thread: simd<u32, 4>, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], pyramid: shade.Texture, covers: shade.Texture, mut told: shade.Shared, mut links: [u32]) {
@@ -287,10 +311,12 @@ fn comb_one(at: simd<u32, 4>, w: Wearer, bent: Pose, was: Wearer, was_bent: Pose
             let shown = shown_of(seen & ((2u32 << least(end.to_u32() / step, LOOKS - 1)) - 1), step, end, pieces)
             if look.sees(point(end, s, knots), comb, pyramid) { shown |= 1 << (pieces - 1) }
             let word = LIVE | pieces << 18 | (end / s.last.to_f32() * ENDS).to_u32() << 6 | at.lane(2)
-            if end > STUB * s.last.to_f32() && shown != 0 { tell(hair, shown, word, comb, mut told, mut links) }
+            if end > STUB * s.last.to_f32() && shown != 0 { tell(hair, shown, if is_kinked((hairs[hair * HAIR + 2] >> 24) + (comb.room.lane(3) >> 16), near / (w.size * (s.wide * thick / near).max(1.0))) { shown } else { 0 }, word, comb, mut told, mut links) }
         }
     }
 }
+
+fn is_kinked(bend: u32, near: f32) -> bool { ((SLACK * near).max(0.0000001).log2() + FINEST) * STEPS - bend.to_f32() < 0.0 }
 
 fn span_of(bend: u32, near: f32) -> f32 {
     let room = ((SLACK * near).max(0.0000001).log2() + FINEST) * STEPS - bend.to_f32()
@@ -352,24 +378,34 @@ fn stop_of(corner: u32, end: f32, pieces: u32) -> f32 {
     if corner >= pieces * 2 { end } else { (corner.to_f32() * (end / (pieces * 2).to_f32()).max(1.0) + 0.5).to_u32().to_f32().min(end) }
 }
 
-fn tell(hair: u32, shown: u32, more: u32, comb: Comb, mut told: shade.Shared, mut links: [u32]) {
-    let left = shown
-    let count = shown - (shown >> 1 & 0x5555_5555)
+fn ones(word: u32) -> u32 {
+    let count = word - (word >> 1 & 0x5555_5555)
     count = (count & 0x3333_3333) + (count >> 2 & 0x3333_3333)
     count = (count + (count >> 4)) & 0x0f0f_0f0f
-    count = (count + (count >> 8) + (count >> 16) + (count >> 24)) & 63
+    (count + (count >> 8) + (count >> 16) + (count >> 24)) & 127
+}
+
+fn tell(hair: u32, shown: u32, kinked: u32, more: u32, comb: Comb, mut told: shade.Shared, mut links: [u32]) {
+    let left = shown
+    let half = 0u32
+    let count = ones(shown) + ones(shown & kinked)
     let first = told.take(comb.range.lane(2) * CALL + COUNTED, count)
     for at in first..least(first + count, comb.room.lane(0)) {
-        links[(comb.range.lane(3) + at) * 2] = hair | left.trailing_zeros() << 24
+        let piece = left.trailing_zeros()
+        let shape = if (kinked >> piece & 1) != 0 { 1 + half } else { 0u32 }
+        links[(comb.range.lane(3) + at) * 2] = hair | piece << 24 | shape << 29
         links[(comb.range.lane(3) + at) * 2 + 1] = more
-        left = left & (left - 1)
+        if shape == 1 { half = 1 } else {
+            half = 0
+            left = left & (left - 1)
+        }
     }
 }
 
 fn link(at: u32, links: [u32]) -> Link {
     let one = links[at * 2]
     let two = links[at * 2 + 1]
-    Link { hair: one & 16777215, piece: one >> 24, wearer: two & 63, pieces: two >> 18 & 63, end: (two >> 6 & 4095).to_f32() / ENDS }
+    Link { hair: one & 16777215, piece: one >> 24 & 31, shape: one >> 29, wearer: two & 63, pieces: two >> 18 & 63, end: (two >> 6 & 4095).to_f32() / ENDS }
 }
 
 fn nowhere() -> simd<f32, 4> { shade.vec4(0.0, 0.0, -1.0, 1.0) }
@@ -426,13 +462,13 @@ fn lamplit(h: Hung, room: aion.world.light.Room) -> Strung {
 
 fn laid(l: Link, corner: u32, w: Wearer, bent: Pose, comb: Comb, hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], clip: shade.Mat4, eye: simd<f32, 4>) -> Laid {
     let s = strand(l.hair, hairs, tufts)
-    let j = joint(place_of(l, corner, s), s, knots)
+    let j = lens(l, corner, s, knots)
     let way = shade.normalize(w.stance.put(bent.turned(shade.xyz(j.way))))
     let world = placed(w, bent, shade.xyz(j.at))
     let position = clip.apply(shade.with_w(world, 1.0))
     let floor = cell(position.lane(3), comb) * comb.sizes.lane(1)
     let across = shade.cross(way, shade.xyz(eye) - world)
-    let side: f32 = if corner % 2 == 0 { -0.5 } else { 0.5 }
+    let side = side_of(l, corner)
     let off = across * (side * (j.wide * dress(l.wearer * WEARER, comb).lane(3)).max(floor) / shade.dot(across, across).sqrt().max(0.000001))
     Laid { strand: s, joint: j, way: shade.with_w(way, j.way.lane(3)), world: shade.with_w(world, 1.0), position, floor, off: shade.with_w(off, 0.0) }
 }
@@ -503,7 +539,7 @@ pub fn bent_cast_vertex(vertex_index: u32, instance_index: u32, comb: Comb, link
 
 fn cast(l: Link, corner: u32, w: Wearer, bent: Pose, comb: Comb, hairs: [u32], knots: [u32], tufts: [simd<f32, 4>]) -> simd<f32, 4> {
     let s = strand(l.hair, hairs, tufts)
-    let j = joint(place_of(l, corner, s), s, knots)
+    let j = lens(l, corner, s, knots)
     let world = placed(w, bent, shade.xyz(j.at))
     let way = w.stance.put(bent.turned(shade.xyz(j.way)))
     let at = comb.clip.apply(shade.with_w(world, 1.0))
@@ -511,7 +547,7 @@ fn cast(l: Link, corner: u32, w: Wearer, bent: Pose, comb: Comb, hairs: [u32], k
     let x = ahead.lane(0) - at.lane(0) * ahead.lane(3) / at.lane(3)
     let y = ahead.lane(1) - at.lane(1) * ahead.lane(3) / at.lane(3)
     let floor = cell(at.lane(3), comb) * comb.sizes.lane(1)
-    let side: f32 = if corner % 2 == 0 { -0.5 } else { 0.5 }
+    let side = side_of(l, corner) * if l.shape == 0 { SHADE } else { 1.0 }
     let whole = side * (j.wide * dress(l.wearer * WEARER, comb).lane(3)).max(floor) / (x * x + y * y).sqrt().max(0.000001)
     let deep = (at.lane(2) - floor * comb.sizes.lane(3)) * at.lane(3) / (at.lane(3) + floor * comb.sizes.lane(2))
     shade.vec4(at.lane(0) - y * whole * comb.view.lane(0), at.lane(1) + x * whole * comb.view.lane(1), deep, at.lane(3))
