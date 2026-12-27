@@ -47,7 +47,9 @@ pub const STEPS: f32 = 8.0
 pub const WIDEST: f32 = 0.25
 priv const STUB: f32 = 0.03
 pub const SLACK: f32 = 2.4
-priv const BEHIND: f32 = 0.5
+priv const BEHIND: f32 = 6.0
+priv const APART: f32 = 16.0
+priv const MOST_BETWEEN: f32 = 24.0
 priv const GRAIN: f32 = 16.0
 priv const WINDOW: u32 = 9
 priv const MIDDLE: f32 = 0.55
@@ -215,11 +217,7 @@ fn is_hidden(at: simd<f32, 4>, slack: f32, comb: Comb, pyramid: shade.Texture) -
     let uv = shade.vec2(at.lane(0), -at.lane(1)) / deep * 0.5 + 0.5
     if uv.lane(0) <= 0.0 || uv.lane(1) <= 0.0 || uv.lane(0) >= 1.0 || uv.lane(1) >= 1.0 { return false }
     let size = pyramid.size()
-    let at_half = shade.to_uvec2((uv * size * 2.0).min(size * 2.0 - 1.0))
-    let four = pyramid.read(shade.uvec2(at_half.lane(0) / 2, at_half.lane(1) / 2))
-    let lane = (at_half.lane(0) & 1) + (at_half.lane(1) & 1) * 2
-    let farthest = if lane == 0 { four.lane(0) } else if lane == 1 { four.lane(1) } else if lane == 2 { four.lane(2) } else { four.lane(3) }
-    farthest * (deep - slack) > comb.view.lane(2)
+    pyramid.read(shade.to_uvec2((uv * size).min(size - 1.0))).lane(0) * (deep - slack) > comb.view.lane(2)
 }
 
 fn is_covered(at: simd<f32, 4>, reach: f32, slack: f32, comb: Comb, pyramid: shade.Texture, covers: shade.Texture) -> bool {
@@ -316,11 +314,27 @@ fn Look.sees(l: Look, own: simd<f32, 4>, comb: Comb, pyramid: shade.Texture) -> 
 
 fn looked_at(s: Strand, step: u32, look: Look, comb: Comb, knots: [u32], pyramid: shade.Texture) -> u32 {
     let seen = 0u32
+    let from = shade.vec2(0.0, 0.0)
     for i in 0..(s.last + step - 1) / step + 1 {
-        if look.sees(knot(least(i * step, s.last), s, knots), comb, pyramid) { seen |= 1 << i }
+        let own = knot(least(i * step, s.last), s, knots)
+        let to = spot_of(look.was.at(own), pyramid)
+        if look.sees(own, comb, pyramid) {
+            seen |= 1 << i
+        } else if i > 0 && (seen >> (i - 1) & 1) == 0 {
+            let way = to - from
+            let count = ((way.lane(0) * way.lane(0) + way.lane(1) * way.lane(1)).sqrt() / APART).min(MOST_BETWEEN).to_u32()
+            let low = ((i - 1) * step).to_f32()
+            let part = (least(i * step, s.last).to_f32() - low) / (count + 1).to_f32()
+            for k in 1..count + 1 {
+                if (seen >> i & 1) == 0 && look.sees(point(low + part * k.to_f32(), s, knots), comb, pyramid) { seen |= 1 << i }
+            }
+        }
+        from = to
     }
     seen
 }
+
+fn spot_of(at: simd<f32, 4>, pyramid: shade.Texture) -> simd<f32, 2> { shade.vec2(at.lane(0), at.lane(1)) / at.lane(3).max(0.000001) * pyramid.size() * 2.0 }
 
 fn shown_of(seen: u32, step: u32, end: f32, pieces: u32) -> u32 {
     let shown = 0u32
@@ -502,31 +516,22 @@ fn cast(l: Link, corner: u32, w: Wearer, bent: Pose, comb: Comb, hairs: [u32], k
     shade.vec4(at.lane(0) - y * whole * comb.view.lane(0), at.lane(1) + x * whole * comb.view.lane(1), deep, at.lane(3))
 }
 
-fn farthest_of(x: u32, y: u32, depth: shade.Texture) -> f32 {
-    let size = depth.size()
+fn farthest_of(from: simd<u32, 4>, picture: shade.Texture) -> simd<f32, 4> {
+    let size = picture.size()
     let farthest: f32 = 1.0
-    for k in 0u32..4 {
-        let at = shade.uvec2(least(x + (k & 1), size.lane(0).to_u32() - 1), least(y + (k >> 1), size.lane(1).to_u32() - 1))
-        farthest = farthest.min(depth.read(at).lane(0))
+    for k in 0u32..16 {
+        let at = shade.uvec2(least(from.lane(0) * 4 + (k & 3), size.lane(0).to_u32() - 1), least(from.lane(1) * 4 + (k >> 2), size.lane(1).to_u32() - 1))
+        farthest = farthest.min(picture.read(at).lane(0))
     }
-    farthest
+    shade.vec4(farthest, farthest, farthest, farthest)
 }
 
 pub fn farthest_kernel(thread: simd<u32, 4>, depth: shade.Texture, mut farthest: shade.Canvas) {
-    let x = thread.lane(0) * 4
-    let y = thread.lane(1) * 4
-    farthest.write(shade.uvec2(thread.lane(0), thread.lane(1)), shade.vec4(farthest_of(x, y, depth), farthest_of(x + 2, y, depth), farthest_of(x, y + 2, depth), farthest_of(x + 2, y + 2, depth)))
+    farthest.write(shade.uvec2(thread.lane(0), thread.lane(1)), farthest_of(thread, depth))
 }
 
 pub fn gather_kernel(thread: simd<u32, 4>, fine: shade.Texture, mut coarse: shade.Canvas) {
-    let size = fine.size()
-    let farthest = shade.vec4(1.0, 1.0, 1.0, 1.0)
-    for k in 0u32..16 {
-        let at = shade.uvec2(least(thread.lane(0) * 4 + (k & 3), size.lane(0).to_u32() - 1), least(thread.lane(1) * 4 + (k >> 2), size.lane(1).to_u32() - 1))
-        farthest = farthest.min(fine.read(at))
-    }
-    let one = farthest.lane(0).min(farthest.lane(1)).min(farthest.lane(2)).min(farthest.lane(3))
-    coarse.write(shade.uvec2(thread.lane(0), thread.lane(1)), shade.vec4(one, one, one, one))
+    coarse.write(shade.uvec2(thread.lane(0), thread.lane(1)), farthest_of(thread, fine))
 }
 
 pub fn cover_kernel(thread: simd<u32, 4>, grains: shade.Texture, mut covering: shade.Canvas) {
