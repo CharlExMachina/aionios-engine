@@ -2,6 +2,7 @@ namespace aion.vulkan
 
 const COMPUTE: aion.vk.PipelineBindPoint = aion.vk.PipelineBindPoint.COMPUTE
 const COMPUTING: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.COMPUTE_SHADER
+priv const DRAWING: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.VERTEX_SHADER).with(aion.vk.PipelineStageFlags.FRAGMENT_SHADER)
 const NARROW: u32 = 32
 const REWRITTEN: aion.vk.AccessFlags = aion.vk.AccessFlags.SHADER_READ.with(aion.vk.AccessFlags.SHADER_WRITE)
 const CANVAS: Use = Use {
@@ -223,6 +224,13 @@ fn Look.plan_launches(mut look: Look, frame: aion.scene.Frame) needs { aion.scen
     if !aion.scene.Kernels.are_kept() { return }
     look.launches.clear()
     look.painted.clear()
+    look.wet.clear()
+    look.read.clear()
+    for k in 0..look.mills.len_linear() {
+        let aion.scene.Kernel { reads, writes, .. } = look.mills.view_linear()[k].kernel.clone()
+        for list in reads { look.read.push(list.stream) }
+        for list in writes { look.wet.push(list.stream) }
+    }
     for launch in frame.launches { for canvas in look.mills.view_linear()[launch.kernel.to_u64()].kernel.canvases.clone() { look.painted.push(canvas.base()) } }
     let end: u64 = 0
     for i in 0..look.passes.len() {
@@ -321,9 +329,15 @@ fn Look.is_laned(look: Look, stream: u32, before: u64) -> bool {
     look.brushes.any({ brush => brush.pass < before && brush.lanes.contains(stream.to_u64()) })
 }
 
-fn Look.is_taken(look: Look, frame: aion.scene.Frame, at: u64, stream: u32) -> bool {
-    for launch in frame.launches[0..at] { if look.mills.view_linear()[launch.kernel.to_u64()].kernel.takes(stream) { return true } }
-    false
+fn Look.parted(look: Look, frame: aion.scene.Frame, pass: u64) -> (aion.scene.Span, aion.scene.Span) needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return (aion.scene.Span { start: 0, count: 0 }, aion.scene.Span { start: 0, count: 0 }) }
+    let (run, own) = (look.launches[pass], look.passes[pass])
+    let alone: u64 = 0
+    for k in 0..run.count {
+        let mill = look.mills.view_linear()[frame.launches[run.start + k].kernel.to_u64()]
+        if !mill.kernel.canvases.is_empty() || own.into is .Picture(into) && mill.kernel.sees(into) || own.depths is .Some(into) && mill.kernel.sees(into) { alone = k + 1 }
+    }
+    (aion.scene.Span { start: run.start, count: alone }, aion.scene.Span { start: run.start + alone, count: run.count - alone })
 }
 
 fn Gate.new() -> Gate { Gate { from: aion.vk.PipelineStageFlags {}, to: aion.vk.PipelineStageFlags {}, wrote: aion.vk.AccessFlags.NONE, reads: aion.vk.AccessFlags.NONE, turns: [] } }
@@ -361,9 +375,9 @@ fn Gate.pass(mut gate: Gate, work: Recording) needs { Live } {
     gate = Gate { turns, ..Gate.new() }
 }
 
-fn Look.launch(mut look: Look, work: Recording, frame: aion.scene.Frame, pass: u64, cold: bool) needs { Live } {
+fn Look.launch(mut look: Look, work: Recording, frame: aion.scene.Frame, run: aion.scene.Span, pass: u64, cold: bool) needs { Live } {
     if !aion.scene.Kernels.are_kept() { return }
-    let (run, gate) = (look.launches[pass], Gate.new())
+    let gate = Gate.new()
     let worn: Option<u64> = .None
     for at in run.start..run.start + run.count {
         let launch = frame.launches[at]
@@ -377,16 +391,20 @@ fn Look.launch(mut look: Look, work: Recording, frame: aion.scene.Frame, pass: u
     gate.pass(work)
 }
 
-fn Look.await(look: Look, mut gate: Gate, frame: aion.scene.Frame, at: u64, pass: u64, cold: bool) needs { aion.scene.Kernels } {
+fn Look.await(mut look: Look, mut gate: Gate, frame: aion.scene.Frame, at: u64, pass: u64, cold: bool) needs { aion.scene.Kernels } {
     let mill = look.mills.view_linear()[frame.launches[at].kernel.to_u64()]
     for canvas in mill.kernel.canvases {
         let shown = look.shows(canvas.base())
         let stages = if cold || look.is_met(frame, at, pass, canvas.base()) { shown.stages } else { FRESH.stages }
         gate.turn(look.leaf(canvas.base(), look.late).held.0, canvas.level(), Use { stages, access: aion.vk.AccessFlags.NONE, ..shown }, CANVAS)
     }
-    for list in mill.kernel.writes {
-        if look.is_laned(list.stream, pass) { gate.wait(aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.VERTEX_SHADER), COMPUTING) }
-        if look.is_taken(frame, at, list.stream) { gate.wait(COMPUTING, COMPUTING) }
+    for list in mill.kernel.writes { if look.is_laned(list.stream, pass) { gate.wait(DRAWING, COMPUTING) } }
+    if mill.kernel.reads.any({ list => look.wet.contains(list.stream) }) || mill.kernel.writes.any({ list => look.wet.contains(list.stream) || look.read.contains(list.stream) }) {
+        gate.wait(COMPUTING, COMPUTING)
+        gate.wrote = gate.wrote.with(CANVAS.access)
+        gate.reads = gate.reads.with(REWRITTEN)
+        look.wet.clear()
+        look.read.clear()
     }
 }
 
@@ -403,19 +421,17 @@ fn Look.dispatch(look: Look, work: Recording, frame: aion.scene.Frame, launch: a
 }
 
 fn Look.settle(mut look: Look, mut gate: Gate, at: u64) needs { aion.scene.Kernels } {
-    let (canvases, writes) = (look.mills.view_linear()[at].kernel.canvases.clone(), look.mills.view_linear()[at].kernel.writes.clone())
+    let aion.scene.Kernel { canvases, reads, writes, .. } = look.mills.view_linear()[at].kernel.clone()
     for canvas in canvases {
         gate.turn(look.leaf(canvas.base(), look.late).held.0, canvas.level(), CANVAS, look.shows(canvas.base()))
         look.see(canvas.base(), look.late)
     }
-    if writes.is_empty() { return }
-    gate.wait(COMPUTING, COMPUTING)
+    for list in reads { look.read.push(list.stream) }
+    for list in writes { look.wet.push(list.stream) }
+    if !writes.any({ list => look.is_laned(list.stream, look.passes.len()) }) { return }
+    gate.wait(COMPUTING, DRAWING)
     gate.wrote = gate.wrote.with(CANVAS.access)
-    gate.reads = gate.reads.with(REWRITTEN)
-    if writes.any({ list => look.is_laned(list.stream, look.passes.len()) }) {
-        gate.to = gate.to.with(aion.vk.PipelineStageFlags.VERTEX_INPUT).with(aion.vk.PipelineStageFlags.VERTEX_SHADER)
-        gate.reads = gate.reads.with(aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
-    }
+    gate.reads = gate.reads.with(REWRITTEN).with(aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
 }
 
 fn Look.settle_sheets(look: Look, work: Recording) needs { Live } {
