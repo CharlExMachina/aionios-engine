@@ -4,4 +4,4 @@
 
 It is Copyright 2015-2026 The Khronos Group Inc. and licensed `SPDX-License-Identifier: Apache-2.0 OR MIT`, as the comment at its top says. The code in `pkg/vk/generated/` is made from it by `aion.vk.gen` and carries the same licence.
 
-To update it, replace the file, change the version here and `VK_XML_SHA256` in the policy of `aion.check`, and run `blood run pkg/vkgen` from the root of the repository. Then compare the size, the alignment and the field offsets of every changed record with those that a C program prints from the new Vulkan headers. Nothing else notices a record that Blood lays out differently.
+To update it, replace the file, change the version here and `VK_XML_SHA256` in the policy of `aion.check`, and run `blood run pkg/vkgen` from the root of the repository.
