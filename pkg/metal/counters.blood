@@ -1,0 +1,62 @@
+namespace aion.metal
+
+priv const TIMESTAMPS: i64 = 1
+
+linear struct Counters { heap: aion.objc.Retained<MTL4CounterHeap>, frequency: u64, room: u64 }
+
+fn Counters.new(device: aion.objc.Ref<MTLDevice>, count: u64) -> Counters needs { Live } fails { Error } {
+    let frequency = Mtl.frequency(device)
+    if frequency == 0 { fail Error { text: "Metal has no GPU timestamp frequency" } }
+    let descriptor = Mtl.new_descriptor(Mtl.counter_class())
+    defer descriptor.release()
+    Mtl.set_counter_type(descriptor.borrow(), TIMESTAMPS)
+    Mtl.set_counter_count(descriptor.borrow(), count)
+    let error: Option<aion.objc.Ref<NSError>> = .None
+    let .Some(heap) = Mtl.new_counters(device, descriptor.borrow(), mut error) else { fail Error { text: "Cannot allocate GPU timestamps. ${reason(error)}" } }
+    Counters { heap, frequency, room: count }
+}
+
+fn Counters.release(move c: Counters) needs { Live } {
+    let Counters { heap, .. } = c
+    heap.release()
+}
+
+pub fn Gpu.ask_timestamps(mut gpu: Gpu) { gpu.clock.asked = true }
+
+pub fn Gpu.start_timestamps(mut gpu: Gpu, count: u64) -> bool needs { Live } fails { Error } {
+    if !std.mem.replace(mut gpu.clock.asked, false) || count == 0 { return false }
+    if gpu.clock.written > 0 { gpu.finish()? }
+    if !gpu.counters.is_empty() && gpu.counters[0].room < count {
+        std.mem.replace(mut gpu.counters, Vec.new_linear()).drain_with() { move c => c.release() }
+    }
+    if gpu.counters.is_empty() { gpu.counters.push_linear(Counters.new(gpu.device.borrow(), count)?) }
+    Mtl.invalidate(gpu.counters[0].heap.borrow(), Range { start: 0, count })
+    gpu.clock.written = count
+    true
+}
+
+pub fn Gpu.stamp(gpu: Gpu, mut encoder: Encoder, at: u64) needs { Live } fails { Error } {
+    gpu.owns(encoder.owner)?
+    if at >= gpu.clock.written { fail Error { text: "GPU timestamp $at is outside the measured frame" } }
+    Mtl.timestamp(encoder.recorder.commands, gpu.counters[0].heap.borrow(), at)
+}
+
+pub fn Gpu.intervals(mut gpu: Gpu) -> Vec<Option<u64>> needs { Live } fails { Error } {
+    gpu.finish()?
+    let count = std.mem.replace(mut gpu.clock.written, 0)
+    if count == 0 { return [] }
+    let counters: view Counters = gpu.counters.view_linear()[0]
+    let times: Vec<u64> = Vec.filled(count, 0)
+    aion.objc.pooled() {
+        let .Some(data) = Mtl.resolve(counters.heap.borrow(), Range { start: 0, count }) else { fail Error { text: "Metal could not read the GPU timestamps" } }
+        let bytes = count * std.mem.size_of<u64>()
+        if Mtl.bytes_in(data) != bytes { fail Error { text: "Metal returned an unexpected GPU timestamp layout" } }
+        Mtl.timestamps(data, mut times[0..], bytes)
+    }
+    let pairs: Vec<Option<u64>> = Vec.with_capacity(count / 2)
+    for i in 0..count / 2 {
+        let (start, end) = (times[2 * i], times[2 * i + 1])
+        pairs.push(if start > 0 && end >= start { .Some(((end - start).to_f64() * 1e9 / counters.frequency.to_f64()).round().to_u64()) } else { .None })
+    }
+    pairs
+}
