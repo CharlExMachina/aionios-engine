@@ -31,6 +31,8 @@ pub const LIGHTS_ASK: u32 = 256
 pub const PATCHES_ASK: u32 = 512
 pub const SHAPES_ASK: u32 = 512
 pub const BULBS_ASK: u32 = 512
+pub const AT_REST: u32 = 2048
+pub const IN_STUDIO: u32 = 8192
 pub const MOST_BULBS: u32 = 128
 pub const BULB_PLACE: u32 = 0
 pub const BULB_SHINE: u32 = 1
@@ -53,8 +55,7 @@ pub const SPLITS: u32 = THROWN + SHAPES_ASK * SHAPED
 pub const WALLS: u32 = SPLITS + PATCHES_ASK * GRAINS
 priv const ALL_WALLS: u32 = LIGHTS_ASK * WALLED
 pub const TRACED: u32 = WALLS + ALL_WALLS
-pub const BEAMS: u32 = TRACED + ALL_WALLS
-pub const ALL_RAYS: u32 = BEAMS + BULBS_ASK * GRAINS
+pub const ALL_RAYS: u32 = TRACED + ALL_WALLS
 pub const PATCH_LINKS: u32 = aion.world.probes.SLOTS * LINKED
 pub const MEMBERS: u32 = PATCH_LINKS + aion.world.probes.SLOTS * GRAINS
 pub const ALL_LINKS: u32 = MEMBERS + aion.world.probes.SLOTS
@@ -118,8 +119,16 @@ priv const LANTERN: f32 = 0.5
 priv const LEANS: f32 = 0.7
 priv const RANKED: f32 = 2048.0
 priv const FAINTEST: f32 = 40.0
-priv const TOP_RANK: f32 = 262143.0
+priv const OVERDUE: u32 = 0x3e000
+priv const WAIT_AT: u32 = 16
+priv const LAST_WAIT: u32 = 511
+priv const WAIT_UNIT: u32 = 16
+priv const RECENT: u32 = 64
 priv const PART: u32 = 127
+pub const STILL: u32 = 1
+pub const SHIFT: u32 = 2
+pub const REPLACED: u32 = 3
+pub const BRUSHED: u32 = 4
 pub const KINDS: u32 = 16
 priv const FOOTPRINT: f32 = 0.25
 priv const SUN_ONLY: u32 = 0x80000000
@@ -144,7 +153,7 @@ priv const UPWARD: simd<f32, 4> = shade.vec4(0.0, 1.0, 0.0, 0.0)
 priv const SIDEWAYS: simd<f32, 4> = shade.vec4(0.70710678, 0.0, 0.70710678, 0.0)
 
 @repr(C) @derive(Copy, shade.Rows)
-pub struct Bulbs { pub count: simd<u32, 4>, pub each: [simd<u32, 4>; 384] }
+pub struct Bulbs { pub count: simd<u32, 4>, pub each: [simd<u32, 4>; 384], pub sweep: [simd<f32, 4>; 128] }
 
 @derive(shade.Kit)
 pub struct Bulbed {
@@ -1019,52 +1028,103 @@ fn promised(row: simd<u32, 4>, lamp: u32, air: aion.world.light.FrameUniforms, b
     aion.world.light.bright(shade.xyz(shade.from_bits(bulbs.each[lamp * BULB_ROWS + BULB_SHINE]))) * aion.world.light.kept_at(share) / (share + wide * wide * 0.25 * bulb.lane(3))
 }
 
-fn turn_of(lamp: u32, bulbs: Bulbs) -> u32 { bulbs.each[lamp * BULB_ROWS + BULB_AIM].lane(3) & 255 }
+fn change_of(lamp: u32, bulbs: Bulbs) -> u32 { bulbs.each[lamp * BULB_ROWS + BULB_AIM].lane(3) & 255 }
+
+pub fn cross_kernel(thread: simd<u32, 4>, bulbs: Bulbs, world: aion.rays.ask.World, mut wished: [u32]) {
+    let lamp = thread.lane(1) * 32 + thread.lane(0)
+    let crossed = 0u32
+    if change_of(lamp, bulbs) == SHIFT {
+        let start = bulbs.sweep[lamp]
+        let off = shade.xyz(shade.from_bits(bulbs.each[lamp * BULB_ROWS + BULB_PLACE])) - shade.xyz(start)
+        let far = aion.world.probes.long(off)
+        if far > 0.0 && aion.rays.ask.ask(world, start, shade.with_w(off / far, far), aion.rays.ask.SHADING).away < far { crossed = 1 }
+    }
+    wished[IN_STUDIO * 2 + lamp] = crossed
+}
+
+fn brushed(row: simd<u32, 4>, lamp: u32, air: aion.world.light.FrameUniforms, bulbs: Bulbs) -> bool {
+    let ball = bulbs.sweep[lamp]
+    let kind = row.lane(1) >> 16
+    let start = shade.xyz(shade.from_bits(bulbs.each[lamp * BULB_ROWS + BULB_PLACE]))
+    let path = aion.world.probes.stands(aion.world.probes.corner_of(row) + shade.splat3(0.5), kind, air) - start
+    let off = shade.xyz(ball) - start
+    let near = shade.saturate1(shade.dot(off, path) / shade.dot(path, path).max(TINY))
+    let delta = off - path * near
+    let radius = ball.lane(3) + aion.world.probes.width(kind, air)
+    shade.dot(delta, delta) <= radius * radius
+}
 
 pub fn wish_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, bulbs: Bulbs, names: [u32], rows: [simd<u32, 4>], ages: [u32], mut burn: [u32], mut wished: shade.Atomics) {
     let who = aion.world.probes.slot_of(thread)
     let slot = aion.world.probes.SLOTS + who
     if names[slot] > aion.world.probes.GONE {
         let age = ages[slot]
-        if !aion.world.probes.answers(age) { for i in 0u32..BURN_WORDS { burn[who * BURN_WORDS + i] = 0 } } else if aion.world.probes.state(age) == aion.world.probes.DONE {
+        if !aion.world.probes.answers(age) {
+            burn[bask_at(who) + 1] = 0
+            for i in 0u32..BURN_WORDS { burn[who * BURN_WORDS + i] = 0 }
+        } else {
             let row = rows[slot]
-            let held = [0u32; 16]
+            let held = [0u32; 4]
+            let step = bulbs.count.lane(1)
+            let oldest = (step + who) % 2 == 0
+            let debt = 0u32
             let least = FAR
-            for i in 0u32..BURN_WORDS {
-                let word = burn[who * BURN_WORDS + i]
-                let own: f32 = 0.0
-                if word != 0 { own = if turn_of(word >> 25, bulbs) == 0 { 0.0 } else { promised(row, word >> 25, air, bulbs) } }
-                if word != 0 && own == 0.0 { burn[who * BURN_WORDS + i] = 0 }
-                held[i] = if own == 0.0 { 0 } else { word }
-                least = least.min(own)
-            }
             let best: f32 = 0.0
             let chosen = 0u32
-            for lamp in 0u32..MOST_BULBS {
-                if lamp < bulbs.count.lane(0) && turn_of(lamp, bulbs) != 0 {
-                    let own = promised(row, lamp, air, bulbs)
-                    if own > best {
-                        let is_held = false
-                        let is_known = false
-                        for i in 0u32..BURN_WORDS {
-                            if held[i] != 0 && held[i] >> 25 == lamp {
-                                is_held = true
-                                is_known = (held[i] >> 17 & 255) == turn_of(lamp, bulbs)
+            let ready = aion.world.probes.state(age) == aion.world.probes.DONE
+            for i in 0u32..BURN_WORDS {
+                let at = who * BURN_WORDS + i
+                let word = burn[at]
+                let own: f32 = 0.0
+                if word != 0 {
+                    let lamp = word >> 25
+                    let change = change_of(lamp, bulbs)
+                    if change != 0 && change != REPLACED && !(change == SHIFT && bulbs.count.lane(2) == 1 && wished.load(IN_STUDIO * 2 + lamp) != 0) { own = promised(row, lamp, air, bulbs) }
+                    if own == 0.0 {
+                        burn[at] = 0
+                        burn[bask_at(who) + 1] = 0
+                    } else {
+                        held[lamp >> 5] = held[lamp >> 5] | 1 << (lamp & 31)
+                        let wait = word >> WAIT_AT & LAST_WAIT
+                        if wait > 1 || change == SHIFT || !ready || change == BRUSHED && brushed(row, lamp, air, bulbs) {
+                            let rounds = if wait < RECENT { wait } else { RECENT + (wait - RECENT) * WAIT_UNIT }
+                            let delay = rounds.to_f32().min(255.0)
+                            let score = own * delay * delay
+                            if oldest && rounds >= 256 && rounds > debt {
+                                debt = rounds
+                                chosen = lamp
+                            } else if debt == 0 && score > best {
+                                best = score
+                                chosen = lamp
                             }
+                            if wait < RECENT || wait < LAST_WAIT && step % WAIT_UNIT == 0 { burn[at] = word + (1 << WAIT_AT) }
                         }
-                        if !is_known && (is_held || own > least) {
-                            best = own
+                    }
+                }
+                least = least.min(own)
+            }
+            if ready && debt == 0 {
+                for lamp in 0u32..bulbs.count.lane(0) {
+                    if (held[lamp >> 5] & 1 << (lamp & 31)) == 0 && change_of(lamp, bulbs) != 0 {
+                        let own = promised(row, lamp, air, bulbs)
+                        let score = own * 4096.0
+                        if own > least && score > best {
+                            best = score
                             chosen = lamp
                         }
                     }
                 }
             }
-            if best > 0.0 { wished.max(who % BULBS_ASK, ((best.log2() + FAINTEST) * RANKED).clamp(1.0, TOP_RANK).to_u32() << 14 | who / BULBS_ASK << 7 | chosen) }
+            if ready && (debt != 0 || best > 0.0) {
+                let rank = if debt != 0 { OVERDUE + debt } else { ((best.log2() + FAINTEST) * RANKED).clamp(1.0, (OVERDUE - 1).to_f32()).to_u32() }
+                let buckets = bulbs.count.lane(3)
+                wished.max(who % buckets, rank << 14 | who / buckets << 7 | chosen)
+            }
         }
     }
 }
 
-fn wisher(wish: u32, bucket: u32) -> u32 { (wish >> 7 & PART) * BULBS_ASK + bucket }
+fn wisher(wish: u32, bucket: u32, bulbs: Bulbs) -> u32 { (wish >> 7 & PART) * bulbs.count.lane(3) + bucket }
 
 fn reaches(world: aion.rays.ask.World, matters: [u32], from: simd<f32, 4>, d: simd<f32, 4>, far: f32, air: aion.world.light.FrameUniforms) -> bool {
     let met = aion.rays.ask.ask(world, shade.with_w(from, 0.0), shade.with_w(d, far), aion.rays.ask.SHADING)
@@ -1074,66 +1134,31 @@ fn reaches(world: aion.rays.ask.World, matters: [u32], from: simd<f32, 4>, d: si
     far - met.away < LANTERN * meter && ((matter / GIRTH).to_f32() / GIRTH_STEPS - GIRTH_FROM).exp2() <= SLIM * meter
 }
 
-pub fn point_kernel(
-    thread: simd<u32, 4>,
-    air: aion.world.light.FrameUniforms,
-    lit: Bulbed,
-    rows: [simd<u32, 4>],
-    spots: [u32],
-    wished: [u32],
-    mut rays: [simd<u32, 4>],
-) {
-    let bucket = thread.lane(1)
-    let wish = wished[bucket]
-    let out = shade.uvec4(0, 0, 0, 0)
+pub fn beam_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, bulbs: Bulbs, world: aion.rays.ask.World, matters: [u32], rows: [simd<u32, 4>], spots: [u32], mut wished: shade.Atomics) {
+    let bucket = thread.lane(1) + turn.part.lane(0)
+    let wish = wished.load(bucket)
     if wish != 0 {
-        let who = wisher(wish, bucket)
-        let first = (wish & PART) * BULB_ROWS
-        let bulb = shade.from_bits(lit.bulbs.each[first + BULB_PLACE])
+        let who = wisher(wish, bucket, bulbs)
+        let bulb = shade.from_bits(bulbs.each[(wish & PART) * BULB_ROWS + BULB_PLACE])
         let normal = aion.world.probes.front(spots[who * GRAINS + thread.lane(0)])
         let from = started(spot_at(rows[aion.world.probes.SLOTS + who], thread.lane(0), air), normal, air)
         let off = shade.xyz(bulb) - from
-        let up = shade.dot(off, normal)
-        let share = shade.dot(off, off) * bulb.lane(3)
-        if up > 0.0 && share < 1.0 {
-            let far = aion.world.probes.long(off)
-            let size = shade.from_bits(lit.bulbs.each[first + BULB_SHINE]).lane(3)
-            let give = up / far * aion.world.light.kept_at(share) / (if size > 0.0 { share.max(size * size * bulb.lane(3)) } else { share + aion.world.light.BULB * aion.world.light.BULB * bulb.lane(3) })
-            give *= lamp_share(lit.bulbs.each[first + BULB_AIM], off, far, lit)
-            if give > 0.0 { out = shade.to_bits(shade.with_w(from, give)) }
-        }
-    }
-    rays[BEAMS + bucket * GRAINS + thread.lane(0)] = out
-}
-
-pub fn beam_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, bulbs: Bulbs, world: aion.rays.ask.World, matters: [u32], wished: [u32], rays: [simd<u32, 4>], mut hits: [simd<u32, 4>]) {
-    let one = thread.lane(1) + turn.part.lane(0)
-    let into = BEAMS + one * GRAINS + thread.lane(0)
-    let own = shade.from_bits(rays[into])
-    let out = shade.uvec4(0, 0, 0, 0)
-    if own.lane(3) > 0.0 {
-        let off = shade.xyz(shade.from_bits(bulbs.each[(wished[one] & PART) * BULB_ROWS + BULB_PLACE])) - shade.xyz(own)
         let far = aion.world.probes.long(off)
-        if reaches(world, matters, shade.xyz(own), off / far, far, air) { out = shade.to_bits(shade.vec4(own.lane(3), 0.0, 0.0, 0.0)) }
+        if shade.dot(off, normal) > 0.0 && far * far * bulb.lane(3) < 1.0 && reaches(world, matters, from, off / far, far, air) { wished.or(IN_STUDIO + bucket, 1 << thread.lane(0)) }
     }
-    hits[into] = out
 }
 
-pub fn burn_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, bulbs: Bulbs, rows: [simd<u32, 4>], links: [u32], hits: [simd<u32, 4>], mut wished: [u32], mut burn: [u32]) {
+fn bask_at(who: u32) -> u32 { aion.world.probes.SLOTS * BURN_WORDS + who * 2 }
+
+pub fn burn_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, bulbs: Bulbs, rows: [simd<u32, 4>], links: [u32], mut wished: [u32], mut burn: [u32]) {
     let bucket = thread.lane(1) * 32 + thread.lane(0)
     let wish = wished[bucket]
     if wish != 0 {
-        let who = wisher(wish, bucket)
+        let who = wisher(wish, bucket, bulbs)
         let lamp = wish & PART
         let members = links[MEMBERS + who]
-        let all: f32 = 0.0
-        let count: f32 = 0.0
-        for j in 0u32..GRAINS {
-            if (members >> j & 1) == 1 {
-                all += shade.from_bits(hits[BEAMS + bucket * GRAINS + j]).lane(0)
-                count += 1.0
-            }
-        }
+        let clear = wished[IN_STUDIO + bucket]
+        wished[IN_STUDIO + bucket] = 0
         let into = 0u32
         let least = FAR
         for i in 0u32..BURN_WORDS {
@@ -1145,23 +1170,60 @@ pub fn burn_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, bu
                 into = i
             }
         }
-        burn[who * BURN_WORDS + into] = lamp << 25 | turn_of(lamp, bulbs) << 17 | shade.to_bits(shade.splat3(all / count.max(1.0))).lane(0) >> 14
+        burn[who * BURN_WORDS + into] = lamp << 25 | 1 << WAIT_AT | (members & clear)
+        burn[bask_at(who) + 1] = 0
         wished[bucket] = 0
     }
 }
 
-fn burning(sum: Sum, who: u32, count: f32, burn: [u32], bulbs: Bulbs) -> Sum {
-    let all = sum
-    if bulbs.count.lane(0) > 0 {
-        for i in 0u32..BURN_WORDS {
-            let word = burn[who * BURN_WORDS + i]
-            if word != 0 { all = plus(all, shade.xyz(shade.from_bits(bulbs.each[(word >> 25) * BULB_ROWS + BULB_SHINE])) * (shade.from_bits(shade.uvec4((word & 0x1ffff) << 14, 0, 0, 0)).lane(0) * count), shade.splat3(0.0)) }
-        }
-    }
-    all
+fn received(at: simd<f32, 4>, normal: simd<f32, 4>, first: u32, lit: Bulbed) -> f32 {
+    let bulb = shade.from_bits(lit.bulbs.each[first + BULB_PLACE])
+    let off = shade.xyz(bulb) - at
+    let up = shade.dot(off, normal)
+    let share = shade.dot(off, off) * bulb.lane(3)
+    if up <= 0.0 || share >= 1.0 { return 0.0 }
+    let far = aion.world.probes.long(off)
+    let size = shade.from_bits(lit.bulbs.each[first + BULB_SHINE]).lane(3)
+    let give = up / far * aion.world.light.kept_at(share) / (if size > 0.0 { share.max(size * size * bulb.lane(3)) } else { share + aion.world.light.BULB * aion.world.light.BULB * bulb.lane(3) })
+    give * lamp_share(lit.bulbs.each[first + BULB_AIM], off, far, lit)
 }
 
-pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, bulbs: Bulbs, names: [u32], rows: [simd<u32, 4>], ages: [u32], links: [u32], burn: [u32], mut lent: [u32], mut viewed: shade.Atomics) {
+pub fn bask_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, lit: Bulbed, rows: [simd<u32, 4>], spots: [u32], links: [u32], ages: [u32], mut burn: [u32]) {
+    let who = aion.world.probes.slot_of(thread)
+    let into = bask_at(who)
+    let slot = aion.world.probes.SLOTS + who
+    if aion.world.probes.answers(ages[slot]) && (lit.bulbs.count.lane(2) <= 1 || burn[into + 1] == 0) {
+        let row = rows[slot]
+        let members = links[MEMBERS + who]
+        let all = shade.splat3(0.0)
+        let clear = 0u32
+        for i in 0u32..BURN_WORDS { clear = clear | burn[who * BURN_WORDS + i] }
+        for j in 0u32..GRAINS {
+            if ((clear & members) >> j & 1) == 1 {
+                let normal = aion.world.probes.front(spots[who * GRAINS + j])
+                let at = started(spot_at(row, j, air), normal, air)
+                for i in 0u32..BURN_WORDS {
+                    let word = burn[who * BURN_WORDS + i]
+                    if (word >> j & 1) == 1 {
+                        let first = (word >> 25) * BULB_ROWS
+                        all += shade.xyz(shade.from_bits(lit.bulbs.each[first + BULB_SHINE])) * received(at, normal, first, lit)
+                    }
+                }
+            }
+        }
+        let word = aion.world.probes.packed(all)
+        burn[into] = word.lane(0)
+        burn[into + 1] = word.lane(1)
+    }
+}
+
+fn burning(sum: Sum, who: u32, burn: [u32], turn: aion.world.probes.Turn) -> Sum {
+    if turn.part.lane(2) == 0 { return sum }
+    let into = bask_at(who)
+    plus(sum, aion.world.probes.unpacked(burn[into], burn[into + 1]), shade.splat3(0.0))
+}
+
+pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, names: [u32], rows: [simd<u32, 4>], ages: [u32], links: [u32], burn: [u32], mut lent: [u32], mut viewed: shade.Atomics) {
     let who = aion.world.probes.slot_of(thread)
     let half = turn.now.lane(2)
     let into = aion.world.probes.lent_at(who, 1 - half)
@@ -1184,7 +1246,7 @@ pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: 
                 count += 1.0
             }
         }
-        let all = whole(burning(sum, who, count, burn, bulbs), count)
+        let all = whole(burning(sum, who, burn, turn), count)
         let direct = 1.0 - aion.world.light.bright(whole(sum, count)) / aion.world.light.bright(all).max(TINY)
         let told = aion.world.probes.packed(all)
         word = shade.uvec4(told.lane(0), told.lane(1) | (shade.saturate1(direct) * 255.0).to_u32() << 24, 0, 0)
@@ -1275,8 +1337,9 @@ pub fn mover_kernel(
 
 fn due(thread: simd<u32, 4>, turn: aion.world.probes.Turn, queue: [u32]) -> u32 {
     let i = aion.world.probes.slot_in(thread, turn)
-    let size = aion.world.probes.SLOTS / SLICES
-    let first = turn.now.lane(1) * size
+    let slices = turn.now.lane(1) & 0xffff
+    let size = aion.world.probes.SLOTS / slices
+    let first = turn.now.lane(0) % slices * size
     if i < size { return first + i }
     let arrived = queue[FRESH + i - size]
     if arrived >= first && arrived < first + size { 0 } else { arrived }
