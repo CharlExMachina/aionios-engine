@@ -10,6 +10,7 @@ pub struct Comb {
     pub view: simd<f32, 4>
     pub window: simd<f32, 4>
     pub stirs: simd<f32, 4>
+    pub order: simd<u32, 4>
     pub opened: simd<f32, 4>
     pub wearers: [simd<u32, 4>; 160]
 }
@@ -27,6 +28,10 @@ pub const COMB: u64 = 23
 pub const TOLD: u64 = 19
 pub const ROOTS: u64 = 25
 pub const JOINTS: u64 = 26
+pub const PICKS: u64 = 20
+pub const LOT: u32 = 8
+pub const PAGE: u32 = 64
+pub const SECTION: u32 = 16
 pub const PYRAMID: u64 = 0
 pub const PAST: u64 = 2
 pub const WAKE: u64 = 6
@@ -68,7 +73,8 @@ priv const MIDDLE: f32 = 0.55
 priv const MITRE: f32 = 0.4
 priv const SHORTEST: f32 = 0.000000000001
 priv const ENDS: f32 = 4095.0
-priv const LIVE: u32 = 1 << 31
+pub const IN_WORD: u32 = 14
+priv const MASK: u32 = (1 << IN_WORD) - 1
 priv const AT_REST: f32 = 60000.0
 
 @derive(Copy)
@@ -213,21 +219,89 @@ fn end_of(lost: f32, s: Strand, knots: [u32]) -> f32 {
 
 fn cell(w: f32, comb: Comb) -> f32 { comb.sizes.lane(0) * if comb.sizes.lane(2) > 0.0 { w.max(0.0001) } else { 1.0 } }
 
-pub fn begin_kernel(thread: simd<u32, 4>, comb: Comb, mut told: [u32]) {
-    let first = (comb.range.lane(2) + thread.lane(0)) * CALL
-    for k in 0u32..PAIRS + 1 { told[first + k] = 0 }
-    told[first] = NET * AT_ONCE
-    told[first + 5] = NET * 2 * AT_ONCE
+fn short(comb: Comb) -> bool { comb.order.lane(2) == comb.order.lane(0) + comb.order.lane(1) }
+
+fn keep(index: u32, pick: simd<u32, 4>, comb: Comb, mut picks: [u32]) {
+    let slot = comb.order.lane(0) + index
+    if short(comb) {
+        picks[slot] = pick.lane(0) | pick.lane(1) << IN_WORD
+    } else {
+        picks[slot] = pick.lane(0)
+        picks[slot + comb.order.lane(1)] = pick.lane(1)
+    }
 }
 
-pub fn seal_kernel(thread: simd<u32, 4>, comb: Comb, mut told: [u32], mut links: [u32]) {
+fn paired(shown: u32, room: u32) -> u32 {
+    if room < PAIR_AT { return 0 }
+    let even = shown & (shown >> 1) & 0x55555555
+    let rest = shown ^ (even * 3)
+    even | (rest & (rest >> 1) & 0xaaaaaaaa)
+}
+
+pub fn rank_kernel(thread: simd<u32, 4>, comb: Comb, mut picks: [u32]) {
+    let page = thread.lane(0)
+    let count = comb.order.lane(1)
+    if page * PAGE < count {
+        let sum = 0u32
+        let first = comb.order.lane(0)
+        let mask = if short(comb) { MASK } else { 0xffffffff }
+        let last = least((page + 1) * PAGE, count)
+        for i in page * PAGE..last {
+            if i % LOT == 0 { picks[comb.order.lane(2) + i / LOT] = sum }
+            let shown = picks[first + i] & mask
+            let pairs = paired(shown, comb.room.lane(0)).popcount()
+            sum += (shown.popcount() - pairs * 2) | (pairs << 16)
+        }
+        picks[comb.order.lane(3) + page] = sum
+    }
+}
+
+fn pages(comb: Comb) -> u32 { (comb.order.lane(1) + PAGE - 1) / PAGE }
+
+pub fn offsets_kernel(thread: simd<u32, 4>, comb: Comb, mut picks: [u32]) {
+    let section = thread.lane(0)
+    let count = pages(comb)
+    let start = comb.order.lane(3)
+    if section * SECTION < count {
+        let sum = 0u32
+        for i in section * SECTION..least((section + 1) * SECTION, count) {
+            let n = picks[start + i]
+            picks[start + i] = sum
+            sum += n
+        }
+        picks[start + count + section * 2] = sum
+    }
+}
+
+pub fn seal_kernel(comb: Comb, mut picks: [u32], mut told: [u32], mut links: [u32]) {
+    let singles = 0u32
+    let pairs = 0u32
+    let total = pages(comb)
+    for section in 0u32..(total + SECTION - 1) / SECTION {
+        let slot = comb.order.lane(3) + total + section * 2
+        let count = picks[slot]
+        picks[slot] = singles
+        picks[slot + 1] = pairs
+        singles += count & 65535
+        pairs += count >> 16
+    }
     let first = comb.range.lane(2) * CALL
+    let room = comb.room.lane(0)
+    told[first + COUNTED] = singles + pairs * 2
+    singles = least(singles, room)
+    pairs = least(pairs, (room - singles) / 2)
     for k in 0u32..2 {
-        let count = if comb.room.lane(0) < PAIR_AT && k == 0 { least(told[first + COUNTED], comb.room.lane(0)) } else { told[first + SINGLES + k] }
+        let count = if k == 0 { singles } else { pairs }
         let bunches = (count + AT_ONCE - 1) / AT_ONCE
-        told[first + 1 + k * 5] = bunches
+        let draw = first + k * 5
+        told[draw] = NET * AT_ONCE * (k + 1)
+        told[draw + 1] = bunches
+        told[draw + 2] = 0
+        told[draw + 3] = 0
+        told[draw + 4] = 0
+        told[first + SINGLES + k] = count
         for i in count..bunches * AT_ONCE {
-            let at = if k == 0 { i } else { comb.room.lane(0) + AT_ONCE - 1 - i }
+            let at = if k == 0 { i } else { room + AT_ONCE - 1 - i }
             links[(comb.range.lane(3) + at) * 2 + 1] = 0
         }
     }
@@ -298,30 +372,36 @@ fn is_covered(at: simd<f32, 4>, reach: f32, slack: f32, comb: Comb, covers: shad
     own * (near - slack) > comb.view.lane(2) && closest * comb.stirs.lane(2) <= comb.view.lane(2)
 }
 
-fn combed(thread: simd<u32, 4>, comb: Comb) -> simd<u32, 4> {
-    let at = thread.lane(1) * IN_TUFT + thread.lane(0)
+fn combed(at: u32, comb: Comb) -> simd<u32, 4> {
     let tuft = at / comb.room.lane(3)
     shade.uvec4(comb.range.lane(0) + tuft % comb.range.lane(1), at % comb.room.lane(3), tuft / comb.range.lane(1), 0)
 }
 
-pub fn comb_kernel(thread: simd<u32, 4>, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], pyramid: shade.Texture, covers: shade.Texture, mut told: shade.Atomics, mut links: [u32]) {
-    let at = combed(thread, comb)
-    if at.lane(2) < comb.room.lane(1) {
-        comb_one(at, wearer(at.lane(2) * WEARER, comb), upright(), wearer(at.lane(2) * WEARER + WAS, comb), upright(), comb, tufts, hairs, knots, pyramid, covers, mut told, mut links)
+pub fn comb_kernel(thread: simd<u32, 4>, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], pyramid: shade.Texture, covers: shade.Texture, mut picks: [u32]) {
+    let index = thread.lane(1) * IN_TUFT + thread.lane(0)
+    if index < comb.order.lane(1) {
+        let at = combed(index, comb)
+        let pick = comb_one(at, wearer(at.lane(2) * WEARER, comb), upright(), wearer(at.lane(2) * WEARER + WAS, comb), upright(), comb, tufts, hairs, knots, pyramid, covers)
+        keep(index, pick, comb, mut picks)
     }
 }
 
-pub fn bent_comb_kernel(thread: simd<u32, 4>, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], roots: [u32], joints: [simd<f32, 4>], pyramid: shade.Texture, covers: shade.Texture, mut told: shade.Atomics, mut links: [u32]) {
-    let at = combed(thread, comb)
-    if at.lane(2) < comb.room.lane(1) && at.lane(1) < shade.to_bits(tufts[at.lane(0) * TUFT + 1]).lane(3) {
-        let hair = at.lane(0) * IN_TUFT + at.lane(1) - comb.room.lane(2)
-        let now = wearer(at.lane(2) * WEARER, comb)
-        let was = wearer(at.lane(2) * WEARER + WAS, comb)
-        comb_one(at, now, pose(hair, now, roots, joints), was, pose(hair, was, roots, joints), comb, tufts, hairs, knots, pyramid, covers, mut told, mut links)
+pub fn bent_comb_kernel(thread: simd<u32, 4>, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], roots: [u32], joints: [simd<f32, 4>], pyramid: shade.Texture, covers: shade.Texture, mut picks: [u32]) {
+    let index = thread.lane(1) * IN_TUFT + thread.lane(0)
+    if index < comb.order.lane(1) {
+        let at = combed(index, comb)
+        let pick = shade.uvec2(0, 0)
+        if at.lane(1) < shade.to_bits(tufts[at.lane(0) * TUFT + 1]).lane(3) {
+            let hair = at.lane(0) * IN_TUFT + at.lane(1) - comb.room.lane(2)
+            let now = wearer(at.lane(2) * WEARER, comb)
+            let was = wearer(at.lane(2) * WEARER + WAS, comb)
+            pick = comb_one(at, now, pose(hair, now, roots, joints), was, pose(hair, was, roots, joints), comb, tufts, hairs, knots, pyramid, covers)
+        }
+        keep(index, pick, comb, mut picks)
     }
 }
 
-fn comb_one(at: simd<u32, 4>, w: Wearer, bent: Pose, was: Wearer, was_bent: Pose, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], pyramid: shade.Texture, covers: shade.Texture, mut told: shade.Atomics, mut links: [u32]) {
+fn comb_one(at: simd<u32, 4>, w: Wearer, bent: Pose, was: Wearer, was_bent: Pose, comb: Comb, tufts: [simd<f32, 4>], hairs: [u32], knots: [u32], pyramid: shade.Texture, covers: shade.Texture) -> simd<u32, 4> {
     let tuft = at.lane(0)
     let slot = at.lane(1)
     let more = tufts[tuft * TUFT + 1]
@@ -347,10 +427,11 @@ fn comb_one(at: simd<u32, 4>, w: Wearer, bent: Pose, was: Wearer, was_bent: Pose
             let pieces = most(least((end / (2.0 * span) + 0.99).to_u32(), MOST_PIECES), 1)
             let shown = shown_of(seen & ((2u32 << least(end.to_u32() / step, LOOKS - 1)) - 1), step, end, pieces)
             if look.sees(point(end, s, knots), comb, pyramid, covers) { shown |= 1 << (pieces - 1) }
-            let word = LIVE | pieces << 18 | (end / s.last.to_f32() * ENDS).to_u32() << 6 | at.lane(2)
-            if end > STUB * s.last.to_f32() && shown != 0 { tell(hair, shown, word, comb, mut told, mut links) }
+            let word = pieces << 12 | (end / s.last.to_f32() * ENDS).to_u32()
+            if end > STUB * s.last.to_f32() && shown != 0 { return shade.uvec2(shown, word) }
         }
     }
+    shade.uvec2(0, 0)
 }
 
 fn span_of(bend: u32, near: f32) -> f32 {
@@ -423,29 +504,43 @@ fn send(hair: u32, shown: u32, more: u32, start: u32, count: u32, back: bool, mu
     }
 }
 
-fn tell(hair: u32, shown: u32, more: u32, comb: Comb, mut told: shade.Atomics, mut links: [u32]) {
-    let base = comb.range.lane(2) * CALL
-    let start = comb.range.lane(3)
-    let room = comb.room.lane(0)
-    let count = shown.popcount()
-    let first = told.add(base + COUNTED, count)
-    let take = least(count, room - least(room, first))
-    if room < PAIR_AT {
-        send(hair, shown, more, start + first, take, false, mut links)
-    } else {
-        let paired = shown & (shown >> 1) & 0x55555555
-        let rest = shown ^ (paired * 3)
-        paired |= rest & (rest >> 1) & 0xaaaaaaaa
-        let lone = shown ^ (paired * 3)
-        let single = least(take, lone.popcount())
-        let pairs = (take - single) / 2
-        if single != 0 {
-            let at = told.add(base + SINGLES, single)
-            send(hair, lone, more, start + at, single, false, mut links)
-        }
-        if pairs != 0 {
-            let at = told.add(base + PAIRS, pairs)
-            send(hair, paired, more, start + room + AT_ONCE - 1 - at, pairs, true, mut links)
+pub fn weave_kernel(thread: simd<u32, 4>, comb: Comb, picks: [u32], told: [u32], mut links: [u32]) {
+    let lot = thread.lane(0)
+    let count = comb.order.lane(1)
+    if lot * LOT < count {
+        let room = comb.room.lane(0)
+        let start = comb.range.lane(3)
+        let page = lot * LOT / PAGE
+        let offset = picks[comb.order.lane(2) + lot] + picks[comb.order.lane(3) + page]
+        let section = comb.order.lane(3) + pages(comb) + page / SECTION * 2
+        let singles = picks[section] + (offset & 65535)
+        let pairs = picks[section + 1] + (offset >> 16)
+        let base = comb.range.lane(2) * CALL
+        let mask = if short(comb) { MASK } else { 0xffffffff }
+        let limited = told[base + COUNTED] > room
+        for i in lot * LOT..least((lot + 1) * LOT, count) {
+            let slot = comb.order.lane(0) + i
+            let shown = picks[slot] & mask
+            if shown != 0 {
+                let at = combed(i, comb)
+                let hair = at.lane(0) * IN_TUFT + at.lane(1)
+                let shape = if short(comb) { picks[slot] >> IN_WORD } else { picks[slot + count] }
+                let word = shape << 6 | at.lane(2)
+                let joined = paired(shown, room)
+                let lone = shown ^ (joined * 3)
+                let a = lone.popcount()
+                let b = joined.popcount()
+                if limited {
+                    let one = told[base + SINGLES]
+                    let two = told[base + PAIRS]
+                    a = least(a, one - least(one, singles))
+                    b = least(b, two - least(two, pairs))
+                }
+                send(hair, lone, word, start + singles, a, false, mut links)
+                send(hair, joined, word, start + room + AT_ONCE - 1 - pairs, b, true, mut links)
+                singles += a
+                pairs += b
+            }
         }
     }
 }
