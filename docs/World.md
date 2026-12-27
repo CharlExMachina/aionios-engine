@@ -11,9 +11,9 @@
 
 These are its limits:
 
-- The nearest 128 lights in view shine.
+- The nearest 128 lights in view shine, the nearest 64 cast shadows.
 - Light does not take on the color of the walls that it comes from. Only smooth surfaces reflect their neighbors, and only with `environment.reflections`.
 - Transparent meshes cast no shadow and do not refract. Two that cross lie one in front of the other, and moving ones in front of static ones.
 - A mesh with `alpha_mask` is there or not at each pixel, and lets no light through.
 - Ambient occlusion knows what the camera sees, and roofs. A wall outside the frame gives none.
-- Clouds repeat every 12.8 kilometers and look right from below. Water and metal mirror none.
+- Clouds repeat every 12.8 km. Nothing reflects them.
