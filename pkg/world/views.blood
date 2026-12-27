@@ -1,0 +1,277 @@
+namespace aion.world
+
+const RAW_VIEWS: u32 = 1 << 16
+priv const RAW_PEAKS: u32 = 2 << 16
+priv const JOINED_PEAKS: u32 = 4 << 16
+priv const RUN: u32 = aion.world.views.RUN.to_u32()
+priv const VIEWS: u64 = aion.world.views.VIEWS.to_u64()
+priv const SMALLEST: u32 = 64
+priv const ROOMS: u32 = (SHELVES[0].side * 2 / SMALLEST) * (SHELVES[0].side * 2 / SMALLEST)
+
+@derive(Copy)
+struct Proof { place: u64, lamp: u64, raw: aion.scene.Tile, into: aion.scene.Tile, rests: bool }
+
+@derive(Copy)
+struct Band { rows: [(f32, f32); 4], columns: [(f32, f32); 4] }
+
+priv const NO_SPAN: (f32, f32) = (std.f32.MAX, -std.f32.MAX)
+priv const ANY_SPAN: (f32, f32) = (-std.f32.MAX, std.f32.MAX)
+priv const EDGE: f32 = 2.0
+
+fn is_long(l: aion.scene.Light) -> bool { aion.world.uses.LINES && l.tube != [0.0; 3] }
+
+fn provers() -> Vec<aion.scene.Pipeline> {
+    let raw = depths("raw_views", aion.world.views.RAW_VIEWS, RAW_VIEWS)
+    let peaks = depths("raw_peaks", aion.world.views.RAW_PEAKS, RAW_PEAKS)
+    let still = depths("standing_bulbs", ImageSlot.StandingBulbs.slot(), RESTING)
+    [
+        prover(RESTING, "prove_fragment", [raw.clone(), peaks.clone()])
+        prover(STIRRING, "join_fragment", [raw.clone(), peaks, still.clone()])
+        prover(RAW_PEAKS, "peaks_fragment", [read("raw_views", aion.world.views.RAW_VIEWS, RAW_VIEWS)])
+        prover(JOINED_PEAKS, "joined_peaks_fragment", [raw, still])
+        wipe(RAW_VIEWS)
+    ]
+}
+
+priv fn prover(pass: u32, fragment: str, move art: Vec<aion.scene.TextureBinding>) -> aion.scene.Pipeline {
+    let blocks: Vec<aion.scene.UniformBlock> = [table<aion.world.views.Proving>("proving", aion.world.views.PROVING)]
+    aion.scene.Pipeline { shaders: "aion.world.views", vertex: "aion.world.light.sheet_vertex", depth: true, fill: .Wipe, ..over(pass, fragment, blocks, art) }
+}
+
+fn add_raw_views(mut pictures: Vec<aion.scene.RenderTarget>, mut passes: Vec<aion.scene.Pass>, mut paints: Vec<aion.scene.Pipeline>, mut kernels: Vec<aion.scene.Kernel>) {
+    let (raw, side) = (pictures.len().to_u32(), SHELVES[0].side)
+    for width in [side * 2, side * 2 / RUN] { pictures.push(aion.scene.RenderTarget { format: .Relief, size: .Fixed { width, height: side * 3 } }) }
+    for pass in [RESTING, STIRRING] { passes[pass.to_u64()].back_to = .Some(RESTING) }
+    let scratch = aion.scene.Pass { into: .RenderTarget(raw), clear: [0.0; 4], depth: true, reversed: true, keep: true, clamps: true, cover: .Scratch }
+    let peaks = aion.scene.Pass { into: .RenderTarget(raw + 1), ..scratch }
+    let whole: Vec<aion.scene.Pass> = []
+    for i in 0..passes.len() {
+        if i == RESTING.to_u64() { whole.append_move([scratch, peaks]) }
+        if i == STIRRING.to_u64() { whole.push(peaks) }
+        whole.push(passes[i])
+    }
+    passes = whole
+    for kernel in mut kernels { kernel.before = along_with(kernel.before) }
+    for paint in mut paints {
+        paint.pass = if paint.pass >= RAW_VIEWS { RESTING + (paint.pass >> 16) - 1 } else { along_with(paint.pass) }
+        for art in mut paint.textures { if art.from is .RenderTarget(p) && p >= RAW_VIEWS { art.from = .RenderTarget(raw + (p >> 16) - 1) } }
+    }
+}
+
+fn along_with(pass: u32) -> u32 { pass + if pass >= STIRRING { 3 } else if pass >= RESTING { 2 } else { 0 } }
+
+fn World.prover(w: World, k: u32) -> u32 { w.shadows.twins[w.shadows.twins.len() - 1] + 1 + k + if w.shadows.sized { 2 } else { 0 } }
+
+fn World.prove_all(mut w: World, stirred: bool, mut casts: [u32], numbers: u32, mut out: aion.scene.Frame) {
+    let (due, late): (Vec<u64>, Option<u64>) = ([], .None)
+    for k in 0..casts.len() {
+        let place = w.shadows.of[k].to_u64()
+        if !is_long(w.lamps.each[w.lamps.lit[k]]) { continue }
+        if stirred || w.shadows.is_due(place, w.turn) {
+            due.push(bulb_tile(place).width.to_u64() << 32 | k)
+        } else if w.shadows.each[place].settles && !w.shadows.each[place].stale { late = .Some(k) }
+    }
+    due.sort()
+    if due.is_empty() && late is .Some(k) { due.push(k) }
+    let (round, bands, filled): (Vec<Proof>, Vec<Band>, u32) = ([], [], 0)
+    for i in 0..due.len() {
+        let k = due[due.len() - 1 - i] & std.u32.MAX.to_u64()
+        let (place, lamp) = (w.shadows.of[k].to_u64(), w.lamps.lit[k])
+        let whole = bulb_tile(place)
+        let into = if stirred { aion.scene.Tile { x: whole.x / 2, y: whole.y / 2, width: whole.width / 2, height: whole.height / 2 } } else { whole }
+        let room = into.width / SMALLEST * (into.width / SMALLEST)
+        if filled + room > ROOMS {
+            w.prove(round, bands, stirred, mut out)
+            round.clear()
+            bands.clear()
+            filled = 0
+        }
+        let proof = Proof { place, lamp, raw: room_at(filled, into), into, rests: casts[k] & RESTS != 0 }
+        if !stirred { w.shadows.each[place] = Shadow { drawn: w.turn, stale: false, settles: false, ..w.shadows.each[place] } }
+        let any = w.throw_views(proof, if !stirred { .Resting } else if proof.rests { .Stirred } else { .Everyone }, numbers, mut bands, mut out)
+        if stirred && !any {
+            bands.truncate(round.len() * VIEWS)
+            continue
+        }
+        if stirred { casts[k] |= STIRS }
+        if !any { out.draw_in(proof.raw, w.prover(4), [], SHEET) }
+        round.push(proof)
+        filled += room
+    }
+    w.prove(round, bands, stirred, mut out)
+}
+
+fn Shadows.is_due(s: Shadows, place: u64, turn: u32) -> bool { s.each[place].stale && s.each[place].rests(turn) }
+
+fn room_at(at: u32, size: aion.scene.Tile) -> aion.scene.Tile {
+    let (x, y) = (0u32, 0u32)
+    for bit in 0u32..8 {
+        x |= (at >> bit * 2 & 1) << bit
+        y |= (at >> bit * 2 + 1 & 1) << bit
+    }
+    aion.scene.Tile { x: x * SMALLEST, y: y * SMALLEST / 2 * 3, ..size }
+}
+
+fn World.prove(w: World, round: Vec<Proof>, bands: Vec<Band>, stirred: bool, mut out: aion.scene.Frame) {
+    let (paint, blocks) = (w.prover(if stirred { 1 } else { 0 }), [w.proving(proof, Band { rows: [ANY_SPAN; 4], columns: [ANY_SPAN; 4] }, mut out) for proof in round])
+    for k in 0..round.len() {
+        let raw = round[k].raw
+        out.draw_in(aion.scene.Tile { x: raw.x / RUN, width: raw.width / RUN, ..raw }, w.prover(if stirred { 3 } else { 2 }), [blocks[k]], SHEET)
+    }
+    for k in 0..round.len() {
+        let proof = round[k]
+        if !(stirred && proof.rests) {
+            out.draw_in(proof.into, paint, [blocks[k]], SHEET)
+            continue
+        }
+        for view in 0..VIEWS {
+            let band = bands[k * VIEWS + view]
+            if band.rows.all({ row => row.0 > row.1 }) { continue }
+            let block = w.proving(proof, band, mut out)
+            for strip in band.strips(proof.into, view.to_u32()) { if strip.height > 0 { out.draw_in(strip, paint, [block], SHEET) } }
+        }
+    }
+}
+
+fn World.proving(w: World, proof: Proof, band: Band, mut out: aion.scene.Frame) -> u32 {
+    let (at, still, block) = (aion.world.views.Proving_ROW, bulb_tile(proof.place), out.rows.len().to_u32())
+    let rows = out.blank(shade.row_count<aion.world.views.Proving>().to_u32())
+    rows[at.into] = [proof.into.x.to_f32(), proof.into.y.to_f32(), (proof.into.width / 2).to_f32(), CLOSE * w.units_per_meter / step_of(w.lamps.each[proof.lamp].tube)]
+    rows[at.raw] = [proof.raw.x.to_f32(), proof.raw.y.to_f32(), 0.0, 0.0]
+    rows[at.still] = [still.x.to_f32(), still.y.to_f32(), (still.width / 2).to_f32(), if proof.rests { 1.0 } else { 0.0 }]
+    rows[at.first] = [band.columns[0].0, band.columns[1].0, band.columns[2].0, band.columns[3].0]
+    rows[at.last] = [band.columns[0].1, band.columns[1].1, band.columns[2].1, band.columns[3].1]
+    block
+}
+
+fn Band.strips(b: Band, into: aion.scene.Tile, view: u32) -> [aion.scene.Tile; 5] {
+    let side = into.width / 2
+    let corner = aion.scene.Tile { x: into.x + (view & 1) * side, y: into.y + (view >> 1) * side / 2 * 3, width: side, height: 0 }
+    let strips = [corner; 5]
+    let ends = NO_SPAN
+    for k in 0..4 {
+        if b.rows[k].0 > b.rows[k].1 { continue }
+        let (first, last) = texels(b.rows[k], side / 8 * 5)
+        strips[k] = aion.scene.Tile { x: corner.x + (k.to_u32() & 1) * side / 2, y: corner.y + (k.to_u32() >> 1) * side / 8 * 5 + first, width: side / 2, height: last - first }
+        let reach = if k == 1 { (0.0f32, 1.0f32) } else if k == 3 { (-1.0f32, 0.0f32) } else { (b.rows[k].0.min(0.0), b.rows[k].1.max(0.0)) }
+        ends = (ends.0.min(reach.0), ends.1.max(reach.1))
+    }
+    let (first, last) = texels(ends, side / 4)
+    strips[4] = aion.scene.Tile { y: corner.y + side / 4 * 5 + first, height: last - first, ..corner }
+    strips
+}
+
+fn texels(part: (f32, f32), size: u32) -> (u32, u32) {
+    let (middle, half) = (size.to_f32() * 0.5, size.to_f32() * 0.5 - aion.world.views.RIM)
+    ((middle + part.0 * half - EDGE).clamp(0.0, size.to_f32()).to_u32(), (middle + part.1 * half + EDGE + 1.0).clamp(0.0, size.to_f32()).to_u32())
+}
+
+fn World.band(w: World, bulb: Bulb) -> Band {
+    let band = Band { rows: [NO_SPAN; 4], columns: [NO_SPAN; 4] }
+    let axes = bulb.axes ?? [[0.0; 3]; 3]
+    for k in 0..WAYS {
+        for caster in w.shadows.casters[k] {
+            for one in caster.picks.of(w.shadows.picks[k]) {
+                let at = one.at.to_u64()
+                let balls = match caster.thing {
+                    .Stands(_) => w.crowd.balls(at, bulb.at)
+                    .Plays(form) => seats(w.casts[form], at, bulb.at)
+                    .Flies(i) => alone(w.flocks[i].ball, bulb.at)
+                    .Keeps(_) => continue
+                }
+                let seen = one.seen
+                while seen != 0 {
+                    let k = seen.trailing_zeros().to_u64()
+                    let off = [balls.x.lane(k), balls.y.lane(k), balls.z.lane(k)]
+                    band.widen(dot(off, axes[0]), dot(off, axes[1]), dot(off, axes[2]), balls.size.lane(k))
+                    seen &= seen - 1
+                }
+            }
+        }
+    }
+    band
+}
+
+fn Band.widen(mut b: Band, along: f32, one: f32, two: f32, size: f32) {
+    let sides: [(f32, f32); 4] = [(one, two), (two, one), (-one, two), (-two, one)]
+    for k in 0..4 {
+        let (deep, aside) = sides[k]
+        if deep <= -size { continue }
+        let (rows, columns) = (seen_part(aside, deep, size), seen_part(along, deep, size))
+        if rows.0 > 1.0 || rows.1 < -1.0 { continue }
+        b.rows[k] = (b.rows[k].0.min(rows.0.max(-1.0)), b.rows[k].1.max(rows.1.min(1.0)))
+        b.columns[k] = (b.columns[k].0.min(columns.0), b.columns[k].1.max(columns.1))
+    }
+}
+
+fn seen_part(at: f32, deep: f32, size: f32) -> (f32, f32) {
+    if deep <= size { return ANY_SPAN }
+    let (low, high) = (at - size, at + size)
+    (low / if low < 0.0 { deep - size } else { deep + size }, high / if high > 0.0 { deep - size } else { deep + size })
+}
+
+fn step_of(tube: [f32; 3]) -> f32 { dot(tube, tube).sqrt() / (aion.world.views.VIEWS - 1).to_f32() }
+
+fn World.throw_views(mut w: World, proof: Proof, who: Who, numbers: u32, mut bands: Vec<Band>, mut out: aion.scene.Frame) -> bool {
+    let (lamp, shadow, any) = (w.lamps.each[proof.lamp], w.shadows.each[proof.place], false)
+    let (axis, side, near) = (unit(lamp.tube), proof.into.width / 2, CLOSE * w.units_per_meter)
+    let axes = crossing(axis)
+    for view in 0..aion.world.views.VIEWS {
+        let along = (view.to_f32() - (aion.world.views.VIEWS - 1).to_f32() * 0.5) * step_of(lamp.tube)
+        let bulb = Bulb.along(shadow, side, axes, along)
+        w.find_casters(bulb, who, shadow.drawn, shadow.settles)
+        if who == .Stirred { bands.push(w.band(bulb)) } else { bands.push(Band { rows: [ANY_SPAN; 4], columns: [ANY_SPAN; 4] }) }
+        for k in 0..WAYS {
+            if w.shadows.casters[k].is_empty() { continue }
+            let own = bulb.window(k, side)
+            let into = aion.scene.Tile { x: proof.raw.x + (view & 1) * side + own.x, y: proof.raw.y + (view >> 1) * side / 2 * 3 + own.y, ..own }
+            let rows = [out.block(bulb.view(k, own, near)), 0u32]
+            if w.shadows.sized { rows[1] = out.block(bulb.core(k, into, lamp, along, near)) }
+            let blocks = rows[..if w.shadows.sized { 2 } else { 1 }]
+            w.throw_side(k, bulb, who, into, blocks, numbers, mut out)
+            any = true
+        }
+    }
+    any
+}
+
+fn crossing(axis: [f32; 3]) -> [[f32; 3]; 3] {
+    let sign: f32 = if axis[2] < 0.0 { -1.0 } else { 1.0 }
+    let part = -1.0 / (sign + axis[2])
+    let both = axis[0] * axis[1] * part
+    [axis, [1.0 + sign * axis[0] * axis[0] * part, sign * both, -sign * axis[0]], [both, sign + axis[1] * axis[1] * part, -axis[1]]]
+}
+
+fn Bulb.along(shadow: Shadow, side: u32, axes: [[f32; 3]; 3], along: f32) -> Bulb {
+    let bulb = Bulb.new(shadow, side / 4)
+    Bulb { at: sum(shadow.at, axes[0], along), reach: shadow.reach + along.abs(), side: side / 2, ways: ALL_WAYS, axes: .Some(axes), ..bulb }
+}
+
+fn Bulb.window(b: Bulb, k: u64, side: u32) -> aion.scene.Tile {
+    if k % 3 == 0 { return aion.scene.Tile { x: (k / 3).to_u32() * side / 2, y: side / 4 * 5, width: side / 4, height: side / 4 } }
+    aion.scene.Tile { x: (k % 3 - 1).to_u32() * side / 2, y: (k / 3).to_u32() * side / 8 * 5, width: side / 4, height: side / 8 * 5 }
+}
+
+fn spreading(cells: u32) -> f32 { 1.0 / (1.0 - 2.0 * aion.world.views.RIM / cells.to_f32()) }
+
+fn Bulb.view(b: Bulb, k: u64, own: aion.scene.Tile, near: f32) -> [[f32; 4]; 3] {
+    let axes = b.axes ?? [[0.0; 3]; 3]
+    let sign: f32 = if k < 3 { 1.0 } else { -1.0 }
+    let (ahead, right) = (sum([0.0; 3], axes[k % 3], sign), if k % 3 == 0 { axes[1] } else { axes[0] })
+    let up = sum([0.0; 3], if k % 3 == 2 { axes[1] } else { axes[2] }, -1.0)
+    let (wide, high) = (1.0 / (spreading(own.width) * near), 1.0 / (spreading(own.height) * near))
+    let (rows, at) = ([[0.0f32; 4]; 3], aion.world.light.Sheet_ROW)
+    rows[at.across] = row(sum([0.0; 3], right, wide), -dot(right, b.at) * wide)
+    rows[at.along] = row(sum([0.0; 3], up, high), -dot(up, b.at) * high)
+    rows[at.toward] = row(sum([0.0; 3], ahead, 1.0 / near), -dot(ahead, b.at) / near)
+    rows
+}
+
+fn Bulb.core(b: Bulb, k: u64, into: aion.scene.Tile, lamp: aion.scene.Light, along: f32, near: f32) -> [[f32; 4]; 2] {
+    let (wide, high, is_end) = (into.width.to_f32() * 0.5, into.height.to_f32() * 0.5, k % 3 == 0)
+    let left = dot(lamp.tube, lamp.tube).sqrt() * 0.5 - if k == 0 { along } else { -along }
+    [
+        [into.x.to_f32() + wide, into.y.to_f32() + high, if is_end { spreading(into.width) / wide } else { 0.0 }, lamp.radius / near]
+        [spreading(into.height) / high, if is_end { 0.0 } else { 1.0 }, if is_end { left / near } else { std.f32.MAX }, 1.0]
+    ]
+}
