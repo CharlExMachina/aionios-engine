@@ -54,6 +54,7 @@ linear struct Easel {
     steps: Vec<aion.metal.Steps>
     sizes: Vec<(u32, u32)>
     seen: Vec<bool>
+    runs: Vec<aion.scene.PassRun>
     starts: Vec<Start>
     depths: Vec<aion.metal.Depth>
     overlay: Vec<aion.metal.Texture>
@@ -412,7 +413,7 @@ fn Easel.new(
     if passes.any({ pass => pass.into is .Overlay }) {
         overlay.push_linear(gpu.texture(aion.metal.Shape { width: size.0, height: size.1, format: .Rgba8Unorm })?)
     }
-    Easel { overlay, size, pictures: made, before, steps, sizes: [(0, 0) for _ in pictures], seen: [false for _ in pictures], starts: [.Clear for _ in passes], depths }
+    Easel { overlay, size, pictures: made, before, steps, sizes: [(0, 0) for _ in pictures], seen: [false for _ in pictures], runs: [], starts: [], depths }
 }
 
 fn is_cast(pass: aion.scene.Pass, pictures: [aion.scene.Picture]) -> bool {
@@ -420,21 +421,28 @@ fn is_cast(pass: aion.scene.Pass, pictures: [aion.scene.Picture]) -> bool {
 }
 
 fn Look.unroll(mut look: Look, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live, aion.scene.Kernels } fails { aion.metal.Error } {
-    let first: u64 = 0
+    let runs = aion.scene.pass_runs(look.passes.len(), frame.draws, { draw => look.brush(draw).pass })
+    look.easel.starts.clear()
     let painted = look.unroll_canvases(mut gpu, frame)?
-    for i in 0..look.passes.len() {
-        let end = look.past(frame, i, first)
-        let (runs, from) = (!look.passes[i].keep || first < end, first)
-        first = end
+    for run in runs {
+        let (i, from, end) = (run.pass, run.draws.start, run.draws.start + run.draws.count)
+        let draws = !look.passes[i].keep || from < end
+        look.easel.starts.push(.Clear)
         if look.passes[i].depths is .Some(p) && look.is_read(frame, end, p) { look.hang(mut gpu, p.to_u64(), frame.doubled)? }
         let .Picture(p) = look.passes[i].into else { continue }
-        if runs { look.hang(mut gpu, p.to_u64(), frame.doubled)? }
+        if draws { look.hang(mut gpu, p.to_u64(), frame.doubled)? }
         let seen = look.easel.seen[p.to_u64()]
-        look.easel.starts[i] = if !runs && !seen { .Blank } else if seen && (!runs || look.passes[i].cover == .Kept && !look.is_wiped(p.to_u64(), frame.draws[from])) { .Kept } else { .Clear }
+        let stays = match look.passes[i].cover {
+            .Kept => draws && !look.is_wiped(p.to_u64(), frame.draws[from])
+            .Tiles => run.again
+            .Whole | .Scratch => false
+        }
+        look.easel.starts[look.easel.starts.len() - 1] = if !draws && !seen { .Blank } else if seen && (!draws || stays) { .Kept } else { .Clear }
         look.easel.seen[p.to_u64()] = true
-        if !runs { continue }
+        if !draws { continue }
         if !painted.contains(p.to_u64()) { look.turn(p.to_u64()) }
     }
+    look.easel.runs = runs
 }
 
 fn Look.turn(mut look: Look, at: u64) {
@@ -474,12 +482,6 @@ fn Look.hang(mut look: Look, mut gpu: aion.metal.Gpu, at: u64, doubled: bool) ne
 fn Look.is_read(look: Look, frame: aion.scene.Frame, from: u64, picture: u32) -> bool needs { aion.scene.Kernels } {
     for i in from..frame.draws.len() { if look.brush(frame.draws[i]).art.any({ piece => piece.from == .Picture(picture) }) { return true } }
     look.is_computed_from(frame, picture)
-}
-
-fn Look.past(look: Look, frame: aion.scene.Frame, pass: u64, first: u64) -> u64 {
-    let end = first
-    while end < frame.draws.len() && look.brush(frame.draws[end]).pass == pass { end += 1 }
-    end
 }
 
 fn Easel.release(move easel: Easel) needs { aion.metal.Live } {
@@ -667,18 +669,16 @@ fn Look.draw(
     frame: aion.scene.Frame,
 ) needs { aion.metal.Live, aion.scene.Kernels } fails { aion.metal.Error } {
     let cut = look.cut()
-    let (first, launched, depths) = (0u64, 0u64, 0u64)
+    let (launched, depths) = (0u64, 0u64)
     if look.asks_rays(frame) && !from.rays.is_empty() { from.rays[0].move_on(mut encoder, look, from)? }
     look.packer.run(mut encoder) { mut pass, i => look.number(mut pass, from.forge, frame, frame.draws[i])? }?
-    for i in 0..look.passes.len() {
+    for r in 0..look.easel.runs.len() {
+        let run = look.easel.runs[r]
+        let (i, first, end) = (run.pass, run.draws.start, run.draws.start + run.draws.count)
         let pass = look.passes[i]
-        let end = look.past(frame, i, first)
         if i == cut { gpu.cut(mut encoder)? }
         launched = look.launch(mut encoder, from, frame, i, launched)?
-        if look.is_front(i) {
-            first = end
-            continue
-        }
+        if look.is_front(i) { continue }
         let cast = is_cast(pass, look.pictures)
         let depth: Option<view aion.metal.Depth> = .None
         if pass.smooth && pass.depth { depth = .Some(canvas.depth) }
@@ -686,7 +686,7 @@ fn Look.draw(
             depth = .Some(look.easel.depths[depths])
             depths += 1
         }
-        let (into, start) = (look.target(canvas, pass.into), look.easel.starts[i])
+        let (into, start) = (look.target(canvas, pass.into), look.easel.starts[r])
         if pass.keep && first == end {
             if start is .Blank { empty(mut encoder, into, pass, cast)? }
             continue
@@ -700,7 +700,6 @@ fn Look.draw(
             encoder.render(aion.metal.Pass { color, depth, relief, reversed: pass.reversed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
             if pass.into is .Picture(p) && look.pictures[p.to_u64()].smaller > 0 && !look.climbs(p.to_u64()) { encoder.shrink(look.shrinker(p.to_u64()), look.easel.steps[p.to_u64()])? }
         }
-        first = end
     }
 }
 
