@@ -8,6 +8,7 @@ priv const CALM: u32 = 60
 priv const HASTY: u32 = 12
 priv const SETTLING: u32 = 240
 priv const CROWDED: u64 = 32
+priv const RISES: u32 = 16
 priv const LAGS: [f32; 6] = [0.0006, 0.0012, 0.0026, 0.0026, 1.0, 0.0006]
 priv const LEAP: f32 = 0.0175
 const SHOWN: [u64; 5] = [0, 1, 2, 3, CLOSEST]
@@ -33,8 +34,8 @@ struct Level {
     laid: [f32; 2]
     slid: [f32; 2]
     drawn: u32
+    takes: u32
     changed: u32
-    moved: u32
     is_used: bool
     stale: bool
     is_worn: bool
@@ -79,6 +80,7 @@ pub struct World {
     priv levels: [Level; 6]
     priv lights: [Rays; 6]
     priv steady: ([f32; 3], u32)
+    priv rise: Rise
     priv sunk: Option<f32>
     priv serves: [Option<Fall>; 5]
     priv mending: Vec<Region>
@@ -154,9 +156,10 @@ fn World.over(move pieces: Vec<aion.scene.Piece>, move stuff: Vec<[f32; 4]>, mov
         shadows: Shadows.new()
         stains: Stains.new()
         turn: CALM - 1
-        levels: [Level { middle: [0.0; 3], half: 0.0, sides: [0.0; 2], laid: [0.0; 2], slid: [0.0; 2], drawn: NEVER, changed: NEVER, moved: NEVER, is_used: false, stale: true, is_worn: false }; 6]
+        levels: [Level { middle: [0.0; 3], half: 0.0, sides: [0.0; 2], laid: [0.0; 2], slid: [0.0; 2], drawn: NEVER, takes: NEVER, changed: NEVER, is_used: false, stale: true, is_worn: false }; 6]
         lights: [DOWN; 6]
         steady: ([0.0; 3], 0)
+        rise: Rise {}
         sunk: .None
         serves: [.None; 5]
         mending: []
@@ -361,7 +364,7 @@ pub fn World.render(mut w: World, view: aion.scene.Viewport, tick: u64, mut out:
     w.attend()
     let sight = w.sight(around, view.near_first)
     let survey = w.survey(sight, light)
-    w.rouse(survey, sight, light)
+    w.rouse(survey, shown, sight, light)
     let stuff = out.block(w.edit_material.view_of())
     let numbers = out.block(w.numbers.view_of())
     let stirred = w.shade(light, around, shown, survey, numbers, mut out)
@@ -374,7 +377,7 @@ pub fn World.render(mut w: World, view: aion.scene.Viewport, tick: u64, mut out:
     out.uses = w.uses(shown) | skies(day.height)
     out.soon = w.foresee(day)
     if SHOWN.any({ k => w.is_used(k, shown, survey) && w.lights[k].toward != light.toward }) { out.uses |= 1 << Feature.Turning.bit() }
-    out.needs_redraw = SHOWN.any({ k => w.is_used(k, shown, survey) && w.lights[k].turned(light) > 0.0 })
+    out.needs_redraw = !w.crowd.loose.is_empty() || SHOWN.any({ k => w.is_used(k, shown, survey) && w.lights[k].turned(light) > 0.0 })
     w.sleekest = 1.0
     let tracks = view.joins || shown.tracks()
     if aion.world.uses.STREAKS && w.past.after > 0.0 && tracks { w.find_moved() }
@@ -469,6 +472,7 @@ fn World.forget(mut w: World) {
     w.shadows.each.clear()
     w.stains.forget()
     w.steady = ([0.0; 3], NEVER)
+    w.rise = Rise {}
     for level in mut w.levels { level.stale = true }
 }
 
@@ -548,13 +552,12 @@ fn World.due(mut w: World, now: Rays, shown: Effects, survey: Survey) -> u32 {
 fn World.shade(mut w: World, now: Rays, gaze: Gaze, shown: Effects, survey: Survey, numbers: u32, mut out: aion.scene.Frame) -> [f32; 3] {
     for k in 0..KEPT_LEVELS { if w.is_used(k, shown, survey) && !w.levels[k].is_used { w.slide(k) } }
     let due = w.due(now, shown, survey)
-    let waiting = w.crowd.restless(w.turn)
     let fresh = aion.world.uses.DISTRICTS && w.kept.estates.any({ estate => estate.stands && !estate.stood })
     for k in 0..KEPT_LEVELS {
         let is_used = w.is_used(k, shown, survey)
         if due >> k.to_u32() & 1 != 0 { w.lay(k, if k < LEVELS { now } else { DOWN }) }
         if k < LEVELS && w.levels[k].drawn == w.turn { w.serves[k] = .Some(w.served_widely(k, gaze, survey, shown)) }
-        let (level, light, was) = (w.levels[k], w.lights[k], w.levels[k].drawn)
+        let (level, light) = (w.levels[k], w.lights[k])
         level.is_used = is_used
         let comes = !level.stale && w.crowd.arrivals.any({ slot => w.crowd.comes_near(slot, level, light) })
         if !is_used {
@@ -562,40 +565,41 @@ fn World.shade(mut w: World, now: Rays, gaze: Gaze, shown: Effects, survey: Surv
             w.levels[k] = level
             continue
         }
-        let settles = level.moved == w.turn && waiting > 0 || waiting >= CROWDED && w.turn - was >= SETTLING
-        if settles { level.drawn = w.turn }
         w.levels[k] = level
         let all = Region { k, area: Area.of(k) }
-        if was == w.turn {
-            w.redraw(all, .Standing(w.serves[k]), mut out)
-            continue
+        if level.drawn == w.turn { w.redraw(all, .Standing(w.serves[k]), mut out) } else {
+            if w.serves[k] is .Some(held) && !held.holds(w.served(k, gaze, survey, shown)) {
+                let wide = w.served_widely(k, gaze, survey, shown)
+                w.redraw(all, .Reached { to: wide, held }, mut out)
+                w.serves[k] = .Some(wide)
+            }
+            let held = w.serves[k]
+            for i in 0..w.mending.len() { if w.mending[i].k == k { w.redraw(w.mending[i], .Mended(held), mut out) } }
+            if comes { w.redraw(all, .Arriving, mut out) }
+            if fresh { w.redraw(all, .Fresh(held), mut out) }
         }
-        if w.serves[k] is .Some(held) && !held.holds(w.served(k, gaze, survey, shown)) {
-            let wide = w.served_widely(k, gaze, survey, shown)
-            w.redraw(all, .Reached { to: wide, held }, mut out)
-            w.serves[k] = .Some(wide)
-        }
-        let held = w.serves[k]
-        for i in 0..w.mending.len() { if w.mending[i].k == k { w.redraw(w.mending[i], .Mended(held), mut out) } }
-        if settles { w.redraw(all, .Settled(was), mut out) }
-        if comes { w.redraw(all, .Arriving, mut out) }
-        if fresh { w.redraw(all, .Fresh(held), mut out) }
+        w.raise(all, mut out)
     }
     w.mending.clear()
     let (closest, light) = (w.levels[CLOSEST], w.lights[CLOSEST])
-    if !closest.stale && w.crowd.arrivals.any({ slot => w.crowd.comes_near(slot, closest, light) }) { w.levels[CLOSEST].stale = true }
+    let joins = w.rise.turn > closest.takes && w.turn >= w.rise.turn + RISES - 1
+    if w.crowd.arrivals.any({ slot => w.crowd.comes_near(slot, closest, light) }) || joins && w.crowd.waits_near(closest, light, w.rise.turn) { w.levels[CLOSEST].stale = true } else if joins { w.levels[CLOSEST].takes = w.rise.turn }
     let stirred: [f32; 3] = [0.0; 3]
     if !shown.shadows { return stirred }
     if survey.is_close {
         let is_fresh = w.levels[CLOSEST].stale || due >> CLOSEST.to_u32() & 1 != 0
-        if is_fresh { w.lay(CLOSEST, now) }
+        if is_fresh {
+            w.lay(CLOSEST, now)
+            w.levels[CLOSEST].takes = w.turn
+        }
         w.shade_closest(is_fresh, gaze, survey.low, numbers, mut out)
     }
     for k in w.environment.first_level()..std.num.min(survey.last + 1, MOVING_LEVELS) {
         let (level, light) = (w.levels[k], w.lights[k])
         let on = Sheet { block: out.block(level.sheet(light, aion.world.light.DEPTHS)), ..Sheet.over(ShadowMap.moving(k), level, light) }
         let fall = w.fall(gaze, light, level, on.map.cells, w.environment.reach_before(k) * w.units_per_meter, survey.low)
-        if w.cast_stirring(on, fall, numbers, mut out) { stirred[k] = 1.0 }
+        let stirs = w.cast_stirring(on, fall, numbers, mut out)
+        if w.sink(on, k, mut out) || stirs { stirred[k] = 1.0 }
     }
     stirred
 }
@@ -628,7 +632,7 @@ fn shed(on: Sheet, caster: u32, blocks: [u32], part: aion.scene.Part, mut out: a
 }
 
 @derive(Copy)
-enum Casters { Standing(Option<Fall>), Mended(Option<Fall>), Reached { to: Fall, held: Fall }, Settled(u32), Arriving, Fresh(Option<Fall>), Moving(Fall) }
+enum Casters { Standing(Option<Fall>), Mended(Option<Fall>), Reached { to: Fall, held: Fall }, Rising { after: u32, until: u32, share: f32, seen: Option<Fall> }, Arriving, Fresh(Option<Fall>), Moving(Fall) }
 
 fn Casters.is_anew(casters: Casters) -> bool { casters is .Standing(_) || casters is .Mended(_) }
 
@@ -637,6 +641,7 @@ fn Casters.seen(casters: Casters) -> Option<Fall> {
         .Standing(fall) => fall
         .Mended(fall) => fall
         .Reached { to, .. } => .Some(to)
+        .Rising { seen, .. } => seen
         .Fresh(fall) => fall
         _ => .None
     }
@@ -668,7 +673,7 @@ fn World.cast(w: World, on: Sheet, casters: Casters, mut out: aion.scene.Frame) 
         let own = w.now[run.form.to_u64()][0..run.count]
         let places = out.pick(casters.most(some)) { mut room => w.crowd.casting(own, run, some, on, casters, mut room) }
         if places.count == 0 { continue }
-        shed(on, w.coats[run.form.to_u64()].caster, [on.block], .Many { mesh: cast_by(w.pieces.each[run.piece], run.widest, slack), places }, mut out)
+        shed(on, w.coats[run.form.to_u64()].caster, [w.placed(on, run, casters, mut out)], .Many { mesh: cast_by(w.pieces.each[run.piece], run.widest, slack), places }, mut out)
         any = true
     }
     any
