@@ -39,10 +39,15 @@ pub const COVERS: u64 = 2
 pub const TUFT: u32 = 2
 pub const IN_TUFT: u32 = 16
 pub const HAIR: u32 = 3
-pub const CALL: u32 = 10
-pub const COUNTED: u32 = 5
+pub const CALL: u32 = 15
+priv const COUNTED: u32 = 10
+pub const PAIR_AT: u32 = 32768
+priv const JOINED: u32 = 10
+priv const SINGLES: u32 = 11
+priv const PAIRS: u32 = 12
 pub const AT_ONCE: u32 = 8
-pub const CORNERS: u32 = 6
+priv const CORNERS: u32 = 6
+priv const PAIRED_FIRST: u32 = CORNERS * AT_ONCE
 pub const NET: u32 = 12
 pub const MOST_PIECES: u32 = 32
 priv const LOOKS: u32 = 32
@@ -210,16 +215,22 @@ fn cell(w: f32, comb: Comb) -> f32 { comb.sizes.lane(0) * if comb.sizes.lane(2) 
 
 pub fn begin_kernel(thread: simd<u32, 4>, comb: Comb, mut told: [u32]) {
     let first = (comb.range.lane(2) + thread.lane(0)) * CALL
+    for k in 0u32..PAIRS + 1 { told[first + k] = 0 }
     told[first] = NET * AT_ONCE
-    for k in 1u32..6 { told[first + k] = 0 }
+    told[first + 5] = NET * 2 * AT_ONCE
 }
 
 pub fn seal_kernel(thread: simd<u32, 4>, comb: Comb, mut told: [u32], mut links: [u32]) {
     let first = comb.range.lane(2) * CALL
-    let count = least(told[first + COUNTED], comb.room.lane(0))
-    let bunches = (count + AT_ONCE - 1) / AT_ONCE
-    told[first + 1] = bunches
-    for i in count..bunches * AT_ONCE { links[(comb.range.lane(3) + i) * 2 + 1] = 0 }
+    for k in 0u32..2 {
+        let count = if comb.room.lane(0) < PAIR_AT && k == 0 { least(told[first + COUNTED], comb.room.lane(0)) } else { told[first + SINGLES + k] }
+        let bunches = (count + AT_ONCE - 1) / AT_ONCE
+        told[first + 1 + k * 5] = bunches
+        for i in count..bunches * AT_ONCE {
+            let at = if k == 0 { i } else { comb.room.lane(0) + AT_ONCE - 1 - i }
+            links[(comb.range.lane(3) + at) * 2 + 1] = 0
+        }
+    }
 }
 
 fn is_aside(at: simd<f32, 4>, reach: f32, comb: Comb) -> bool {
@@ -402,18 +413,48 @@ fn stop_of(corner: u32, end: f32, pieces: u32) -> f32 {
     if corner >= pieces * 2 { end } else { (corner.to_f32() * (end / (pieces * 2).to_f32()).max(1.0) + 0.5).to_u32().to_f32().min(end) }
 }
 
-fn tell(hair: u32, shown: u32, more: u32, comb: Comb, mut told: shade.Atomics, mut links: [u32]) {
+fn send(hair: u32, shown: u32, more: u32, start: u32, count: u32, back: bool, mut links: [u32]) {
     let left = shown
-    let count = shown.popcount()
-    let first = told.add(comb.range.lane(2) * CALL + COUNTED, count)
-    for at in first..least(first + count, comb.room.lane(0)) {
-        links[(comb.range.lane(3) + at) * 2] = hair | left.trailing_zeros() << 24
-        links[(comb.range.lane(3) + at) * 2 + 1] = more
+    for i in 0u32..count {
+        let at = (if back { start - i } else { start + i }) * 2
+        links[at] = hair | left.trailing_zeros() << 24
+        links[at + 1] = more
         left = left & (left - 1)
     }
 }
 
-fn link(at: u32, links: [u32]) -> Link {
+fn tell(hair: u32, shown: u32, more: u32, comb: Comb, mut told: shade.Atomics, mut links: [u32]) {
+    let base = comb.range.lane(2) * CALL
+    let start = comb.range.lane(3)
+    let room = comb.room.lane(0)
+    let count = shown.popcount()
+    let first = told.add(base + COUNTED, count)
+    let take = least(count, room - least(room, first))
+    if room < PAIR_AT {
+        send(hair, shown, more, start + first, take, false, mut links)
+    } else {
+        let paired = shown & (shown >> 1) & 0x55555555
+        let rest = shown ^ (paired * 3)
+        paired |= rest & (rest >> 1) & 0xaaaaaaaa
+        let lone = shown ^ (paired * 3)
+        let single = least(take, lone.popcount())
+        let pairs = (take - single) / 2
+        if single != 0 {
+            let at = told.add(base + SINGLES, single)
+            send(hair, lone, more, start + at, single, false, mut links)
+        }
+        if pairs != 0 {
+            let at = told.add(base + PAIRS, pairs)
+            send(hair, paired, more, start + room + AT_ONCE - 1 - at, pairs, true, mut links)
+        }
+    }
+}
+
+fn corner(vertex: u32) -> u32 { if vertex < PAIRED_FIRST { vertex % CORNERS } else { (vertex - PAIRED_FIRST) % JOINED } }
+
+fn link(vertex: u32, instance: u32, comb: Comb, links: [u32]) -> Link {
+    let first = instance * AT_ONCE
+    let at = comb.range.lane(3) + if vertex < PAIRED_FIRST { first + vertex / CORNERS } else { comb.room.lane(0) + AT_ONCE - 1 - first - (vertex - PAIRED_FIRST) / JOINED }
     let one = links[at * 2]
     let two = links[at * 2 + 1]
     Link { hair: one & 16777215, piece: one >> 24, wearer: two & 63, pieces: two >> 18 & 63, end: (two >> 6 & 4095).to_f32() / ENDS }
@@ -430,66 +471,66 @@ fn root(word: u32) -> simd<f32, 4> {
 }
 
 pub fn hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], room: aion.world.light.Bindings) -> Strung {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return absent() }
     let w = wearer(l.wearer * WEARER, comb)
-    sunlit(hung(l, vertex_index % CORNERS, w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
+    sunlit(hung(l, corner(vertex_index), w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
 }
 
 pub fn lamplit_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], room: aion.world.light.Bindings) -> Strung {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return absent() }
     let w = wearer(l.wearer * WEARER, comb)
-    lamplit(hung(l, vertex_index % CORNERS, w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
+    lamplit(hung(l, corner(vertex_index), w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
 }
 
 pub fn bent_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], roots: [u32], joints: [simd<f32, 4>], room: aion.world.light.Bindings) -> Strung {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return absent() }
     let w = wearer(l.wearer * WEARER, comb)
-    sunlit(hung(l, vertex_index % CORNERS, w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
+    sunlit(hung(l, corner(vertex_index), w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
 }
 
 pub fn bent_lamplit_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], roots: [u32], joints: [simd<f32, 4>], room: aion.world.light.Bindings) -> Strung {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return absent() }
     let w = wearer(l.wearer * WEARER, comb)
-    lamplit(hung(l, vertex_index % CORNERS, w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
+    lamplit(hung(l, corner(vertex_index), w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position), room)
 }
 
 pub fn swept_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], wake: aion.world.past.Past, room: aion.world.light.Bindings) -> Swept {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return Swept { position: nowhere(), color: shade.pack3(shade.splat3(0.0)), motion: at_rest() } }
     let w = wearer(l.wearer * WEARER, comb)
     let was = wearer(l.wearer * WEARER + WAS, comb)
-    let h = hung(l, vertex_index % CORNERS, w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
+    let h = hung(l, corner(vertex_index), w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
     swept(h, sunlit(h, room), was, upright(), comb, wake)
 }
 
 pub fn swept_lamplit_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], wake: aion.world.past.Past, room: aion.world.light.Bindings) -> Swept {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return Swept { position: nowhere(), color: shade.pack3(shade.splat3(0.0)), motion: at_rest() } }
     let w = wearer(l.wearer * WEARER, comb)
     let was = wearer(l.wearer * WEARER + WAS, comb)
-    let h = hung(l, vertex_index % CORNERS, w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
+    let h = hung(l, corner(vertex_index), w, upright(), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
     swept(h, lamplit(h, room), was, upright(), comb, wake)
 }
 
 pub fn swept_bent_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], roots: [u32], joints: [simd<f32, 4>], wake: aion.world.past.Past, room: aion.world.light.Bindings) -> Swept {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return Swept { position: nowhere(), color: shade.pack3(shade.splat3(0.0)), motion: at_rest() } }
     let w = wearer(l.wearer * WEARER, comb)
     let was = wearer(l.wearer * WEARER + WAS, comb)
-    let h = hung(l, vertex_index % CORNERS, w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
+    let h = hung(l, corner(vertex_index), w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
     swept(h, sunlit(h, room), was, pose(l.hair - comb.room.lane(2), was, roots, joints), comb, wake)
 }
 
 pub fn swept_bent_lamplit_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], roots: [u32], joints: [simd<f32, 4>], wake: aion.world.past.Past, room: aion.world.light.Bindings) -> Swept {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return Swept { position: nowhere(), color: shade.pack3(shade.splat3(0.0)), motion: at_rest() } }
     let w = wearer(l.wearer * WEARER, comb)
     let was = wearer(l.wearer * WEARER + WAS, comb)
-    let h = hung(l, vertex_index % CORNERS, w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
+    let h = hung(l, corner(vertex_index), w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts, room.frame.view_projection, room.frame.camera_position)
     swept(h, lamplit(h, room), was, pose(l.hair - comb.room.lane(2), was, roots, joints), comb, wake)
 }
 
@@ -543,18 +584,18 @@ fn moved(l: Link, corner: u32, now: Wearer, bent: Pose, was: Wearer, was_bent: P
 fn gone() -> aion.world.past.Trail { aion.world.past.Trail { position: nowhere(), before: nowhere(), uv: shade.vec2(0.0, 0.0), seed: 0.0 } }
 
 pub fn moved_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], frame: aion.world.light.FrameUniforms, past: aion.world.past.Past) -> aion.world.past.Trail {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return gone() }
-    moved(l, vertex_index % CORNERS, wearer(l.wearer * WEARER, comb), upright(), wearer(l.wearer * WEARER + WAS, comb), upright(), comb, hairs, knots, tufts, frame, past)
+    moved(l, corner(vertex_index), wearer(l.wearer * WEARER, comb), upright(), wearer(l.wearer * WEARER + WAS, comb), upright(), comb, hairs, knots, tufts, frame, past)
 }
 
 pub fn bent_moved_hair_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], roots: [u32], joints: [simd<f32, 4>], frame: aion.world.light.FrameUniforms, past: aion.world.past.Past) -> aion.world.past.Trail {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return gone() }
     let now = wearer(l.wearer * WEARER, comb)
     let was = wearer(l.wearer * WEARER + WAS, comb)
     let rooted = l.hair - comb.room.lane(2)
-    moved(l, vertex_index % CORNERS, now, pose(rooted, now, roots, joints), was, pose(rooted, was, roots, joints), comb, hairs, knots, tufts, frame, past)
+    moved(l, corner(vertex_index), now, pose(rooted, now, roots, joints), was, pose(rooted, was, roots, joints), comb, hairs, knots, tufts, frame, past)
 }
 
 fn hung(l: Link, corner: u32, w: Wearer, bent: Pose, comb: Comb, hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], clip: shade.Mat4, eye: simd<f32, 4>) -> Hung {
@@ -592,16 +633,16 @@ pub fn swept_hair_fragment(v: Swept) -> Tinted {
 }
 
 pub fn cast_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>]) -> simd<f32, 4> {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return nowhere() }
-    cast(l, vertex_index % CORNERS, wearer(l.wearer * WEARER, comb), upright(), comb, hairs, knots, tufts)
+    cast(l, corner(vertex_index), wearer(l.wearer * WEARER, comb), upright(), comb, hairs, knots, tufts)
 }
 
 pub fn bent_cast_vertex(vertex_index: u32, instance_index: u32, comb: Comb, links: [u32], hairs: [u32], knots: [u32], tufts: [simd<f32, 4>], roots: [u32], joints: [simd<f32, 4>]) -> simd<f32, 4> {
-    let l = link(comb.range.lane(3) + instance_index * AT_ONCE + vertex_index / CORNERS, links)
+    let l = link(vertex_index, instance_index, comb, links)
     if l.pieces == 0 { return nowhere() }
     let w = wearer(l.wearer * WEARER, comb)
-    cast(l, vertex_index % CORNERS, w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts)
+    cast(l, corner(vertex_index), w, pose(l.hair - comb.room.lane(2), w, roots, joints), comb, hairs, knots, tufts)
 }
 
 fn cast(l: Link, corner: u32, w: Wearer, bent: Pose, comb: Comb, hairs: [u32], knots: [u32], tufts: [simd<f32, 4>]) -> simd<f32, 4> {
