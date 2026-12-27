@@ -2,7 +2,20 @@ namespace aion.player.studio
 
 const LONGEST_NAMES: u64 = 16_777_216
 
-struct Trial { ask: aion.player.trial.Ask, all: bool, json: bool }
+const AGAIN: u64 = 200
+const COUNTED: u64 = 40
+const QUEUE: str = "/proc/thread-self/schedstat"
+const OPENNESS: str = "/proc/sys/kernel/perf_event_paranoid"
+
+struct Trial { ask: aion.player.trial.Ask, all: bool, json: bool, hitch: bool, again: Option<aion.profile.Which> }
+
+fn which(word: str) -> Option<aion.profile.Which> {
+    let parts = word.split(":")
+    if parts.len() != 3 { return .None }
+    let numbers: Vec<u64> = []
+    for part in parts { numbers.push(std.num.parse_u64(part) catch { _ => return .None }) }
+    .Some(aion.profile.Which { segment: numbers[0], tick: numbers[1], typical_tick: numbers[2] })
+}
 
 fn Trial.read(mut args: aion.player.native.Args) -> Trial needs { std.sys.Fs } fails { aion.scene.Error } {
     let (take, input, names) = (args.text("--take")?, args.text("--input")?, args.text("--names")?)
@@ -18,12 +31,53 @@ fn Trial.read(mut args: aion.player.native.Args) -> Trial needs { std.sys.Fs } f
         build: ""
         tick: args.number("--tick")?
     }
-    let trial = Trial { ask, all: args.flag("--all"), json: args.flag("--json") }
+    let again = args.value("--again", { word => which(word).ok_or("give the segment, the slow tick and the typical tick") })?
+    let trial = Trial { ask, all: args.flag("--all"), json: args.flag("--json"), hitch: args.flag("--hitch"), again }
     args.finish()?
     trial
 }
 
-layer Desktop: aion.player.trial.Harness needs { aion.player.screen.Races, aion.scene.Shelves, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+struct Program { number: str, name: str, spent: u64 }
+
+fn spent(line: str) -> Option<Program> {
+    let (opened, closed) = (line.find("(") ?? return .None, line.rfind(")") ?? return .None)
+    let rest = line[closed + 1..].trim_start().split(" ")
+    if rest.len() < 13 { return .None }
+    let (user, system) = (std.num.parse_u64(rest[11]) catch { _ => return .None }, std.num.parse_u64(rest[12]) catch { _ => return .None })
+    .Some(Program { number: line[..opened].trim_end(), name: line[opened + 1..closed].clone(), spent: user + system })
+}
+
+fn programs() -> Vec<Program> needs { std.sys.Fs } {
+    let out: Vec<Program> = []
+    for entry in std.sys.Fs.list("/proc") catch { _ => return out } {
+        if !std.text.is_ascii_digit(entry.name.byte(0)) { continue }
+        let line = std.sys.Fs.read_text("/proc/${entry.name}/stat") catch { _ => continue }
+        if spent(line) is .Some(program) { out.push(program) }
+    }
+    out
+}
+
+fn busiest(before: [Program], now: [Program]) -> str {
+    let (name, most) = ("", 0u64)
+    for program in now {
+        let known = before.find_index({ each => each.number == program.number })
+        let spent = program.spent - if known is .Some(at) { std.num.min(before[at].spent, program.spent) } else { 0 }
+        if spent <= most || known is .Some(at) && at == 0 { continue }
+        name = program.name.clone()
+        most = spent
+    }
+    if most == 0 { "" } else { "The busiest one is $name." }
+}
+
+fn ours() -> Vec<Program> needs { std.sys.Fs } {
+    let line = std.sys.Fs.read_text("/proc/self/stat") catch { _ => return [] }
+    let .Some(own) = spent(line) else { return [] }
+    let all = [own]
+    all.append_move(programs())
+    all
+}
+
+layer Desktop(before: Vec<Program>): aion.player.trial.Harness needs { aion.player.screen.Races, aion.scene.Shelves, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     fn open(assets: aion.scene.Assets, arms: u64, size: (u32, u32), edges: aion.present.Edges) -> aion.scene.Pieces fails { aion.scene.Error } { aion.player.screen.race(assets, arms, size, edges)? }
     fn draw(arm: u64, frame: aion.scene.Frame) fails { aion.scene.Error } { aion.player.screen.Races.draw(arm, frame)? }
     fn wait(arm: u64, left: u64, mut gpu: Vec<u64>) fails { aion.scene.Error } { aion.player.screen.Races.wait(arm, left, mut gpu)? }
@@ -32,6 +86,46 @@ layer Desktop: aion.player.trial.Harness needs { aion.player.screen.Races, aion.
     fn close() { aion.player.screen.Races.close() }
     fn now() -> u64 { std.sys.Clock.now() }
     fn say(words: str) { std.sys.Stdio.eprintln(words) }
+    fn queued() -> u64 {
+        let line = std.sys.Fs.read_text(QUEUE) catch { _ => return 0 }
+        let words = line.trim_end().split(" ")
+        if words.len() < 2 { 0 } else { std.num.parse_u64(words[1]) catch { _ => 0 } }
+    }
+    fn busiest() -> str { busiest(before, programs()) }
+    fn processor() -> Option<str> { if aion.player.screen.Races.machine().cpu is .Known(name) { .Some(name.clone()) } else { .None } }
+}
+
+fn closed_counters() -> str needs { std.sys.Fs } {
+    let level = std.sys.Fs.read_text(OPENNESS) catch { _ => return "This system gives programs no CPU counters, so the split into more work, slower work, slower core and waiting is missing." }
+    "The kernel gives programs no CPU counters (kernel.perf_event_paranoid is ${level.trim_end()}), so the split into more work, slower work, slower core and waiting is missing. \"sudo sysctl kernel.perf_event_paranoid=2\" allows them."
+}
+
+fn with_meter<A, E>(move counters: std.perf.HwCounters, counts_misses: bool, work: (aion.player.trial.Meter) -> A fails E) -> A fails E {
+    let meter = aion.player.trial.Meter.of(move counters, counts_misses)
+    defer meter.close()
+    work(meter)?
+}
+
+fn explain<X, R: aion.player.Running + aion.player.Kept<X>, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R> + aion.player.Archive<X, F>>(
+    scenes: T,
+    stage: X,
+    ask: aion.player.trial.Ask,
+    again: Option<aion.profile.Which>,
+) needs { aion.player.native.Replies, aion.player.trial.Harness, std.sys.Fs, std.sys.Process } fails { aion.scene.Error } {
+    if again is .Some(which) {
+        let _ = with_meter<(f64, f64), aion.scene.Error>(std.perf.HwCounters.none(), false, { meter => aion.player.trial.again<X, R, F, T>(scenes, stage, ask, meter, which, AGAIN)? })?
+        return
+    }
+    let answer = with_meter<aion.profile.Hitch, aion.scene.Error>(std.perf.HwCounters.open_profile_core(), false, { meter => aion.player.trial.hitch<X, R, F, T>(scenes, stage, ask, meter)? })?
+    if answer.which() is .Some(which) {
+        if answer.split is .Some(counted) {
+            let split = counted
+            let misses = with_meter<(f64, f64), aion.scene.Error>(std.perf.HwCounters.open(), true, { meter => aion.player.trial.again<X, R, F, T>(scenes, stage, ask, meter, which, COUNTED)? })?
+            split.learn(if misses.0 + misses.1 > 0.0 { .Some(misses) } else { .None })
+            answer.split = .Some(split)
+        } else { answer.warnings.push(closed_counters()) }
+    }
+    aion.player.native.say(answer)?
 }
 
 fn measure<X, R: aion.player.Running + aion.player.Kept<X>, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R> + aion.player.Archive<X, F>>(
@@ -39,11 +133,12 @@ fn measure<X, R: aion.player.Running + aion.player.Kept<X>, F: aion.player.Runni
     stage: X,
     build: str,
     move trial: Trial,
-) needs { aion.player.native.Replies, aion.player.screen.Races, aion.player.screen.Renderer, aion.scene.Shelves, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { aion.scene.Error } {
-    let Trial { ask, all, json } = trial
+) needs { aion.player.native.Replies, aion.player.screen.Races, aion.player.screen.Renderer, aion.scene.Shelves, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { aion.scene.Error } {
+    let Trial { ask, all, json, hitch, again } = trial
     ask.renderer = aion.player.screen.Renderer.name()
     ask.build = build.clone()
-    let answer = provide { Desktop } { aion.player.trial.profile<X, R, F, T>(scenes, stage, ask)? }
+    if hitch || again.is_some() { return provide { Desktop(ours()) } { explain<X, R, F, T>(scenes, stage, ask, again)? } }
+    let answer = provide { Desktop([]) } { aion.player.trial.profile<X, R, F, T>(scenes, stage, ask)? }
     if json { return aion.player.native.say(answer)? }
     aion.player.native.Replies.write(std.bytes.of_str(answer.text(all))) catch { problem => fail told(problem) }
 }

@@ -1,0 +1,469 @@
+namespace aion.player.trial
+
+const SURVEYS: u64 = 3
+const REPLAYS: u64 = 200
+const LONGEST_BACK: u64 = 60
+const FOLLOWED: u64 = 60
+const MOST_PAIRS: u64 = 100
+const MOST_FOLLOWED: u64 = 40
+const PAIR_GOAL: f64 = 0.02
+const LEAST_PAIR_GOAL_MS: f64 = 0.01
+const STANDS_OUT: f64 = 1.25
+const LEAST_EXTRA_MS: f64 = 0.02
+const TYPICAL: f64 = 1.2
+const CLOCKED: u64 = 4_000
+const DISTURBED: f64 = 0.05
+const STEADY: f64 = 0.03
+
+@derive(Copy)
+struct Core { ns: u64, instructions: u64, cycles: u64 }
+
+pub struct Meter { priv counters: std.perf.HwCounters, priv since: std.perf.HwExtSnap, priv counts_misses: bool }
+
+pub fn Meter.of(move counters: std.perf.HwCounters, counts_misses: bool) -> Meter {
+    let since = counters.snap_extended()
+    Meter { counters, since, counts_misses }
+}
+
+pub fn Meter.close(move m: Meter) {
+    let Meter { counters, .. } = move m
+    counters.close()
+}
+
+fn Meter.core(m: Meter) -> Option<Core> {
+    if m.counts_misses { return .None }
+    let now = std.perf.HwExtended.diff(m.counters.snap_extended(), m.since)
+    if now.time_enabled is .Some(ns) && now.instructions is .Some(instructions) && now.cycles is .Some(cycles) { .Some(Core { ns, instructions, cycles }) } else { .None }
+}
+
+fn Meter.misses(m: Meter) -> u64 { if m.counts_misses { m.counters.read().cache_misses ?? 0 } else { 0 } }
+
+@derive(Copy)
+struct Mark { wall: u64, core: Option<Core> }
+
+fn Meter.mark(m: Meter) -> Mark needs { Harness } {
+    let core = m.core()
+    Mark { wall: Harness.now(), core }
+}
+
+@derive(Copy)
+struct Phase { wall: f64 = 0.0, ns: f64 = 0.0, instructions: f64 = 0.0, cycles: f64 = 0.0 }
+
+fn Mark.until(from: Mark, to: Mark) -> Phase {
+    let out = Phase { wall: (to.wall - from.wall).to_f64() }
+    if from.core is .Some(a) && to.core is .Some(b) {
+        out.ns = (b.ns - a.ns).to_f64()
+        out.instructions = (b.instructions - a.instructions).to_f64()
+        out.cycles = (b.cycles - a.cycles).to_f64()
+    }
+    out
+}
+
+fn Phase.and(a: Phase, b: Phase) -> Phase { Phase { wall: a.wall + b.wall, ns: a.ns + b.ns, instructions: a.instructions + b.instructions, cycles: a.cycles + b.cycles } }
+
+@derive(Copy)
+struct Tick { update: Phase = Phase {}, render: Phase = Phase {}, submit: Phase = Phase {}, gpu: f64 = 0.0, before: f64 = 0.0, after: f64 = 0.0, queued: f64 = 0.0, misses: f64 = 0.0 }
+
+fn Tick.whole(t: Tick) -> Phase { t.update.and(t.render).and(t.submit) }
+
+fn Tick.is_steady(t: Tick) -> bool { (t.before - t.after).abs() < t.after * STEADY }
+
+fn Tick.ghz(t: Tick, system: f64) -> f64 {
+    let whole = t.whole()
+    whole.cycles / (whole.ns - system)
+}
+
+fn in_system(ticks: [Tick]) -> Option<f64> {
+    let spent = [{
+        let whole = tick.whole()
+        whole.ns - whole.cycles * 2.0 / (tick.before + tick.after)
+    } for tick in ticks if tick.is_steady()]
+    if spent.len() < aion.profile.BATCHES { .None } else { .Some(middle(spent)) }
+}
+
+fn turned(turns: u64) -> u64 {
+    let x: u64 = 1
+    for _ in 0..turns { x = std.u64.black_box(x.wrapping_mul(0x5851_f42d_4c95_7f2d)) }
+    x
+}
+
+fn Meter.clock(m: Meter) -> f64 needs { Harness } {
+    let from = m.mark()
+    let _ = turned(CLOCKED)
+    let middle = m.mark()
+    let _ = turned(CLOCKED * 5)
+    let (short, long) = (from.until(middle), middle.until(m.mark()))
+    if long.ns > short.ns { (long.cycles - short.cycles) / (long.ns - short.ns) } else { 0.0 }
+}
+
+fn Stand.tick<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, m: Meter, mut film: F, stage: X, full: bool, change: aion.scene.Change, mut frame: aion.scene.Frame) -> Tick needs { Harness } fails { aion.scene.Error } {
+    let from = m.mark()
+    aion.player.Filmed.step(mut film, stage)?
+    let stepped = m.mark()
+    let _ = s.show(mut film, stage, full, change, .None, false, mut frame)?
+    let shown = m.mark()
+    Harness.draw(0, frame)?
+    Tick { update: from.until(stepped), render: stepped.until(shown), submit: shown.until(m.mark()) }
+}
+
+@inline(never)
+fn slow_tick<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, m: Meter, mut film: F, stage: X, change: aion.scene.Change, mut frame: aion.scene.Frame) -> Tick needs { Harness } fails { aion.scene.Error } { s.tick(m, mut film, stage, false, change, mut frame)? }
+
+@inline(never)
+fn typical_tick<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, m: Meter, mut film: F, stage: X, change: aion.scene.Change, mut frame: aion.scene.Frame) -> Tick needs { Harness } fails { aion.scene.Error } { s.tick(m, mut film, stage, false, change, mut frame)? }
+
+@derive(Copy)
+struct Seen { cpu: u64 = std.u64.MAX, gpu: u64 = std.u64.MAX, instructions: f64 = 0.0 }
+
+fn Seen.ms(s: Seen) -> f64 { s.cpu.to_f64() / MS }
+
+fn Stand.look_over<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, m: Meter, mut film: F, stage: X, last: u64, mut seen: Vec<Seen>) needs { Harness } fails { aion.scene.Error } {
+    let (frame, gpu, at): (aion.scene.Frame, Vec<u64>, u64) = (aion.scene.Frame.of(s.pieces), [], 0)
+    while aion.player.Running.tick(film) < last {
+        let whole = s.tick(m, mut film, stage, at == 0, .Without([]), mut frame)?.whole()
+        gpu.clear()
+        Harness.wait(0, 0, mut gpu)?
+        require(gpu.len() == 1, "the GPU gave no time for a frame")?
+        if seen.len() == at { seen.push(Seen {}) }
+        seen[at] = Seen { cpu: std.num.min(seen[at].cpu, whole.wall.to_u64()), gpu: std.num.min(seen[at].gpu, gpu[0]), instructions: whole.instructions }
+        at += 1
+    }
+}
+
+@derive(Copy)
+struct Found { slow: u64, typical: u64, usual_ms: f64, frames: u64, slow_frames: u64, mean: (f64, f64), stands_out: bool }
+
+fn middle(values: [f64]) -> f64 {
+    let sorted = values.to_vec()
+    sorted.sort_by_key() { value => (value * 1e3).to_i64() }
+    sorted[sorted.len() / 2]
+}
+
+fn find(seen: [Seen], first: u64, asked: Option<u64>) -> Option<Found> {
+    let open = seen[WARM..]
+    if open.len < 2 { return .None }
+    let usual = middle([one.ms() for one in open])
+    let slow = 1u64
+    if asked is .Some(tick) {
+        if tick < first + WARM + 1 || tick >= first + seen.len { return .None }
+        slow = tick - first - WARM
+    } else { for i in 1..open.len { if open[i].cpu > open[slow].cpu { slow = i } } }
+    let typical: Option<u64> = .None
+    for back in 1..std.num.min(slow, LONGEST_BACK) + 1 {
+        if typical.is_none() && open[slow - back].ms() <= usual * TYPICAL { typical = .Some(slow - back) }
+    }
+    let typical = typical ?? slow - 1
+    let (work, more) = (middle([one.instructions for one in open]), open[slow].instructions)
+    let is_told_by_work = more > work * STANDS_OUT
+    let (count, mean) = (0u64, (0.0f64, 0.0f64))
+    for one in open {
+        if (if is_told_by_work { one.instructions * 2.0 > work + more } else { one.ms() * 2.0 > usual + open[slow].ms() }) { count += 1 }
+        mean = (mean.0 + one.ms() / open.len.to_f64(), mean.1 + one.gpu.to_f64() / MS / open.len.to_f64())
+    }
+    let stands_out = asked.is_some() || open[slow].ms() > usual * STANDS_OUT && open[slow].ms() - usual > LEAST_EXTRA_MS
+    .Some(Found { slow: first + WARM + slow, typical: first + WARM + typical, usual_ms: usual, frames: open.len, slow_frames: count, mean, stands_out })
+}
+
+struct Replay {
+    slow: Tick = Tick {}
+    typical: Tick = Tick {}
+    after: Vec<(f64, f64)> = []
+    late: u64 = 0
+}
+
+struct Pictures { slow: aion.scene.Frame, typical: aion.scene.Frame }
+
+fn Stand.replay<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, m: Meter, mut film: F, stage: X, found: Found, change: aion.scene.Change, after: u64, mut pictures: Pictures) -> Replay needs { Harness } fails { aion.scene.Error } {
+    let first = found.typical - WARM
+    reach(mut film, stage, first)?
+    let (out, frame, gpu): (Replay, aion.scene.Frame, Vec<u64>) = (Replay {}, aion.scene.Frame.of(s.pieces), [])
+    for tick in first + 1..found.slow + after + 1 {
+        let queued = Harness.queued()
+        let before = if tick == found.slow || tick == found.typical { m.clock() } else { 0.0 }
+        let misses = m.misses()
+        let own = if tick == found.slow { slow_tick(s, m, mut film, stage, change, mut frame)? } else if tick == found.typical { typical_tick(s, m, mut film, stage, .Without([]), mut frame)? } else { s.tick(m, mut film, stage, tick == first + 1, if tick < found.slow { .Without([]) } else { change }, mut frame)? }
+        if tick == found.slow || tick == found.typical {
+            own.misses = (m.misses() - misses).to_f64()
+            own.queued = (Harness.queued() - queued).to_f64()
+            own.before = before
+            own.after = m.clock()
+        }
+        gpu.clear()
+        Harness.wait(0, 0, mut gpu)?
+        require(gpu.len() == 1, "the GPU gave no time for a frame")?
+        own.gpu = gpu[0].to_f64()
+        if tick == found.slow {
+            out.slow = own
+            std.mem.swap(mut pictures.slow, mut frame)
+            frame = aion.scene.Frame.following(pictures.slow)
+        }
+        if tick == found.typical {
+            out.typical = own
+            std.mem.swap(mut pictures.typical, mut frame)
+            frame = aion.scene.Frame.following(pictures.typical)
+        }
+        if tick < found.slow { continue }
+        out.after.push((own.whole().wall / MS, own.gpu / MS))
+        let shown: view aion.scene.Frame = if tick == found.slow { pictures.slow } else { frame }
+        if shown.census is .Some(census) && census.postponed > 0 { out.late = tick + 1 - found.slow }
+    }
+    out
+}
+
+fn played<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Archive<X, F>>(scenes: T, at: u64, stage: X, segment: aion.capture.Segment, stand: Stand, meter: Meter, found: Found, change: aion.scene.Change, after: u64, mut into: Pictures) -> Replay needs { Harness } fails { aion.scene.Error } {
+    let film: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+    stand.replay(meter, mut film, stage, found, change, after, mut into)?
+}
+
+fn Replay.split(r: Replay, slow_system: f64, usual_system: f64) -> [f64; 8] {
+    let (slow, usual) = (r.slow.whole(), r.typical.whole())
+    let (pace, clock) = (usual.cycles / usual.instructions, r.typical.ghz(usual_system))
+    [
+        slow.wall - usual.wall
+        (slow.instructions - usual.instructions) * pace / clock
+        (slow.cycles - slow.instructions * pace) / clock
+        slow.ns - slow_system - slow.cycles / clock
+        slow_system - usual_system
+        slow.wall - slow.ns - (usual.wall - usual.ns)
+        r.slow.queued - r.typical.queued
+        0.0
+    ]
+}
+
+fn Replay.times(r: Replay) -> [f64; 8] {
+    let (slow, usual) = (r.slow.whole().wall, r.typical.whole().wall)
+    [
+        slow - usual
+        slow
+        usual
+        r.slow.gpu
+        r.typical.gpu
+        r.slow.update.wall - r.typical.update.wall
+        r.slow.render.wall - r.typical.render.wall
+        r.slow.submit.wall - r.typical.submit.wall
+    ]
+}
+
+fn Replay.is_disturbed(r: Replay) -> bool { r.slow.queued > r.slow.whole().wall * DISTURBED || r.typical.queued > r.typical.whole().wall * DISTURBED }
+
+fn in_ms(ns: [f64; 8]) -> [f64; 8] {
+    let out = ns
+    for i in 0u64..8 { out[i] /= MS }
+    out
+}
+
+fn Board.sums(b: Board, frame: aion.scene.Frame) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    for draw in frame.draws {
+        let name: view str = b.steps[draw.paint.to_u64()]
+        let count = match draw.part {
+            .Many { places, .. } => places.count
+            .Moved { count, .. } => count
+            .Bent { figures, .. } => figures.count
+            .Played { chosen, .. } => chosen.count
+            .Kept { chosen, .. } => chosen.count
+            _ => 0
+        }
+        if out.find_index({ each => each.0 == name }) is .Some(at) { out[at] = (out[at].0.clone(), out[at].1 + 1, out[at].2 + count) } else { out.push((name.to_owned(), 1, count)) }
+    }
+    out
+}
+
+fn Board.compare(b: Board, pictures: Pictures) -> Vec<aion.profile.Drawn> {
+    let (slow, usual) = (b.sums(pictures.slow), b.sums(pictures.typical))
+    [
+        {
+            let before = usual.find_index({ other => other.0 == each.0 })
+            aion.profile.Drawn {
+                pass: each.0.clone(), draws: each.1, models: each.2
+                usual_draws: if before is .Some(at) { usual[at].1 } else { 0 }
+                usual_models: if before is .Some(at) { usual[at].2 } else { 0 }
+            }
+        }
+        for each in slow
+    ]
+}
+
+priv const SHADOW_MAPS: [(aion.scene.Stage, str, str); 2] = [(.SunShadowMaps, "w.mark_stale(k, .", "~postponed("), (.LightShadowMaps, "shadow.mark_stale(.", ".waits_for(")]
+priv const DISTRICT_CALLS: [str; 5] = ["keep", "keep_model", "let_go", "leave_out", "leave_out_all"]
+
+fn redraws(pictures: Pictures) -> Vec<aion.profile.Redraw> {
+    let out: Vec<aion.profile.Redraw> = []
+    let .Some(census) = pictures.slow.census else { return out }
+    for each in census.redrawn {
+        for (stage, mark, rule) in SHADOW_MAPS {
+            if stage != each.stage { continue }
+            out.push(aion.profile.Redraw {
+                pass: stage.name().clone(), reason: each.reason.name().clone(), count: each.count, mark: "$mark${each.reason})", rule: rule.clone()
+                calls: if each.reason is .District { [call.clone() for call in DISTRICT_CALLS] } else { [] }
+                marked_at: [], decided_at: [], called_at: []
+            })
+        }
+    }
+    out
+}
+
+struct Trialed { rows: Vec<[f64; 8]>, after: Vec<Vec<(f64, f64)>>, late: u64 }
+
+fn slowest(plays: [Vec<(f64, f64)>], pick: |(f64, f64)| -> f64) -> aion.profile.Price {
+    let (at, most) = (0u64, 0.0f64)
+    for t in 0..plays[0].len() {
+        let here = middle([pick(play[t]) for play in plays])
+        if here > most {
+            at = t
+            most = here
+        }
+    }
+    let rows: Vec<[f64; 8]> = []
+    for play in plays {
+        let row: [f64; 8] = [0.0; 8]
+        row[0] = pick(play[at])
+        rows.push(row)
+    }
+    aion.profile.settled(rows)[0]
+}
+
+pub fn hitch<X, R: aion.player.Running + aion.player.Kept<X>, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R> + aion.player.Archive<X, F>>(scenes: T, stage: X, ask: Ask, meter: Meter) -> aion.profile.Hitch needs { Harness } fails { aion.scene.Error } {
+    let take = ask.taken<X, R, T>(scenes, stage)?
+    let (chosen, found, extra): (u64, Option<Found>, f64) = (0, .None, 0.0)
+    for i in 0..take.segments().len() {
+        let segment: view aion.capture.Segment = take.segments()[i]
+        let at = aion.player.Roster.find(scenes, .Some(segment.identity().scene.text()))?
+        let (stand, _) = Stand.open<X, R, T>(scenes, at, stage, 1, ask.size, ask.edges)?
+        defer Harness.close()
+        Harness.say("Playing ${segment.end() - segment.first()} ticks of ${segment.identity().scene.text()} $SURVEYS times to find the slowest frame.")
+        let seen: Vec<Seen> = []
+        for _ in 0..SURVEYS {
+            let film: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+            reach(mut film, stage, segment.first())?
+            stand.look_over(meter, mut film, stage, segment.end() - 1, mut seen)?
+        }
+        let .Some(here) = find(seen, segment.first() + 1, ask.tick) else { continue }
+        let more = seen[here.slow - segment.first() - 1].ms() - here.usual_ms
+        if found.is_none() || more > extra {
+            chosen = i
+            found = .Some(here)
+            extra = more
+        }
+    }
+    let .Some(found) = found else { fail refuse(if ask.tick is .Some(tick) { "the take has no tick $tick" } else { "the take is shorter than ${WARM + 2} ticks" }) }
+    let segment: view aion.capture.Segment = take.segments()[chosen]
+    let at = aion.player.Roster.find(scenes, .Some(segment.identity().scene.text()))?
+    let (stand, board) = Stand.open<X, R, T>(scenes, at, stage, 1, ask.size, ask.edges)?
+    defer Harness.close()
+    let pictures = Pictures { slow: aion.scene.Frame.new(), typical: aion.scene.Frame.new() }
+    let zero = aion.profile.Price { ms: 0.0, uncertainty: 0.0 }
+    let none = aion.profile.Timed { cpu: zero, gpu: zero }
+    let answer = aion.profile.Hitch {
+        schema: aion.profile.SCHEMA
+        setting: ask.setting()
+        processor: Harness.processor() ?? "an unknown CPU"
+        scene: segment.identity().scene.text().to_owned()
+        hz: segment.identity().hz.to_u64()
+        segment: chosen, tick: found.slow, typical_tick: found.typical, frames: found.frames, slow_frames: found.slow_frames, mean_cpu_ms: found.mean.0, mean_gpu_ms: found.mean.1
+        plays: 0, slow: none, typical: none, extra: none, phases: aion.profile.Phases { update: zero, render: zero, submit: zero }
+        split: .None, drawn: [], redraws: [], attempts: [], hot: .None, warnings: []
+    }
+    if !found.stands_out {
+        answer.warnings = Harness.warnings()
+        return answer
+    }
+    Harness.say("Tick ${found.slow} is the slowest. Playing it $REPLAYS times against tick ${found.typical}.")
+    let _ = played<X, F, T>(scenes, at, stage, segment, stand, meter, found, .Without([]), 0, mut pictures)?
+    answer.drawn = board.compare(pictures)
+    answer.redraws = redraws(pictures)
+    let spare = Pictures { slow: aion.scene.Frame.new(), typical: aion.scene.Frame.new() }
+    let (times, kept, disturbed): (Vec<[f64; 8]>, Vec<Replay>, u64) = ([], [], 0)
+    for _ in 0..REPLAYS {
+        let one = played<X, F, T>(scenes, at, stage, segment, stand, meter, found, .Without([]), 0, mut spare)?
+        if one.is_disturbed() {
+            disturbed += 1
+            continue
+        }
+        times.push(in_ms(one.times()))
+        if one.slow.before > 0.0 && one.slow.after > 0.0 && one.typical.before > 0.0 && one.typical.after > 0.0 { kept.push(one) }
+    }
+    require(disturbed * 2 <= REPLAYS, "other programs took the CPU core in $disturbed of $REPLAYS plays. Close them and measure again. ${Harness.busiest()}")?
+    let told = aion.profile.settled(times)
+    answer.plays = times.len()
+    answer.slow = aion.profile.Timed { cpu: told[1], gpu: told[3] }
+    answer.typical = aion.profile.Timed { cpu: told[2], gpu: told[4] }
+    answer.extra = aion.profile.Timed { cpu: told[0], gpu: told[3].plus(told[4].times(-1.0)) }
+    answer.phases = aion.profile.Phases { update: told[5], render: told[6], submit: told[7] }
+    if kept.len() >= aion.profile.BATCHES { answer.split = .Some(divided(kept)) }
+    if disturbed > 0 { answer.warnings.push("Other programs took the CPU core in $disturbed of $REPLAYS plays. Those plays are left out.") }
+    let marked = 0u64
+    for each in answer.redraws { if !each.calls.is_empty() { marked += each.count } }
+    if marked > 1 {
+        let after = std.num.min(FOLLOWED, segment.end() - 1 - found.slow)
+        for (remedy, redraw, follows, most) in [(aion.profile.Remedy.NotRedrawn, aion.scene.Redraw.Unmarked, 0u64, MOST_PAIRS), (.OneByOne, .OneByOne, after, MOST_FOLLOWED)] {
+            Harness.say("Playing it again with ${if remedy is .NotRedrawn { "none of the $marked shadow maps redrawn" } else { "one shadow map redrawn in each frame" }}.")
+            let (rows, plays, late, count, seed): (Vec<[f64; 8]>, Vec<Vec<(f64, f64)>>, u64, u64, u64) = ([], [], 0, aion.profile.BATCHES, 7)
+            while rows.len() < count {
+                let first = aion.core.random_word(mut seed) % 2
+                let pair = [none_played(), none_played()]
+                for turn in [first, 1 - first, 1 - first, first] {
+                    let one = played<X, F, T>(scenes, at, stage, segment, stand, meter, found, if turn == 0 { .Without([]) } else { .Redraw(redraw) }, if turn == 0 { 0 } else { follows }, mut spare)?
+                    pair[turn].cpu += one.slow.whole().wall / MS / 2.0
+                    pair[turn].gpu += one.slow.gpu / MS / 2.0
+                    if turn == 0 { continue }
+                    late = std.num.max(late, one.late)
+                    plays.push(one.after)
+                }
+                rows.push([pair[0].cpu - pair[1].cpu, pair[0].gpu - pair[1].gpu, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                if rows.len() == aion.profile.BATCHES { count = aion.profile.pairs([row[0] for row in rows], (told[0].ms * PAIR_GOAL).max(LEAST_PAIR_GOAL_MS), most) }
+            }
+            let win = aion.profile.settled(rows)
+            answer.attempts.push(aion.profile.Attempt {
+                remedy, pairs: rows.len(), followed: follows, late
+                frame: aion.profile.Timed { cpu: slowest(plays, { one => one.0 }), gpu: slowest(plays, { one => one.1 }) }
+                win: aion.profile.Timed { cpu: win[0], gpu: win[1] }
+            })
+        }
+    }
+    answer.warnings.append_move(Harness.warnings())
+    answer
+}
+
+@derive(Copy)
+struct Played { cpu: f64, gpu: f64 }
+
+fn none_played() -> Played { Played { cpu: 0.0, gpu: 0.0 } }
+
+fn counts(ticks: [Tick], system: f64) -> aion.profile.Counts {
+    aion.profile.Counts {
+        instructions: middle([tick.whole().instructions for tick in ticks])
+        cycles: middle([tick.whole().cycles for tick in ticks])
+        ghz: middle([tick.ghz(system) for tick in ticks])
+        cache_misses: .None
+    }
+}
+
+fn divided(plays: [Replay]) -> aion.profile.Split {
+    let (slow, usual) = ([play.slow for play in plays], [play.typical for play in plays])
+    let (here, there) = (in_system(slow), in_system(usual))
+    let usual_system = there ?? 0.0
+    let slow_system = if there.is_some() { here ?? usual_system } else { 0.0 }
+    let told = aion.profile.settled([in_ms(play.split(slow_system, usual_system)) for play in plays])
+    aion.profile.Split {
+        more_work: told[1], slower_work: told[2], is_memory: false, slower_core: told[3], system: told[4], waiting: told[5], waiting_for_core: told[6]
+        tells_system: here.is_some() && there.is_some(), slow: counts(slow, slow_system), typical: counts(usual, usual_system)
+    }
+}
+
+pub fn again<X, R: aion.player.Running + aion.player.Kept<X>, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R> + aion.player.Archive<X, F>>(scenes: T, stage: X, ask: Ask, meter: Meter, which: aion.profile.Which, plays: u64) -> (f64, f64) needs { Harness } fails { aion.scene.Error } {
+    let take = ask.taken<X, R, T>(scenes, stage)?
+    require(which.segment < take.segments().len() && which.typical_tick >= WARM && which.tick > which.typical_tick && plays > 0, "that frame is not in the take")?
+    let segment: view aion.capture.Segment = take.segments()[which.segment]
+    let at = aion.player.Roster.find(scenes, .Some(segment.identity().scene.text()))?
+    let (stand, _) = Stand.open<X, R, T>(scenes, at, stage, 1, ask.size, ask.edges)?
+    defer Harness.close()
+    let found = Found { slow: which.tick, typical: which.typical_tick, usual_ms: 0.0, frames: 0, slow_frames: 0, mean: (0.0, 0.0), stands_out: true }
+    let (slow, usual, spare): (Vec<f64>, Vec<f64>, Pictures) = ([], [], Pictures { slow: aion.scene.Frame.new(), typical: aion.scene.Frame.new() })
+    for _ in 0..plays {
+        let one = played<X, F, T>(scenes, at, stage, segment, stand, meter, found, .Without([]), 0, mut spare)?
+        slow.push(one.slow.misses)
+        usual.push(one.typical.misses)
+    }
+    (middle(slow), middle(usual))
+}
