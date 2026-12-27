@@ -32,7 +32,7 @@ aionios run
 
 This is a ground, a block and a key, in [one file](pkg/world-empty/game.blood).
 
-`aionios` without words lists everything else: websites, takes, movies, measurements and experiments.
+Run `aionios` for all commands and `aionios profile --help` for GPU budgets and timing traces.
 
 ## Learn from the samples
 
