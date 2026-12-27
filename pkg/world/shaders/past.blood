@@ -28,9 +28,13 @@ pub struct Suit {
     @shade.Kit(only: "SEEING") pub seen: shade.Texture
 }
 
+@derive(shade.Kit)
+pub struct Veil { @shade.Kit(only: "VEILED") pub depth: shade.Texture }
+
 pub const WORN: bool = false
 pub const SEEING: bool = false
 pub const STYLED: bool = WORN
+pub const VEILED: bool = false
 
 @derive(Copy, shade.Varying)
 pub struct Trail { pub position: simd<f32, 4>, pub before: simd<f32, 4>, pub uv: simd<f32, 2>, @shade.Varying(flat: true) pub seed: f32 }
@@ -49,13 +53,18 @@ priv const ROUGH: f32 = 0.08
 priv const FRESH: f32 = 0.6
 priv const RIPE: f32 = 2.0
 priv const LOCK: f32 = 1.5
+priv const APART: f32 = 0.003
+priv const IN_FRONT: f32 = 0.0001
 priv const STEEP: f32 = 0.05
 pub const LEAST: f32 = 0.00006103515625
+priv const HALO_DEPTH: f32 = 32768.0
+
+pub fn seen_then(then: simd<f32, 4>, past: Past) -> simd<f32, 4> { shade.vec4(aion.world.light.along(past.right, then), aion.world.light.along(past.up, then), 0.0, aion.world.light.along(past.ahead, then)) }
 
 fn trail(p: aion.world.light.Vertex, seed: f32, now: simd<f32, 4>, then: simd<f32, 4>, frame: aion.world.light.FrameUniforms, past: Past) -> Trail {
     Trail {
         position: frame.view_projection.apply(shade.with_w(now, 1.0))
-        before: shade.vec4(aion.world.light.along(past.right, then), aion.world.light.along(past.up, then), 0.0, aion.world.light.along(past.ahead, then))
+        before: seen_then(then, past)
         seed
         uv: shade.unpack2(p.uv)
     }
@@ -153,13 +162,27 @@ pub fn back(spot: simd<f32, 2>, near: f32, past: Past) -> simd<f32, 2> {
     shade.xy(then) / then.lane(2)
 }
 
+pub fn motion(now: simd<f32, 4>, then: simd<f32, 4>, past: Past) -> simd<f32, 2> {
+    let size = shade.vec2(past.shift.lane(2), past.shift.lane(3))
+    let was = seen_then(then, past)
+    framed(was.lane(0), was.lane(1), was.lane(3).max(LEAST), size) - framed(now.lane(0), now.lane(1), now.lane(3).max(LEAST), size) - shade.xy(past.shift)
+}
+
+pub fn is_veiled(v: Trail, veil: Veil) -> bool {
+    if VEILED { return veil.depth.read(shade.to_uvec2(shade.xy(v.position))).lane(0) * (1.0 - IN_FRONT) > v.position.lane(2) }
+    false
+}
+
 fn way(v: Trail, past: Past) -> simd<f32, 4> {
     let then = framed(v.before.lane(0), v.before.lane(1), v.before.lane(3), shade.vec2(past.shift.lane(2), past.shift.lane(3)))
     let go = then - shade.xy(v.position) - shade.xy(past.shift)
     shade.vec4(go.lane(0), go.lane(1), v.position.lane(2), 1.0)
 }
 
-pub fn moved_fragment(v: Trail, past: Past) -> simd<f32, 4> { way(v, past) }
+pub fn moved_fragment(v: Trail, past: Past, veil: Veil) -> simd<f32, 4> {
+    if is_veiled(v, veil) { shade.discard() }
+    way(v, past)
+}
 
 fn rounded(c: simd<f32, 4>) -> simd<f32, 4> { shade.from_bits((shade.to_bits(c) + 0x1000) & 0xffffe000) }
 
@@ -232,6 +255,8 @@ pub fn ended(c: simd<f32, 4>, rim: f32, seen: simd<f32, 4>, frame: aion.world.li
     aion.world.light.ended(c, rim, frame)
 }
 
+fn depth_of(mark: f32) -> f32 { if mark < -1.0 { mark.abs() / HALO_DEPTH } else { mark.abs() } }
+
 pub fn fresh_fragment(
     v: aion.world.light.Spread,
     picture: shade.Texture,
@@ -261,11 +286,11 @@ pub fn fresh_fragment(
     let ring = shade.splat3(0.0)
     if shade.uses(aion.world.FinishFeature.Glow.bit()) { ring = aion.world.light.ringed(v.uv, halo, soft, frame) }
     let seen = sight(suit, frame)
-    let look = false
-    if aion.world.light.highest(shade.dfdx(ring).abs() + shade.dfdy(ring).abs()) * (frame.finish.lane(1) * seen.lane(0)) > STEEP { look = true }
-    if past.rule.lane(1) > 0.0 { if shade.soft(moves.read(texel)).lane(3) > 0.0 { look = true } }
+    let mark = own
+    if past.rule.lane(1) > 0.0 { if shade.soft(moves.read(texel)).lane(3) > 0.0 { mark = 0.0 - own.max(LEAST) } }
+    if aion.world.light.highest(shade.dfdx(ring).abs() + shade.dfdy(ring).abs()) * (frame.finish.lane(1) * seen.lane(0)) > STEEP { mark = 0.0 - own.max(LEAST) * HALO_DEPTH }
     let tone = ended(aion.world.light.haloed(all, ring, frame), aion.world.light.rimmed(v.uv, frame), seen, frame, suit)
-    shade.with_w(tone, if look { 0.0 - own.max(LEAST) } else { own })
+    shade.with_w(tone, mark)
 }
 
 pub fn join_fragment(
@@ -294,7 +319,7 @@ pub fn join_fragment(
     let high = shade.soft2(back_to * (back_to + 1.0) * 0.5)
     let mark = own.lane(3)
     let lock = LOCK
-    let near = mark.abs()
+    let near = depth_of(mark)
     let toward = shade.vec2(0.0, 0.0)
     let here = coded(shade.xyz(own))
     let none = shade.soft1(0.0)
@@ -304,9 +329,9 @@ pub fn join_fragment(
     for k in 0u32..4 {
         let o = AROUND[k]
         let c = shade.soft(picture.read(aion.world.light.texel(at + o, size)))
-        if c.lane(3).abs() > near {
+        if depth_of(c.lane(3)) > near {
             mark = c.lane(3)
-            near = mark.abs()
+            near = depth_of(mark)
             toward = o
         }
         let off = coded(shade.xyz(c)) - here
@@ -314,7 +339,7 @@ pub fn join_fragment(
         sum = sum + off
         square = square + off * off
     }
-    if own.lane(3) < 0.0 && past.wide.lane(3) > 0.0 {
+    if own.lane(3) < -1.0 && past.wide.lane(3) > 0.0 {
         sum = shade.soft(shade.splat3(0.0))
         square = shade.soft(shade.splat3(0.0))
         let ring = shade.soft(halo.sample_level(soft, (at + 0.5) / size, 0.0))
@@ -330,7 +355,7 @@ pub fn join_fragment(
             square = square + apart * apart
         }
     }
-    if mark == 0.0 - LEAST { near = 0.0 }
+    if mark < 0.0 && near == LEAST { near = 0.0 }
     let mean = sum / 5.0
     let spread = rooted(square / 5.0 - mean * mean)
     let middle = here + mean
@@ -338,7 +363,7 @@ pub fn join_fragment(
     let back = back(spot, near, past) - toward
     if mark < 0.0 && past.rule.lane(1) > 0.0 {
         let m = shade.soft(moves.read(aion.world.light.texel(spot, size)))
-        if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < 0.003 * near {
+        if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < APART * near {
             back = at + 0.5 + shade.xy(m)
             lock = 0.0
         }

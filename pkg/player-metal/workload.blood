@@ -1,0 +1,156 @@
+namespace aion.player.metal
+
+fn Look.arguments(look: Look, mut gpu: aion.metal.Gpu, stream: u64, at: u64) -> (u64, u64, u64) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let bytes: [u8; 12] = [0; 12]
+    look.streams[stream].read(mut gpu, at * 4, mut bytes[0..])?
+    (std.bytes.load_u32_le(bytes, 0).to_u64(), std.bytes.load_u32_le(bytes, 4).to_u64(), std.bytes.load_u32_le(bytes, 8).to_u64())
+}
+
+fn Meshes.cost(meshes: Meshes, mesh: u32, count: u64) -> u64 {
+    let .Some(shape) = meshes.each[mesh.to_u64()] else { return 0 }
+    count * (meshes.indices[shape.indices].count().to_u64() / 3)
+}
+
+fn elapsed(span: Option<aion.metal.Interval>) -> Option<u64> {
+    if span is .Some(known) { .Some(known.end_ns - known.start_ns) } else { .None }
+}
+
+fn Look.timeline(look: Look, id: u64, times: [Option<aion.metal.Interval>], now: aion.player.screen.Workload, mut all: aion.player.screen.Workload) {
+    let span: u64 = 0
+    for time in times { if time is .Some(at) { span = std.num.max(span, at.end_ns) } }
+    if span == 0 { return }
+    if all.longest is .Some(prior) && span <= prior.span_ns { return }
+    let trace = aion.player.screen.Timeline { submission: id, span_ns: span }
+    for item in now.work { trace.work.push(aion.player.screen.Work { active_frames: 1, ..item.clone() }) }
+    for i in 0..times.len {
+        let .Some(time) = times[i] else { continue }
+        let mark = aion.player.screen.Timed { pass: i / 2, stage: if i % 2 == 0 { "compute" } else { "draw" }, start_ns: time.start_ns, end_ns: time.end_ns }
+        if i >= look.stage_times(0) / 2 {
+            let stage = i - look.stage_times(0) / 2
+            mark.pass = stage / 2
+            mark.stage = if stage % 2 == 0 { "vertex" } else { "fragment" }
+        } else if i >= look.passes.len() * 2 {
+            let kernel: view aion.scene.Kernel = look.mills[i - look.passes.len() * 2].kernel
+            mark.pass = kernel.before.to_u64()
+            mark.stage = "kernel"
+            mark.kernel = .Some(kernel.name.clone())
+        }
+        trace.events.push(mark)
+    }
+    trace.in_order()
+    all.longest = .Some(trace)
+}
+
+fn Look.storage(look: Look, frame: aion.scene.Frame, id: u64, mut w: aion.player.screen.Workload) {
+    for (stream, words) in frame.rooms {
+        let at = w.dynamic_streams.find_index({ r => r.stream == stream }) ?? w.dynamic_streams.len()
+        if at == w.dynamic_streams.len() {
+            let names: Vec<str> = []
+            for mill in look.mills {
+                for lane in mill.kernel.reads { if lane.stream == stream && !names.contains(lane.name) { names.push(lane.name.clone()) } }
+                for lane in mill.kernel.writes { if lane.stream == stream && !names.contains(lane.name) { names.push(lane.name.clone()) } }
+            }
+            w.dynamic_streams.push(aion.player.screen.DynamicStream { stream, bindings: names, peak_submission: id })
+        }
+        let bytes = words * 4
+        if w.dynamic_streams[at].frames == 0 || w.dynamic_streams[at].peak_requested_bytes < bytes {
+            w.dynamic_streams[at].peak_requested_bytes = bytes
+            w.dynamic_streams[at].buffer_bytes_at_peak = look.streams[stream.to_u64()].bytes()
+            w.dynamic_streams[at].peak_submission = id
+        }
+        w.dynamic_streams[at].frames += 1
+    }
+}
+
+fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame, id: u64, mut w: aion.player.screen.Workload) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if r.look.is_empty() { fail aion.metal.Error { text: "Workload counters need a render graph" } }
+    let look: view Look = r.look[0]
+    let meshes: view Meshes = r.stock.meshes
+    let spans = gpu.intervals()?
+    look.storage(frame, id, mut w)
+    let now = aion.player.screen.Workload {}
+    for launch in frame.launches {
+        let kernel: view aion.scene.Kernel = look.mills[launch.kernel.to_u64()].kernel
+        let job = now.job(kernel.before.to_u64(), kernel.name)
+        let (wide, high) = kernel.threads(launch.grid, look.pictures, look.easel.size)
+        let count = wide.to_u64() * high.to_u64()
+        if launch.grid is .Counted(a) {
+            let (x, y, z) = look.arguments(mut gpu, a.stream.to_u64(), a.at.to_u64())?
+            count *= x * y * z
+        }
+        now.work[job].calls += 1
+        now.work[job].threads += count
+    }
+    let dispatches = now.work.len()
+    let fallback = 0u64
+    for draw in frame.draws {
+        let paint = look.fits.paint(draw)
+        let brush: view Brush = look.brushes[paint]
+        let cut: view Cut = look.molds[paint].cut
+        let job = if cut.fragment.is_empty() { now.job(brush.pass, cut.vertex) } else { now.job(brush.pass, "${cut.vertex} ${cut.fragment}") }
+        now.work[job].calls += 1
+        if draw.tile is .Some(tile) { now.work[job].tile_pixels += tile.width.to_u64() * tile.height.to_u64() }
+        match draw.part {
+            .Many { mesh, places } => now.work[job].mesh_triangles += meshes.cost(mesh, places.count),
+            .Bent { mesh, figures } => now.work[job].mesh_triangles += meshes.cost(mesh, figures.count),
+            .Kept { mesh, chosen, .. } | .Played { mesh, chosen } => now.work[job].mesh_triangles += meshes.cost(mesh, chosen.count),
+            .Moved { mesh, count } => now.work[job].mesh_triangles += meshes.cost(mesh, count),
+            .Told { call, most, net, .. } => {
+                let .Some(stream) = brush.told else { continue }
+                let (indices, instances, _) = look.arguments(mut gpu, stream, call.to_u64() * aion.scene.TOLD)?
+                now.work[job].indirect_triangles_at_end += indices / 3 * instances
+                if brush.generated is .Some(counts) && counts.net == net {
+                    let capacity = look.nets[net.to_u64()].count().to_u64() / 3 * most.to_u64()
+                    let at = call.to_u64() * aion.scene.TOLD + counts.totals_at.to_u64()
+                    let totals: [u8; 8] = [0; 8]
+                    look.streams[stream].read(mut gpu, at * 4, mut totals[0..])?
+                    let requested = std.bytes.load_u32_le(totals, 0).to_u64()
+                    let emitted = std.bytes.load_u32_le(totals, 4).to_u64()
+                    now.work[job].generated_triangle_capacity += capacity
+                    now.work[job].generated_triangles_requested += requested
+                    now.work[job].generated_triangles_dropped += requested - emitted
+                    if capacity > 0 && requested >= capacity { now.work[job].generated_draws_at_capacity += 1 }
+                }
+            },
+            .Counted { arguments, .. } | .Listed { arguments, .. } => {
+                let (indices, instances, _) = look.arguments(mut gpu, arguments.stream.to_u64(), arguments.at.to_u64())?
+                let triangles = indices / 3 * instances
+                now.work[job].indirect_triangles_at_end += triangles
+                if draw.part is .Counted { .. } && triangles > 0 {
+                    now.work[job].whole_mesh_draws += 1
+                    fallback += triangles
+                }
+            },
+            .Loose { .. } | .Net { .. } => {},
+        }
+    }
+    look.timeline(id, spans.view_of(), now, mut w)
+    let jobs = look.passes.len() * 2
+    for k in 0..look.stage_times(0) / 2 {
+        let .Some(ns) = elapsed(spans[k]) else { continue }
+        if k < jobs {
+            if k % 2 == 0 {
+                w.record(k / 2, true, .None, id, ns, now.work[..dispatches])
+            } else {
+                let at = look.stage_times(k / 2) / 2
+                w.record(k / 2, false, .None, id, ns, now.work[dispatches..], elapsed(spans[at]), elapsed(spans[at + 1]))
+            }
+        } else {
+            let kernel: view aion.scene.Kernel = look.mills[k - jobs].kernel
+            w.record(kernel.before.to_u64(), true, .Some(kernel.name.clone()), id, ns, now.work[..dispatches])
+        }
+    }
+    w.add(now)
+    w.frames += 1
+    if fallback > 0 { w.frames_with_fallback += 1 }
+    if fallback > w.largest_fallback_triangles {
+        w.largest_fallback_triangles = fallback
+        w.fallback_submission = .Some(id)
+    }
+}
+
+fn SceneWindow.measure(mut live: SceneWindow, frame: aion.scene.Frame, id: u64, mut w: aion.player.screen.Workload) -> Option<str> needs { aion.metal.Live } {
+    let scene = live.scene.view_linear()
+    scene[0].workload(mut live.gpu, frame, id, mut w) catch { problem => return .Some(problem.text.clone()) }
+    .None
+}
