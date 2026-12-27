@@ -1,0 +1,139 @@
+namespace aion.scene
+
+@derive(Copy)
+pub struct ShadowView {
+    pub face: u64
+    pub center: [f32; 3]
+    pub reach: f32
+    pub spread: f32
+}
+
+pub fn Frame.shadow_view(mut f: Frame, start: u64, face: ShadowView) requires face.face < 6 {
+    let first = f.shadow_views.len()
+    for i in start..f.draws.len() {
+        if !(f.draws[i].part is .Many { places: Span { count: 1, .. }, .. }) { continue }
+        if f.shadow_views.len() == first { f.shadow_views.push(face) }
+        f.draws[i].shadow = f.shadow_views.len().to_u32()
+    }
+}
+
+priv const GROUP_CORNERS: u32 = CLUSTER.to_u32() * 3
+
+struct ShadowGroups {
+    boxes: Vec<Boxes> = []
+    corners: u32 = 0
+}
+
+struct Boxes {
+    center: [simd<f32, 8>; 3]
+    half: [simd<f32, 8>; 3]
+}
+
+fn ShadowGroups.of(mesh: Mesh) -> ShadowGroups {
+    let corners = if mesh.kept is .Some(kept) { kept.triangles.to_u64() * 3 } else { mesh.indices.len }
+    if corners < GROUP_CORNERS.to_u64() * 2 || mesh.dynamic || mesh.skin.is_some() { return ShadowGroups {} }
+    let groups = ShadowGroups { corners: corners.to_u32() }
+    groups.gather(mesh.indices) { i => mesh.vertices[i].position }
+    groups
+}
+
+priv const BATCH: u64 = GROUP_CORNERS.to_u64() * 8
+
+pub fn Outline.groups_shadows(o: Outline, mesh: u64) -> bool { o.cluster_shadows && o.shadows[mesh].corners > 0 }
+
+pub fn Outline.group_shadows(mut o: Outline, mesh: u64, points: [[f32; 3]], indices: [u32], last: bool) -> u64 {
+    let count = if last { indices.len } else { indices.len / BATCH * BATCH }
+    o.shadows[mesh].gather(indices[..count]) { i => points[i] }
+    count
+}
+
+fn ShadowGroups.gather(mut groups: ShadowGroups, indices: [u32], point: (u64) -> [f32; 3]) {
+    if indices.is_empty() { return }
+    if groups.boxes.is_empty() { groups.boxes.reserve((groups.corners.to_u64() + BATCH - 1) / BATCH) }
+    let first = 0u64
+    while first < indices.len {
+        let (at, span) = ([[0.0f32; 8]; 3], [[0.0f32; 8]; 3])
+        for j in 0..8 {
+            if first == indices.len { break }
+            let end = std.num.min(first + GROUP_CORNERS.to_u64(), indices.len)
+            let (low, high) = ([std.f32.MAX; 3], [-std.f32.MAX; 3])
+            for c in first..end {
+                let p = point(indices[c].to_u64())
+                for a in 0..3 {
+                    low[a] = low[a].min(p[a])
+                    high[a] = high[a].max(p[a])
+                }
+            }
+            for a in 0..3 {
+                at[a][j] = (low[a] + high[a]) * 0.5
+                span[a][j] = (high[a] - low[a]) * 0.5
+            }
+            first = end
+        }
+        let (center, half) = ([eight(0.0); 3], [eight(0.0); 3])
+        for k in 0..3 {
+            center[k] = std.simd.f32x8.from_array(at[k])
+            half[k] = std.simd.f32x8.from_array(span[k])
+        }
+        groups.boxes.push(Boxes { center, half })
+    }
+}
+
+@inline(always) fn eight(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always) fn distances(at: simd<f32, 8>, half: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.max(std.simd.f32x8.max(at, eight(0.0) - at) - half, eight(0.0))
+}
+
+@inline(always)
+fn ShadowView.sees(v: ShadowView, b: Boxes, offset: [simd<f32, 8>; 3], axes: [[f32; 3]; 3], margin: f32) -> u32 {
+    let (at, half) = (offset, [eight(margin); 3])
+    for k in 0..3 {
+        for c in 0..3 {
+            at[k] = std.simd.f32x8.fma(b.center[c], eight(axes[c][k]), at[k])
+            half[k] = std.simd.f32x8.fma(b.half[c], eight(axes[c][k].abs()), half[k])
+        }
+    }
+    let axis = v.face % 3
+    let depth = (if v.face < 3 { at[axis] } else { eight(0.0) - at[axis] }) + half[axis]
+    let x = distances(at[0], half[0])
+    let y = distances(at[1], half[1])
+    let z = distances(at[2], half[2])
+    let furthest = std.simd.f32x8.max(x, std.simd.f32x8.max(y, z))
+    std.simd.boolx8.bitmask((depth * eight(v.spread) >= furthest) & (x * x + y * y + z * z <= eight(v.reach * v.reach)))
+}
+
+pub fn Outline.shadow_ranges(o: Outline, frame: Frame, draw: Draw, emit: (u32, u32) -> () fails E) -> bool fails E {
+    if draw.shadow == 0 { return false }
+    let .Many { mesh, places } = draw.part else { return false }
+    if o.shadows.is_empty() || o.shadows[mesh.to_u64()].boxes.is_empty() { return false }
+    let groups: view ShadowGroups = o.shadows[mesh.to_u64()]
+    let face = frame.shadow_views[draw.shadow.to_u64() - 1]
+    let pose = frame.places()[places.start]
+    let turn = pose.rotation_scale()
+    let axes = [turn.put([1.0, 0.0, 0.0]), turn.put([0.0, 1.0, 0.0]), turn.put([0.0, 0.0, 1.0])]
+    let (offset, scale) = ([eight(0.0); 3], face.reach)
+    for k in 0..3 {
+        offset[k] = eight(pose.position[k] - face.center[k])
+        scale = scale.max(pose.position[k].abs()).max(face.center[k].abs())
+    }
+    let (start, after, base) = (0u32, 0u32, 0u32)
+    for group in groups.boxes {
+        let mask = face.sees(group, offset, axes, scale * 0.000004)
+        while mask != 0 {
+            let from = base + mask.trailing_zeros() * GROUP_CORNERS
+            if from >= groups.corners { break }
+            if after != from {
+                if after > start { emit(start, after - start)? }
+                start = from
+            }
+            let lowest = mask & (~mask + 1)
+            let next = mask + lowest
+            after = std.num.min(base + next.trailing_zeros() * GROUP_CORNERS, groups.corners)
+            mask &= next
+        }
+        base += GROUP_CORNERS * 8
+    }
+    if after > start { emit(start, after - start)? }
+    true
+}

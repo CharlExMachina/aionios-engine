@@ -8,11 +8,12 @@ fn Look.arguments(look: Look, mut gpu: aion.metal.Gpu, stream: u64, at: u64) -> 
 
 struct Geometry { draws: Map<u64, aion.player.screen.MeshDraws> = Map.new() }
 
-fn Geometry.add(mut g: Geometry, submission: u64, job: u64, mesh: u32, count: u64) {
-    if count == 0 { return }
+fn Geometry.add(mut g: Geometry, submission: u64, job: u64, mesh: u32, count: u64, calls: u64, triangles: u64) {
+    if count == 0 || calls == 0 { return }
     let key = job << 32 | mesh.to_u64()
     let part = g.draws.lookup(key) ?? aion.player.screen.MeshDraws { submission, mesh }
-    part.calls += 1
+    part.calls += calls
+    part.triangles += triangles
     part.instances += count
     g.draws.insert(key, part)
 }
@@ -208,23 +209,41 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
         let brush: view Brush = look.brushes[paint]
         let cut: view Cut = look.molds[paint].cut
         let job = if cut.fragment.is_empty() { now.job(brush.pass, cut.vertex) } else { now.job(brush.pass, "${cut.vertex} ${cut.fragment}") }
-        now.work[job].calls += 1
+        let (calls, culled) = (1u64, 0u64)
+        let own = direct(draw.part)
+        let triangles = 0u64
+        if own is .Some((mesh, count)) {
+            let total = meshes.cost(mesh) * count
+            let ranges = 0u64
+            let clipped = look.outline.shadow_ranges(frame, draw) { _first, corners =>
+                ranges += 1
+                triangles += corners.to_u64() / 3
+            }
+            if clipped {
+                calls = ranges
+                culled = total - triangles
+            } else { triangles = total }
+            geometry.add(id, job, mesh, count, calls, triangles)
+        }
+        now.work[job].calls += calls
+        now.work[job].culled_triangles += culled
         let shadow: Option<u64> = .None
         if draw.tile is .Some(tile) {
             shadow = lamps.lookup((brush.pass, tile))
-            if shadow is .Some(index) { now.lamp_faces[index].calls += 1 }
+            if shadow is .Some(index) {
+                now.lamp_faces[index].calls += calls
+                now.lamp_faces[index].culled_triangles += culled
+                if own is .Some((mesh, count)) { faces.add(id, index, mesh, count, calls, triangles) }
+            }
+            if calls == 0 { continue }
             let area = tile.width.to_u64() * tile.height.to_u64()
-            now.work[job].tile_pixels += area
+            now.work[job].tile_pixels += area * calls
             if tiles.insert((job, tile)) {
                 now.work[job].distinct_tiles += 1
                 now.work[job].distinct_tile_pixels += area
             }
         }
-        if direct(draw.part) is .Some((mesh, count)) {
-            geometry.add(id, job, mesh, count)
-            if shadow is .Some(index) { faces.add(id, index, mesh, count) }
-            continue
-        }
+        if own.is_some() { continue }
         match draw.part {
             .Told { call, most, net, .. } => {
                 let .Some(stream) = brush.told else { continue }
@@ -259,11 +278,10 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
         }
     }
     for (key, group) in faces.draws.entries() {
-        now.lamp_faces[key >> 32].count_mesh(aion.player.screen.MeshDraws { triangles: group.instances * meshes.cost(group.mesh), ..group })
+        now.lamp_faces[key >> 32].count_mesh(group)
     }
     for (key, group) in geometry.draws.entries() {
-        let triangles = meshes.cost(group.mesh)
-        now.work[key >> 32].count_mesh(aion.player.screen.MeshDraws { triangles: group.instances * triangles, ..group }, triangles)
+        now.work[key >> 32].count_mesh(group, meshes.cost(group.mesh))
     }
     look.timeline(id, spans.view_of(), now, mut w)
     let jobs = look.passes.len() * 2
