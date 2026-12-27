@@ -7,7 +7,8 @@ pub const COARSE_HIGH: u32 = 512
 pub const FINER: u32 = 4
 priv const RIM: f32 = 2.0
 priv const STEPS: u32 = 32
-priv const CLOSEST_BLOCKER: f32 = 1.25
+priv const CLEAR: f32 = 0.45
+priv const AGREES: f32 = 0.96
 priv const MAP_RIM: f32 = 3.0
 priv const NEARLY: f32 = 1.002
 priv const CLOSE: f32 = 1.02
@@ -94,9 +95,9 @@ fn spotted(b: simd<f32, 4>) -> Spot {
 @derive(Copy)
 struct Path { from: simd<f32, 4>, axis: simd<f32, 4>, near: f32 }
 
-fn path(part: simd<f32, 2>, copying: Copying) -> Path {
+fn path(part: simd<f32, 2>, lag: simd<f32, 4>) -> Path {
     let axis = toward(shade.vec2(0.0, 0.0), part)
-    Path { from: copying.lag, axis: shade.vec4(axis.lane(0), axis.lane(1), axis.lane(2), 0.0), near: copying.lag.lane(3) }
+    Path { from: lag, axis: shade.vec4(axis.lane(0), axis.lane(1), axis.lane(2), 0.0), near: lag.lane(3) }
 }
 
 fn as_seen(depths: simd<f32, 4>, b: simd<f32, 4>, deep: f32, own: Path) -> simd<f32, 4> {
@@ -104,34 +105,33 @@ fn as_seen(depths: simd<f32, 4>, b: simd<f32, 4>, deep: f32, own: Path) -> simd<
     depths / (all(along) - depths * (shade.dot(shade.xyz(own.from), shade.xyz(own.axis)) / own.near)).max(all(0.05))
 }
 
-fn blocker(at: simd<f32, 2>, part: simd<f32, 2>, standing: shade.Texture, copying: Copying) -> f32 {
-    let own = path(part, copying)
-    let way = toward(at, part) * own.near
-    let most = own.near / 0.45
-    let step = most / STEPS.to_f32()
-    for i in 0..STEPS {
-        let depth = most - step * i.to_f32()
-        let b = way / depth + shade.xyz(own.from)
-        let spot = spotted(b)
-        let there = standing.read(shade.to_uvec2(placed(spot, shade.xy(copying.map), copying.map.lane(2), MAP_RIM))).lane(0)
-        if there * spot.deep >= own.near {
-            let first = as_seen(all(there), b, spot.deep, own).lane(0).clamp(step * 0.5, 1.0)
-            let c = way / first + shade.xyz(own.from)
-            let second = spotted(c)
-            let nearer = standing.read(shade.to_uvec2(placed(second, shade.xy(copying.map), copying.map.lane(2), MAP_RIM))).lane(0)
-            let refined = as_seen(all(nearer), c, second.deep, own).lane(0)
-            if refined > first * 0.7 { return refined.clamp(step * 0.5, 1.0) }
-            return (first + depth) * 0.5
-        }
-    }
-    step * 0.5
+fn looked(way: simd<f32, 4>, depth: f32, own: Path, map: simd<f32, 4>, standing: shade.Texture) -> f32 {
+    let b = way / depth + shade.xyz(own.from)
+    let spot = spotted(b)
+    let there = standing.read(shade.to_uvec2(placed(spot, shade.xy(map), map.lane(2), MAP_RIM))).lane(0)
+    as_seen(all(there), b, spot.deep, own).lane(0)
 }
 
-fn moved(at: simd<f32, 2>, part: simd<f32, 2>, depth: f32, standing: shade.Texture, exact: shade.Sampler, copying: Copying) -> simd<f32, 4> {
-    let own = path(part, copying)
+fn blocker(at: simd<f32, 2>, part: simd<f32, 2>, standing: shade.Texture, copying: Copying) -> f32 {
+    let own = path(part, copying.lag)
+    let way = toward(at, part) * own.near
+    let step = own.near / (CLEAR * STEPS.to_f32())
+    for i in 0..STEPS {
+        let depth = step * (STEPS - i).to_f32()
+        let first = looked(way, depth, own, copying.map, standing).clamp(step * 0.5, 1.0)
+        if first >= depth - step {
+            let refined = looked(way, first, own, copying.map, standing)
+            if refined >= first * AGREES { return refined.clamp(step * 0.5, 1.0) }
+        }
+    }
+    0.0
+}
+
+fn moved(at: simd<f32, 2>, part: simd<f32, 2>, depth: f32, standing: shade.Texture, exact: shade.Sampler, lag: simd<f32, 4>, map: simd<f32, 4>) -> simd<f32, 4> {
+    let own = path(part, lag)
     let b = toward(at, part) * (own.near / depth) + shade.xyz(own.from)
     let spot = spotted(b)
-    as_seen(standing.gather(exact, placed(spot, shade.xy(copying.map), copying.map.lane(2), MAP_RIM) / standing.size()), b, spot.deep, own)
+    as_seen(standing.gather(exact, placed(spot, shade.xy(map), map.lane(2), MAP_RIM) / standing.size()), b, spot.deep, own)
 }
 
 fn stirred(at: simd<f32, 2>, part: simd<f32, 2>, moving: shade.Texture, map: simd<f32, 4>) -> simd<f32, 4> {
@@ -152,11 +152,12 @@ fn sixteen(at: simd<f32, 2>, half: f32, part: simd<f32, 2>, standing: shade.Text
         return Sixteen { a: depths(a, part, standing, moving, exact, copying.map), b: depths(b, part, standing, moving, exact, copying.map), c: depths(c, part, standing, moving, exact, copying.map), d: depths(d, part, standing, moving, exact, copying.map) }
     }
     let depth = blocker(at / half, part, standing, copying)
+    if depth <= 0.0 { return Sixteen { a: stirred(a, part, moving, copying.map), b: stirred(b, part, moving, copying.map), c: stirred(c, part, moving, copying.map), d: stirred(d, part, moving, copying.map) } }
     Sixteen {
-        a: moved(a, part, depth, standing, exact, copying).max(stirred(a, part, moving, copying.map))
-        b: moved(b, part, depth, standing, exact, copying).max(stirred(b, part, moving, copying.map))
-        c: moved(c, part, depth, standing, exact, copying).max(stirred(c, part, moving, copying.map))
-        d: moved(d, part, depth, standing, exact, copying).max(stirred(d, part, moving, copying.map))
+        a: moved(a, part, depth, standing, exact, copying.lag, copying.map).max(stirred(a, part, moving, copying.map))
+        b: moved(b, part, depth, standing, exact, copying.lag, copying.map).max(stirred(b, part, moving, copying.map))
+        c: moved(c, part, depth, standing, exact, copying.lag, copying.map).max(stirred(c, part, moving, copying.map))
+        d: moved(d, part, depth, standing, exact, copying.lag, copying.map).max(stirred(d, part, moving, copying.map))
     }
 }
 
