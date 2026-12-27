@@ -1,0 +1,293 @@
+namespace aion.world
+
+const SWEPT: u64 = 2
+priv const LAGS: [f32; 4] = [0.0006, 0.0015, 0.0045, 0.01]
+const LEAP: f32 = 0.035
+priv const ASLANT: f32 = 0.012
+priv const BITE: f32 = 0.015625
+priv const PACE: f32 = 0.03
+priv const SAVED: f32 = 2.25
+priv const SMOOTH: f32 = 0.03125
+priv const BANDS: u64 = 3
+priv const COLUMNS: u64 = 256
+priv const PARTS: u64 = BANDS * COLUMNS
+priv const TOUCHED: f32 = 4.0
+priv const SPOTS: [u64; 2] = [64, 128]
+priv const PAUSE: u32 = 8
+priv const OUTSIDE: f32 = 1000000000.0
+
+@derive(Copy)
+struct Front { k: u64, light: Rays, was: [f32; 3], at: u64, corner: [f32; 2], step: [f32; 2] }
+
+struct Sweep {
+    front: Option<Front>
+    enters: Vec<u32>
+    leaves: Vec<u32>
+    astride: u32
+    is_worn: bool
+    taken: [u64; 128]
+    due: Vec<Region>
+    wiped: Vec<aion.scene.Tile>
+    whole: [Option<u64>; 4]
+    pace: f32
+    credit: f32
+    drawn: u32
+    stepped: u32
+}
+
+fn Sweep.new() -> Sweep { Sweep { front: .None, enters: [], leaves: [], astride: 0, is_worn: false, taken: [0; 128], due: [], wiped: [], whole: [.None; 4], pace: 0.0, credit: 0.0, drawn: NEVER, stepped: NEVER } }
+
+fn Front.edge(f: Front, band: u64) -> f32 { if band == 0 { OUTSIDE } else if band == BANDS { -OUTSIDE } else { f.corner[1] - band.to_f32() * f.step[1] } }
+
+fn Front.column(f: Front, at: u64) -> f32 { if at % COLUMNS == 0 { -OUTSIDE } else { f.corner[0] + (at % COLUMNS).to_f32() * f.step[0] } }
+
+fn Front.is_past(f: Front, at: [f32; 3]) -> bool {
+    let band = f.at / COLUMNS
+    at[1] >= f.edge(band) || at[1] >= f.edge(band + 1) && at[0] <= f.column(f.at)
+}
+
+fn Front.column_at(f: Front, x: f32) -> u64 { ((x - f.corner[0]) / f.step[0]).clamp(0.0, (COLUMNS - 1).to_f32()).to_u64() }
+
+fn Front.spot(f: Front, at: f32, way: u64) -> u64 { ((if way == 0 { at - f.corner[0] } else { f.corner[1] - at }) / (f.step[0] * (COLUMNS / SPOTS[way]).to_f32())).clamp(0.0, (SPOTS[way] - 1).to_f32()).to_u64() }
+
+fn Front.band_at(f: Front, y: f32) -> u64 { ((f.corner[1] - y) / f.step[1]).clamp(0.0, (BANDS - 1).to_f32()).to_u64() }
+
+fn cells_to(off: f32, cell: f32, slid: i32, side: u32) -> u32 { ((off / cell).ceil() + TOUCHED + slid.to_f32()).clamp(0.0, side.to_f32()).to_u32() }
+
+fn Level.row(level: Level, y: f32, side: u32) -> u32 { cells_to(level.laid[1] + level.half - y, level.cell(side), level.slid[1], side) }
+
+fn Level.column(level: Level, x: f32, side: u32) -> u32 { cells_to(x - level.laid[0] + level.half, level.cell(side), -level.slid[0], side) }
+
+fn Level.before(level: Level, front: Front) -> Level {
+    let cell = level.cell(cells(STANDING + front.k.to_u32()))
+    Level { laid: [front.was[0], front.was[1]], middle: [front.was[0] + level.slid[0].to_f32() * cell, front.was[1] + level.slid[1].to_f32() * cell, front.was[2]], ..level }
+}
+
+fn World.swept(w: World, k: u64) -> Option<Front> { if w.sweep.front is .Some(front) && front.k == k { .Some(front) } else { .None } }
+
+fn World.askew(w: World, k: u64) -> f32 { if w.swept(k) is .Some(front) { front.light.askew } else { w.lights[k].askew } }
+
+fn World.late(w: World, k: u64) -> Option<Front> {
+    let .Some(front) = w.swept(k) else { return .None }
+    if front.is_past(w.lights[k].see(w.eye)) { .None } else { .Some(front) }
+}
+
+fn World.halves(w: World, patch: Region) -> Vec<(aion.scene.Tile, Sheet)> {
+    let (on, tile) = (w.sheet(patch.k), patch.tile)
+    let .Some(front) = w.swept(patch.k) else { return [(tile, on)] }
+    let (side, band, parts): (u32, u64, Vec<(aion.scene.Tile, Sheet)>) = (on.map.cells, front.at / COLUMNS, [])
+    let (top, foot, column) = (on.level.row(front.edge(band), side), on.level.row(front.edge(band + 1), side), on.level.column(front.column(front.at), side))
+    let old = Sheet { level: on.level.before(front), light: front.light, ..on }
+    for (first, last, edge) in [(0u32, top, side), (top, foot, column), (foot, side, 0)] {
+        let (y, end, x) = (std.num.max(first, tile.y), std.num.min(last, tile.y + tile.height), std.num.clamp(edge, tile.x, tile.x + tile.width))
+        if y >= end { continue }
+        if x > tile.x { parts.push((aion.scene.Tile { x: tile.x, y, width: x - tile.x, height: end - y }, on)) }
+        if x < tile.x + tile.width { parts.push((aion.scene.Tile { x, y, width: tile.x + tile.width - x, height: end - y }, old)) }
+    }
+    parts
+}
+
+fn World.turn_sun(mut w: World, now: Rays) {
+    if w.steady.0 != now.toward { w.steady = (now.toward, w.turn) }
+    for k in SHOWN { w.lights[k].askew = w.lights[k].apart(now) }
+    if w.sweep.front is .Some(front) { w.sweep.front = .Some(Front { light: Rays { askew: front.light.apart(now), ..front.light }, ..front }) }
+}
+
+fn World.is_rested(w: World) -> bool { w.sweep.drawn + 1 < w.turn }
+
+fn World.is_calm(w: World) -> bool { w.steady.1 + CALM <= w.turn }
+
+fn World.is_stained(w: World) -> bool { aion.world.uses.STAINS && w.stains.sun.any({ mark => mark != 0 }) }
+
+fn World.owed(w: World, k: u64, now: Rays) -> f32 { if w.levels[k].holds() { (w.lights[k].turned(now) / LAGS[k]).max(w.lights[k].askew / ASLANT) } else { 0.0 } }
+
+fn lead(axis: [f32; 3], was: Rays) -> f32 { dot(axis, was.across).abs() + dot(axis, was.along).abs() + dot(axis, was.toward).abs() * aion.world.light.DEPTHS * 0.5 }
+
+fn World.begin_sweep(mut w: World, k: u64, now: Rays) {
+    let (level, was, apart) = (w.levels[k], w.lights[k], 2.0 * TOUCHED + 1.0)
+    let cell = level.cell(cells(STANDING + k.to_u32()))
+    let (x, y) = ((lead(sum(now.across, was.across, -1.0), was) * level.half / cell + apart).ceil(), (lead(sum(now.along, was.along, -1.0), was) * level.half / cell + apart).ceil())
+    let (laid, aside, before) = (level.laid, [x * cell, -y * cell], [level.laid[0], level.laid[1], level.middle[2]])
+    level.gap = (2.0 * x.max(y)).to_u32()
+    level.sides = [level.half + level.gap.to_f32() * cell; 2]
+    level.middle = now.see(was.back(level.middle))
+    for way in 0u64..2 {
+        level.laid[way] = level.middle[way] + aside[way] - level.slid[way].to_f32() * cell
+        level.middle[way] = level.laid[way] + level.slid[way].to_f32() * cell
+    }
+    w.levels[k] = level
+    w.lights[k] = now
+    let front = Front { light: was, was: before, ..w.front(k) }
+    w.sweep.front = .Some(front)
+    w.load(front)
+}
+
+fn World.front(w: World, k: u64) -> Front {
+    let (light, half) = (w.lights[k], w.levels[k].half)
+    let eye = light.see(w.eye)
+    Front { k, light, was: [0.0; 3], at: 0, corner: [eye[0] - half, eye[1] + half], step: [2.0 * half / COLUMNS.to_f32(), 2.0 * half / BANDS.to_f32()] }
+}
+
+fn World.load(mut w: World, front: Front) {
+    w.sweep.enters = Vec.filled(PARTS, 0)
+    w.sweep.leaves = Vec.filled(PARTS, 0)
+    w.sweep.is_worn = false
+    let (level, light) = (w.levels[front.k], w.lights[front.k])
+    let side = cells(STANDING + front.k.to_u32())
+    let (slack, margin, trail) = (level.cell(side) * aion.world.light.CLEAR, 2.0 * TOUCHED * level.cell(side), (level.gap.to_f32() + 2.0 * TOUCHED) * level.cell(side))
+    w.sweep.taken = [0; 128]
+    for run in w.runs {
+        if w.coats[run.form.to_u64()].sides > 0 { continue }
+        let (at, end, piece) = (run.start, run.start + run.count, w.pieces.each[run.piece])
+        let triangles = piece.triangles[version_by(piece, run.widest, slack)]
+        while at < end {
+            let balls = w.crowd.balls(at, [0.0; 3])
+            w.sweep.weigh(front, Extents { x: balls.off(light.across), y: balls.off(light.along), wide: balls.size, high: balls.size, margin, trail }, within(balls.near(level, light), end - at), 1, end - at, triangles)
+            at += WIDE
+        }
+    }
+    if aion.world.uses.DISTRICTS {
+        for estate in w.kept.estates {
+            for plot in estate.plots {
+                let (lot, piece) = (estate.lots[plot.lot], w.pieces.each[plot.piece])
+                if w.coats[lot.form.to_u64()].sides > 0 { continue }
+                let triangles = piece.triangles[version_by(piece, plot.widest, slack)]
+                let (at, last) = (plot.first / BLOCK, plot.first / BLOCK + blocks(lot.places.count))
+                while at < last {
+                    let near = within(estate.blocks.from(at, [0.0; 3]).near(level, light), last - at)
+                    while near != 0 {
+                        let first = (at + near.trailing_zeros().to_u64()) * BLOCK
+                        near &= near - 1
+                        if estate.sizes[first / BLOCK].1 < level.small() { continue }
+                        let groups = estate.groups.from(first / GROUP, [0.0; 3])
+                        w.sweep.weigh(front, Extents { x: groups.at.off(light.across), y: groups.at.off(light.along), wide: groups.wide(light.across), high: groups.wide(light.along), margin, trail }, groups.near(level, light), GROUP, plot.first + lot.places.count - first, triangles)
+                    }
+                    at += GROUP
+                }
+            }
+        }
+    }
+    w.sweep.weigh_spots(side)
+    w.sweep.whole[front.k] = .Some(w.sweep.enters.fold(0u64) { all, load => all + load.to_u64() })
+    w.sweep.astride = 0
+    for at in front.at - front.at % COLUMNS..front.at {
+        w.sweep.astride += w.sweep.enters[at]
+        w.sweep.astride -= w.sweep.leaves[at]
+    }
+}
+
+fn Sweep.weigh_spots(mut s: Sweep, side: u32) {
+    let texels = side / COLUMNS.to_u32() * (side / SPOTS[1].to_u32())
+    for band in 0..BANDS {
+        for column in 0..COLUMNS {
+            let count: u32 = 0
+            for row in band * SPOTS[1] / BANDS..(band + 1) * SPOTS[1] / BANDS { count += (s.taken[row] >> (column * SPOTS[0] / COLUMNS).to_u32() & 1).to_u32() }
+            s.enters[band * COLUMNS + column] += count * texels
+            s.leaves[band * COLUMNS + column] += count * texels
+        }
+    }
+}
+
+@derive(Copy)
+struct Extents { x: simd<f32, 8>, y: simd<f32, 8>, wide: simd<f32, 8>, high: simd<f32, 8>, margin: f32, trail: f32 }
+
+fn Sweep.weigh(mut s: Sweep, front: Front, all: Extents, near: u32, each: u64, count: u64, triangles: u32) {
+    let left = near
+    while left != 0 {
+        let lane = left.trailing_zeros().to_u64()
+        left &= left - 1
+        let (x, y, wide, high) = (all.x.lane(lane), all.y.lane(lane), all.wide.lane(lane), all.high.lane(lane))
+        let (first, last, load) = (front.column_at(x - wide), front.column_at(x + wide), std.num.min(each, count - lane * each).to_u32() * std.num.max(triangles, 1))
+        for band in front.band_at(y + high)..front.band_at(y - high) + 1 {
+            s.enters[band * COLUMNS + first] += load
+            s.leaves[band * COLUMNS + last] += load
+        }
+        let (left, right) = (front.spot(x - wide - all.margin, 0), front.spot(x + wide + all.trail, 0))
+        for row in front.spot(y + high + all.margin, 1)..front.spot(y - high - all.trail, 1) + 1 { s.taken[row] |= std.u64.MAX >> (63 + left - right).to_u32() << left.to_u32() }
+    }
+}
+
+fn World.sweep_on(mut w: World, now: Rays, used: u64, is_drawn: bool) {
+    if w.sweep.front is .Some(front) && front.k >= used { return }
+    let (all, rate) = (0u64, 0.0f32)
+    for k in SWEPT..used {
+        let owed = w.owed(k, now)
+        if owed > 0.0 && w.sweep.front.is_none() && w.sweep.whole[k].is_none() { w.load(w.front(k)) }
+        let own = w.sweep.whole[k] ?? 0
+        all += own
+        rate += own.to_f32() * owed * PACE
+    }
+    let least = all.to_f32() * BITE
+    w.sweep.pace += (rate - w.sweep.pace) * SMOOTH
+    let income = if w.is_calm() { least } else { w.sweep.pace }
+    w.sweep.credit = (w.sweep.credit + income).min(least.max(income * PAUSE.to_f32()))
+    if w.sweep.credit < least || (if is_drawn { w.turn - w.sweep.stepped < PAUSE } else { !w.is_rested() }) { return }
+    if w.sweep.front.is_none() {
+        let next = SWEPT
+        for k in SWEPT + 1..used { if w.owed(k, now) > w.owed(next, now) { next = k } }
+        if next >= used || w.owed(next, now) == 0.0 { return }
+        w.begin_sweep(next, now)
+    }
+    w.sweep.drawn = w.turn
+    w.sweep.stepped = w.turn
+    w.advance(w.sweep.credit.min(least.max(income * (if is_drawn { PAUSE.to_f32() } else { SAVED }))))
+}
+
+fn World.advance(mut w: World, room: f32) {
+    let .Some(first) = w.sweep.front else { return }
+    if w.sweep.is_worn { w.load(first) }
+    let (front, drawn) = (first, w.sweep.astride)
+    while front.at < PARTS && (front.at == first.at || (drawn + w.sweep.enters[front.at]).to_f32() <= room) {
+        drawn += w.sweep.enters[front.at]
+        w.sweep.astride += w.sweep.enters[front.at]
+        w.sweep.astride -= w.sweep.leaves[front.at]
+        front.at += 1
+    }
+    w.sweep.credit -= drawn.to_f32()
+    let (top, foot) = (first.at / COLUMNS, front.at / COLUMNS)
+    let whole = if first.at % COLUMNS == 0 { top } else { top + 1 }
+    if top == foot { w.pass(first, top, top + 1, first.column(first.at), first.column(front.at)) } else {
+        if whole > top { w.pass(first, top, whole, first.column(first.at), OUTSIDE) }
+        if foot > whole { w.pass(first, whole, foot, -OUTSIDE, OUTSIDE) }
+        if front.at % COLUMNS > 0 { w.pass(first, foot, foot + 1, -OUTSIDE, first.column(front.at)) }
+    }
+    w.sweep.front = .Some(front)
+    if front.at < PARTS { return }
+    w.sweep.front = .None
+    w.levels[front.k].gap = 0
+    w.levels[front.k].sides = [w.levels[front.k].half; 2]
+    w.serves[front.k] = .Left
+}
+
+fn World.pass(mut w: World, front: Front, top: u64, foot: u64, left: f32, right: f32) {
+    let (level, side) = (w.levels[front.k], cells(STANDING + front.k.to_u32()))
+    let (x, y, end, last) = (level.column(left, side), level.row(front.edge(top), side), level.column(right, side), level.row(front.edge(foot), side))
+    if x >= end || y >= last { return }
+    w.sweep.due.push(Region { k: front.k, tile: aion.scene.Tile { x, y, width: end - x, height: last - y } })
+    let row: u64 = 0
+    while row < SPOTS[1] {
+        let (from, spots) = (row, w.sweep.taken[row])
+        while row < SPOTS[1] && w.sweep.taken[row] == spots { row += 1 }
+        let (high, low) = (std.num.max(y, level.row(front.border(from, 1), side)), std.num.min(last, level.row(front.border(row, 1), side)))
+        let past: u64 = 0
+        while high < low && past < SPOTS[0] && spots >> past.to_u32() != 0 {
+            let first = past + (spots >> past.to_u32()).trailing_zeros()
+            past = first + (~(spots >> first.to_u32())).trailing_zeros()
+            let (near, far) = (std.num.max(x, level.column(front.border(first, 0), side)), std.num.min(end, level.column(front.border(past, 0), side)))
+            if near < far { w.sweep.wiped.push(aion.scene.Tile { x: near, y: high, width: far - near, height: low - high }) }
+        }
+    }
+}
+
+fn Front.border(f: Front, spot: u64, way: u64) -> f32 {
+    let off = f.step[0] * (spot * COLUMNS / SPOTS[way]).to_f32()
+    let at = if spot == 0 { -OUTSIDE } else if spot == SPOTS[way] { OUTSIDE } else if way == 0 { f.corner[0] + off } else { off - f.corner[1] }
+    if way == 0 { at } else { -at }
+}
+
+fn World.step(mut w: World, k: u64, mut out: aion.scene.Frame) {
+    w.levels[k].changed = w.turn
+    let on = w.sheet(k)
+    let (due, wiped) = (std.mem.take(mut w.sweep.due), std.mem.take(mut w.sweep.wiped))
+    w.draw_over(on, [patch.tile for patch in due], wiped, .Standing(NEVER), mut out)
+}
