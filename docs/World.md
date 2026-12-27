@@ -1,16 +1,16 @@
 # What a world leaves to you
 
-[aion.world](../pkg/world/world.blood) lights, shades and thins what a game draws. Nothing warns you about these.
+[aion.world](../pkg/world/world.blood) lights, shades and simplifies what a game draws. Nothing warns you about these.
 
-- Draw the models of a form in the same order in every picture. In another order every shadow is cast again and TAA smears.
+- Draw the instances of a mesh in the same order in every frame. In another order every shadow is cast again and TAA smears.
 - `ground` has no end, so put nothing under it.
-- Leave a millimetre between flat things that lie on each other.
-- A picture is ready soonest when its sides are powers of two.
+- Leave a millimeter between flat things that lie on each other.
+- A texture is ready soonest when its sides are powers of two.
 
 These are its limits:
 
-- The nearest 128 lamps in view shine, and the nearest 64 of them cast shadows. Light comes through walls from the others.
-- Light does not take on the colour of the walls that it comes from. Only smooth things mirror their neighbours, and only with `style.mirror`.
-- Glass casts no shadow and does not bend the light. Two panes that cross lie one in front of the other, and glass that moves lies in front of glass that stands.
-- A form with `holes` is there or not at each point, and lets no light through.
-- The shade in corners knows what the camera sees, and roofs. A wall outside the picture gives none.
+- The nearest 128 lights in view shine, and the nearest 64 of them cast shadows. Light comes through walls from the others.
+- Light does not take on the color of the walls that it comes from. Only smooth surfaces reflect their neighbors, and only with `environment.reflections`.
+- Transparent meshes cast no shadow and do not refract. Two that cross lie one in front of the other, and moving ones in front of static ones.
+- A mesh with `alpha_mask` is there or not at each pixel, and lets no light through.
+- Ambient occlusion knows what the camera sees, and roofs. A wall outside the frame gives none.
