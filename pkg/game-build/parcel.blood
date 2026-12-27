@@ -6,7 +6,9 @@ const PLAYS_WITH: [str; 6] = [
 ]
 const GLIBC: str = "2.38"
 const DATED: i64 = 315_532_800
-const PRESS: [str; 4] = ["--x86", "--lzma2=preset=6,lc=4", "--block-size=7MiB", "--threads=0"]
+const PROGRAMS: [str; 4] = ["--x86", "--lzma2=preset=6,lc=4", "--block-size=7MiB", "--threads=0"]
+const FILES: [str; 3] = ["--lzma2=preset=0", "--block-size=1MiB", "--threads=0"]
+const LOAD: u64 = 4 << 20
 
 struct Parcel { path: str, app_id: str }
 
@@ -15,13 +17,13 @@ fn Parcel.layout(p: Parcel) -> aion.start.Layout { aion.start.Layout.of(p.path, 
 fn Parcel.game(p: Parcel) -> str { "${p.path}/libexec/${p.app_id}" }
 
 fn launcher(game: aion.game.pack.Game) -> str {
-    let menu = if game.menu is .Some(name) { "$name;" } else { "" }
+    let menu = if game.category is .Some(name) { "$name;" } else { "" }
     "[Desktop Entry]
 Type=Application
 Name=${game.title}
 Comment=${game.summary}
-Exec=${game.app_id}
-Icon=${game.app_id}
+Exec=${game.executable}
+Icon=${game.executable}
 Categories=Game;$menu
 "
 }
@@ -73,50 +75,70 @@ fn Parcel.prove(p: Parcel, build: aion.build.scan.Build) needs { std.sys.Fs } fa
     aion.game.pack.honest(layout.player, build)?
 }
 
-struct Leaf { path: str, mode: u32 }
+struct Leaf { path: str, name: str, mode: u32 }
 
-fn Parcel.leaves(p: Parcel) -> (Vec<str>, Vec<Leaf>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let (folders, programs, files): (Vec<str>, Vec<Leaf>, Vec<Leaf>) = ([], [], [])
+struct Cargo { folders: Vec<str>, programs: Vec<Leaf>, files: Vec<Leaf> }
+
+fn Parcel.cargo(p: Parcel) -> Cargo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.file_name(p.path) ?? p.app_id
+    let cargo = Cargo { folders: [root.clone()], programs: [], files: [] }
     for entry in std.fs_ops.walk_dir(p.path)? {
+        let (path, name) = (entry.path.clone(), "$root/${std.path.relative(p.path, entry.path)}")
         if entry.is_dir {
-            folders.push(entry.path.clone())
-        } else if std.sys.Fs.stat(entry.path)?.mode & aion.game.pack.RUNNABLE == 0 {
-            files.push(Leaf { path: entry.path.clone(), mode: aion.game.pack.PUBLIC })
+            cargo.folders.push(name)
+        } else if std.sys.Fs.stat(path)?.mode & aion.game.pack.RUNNABLE == 0 {
+            cargo.files.push(Leaf { path, name, mode: aion.game.pack.PUBLIC })
         } else {
-            programs.push(Leaf { path: entry.path.clone(), mode: aion.game.pack.PROGRAM })
+            cargo.programs.push(Leaf { path, name, mode: aion.game.pack.PROGRAM })
         }
     }
-    programs.append_move(files)
-    (folders, programs)
+    cargo
 }
 
-fn Parcel.tape(p: Parcel) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
-    let root = std.path.file_name(p.path) ?? p.app_id
+fn fold(mut writer: tar.Writer, name: str, mut into: std.sys.IoChild) fails { std.sys.IoError, tar.Error } {
     let out: Vec<u8> = []
-    let writer = tar.Writer.new()
-    let (folders, leaves) = p.leaves()?
-    writer.write_entry(tar.Header { mtime: DATED, ..tar.Header.dir(root) }, [], mut out)?
-    for folder in folders { writer.write_entry(tar.Header { mtime: DATED, ..tar.Header.dir("$root/${std.path.relative(p.path, folder)}") }, [], mut out)? }
-    for leaf in leaves {
-        let bytes = std.sys.Fs.read(leaf.path)?
-        let name = "$root/${std.path.relative(p.path, leaf.path)}"
-        writer.write_entry(tar.Header { mode: leaf.mode, mtime: DATED, ..tar.Header.file(name, bytes.len()) }, bytes, mut out)?
+    writer.write_entry(tar.Header { mtime: DATED, ..tar.Header.dir(name) }, [], mut out)?
+    into.write_all(out)?
+}
+
+fn finish(mut writer: tar.Writer, mut into: std.sys.IoChild) fails { std.sys.IoError, tar.Error } {
+    let out: Vec<u8> = []
+    std.mem.replace(mut writer, tar.Writer.new()).finish(mut out)?
+    into.write_all(out)?
+}
+
+fn Leaf.pour(leaf: Leaf, mut writer: tar.Writer, mut into: std.sys.IoChild) needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let file = std.sys.Fs.open(leaf.path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let (size, at, out): (u64, u64, Vec<u8>) = (std.sys.Fs.stat(leaf.path)?.len, 0, [])
+    writer.begin_entry(tar.Header { mode: leaf.mode, mtime: DATED, ..tar.Header.file(leaf.name, size) }, mut out)?
+    into.write_all(out)?
+    while at < size {
+        let load = std.sys.Fs.read_exact_at(file, at, std.num.min(LOAD, size - at))?
+        into.write_all(writer.pass_data(load)?)?
+        at += load.len()
     }
-    writer.finish(mut out)?
-    out
+    out.clear()
+    writer.end_entry(mut out)?
+    into.write_all(out)?
+}
+
+fn Cargo.pour(c: Cargo, starts: bool, mut writer: tar.Writer, mut into: std.sys.IoChild) needs { std.sys.Fs } fails { aion.project.Refused } {
+    try {
+        if starts { for folder in c.folders { fold(mut writer, folder, mut into)? } }
+        for leaf in if starts { c.programs } else { c.files } { leaf.pour(mut writer, mut into)? }
+        if !starts { finish(mut writer, mut into)? }
+    } catch {
+        std.sys.IoError { kind, path } => fail aion.game.pack.refuse("${std.sys.IoError { kind, path }}")
+        problem => fail aion.game.pack.refuse("$problem")
+    }
 }
 
 fn Parcel.press(p: Parcel) -> str needs { aion.game.pack.Tools, std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
-    let tape = "${p.path}.tar"
-    let bytes = p.tape() catch {
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
-        problem => fail aion.game.pack.refuse("$tape: $problem")
-    }
-    aion.game.pack.put(tape, bytes, aion.game.pack.PUBLIC)?
-    let words = PRESS.to_vec()
-    words.push(tape.clone())
-    let _ = aion.game.pack.Tools.run("xz", words, "")?
-    "$tape.xz"
+    let (archive, writer, cargo) = ("${p.path}.tar.xz", tar.Writer.new(), p.cargo()?)
+    aion.game.pack.Tools.run_into("xz", PROGRAMS, archive) { mut into => try cargo.pour(true, mut writer, mut into) }?
+    aion.game.pack.Tools.run_into("xz", FILES, archive) { mut into => try cargo.pour(false, mut writer, mut into) }?
+    archive
 }
 
 fn Parcel.whole(p: Parcel) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
