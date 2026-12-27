@@ -225,7 +225,7 @@ pub fn nth(wanted: Cell, i: u32) -> u32 {
     (if at < RING { at } else { at - RING }) + 1 + (if (wanted.kind & PATCH) == 0 { 0 } else { SLOTS })
 }
 
-pub fn is_last(names: [u32], slot: u32) -> bool {
+fn is_last(names: [u32], slot: u32) -> bool {
     let own = slot & (SLOTS - 1)
     own > 0 && own <= RING && names[own % RING + 1 + (slot - own)] == FREE
 }
@@ -400,7 +400,7 @@ pub fn find_kernel(
                 let wanted = if k == 0 { sample_cell(own, air) } else if k == 1 { sample_patch(own, air) } else if k == 3 { sample_coarse(own, air) } else if more == LOOSELY { sample_loose(own, air) } else { sample_second(own, air) }
                 let slot = found(names, wanted)
                 if slot != NOBODY {
-                    viewed.max(slot, turn.now.lane(0))
+                    if slot >= SLOTS { viewed.max(slot, turn.now.lane(0)) } else { viewed.add(slot, 1) }
                     if (k & 1) == 0 && (state(ages[slot]) == VOID || (ages[slot] >> 4 & 15) == FULL) {
                         is_known = true
                         is_ripe = true
@@ -417,7 +417,7 @@ pub fn find_kernel(
                         if has_level(wanted.kind, half) {
                             let old = found(names, beside_level(shade.xyz(own.world), wanted.kind, half, air))
                             if old != NOBODY {
-                                viewed.max(old, turn.now.lane(0))
+                                viewed.add(old, 1)
                                 if (ages[old] >> 4 & 15) == FULL { is_known = true }
                             }
                         }
@@ -428,12 +428,31 @@ pub fn find_kernel(
     }
 }
 
+pub const RETIRED: u32 = 0x80000000
+
+pub fn retire_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: Turn, names: [u32], ages: [u32], viewed: [u32], mut claims: [u32]) {
+    let slot = slot_of(thread)
+    if claims[slot] == 0 {
+        if names[slot] == GONE {
+            if is_last(names, slot) { claims[slot] = RETIRED }
+        } else if slot < FIRST_MOVER && names[slot] > GONE && (viewed[slot] & 0xffff) == 0 {
+            let age = ages[slot]
+            let gone = (turn.now.lane(0) - (age >> SINCE)) & TURNS
+            if gone > lingers(turn) {
+                let patience = if !answers(age) && state(age) != VOID { 0 } else { KEPT }
+                for i in 0u32..CROWD { if names[(slot + i) % RING + 1] > GONE { patience = patience >> 1 } }
+                if gone > patience { claims[slot] = RETIRED }
+            }
+        }
+    }
+}
+
 pub fn seat_kernel(
     thread: simd<u32, 4>,
     depth: shade.Texture,
     air: aion.world.light.FrameUniforms,
     turn: Turn,
-    viewed: [u32],
+    mut viewed: [u32],
     mut names: [u32],
     mut rows: [simd<u32, 4>],
     mut ages: [u32],
@@ -445,14 +464,20 @@ pub fn seat_kernel(
     let slot = slot_of(thread)
     let now = turn.now.lane(0) & TURNS
     let claim = claims[slot] & (COARSELY - 1)
+    let watched = viewed[slot] & 0xffff
+    viewed[slot] = if claim != 0 { 1 << 16 } else { ((viewed[slot] >> 16) * 3 + (if watched < 1024 { watched } else { 1024 }) * 4) / 4 << 16 }
     let age = ages[slot]
-    if claim != 0 {
+    if claims[slot] == RETIRED {
+        claims[slot] = 0
+        names[slot] = if names[slot] == GONE { FREE } else { GONE }
+        ages[slot] = 0
+    } else if claim != 0 {
         let spot = sampled(claim - 1, depth, air, turn)
         let own = if (claims[slot] & LOOSELY) != 0 { sample_loose(spot, air) } else if (claims[slot] & SECONDLY) != 0 { sample_second(spot, air) } else if (claims[slot] & COARSELY) != 0 { sample_coarse(spot, air) } else { sample_cell(spot, air) }
-        let at = shade.to_bits(shade.with_w(stands(shade.xyz(own.corner) + 0.5, own.kind, air), 0.0))
+        let at = shade.to_bits(spot.world)
         claims[slot] = 0
         names[slot] = own.name
-        rows[slot] = shade.uvec4(at.lane(0), at.lane(1), at.lane(2), own.kind)
+        rows[slot] = shade.uvec4(at.lane(0), at.lane(1), at.lane(2), own.kind | told(shade.xyz(spot.front)) << 16)
         ages[slot] = now << SINCE
         young[slot * 2 + 1] = 0
         calm[slot * 2 + 1] = 0
@@ -460,14 +485,9 @@ pub fn seat_kernel(
     } else if names[slot] > GONE && slot < FIRST_MOVER {
         let row = rows[slot]
         let far = long(shade.xyz(shade.from_bits(row)) - shade.xyz(air.camera_position))
-        let last = if viewed[slot] == turn.now.lane(0) { now } else { age >> SINCE }
+        let last = if watched > 0 { now } else { age >> SINCE }
         let gone = (now - last) & TURNS
-        let patience = KEPT
-        if gone > lingers(turn) {
-            if !answers(age) && state(age) != VOID { patience = 0 }
-            for i in 0u32..CROWD { if names[(slot + i) % RING + 1] > GONE { patience = patience >> 1 } }
-        }
-        if gone > lingers(turn) && (gone > patience || !fits(row.lane(3) & 0xffff, far, air)) {
+        if gone > lingers(turn) && !fits(row.lane(3) & 0xffff, far, air) {
             names[slot] = GONE
             ages[slot] = 0
         } else {
@@ -477,15 +497,17 @@ pub fn seat_kernel(
             let older = if calm[slot * 2 + 1] == 0 || own == 0 && !is_coarse(row.lane(3)) && (calm[turns_at(slot)] & UNSURE) != 0 { 0 } else if own < FULL { own + 1 } else { FULL }
             ages[slot] = last << SINCE | (age & 0x700) | older << 4 | next
         }
-    } else if names[slot] == GONE && is_last(names, slot) { names[slot] = FREE }
+    }
 }
 
 fn lingers(turn: Turn) -> u32 { turn.samples.lane(2) * turn.samples.lane(2) + LINGERS }
 
+pub fn last_view(age: u32, turn: Turn) -> u32 { turn.now.lane(0) - ((turn.now.lane(0) - (age >> SINCE)) & TURNS) }
+
 pub fn watched(age: u32, told: u32, turn: Turn) -> u32 {
     let is_seen = told == turn.now.lane(0)
     let now = turn.now.lane(0) & TURNS
-    let last = if is_seen { now } else { age >> SINCE }
+    let last = told & TURNS
     let here = age & 15
     let next = if is_seen { FULL } else if (now - last & TURNS) > lingers(turn) && here > 0 { here - 1 } else { here }
     last << SINCE | renewed(age, turn.now.lane(0) - told) & 0x7f0 | next
@@ -859,26 +881,6 @@ pub fn show_kernel(
                         sums[node * 5 + 2] += light.lane(2)
                         sums[node * 5 + 3] += light.lane(3) * part.clear
                         sums[node * 5 + 4] += light.lane(3)
-                    }
-                }
-            }
-            let own = (age >> 4 & 15).to_f32() / FULL.to_f32()
-            if !is_loose && own < 1.0 && state(age) != VOID && !is_coarse(kind) {
-                let at = shade.xyz(shade.from_bits(rows[slot]))
-                let same = same_spot(at, kind, names, ages, air)
-                let wide = if same == NOBODY { coarse_kind(kind) } else { rows[same].lane(3) & 0xffff }
-                let normal = front(rows[slot].lane(3) >> 16)
-                let off = swung(grid(at, kind, air), (kind & 7) >> 1) - base
-                for node in 0u32..if same == NOBODY && (glow[slot * 2 + 1] & INHERITS) != 0 { 0u32 } else { 9 } {
-                    let corner = at + aion.world.gi.sideways(shade.vec2((node % 3).to_f32() * 0.5 - off.lane(0), (node / 3).to_f32() * 0.5 - off.lane(1)), normal, kind, air)
-                    let light = spanned(corner, normal, wide, names, rows, ages, glow, air)
-                    if light.light.lane(3) > 0.0 {
-                        let share = own / sums[node * 5 + 4]
-                        sums[node * 5] = light.light.lane(0) * (1.0 - own) + sums[node * 5] * share
-                        sums[node * 5 + 1] = light.light.lane(1) * (1.0 - own) + sums[node * 5 + 1] * share
-                        sums[node * 5 + 2] = light.light.lane(2) * (1.0 - own) + sums[node * 5 + 2] * share
-                        sums[node * 5 + 3] = light.clear * (1.0 - own) + sums[node * 5 + 3] * share
-                        sums[node * 5 + 4] = 1.0
                     }
                 }
             }

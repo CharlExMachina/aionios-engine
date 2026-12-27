@@ -90,6 +90,7 @@ priv const CARD: u32 = 2
 priv const BEHIND: u32 = 4
 priv const ROUGH_AT: u32 = 3
 priv const BENEATH: u32 = 0x80
+priv const MISSING: u32 = 0x100
 priv const EVENLY_LIT: f32 = 7.0
 priv const SAMPLE: u32 = 0x40000000
 priv const LIFT: f32 = 0.01
@@ -213,7 +214,7 @@ fn aimed(d: simd<f32, 4>) -> u32 {
 
 fn way(word: u32) -> simd<f32, 4> { aion.world.probes.unfolded(shade.vec2((word & 4095).to_f32() / (WAYS * 0.5) - 1.0, (word >> 12 & 4095).to_f32() / (WAYS * 0.5) - 1.0)) }
 
-pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, names: [u32], rows: [simd<u32, 4>], ages: [u32], open: [u32], mut asked: [u32], mut queue: [u32]) {
+pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, names: [u32], rows: [simd<u32, 4>], ages: [u32], open: [u32], viewed: [u32], mut asked: [u32], mut queue: [u32]) {
     let bucket = (thread.lane(1) + turn.part.lane(0)) * 32 + thread.lane(0)
     let small = bucket >= LIGHTS_ASK && bucket < SHAPES_FROM
     let now = turn.sun.lane(3)
@@ -234,6 +235,7 @@ pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, tu
     first += own * count + now % (count / LOOKS) * LOOKS
     let best = 0u32
     let least = WAITS
+    let largest = 0u32
     let oldest = turn.sun.lane(0)
     for i in 0u32..LOOKS {
         let slot = first + i
@@ -247,7 +249,9 @@ pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, tu
             if rank < WAITS && !small && aion.world.probes.answers(age) { rank += RENEWED }
             if rank < WAITS && now - asked[slot] < TRIES_AGAIN { rank += TRIED }
             if bucket < LIGHTS_ASK && now - asked[slot] < 2 { rank = WAITS }
-            if rank < least {
+            let score = if small { 0u32 } else { (if aion.world.probes.answers(age) { 0 } else { 65536 }) + (viewed[slot] >> 16) * 32 / (1 + rank) }
+            if rank < WAITS && (score > largest || score == largest && rank < least) {
+                largest = score
                 least = rank
                 best = slot + 1
             } else if bucket < SHAPES_FROM && least == WAITS && state == aion.world.probes.DONE && asked[slot] < oldest {
@@ -643,7 +647,7 @@ pub fn root_kernel(
     let claim = claims[slot]
     if claim != 0 {
         claims[slot] = 0
-        if claim < SAMPLE {
+        if claim == aion.world.probes.RETIRED { names[slot] = 0 } else if claim < SAMPLE {
             let own = thrower(rays[claim - 1], hits[claim - 1], air)
             names[slot] = own.name
             rows[slot] = aion.world.probes.patch_row(own)
@@ -652,10 +656,12 @@ pub fn root_kernel(
             names[slot] = own.name
             rows[slot] = aion.world.probes.patch_row(own)
         }
-        ages[slot] = 0
-        viewed[slot] = turn.now.lane(0)
-        let bare = aion.world.probes.told(axis_of(rows[slot].lane(1) >> 16))
-        for j in 0u32..GRAINS { spots[aion.world.probes.slot_of(thread) * GRAINS + j] = bare }
+        if claim != aion.world.probes.RETIRED {
+            ages[slot] = 0
+            viewed[slot] = turn.now.lane(0)
+            let bare = aion.world.probes.told(axis_of(rows[slot].lane(1) >> 16))
+            for j in 0u32..GRAINS { spots[aion.world.probes.slot_of(thread) * GRAINS + j] = bare }
+        }
     } else if turn.now.lane(3) == 0 && names[slot] > aion.world.probes.GONE {
         if aion.world.probes.is_unused(viewed[slot], turn) {
             names[slot] = aion.world.probes.GONE
@@ -663,7 +669,7 @@ pub fn root_kernel(
         } else {
             ages[slot] = aion.world.probes.watched(ages[slot], viewed[slot], turn)
         }
-    } else if names[slot] == aion.world.probes.GONE && aion.world.probes.is_last(names, slot) { names[slot] = 0 }
+    }
 }
 
 fn gleaming(ray: simd<u32, 4>, hit: simd<u32, 4>, sun: simd<f32, 4>) -> f32 {
@@ -726,7 +732,12 @@ pub fn knot_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, na
     let i = aion.world.probes.slot_of(thread)
     let ray = rays[i]
     let hit = hits[i]
-    if ray.lane(3) != 0 && (ray.lane(3) & SHAPING) == 0 { hits[i] = shade.uvec4(hit.lane(0), hit.lane(1), hit.lane(2), link(ray, hit, names, air)) }
+    if ray.lane(3) != 0 && (ray.lane(3) & SHAPING) == 0 {
+        let word = link(ray, hit, names, air)
+        if word == aion.world.probes.NOBODY {
+            hits[i] = shade.uvec4(hit.lane(0), hit.lane(1), hit.lane(2) | MISSING, HERE | colored(ray, hit, air))
+        } else { hits[i] = shade.uvec4(hit.lane(0), hit.lane(1), hit.lane(2), word) }
+    }
 }
 
 fn fitting(hit: simd<u32, 4>, over: simd<u32, 4>, kind: u32) -> u32 {
@@ -832,11 +843,12 @@ pub fn file_kernel(
         let first = bucket * LINKED
         let state = aion.world.probes.DONE
         let fresh = [0u32; 64]
+        let missing = false
         let behind = 0u32
         let close: f32 = 0.0
         for j in 0u32..LINKED {
             let hit = hits[first + j]
-            if hit.lane(3) == aion.world.probes.NOBODY { state = aion.world.probes.WANTS_LIGHT }
+            if (hit.lane(2) & MISSING) != 0 { missing = true }
             if (hit.lane(2) & MET) != 0 { close += 1.0 / shade.from_bits(hit).lane(0).max(TINY) }
             if (hit.lane(2) & BEHIND) != 0 { behind += 1 }
             fresh[j] = hit.lane(3)
@@ -862,7 +874,8 @@ pub fn file_kernel(
                 open[into + 1] = fence | (ROOMY * LINKED.to_f32() / (close * aion.world.probes.width(kind, air)).max(TINY)).clamp(0.0, 255.0).to_u32() << FENCES
             }
         }
-        ages[slot] = aion.world.probes.turned_to(ages[slot], state)
+        let age = aion.world.probes.turned_to(ages[slot], state)
+        ages[slot] = if missing && state == aion.world.probes.DONE { aion.world.probes.turned_to(age, aion.world.probes.WANTS_LIGHT) | aion.world.probes.HOLDS } else { age }
     }
 }
 
@@ -1112,7 +1125,7 @@ fn burning(sum: Sum, who: u32, count: f32, burn: [u32], bulbs: Bulbs) -> Sum {
     all
 }
 
-pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, bulbs: Bulbs, names: [u32], rows: [simd<u32, 4>], ages: [u32], links: [u32], burn: [u32], mut lent: [u32], mut viewed: [u32]) {
+pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, bulbs: Bulbs, names: [u32], rows: [simd<u32, 4>], ages: [u32], links: [u32], burn: [u32], mut lent: [u32], mut viewed: shade.Atomics) {
     let who = aion.world.probes.slot_of(thread)
     let half = turn.now.lane(2)
     let into = aion.world.probes.lent_at(who, 1 - half)
@@ -1120,7 +1133,10 @@ pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: 
     if aion.world.probes.answers(ages[aion.world.probes.SLOTS + who]) {
         let members = links[MEMBERS + who]
         let last = 0u32
-        if half == 0 && (turn.now.lane(0) + who) % (SLICES * TELLS) == 0 && viewed[aion.world.probes.SLOTS + who] > HOP { last = viewed[aion.world.probes.SLOTS + who] - HOP }
+        if half == 0 && (turn.now.lane(0) + who) % (SLICES * TELLS) == 0 {
+            let seen = aion.world.probes.last_view(ages[aion.world.probes.SLOTS + who], turn)
+            if seen > HOP { last = seen - HOP }
+        }
         let sum = Sum { light: shade.vec4(0.0, 0.0, 0.0, 0.0), same: shade.vec4(0.0, 0.0, 0.0, 0.0) }
         let count: f32 = 0.0
         for j in 0u32..GRAINS {
@@ -1128,7 +1144,7 @@ pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: 
                 let tie = links[PATCH_LINKS + who * GRAINS + j]
                 if (tie & 0xffff) == 0 { sum = plus(sum, aion.world.probes.sky_toward(aion.world.probes.front(tie >> 16), PATCH_WIDE, heaven, air), shade.splat3(0.0)) }
                 sum = thrown(sum, tie, half, lent, air)
-                if last > viewed[aion.world.probes.SLOTS + (tie & 0xffff)] { viewed[aion.world.probes.SLOTS + (tie & 0xffff)] = last }
+                if last > 0 && (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), last) }
                 count += 1.0
             }
         }
@@ -1168,7 +1184,7 @@ pub fn mover_kernel(
     mut rows: [simd<u32, 4>],
     mut ages: [u32],
     mut glow: [u32],
-    mut viewed: [u32],
+    mut viewed: shade.Atomics,
 ) {
     let who = thread.lane(1)
     let slot = aion.world.probes.FIRST_MOVER + who * 4
@@ -1206,7 +1222,7 @@ pub fn mover_kernel(
             }
             light = light + shade.xyz(one.light) * share
             same = same + shade.xyz(one.same) * share
-            if part == 0 { viewed[aion.world.probes.SLOTS + (tie & 0xffff)] = turn.now.lane(0) }
+            if part == 0 { if (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), turn.now.lane(0)) } }
         }
         free = free * (aion.world.probes.sky_upon(axis, heaven, air) * all / every.max(shade.splat3(TINY)))
         let sum = (light + free) / (shade.splat3(all) - same).max(shade.splat3(TINY))
@@ -1232,7 +1248,7 @@ pub fn glean_kernel(
     links: [u32],
     lent: [u32],
     mut young: [u32],
-    mut viewed: [u32],
+    mut viewed: shade.Atomics,
 ) {
     let slot = turn.now.lane(1) * (aion.world.probes.SLOTS / SLICES) + aion.world.probes.slot_in(thread, turn)
     let word = shade.uvec4(0, 0, 0, 0)
@@ -1273,7 +1289,7 @@ pub fn glean_kernel(
                 let age = ages[aion.world.probes.SLOTS + (tie & 0xffff)]
                 if !aion.world.probes.answers(age) && aion.world.probes.state(age) != aion.world.probes.VOID { waits += 1 }
             }
-            if is_telling { viewed[aion.world.probes.SLOTS + (tie & 0xffff)] = turn.now.lane(0) }
+            if is_telling { if (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), turn.now.lane(0)) } }
         }
         if (row.lane(3) & 7) != aion.world.probes.LOOSE { free = free * (aion.world.probes.sky_upon(aion.world.probes.front(row.lane(3) >> 16), heaven, air) * LINKED.to_f32() / every.max(shade.splat3(TINY))) }
         word = aion.world.probes.packed(whole(plus(sum, free, shade.splat3(0.0)), LINKED.to_f32()))
