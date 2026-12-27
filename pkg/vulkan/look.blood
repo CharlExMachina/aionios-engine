@@ -3,6 +3,7 @@ namespace aion.vulkan
 const ART: u64 = 16
 const CELLS: u64 = 16
 const BLOCK_BYTES: u64 = 16_384
+const PREPASS_PIXELS: f32 = 1.0
 const ROW_BYTES: u64 = 16
 const HEIGHT_FORMAT: aion.vk.Format = aion.vk.Format.R16_SFLOAT
 const DRAWN_THEN_SEEN: aion.vk.ImageUsageFlags = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT.with(aion.vk.ImageUsageFlags.SAMPLED)
@@ -75,6 +76,7 @@ struct Brush {
     art: Vec<Hanging>
     body: bool
     hides: bool
+    prepass: Option<u64>
     skinned: bool
     sides: u64
     idle: bool
@@ -170,6 +172,7 @@ linear struct Look {
     painted: Vec<u32>
     settles: Vec<bool>
     pipelines: Vec<Pipeline>
+    prepasses: Vec<Pipeline>
     front: Vec<Front>
     signal: u64
     layout: Layout
@@ -371,7 +374,7 @@ fn Suit.of(look: aion.scene.Look, index: u64) -> Suit needs { aion.shade.Shaders
     let paint = look.paints[index]
     if paint.idle { return Suit { vertex: [], fragment: [], bound: [] } }
     let moves = unpushed(look, index, paint.vertex_path())?
-    let vertex = if paint.is_still() { aion.shade.still_words(moves) } else { moves }
+    let vertex = if paint.is_still() || takes_prepass(look, paint) { aion.shade.still_words(moves) } else { moves }
     let fragment = if paint.fragment.is_empty() { [] } else { unpushed(look, index, "${paint.shaders}.${paint.fragment}")? }
     let first = aion.shade.Face.of(vertex)
     let second = aion.shade.Face.of(fragment)
@@ -433,6 +436,12 @@ fn fits(look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>, lists: Vec<u
     }
 }
 
+fn nearer(pass: aion.scene.Pass) -> aion.vk.CompareOp { if pass.reversed { aion.vk.CompareOp.GREATER_OR_EQUAL } else { aion.vk.CompareOp.LESS_OR_EQUAL } }
+
+fn takes_prepass(look: aion.scene.Look, paint: aion.scene.Paint) -> bool {
+    look.passes[paint.pass.to_u64()].smooth && paint.depth && paint.fill == .Whole && !paint.blend && paint.body.is_some()
+}
+
 fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint, samples: u32, tints: bool) -> Raster {
     let (inputs, attributes) = standing_inputs(paint)
     for k in 0..(if paint.body.is_none() { paint.lanes.len() } else { 0 }) {
@@ -447,14 +456,14 @@ fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint, samples: u32, tints
         }
     }
     let pass = look.passes[paint.pass.to_u64()]
-    let nearer = if pass.reversed { aion.vk.CompareOp.GREATER_OR_EQUAL } else { aion.vk.CompareOp.LESS_OR_EQUAL }
+    let nearer = nearer(pass)
     Raster {
         inputs
         attributes
         constants: []
         uses: paint.general()
         topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
-        depth: if !pass.depth { .Absent } else if paint.fill == .Within { .Kept(aion.vk.CompareOp.EQUAL) } else if paint.fill.is_glass() { .Kept(nearer) } else if paint.fill == .Wipe { .Tested(aion.vk.CompareOp.ALWAYS) } else if paint.depth { .Tested(nearer) } else { .Attached }
+        depth: if !pass.depth { .Absent } else if paint.fill == .Within { .Kept(aion.vk.CompareOp.EQUAL) } else if paint.fill.is_glass() { .Kept(nearer) } else if paint.fill == .Wipe { .Tested(aion.vk.CompareOp.ALWAYS) } else if takes_prepass(look, paint) { .Settable(nearer) } else if paint.depth { .Tested(nearer) } else { .Attached }
         blend: if paint.fill.is_glass() { if tints { .Glass } else { .Grey } } else if paint.fill == .Stain { .Stain } else if paint.blend { .Premultiplied } else { .Off }
         samples: if pass.smooth { grid(samples) } else { aion.vk.SampleCountFlags.COUNT_1 }
         format: match pass.into { .Screen => COLOR_FORMAT, .Overlay => PRINT.format, .Picture(i) => native(look.pictures[i.to_u64()].format) }
@@ -599,7 +608,7 @@ fn Look.new(
     errdefer front.drain_with() { move each => each.release(gpu) }
     let brushes: Vec<Brush> = []
     let fits = aion.scene.Fits.new(look)
-    let spares: Vec<Spare> = []
+    let (spares, prepasses): (Vec<Spare>, Vec<Recipe>) = ([], [])
     for i in 0..suits.len() {
         let paint = look.paints[i]
         if !paint.idle && paint.display is .Some(display) {
@@ -614,12 +623,18 @@ fn Look.new(
                 paint: i
             })
         }
+        let prepass: Option<u64> = .None
         if !paint.idle {
             let recipe = Recipe {
                 layout: layout.raw
                 vertex: std.mem.replace(mut suits[i].vertex, [])
                 fragment: std.mem.replace(mut suits[i].fragment, [])
                 raster: Raster.of(look, paint, samples, gpu.limits.tints)
+            }
+            if takes_prepass(look, paint) {
+                let own = Recipe { fragment: [], raster: Raster { depth: .Tested(nearer(look.passes[paint.pass.to_u64()])), mask: true, ..recipe.raster.clone() }, ..recipe.clone() }
+                prepass = .Some(prepasses.find_index({ each => each.vertex == own.vertex && each.raster.cull == own.raster.cull }) ?? prepasses.len())
+                if prepass == .Some(prepasses.len()) { prepasses.push(own) }
             }
             if paint.meanwhile.is_none() { recipes.push(recipe.clone()) }
             if paint.meanwhile.is_some() || paint.uses != 0 { spares.push(Spare { paint: i, recipe }) }
@@ -641,6 +656,7 @@ fn Look.new(
             art
             body: paint.body.is_some()
             hides: paint.cull_back
+            prepass
             skinned: is_skinned(paint)
             sides: look.sides(paint)
             idle: paint.idle
@@ -648,6 +664,10 @@ fn Look.new(
         })
     }
     for _ in 0..fits.seats() { pipelines.push_linear(layout.blank()) }
+    let early: Vec<Pipeline> = Vec.new_linear()
+    errdefer early.drain_with() { move pipeline => pipeline.release(gpu) }
+    for _ in prepasses { early.push_linear(layout.blank()) }
+    recipes.append_move(prepasses)
     let presses: Vec<Press> = Vec.new_linear()
     errdefer presses.drain_with() { move press => press.release(gpu) }
     let mills: Vec<Mill> = Vec.new_linear()
@@ -720,6 +740,7 @@ fn Look.new(
         painted: []
         settles: []
         pipelines
+        prepasses: early
         front
         signal: 0
         layout
@@ -765,11 +786,15 @@ fn Look.start(mut look: Look, made: [aion.vk.Pipeline]) needs { aion.scene.Kerne
         look.pipelines[i].raw = made[next]
         next += 1
     }
+    for i in 0..look.prepasses.len_linear() {
+        look.prepasses[i].raw = made[next]
+        next += 1
+    }
     look.wear_mills(made[next..])
 }
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { growing, live, ink, troupe, company, awaited, shelves, presses, mills, pipelines, front, layout, walls, tables, pool, extra, glasses, pictures, others, once, depths, overlay, .. } = look
+    let Look { growing, live, ink, troupe, company, awaited, shelves, presses, mills, pipelines, prepasses, front, layout, walls, tables, pool, extra, glasses, pictures, others, once, depths, overlay, .. } = look
     awaited.drain_with() { move each => each.release(gpu) }
     growing.drain_with() { move room => room.release(gpu) }
     live.release(gpu)
@@ -780,6 +805,7 @@ fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
     mills.drain_with() { move mill => mill.release(gpu) }
     presses.drain_with() { move press => press.release(gpu) }
     pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
+    prepasses.drain_with() { move pipeline => pipeline.release(gpu) }
     front.drain_with() { move each => each.release(gpu) }
     layout.release(gpu)
     walls.release(gpu)
@@ -1200,9 +1226,17 @@ fn Look.draw(
         let on = work.begin(look.layout, area, light, floor)
         on.view(upward(area))
         for draw in look.runs[i].of(frame.draws) {
+            let .Some(prepass) = look.prepass(draw, meshes, extent) else { continue }
+            on.use(look.prepasses.view_linear()[prepass])
+            look.paint(mut on, shelf, meshes, frame, draw)
+        }
+        for draw in look.runs[i].of(frame.draws) {
             if !draws_any(draw.part, meshes) { continue }
             if draw.tile is .Some(tile) { on.frame(tile) }
             on.use(look.pipelines.view_linear()[look.fits.seat(draw)])
+            if look.brush(draw).prepass is .Some(_) {
+                if look.prepass(draw, meshes, extent) is .Some(_) { on.test_depth(aion.vk.CompareOp.EQUAL, false) } else { on.test_depth(nearer(pass), true) }
+            }
             look.paint(mut on, shelf, meshes, frame, draw)
         }
         work = on.end()
@@ -1276,6 +1310,12 @@ fn Look.show(
     for draw in run.of(frame.draws) { look.paint(mut on, shelf, meshes, frame, draw) }
     over(mut on)
     on.end()
+}
+
+fn Look.prepass(look: Look, draw: aion.scene.Draw, meshes: Vec<Drawn>, extent: aion.vk.Extent2D) -> Option<u64> {
+    let .Some((mesh, count)) = crowded(draw.part) else { return .None }
+    let (pixels, triangles) = (extent.width.to_f32() * extent.height.to_f32() * draw.coverage, (meshes[mesh].count.to_u64() / 3 * count).to_f32())
+    if triangles == 0.0 || pixels < triangles * PREPASS_PIXELS { .None } else { look.brush(draw).prepass }
 }
 
 fn draws_any(part: aion.scene.Part, meshes: Vec<Drawn>) -> bool {
