@@ -25,6 +25,7 @@ pub struct Picture {
 pub enum Into {
     Screen
     Overlay
+    Depth
     Picture(u32)
 }
 
@@ -169,6 +170,7 @@ pub struct Body {
     pub points: u64
     pub places: Option<u64> = .None
     pub bends: Option<Bends> = .None
+    pub listing: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -274,6 +276,7 @@ const MOST_SEEN: u64 = 17
 const WORN: u64 = 4
 const MOST_CELLS: u64 = 16
 const MOST_CLIPPED: u64 = 1 << 23
+pub const ARGUMENTS: u64 = 5
 
 pub struct Outline {
     priv brushes: Vec<Brush>
@@ -388,11 +391,20 @@ pub fn Assets.gathered(a: Assets, look: Look, rows: [Vec<[f32; 4]>]) -> Assets f
 }
 
 pub fn Assets.drawn_with(a: Assets, edges: aion.present.Edges) -> Assets from { a } {
-    if edges == .Taa && a.look is .Some(look) && look.joined is .Some(route) {
-        let Route { pictures, passes, paints, kernels } = route.clone()
-        return Assets { look: .Some(Look { pictures, passes, paints, kernels, ..look.clone() }), ..a.clone() }
+    let .Some(look) = a.look else { return Assets { ..a.clone() } }
+    let own = if edges == .Taa && look.joined is .Some(route) { route.clone() } else { Route { pictures: look.pictures.clone(), passes: look.passes.clone(), paints: look.paints.clone(), kernels: look.kernels.clone() } }
+    if edges.samples() == 1 { own.share_depth() }
+    let Route { pictures, passes, paints, kernels } = own
+    Assets { look: .Some(Look { pictures, passes, paints, kernels, ..look.clone() }), ..a.clone() }
+}
+
+fn Route.share_depth(mut r: Route) {
+    let .Some(early) = r.passes.find_index({ pass => pass.into is .Depth }) else { return }
+    let (farthest, own) = (r.passes[early].depths, r.passes[early + 1].depths)
+    r.passes[early].depths = own
+    if farthest is .Some(from) && own is .Some(to) {
+        for kernel in mut r.kernels { for art in mut kernel.art { if art.from == .Picture(from) { art.from = .Picture(to) } } }
     }
-    Assets { ..a.clone() }
 }
 
 pub fn Look.turns(look: Look, all: Vec<Art>) -> bool {
@@ -418,7 +430,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32], streams: bool = true)
         sheets.push(bytes)
     }
     for i in 0..l.pictures.len() { if !l.pictures[i].is_drawable(Kernels.are_kept() && l.climbs(i.to_u32())) { fail wrong("picture", i) } }
-    for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) { fail wrong("pass", i) } }
+    for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) || l.passes[i].into is .Depth && !l.continues(i + 1) { fail wrong("pass", i) } }
     if !l.passes.any({ pass => pass.into == .Screen }) { fail Error { reason: "A look draws into the screen in at least one pass" } }
     let runs: Vec<Run> = []
     if !streams && !l.streams.is_empty() { fail wrong("stream", 0) }
@@ -521,6 +533,7 @@ fn Look.draws_into(l: Look, pass: Pass) -> bool {
     match pass.into {
         .Screen => true,
         .Overlay => !pass.smooth && !pass.depth,
+        .Depth => pass.smooth && pass.depth && pass.depths.is_some() && !pass.keep,
         .Picture(i) => match l.pictures.get_cloned(i.to_u64()) {
             .Some(Picture { format: .Relief, smaller, .. }) => pass.depth && pass.reversed && !pass.smooth && smaller == 0,
             .Some(Picture { format: .Depth, .. }) => false,
@@ -530,6 +543,8 @@ fn Look.draws_into(l: Look, pass: Pass) -> bool {
         },
     }
 }
+
+fn Look.continues(l: Look, at: u64) -> bool { l.passes.get_cloned(at) is .Some(pass) && pass.smooth && pass.depth && pass.reversed && pass.depths.is_some() && !(pass.into is .Depth) }
 
 fn Look.tiled(l: Look, pass: Pass) -> Option<(u32, u32)> {
     if pass.cover != .Whole && pass.into is .Picture(i) && l.pictures[i.to_u64()].size is .Fixed { .. } { .Some(l.pictures[i.to_u64()].on((1, 1), true)) } else { .None }
@@ -556,9 +571,11 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64, streams: bool) -> bool n
     if paint.uses != 0 && (paint.display.is_some() || paint.fragment.is_empty()) { return false }
     if paint.depth && !pass.depth || paint.display is .Some(display) && !l.can_show(paint, display) { return false }
     if l.holds_numbers(pass.into) && paint.mixes() { return false }
-    if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
+    let deep = l.is_cast(pass) || pass.into is .Depth
+    if paint.fragment.is_empty() && !deep || deep && !paint.depth || pass.into is .Depth && !(paint.fill == .Whole || paint.fill == .Mask) { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
     if paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
+    if paint.body is .Some(Body { places, bends, listing: .Some(_), .. }) && (places.is_none() || bends.is_some()) { return false }
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
     if streams {
         for lane in paint.lanes {
@@ -689,7 +706,8 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
     let fits = match brush.body {
         .None => part is .Loose { .. } | .Net { .. }
         .Some(Body { places: .None, .. }) => part is .Moved { .. }
-        .Some(Body { bends: .None, .. }) => part is .Many { .. }
+        .Some(Body { listing: .Some(_), .. }) => part is .Listed { .. }
+        .Some(Body { bends: .None, .. }) => part is .Many { .. } | .Counted { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
         .Some(Body { bends: .Some(.Played { .. }), .. }) => part is .Played { .. }
         .Some(Body { bends: .Some(.Kept { .. }), .. }) => part is .Kept { .. }
@@ -697,6 +715,8 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
     if !fits { return false }
     match part {
         .Many { mesh, places } => mesh.to_u64() < o.joints.len() && places.start + places.count <= f.places().len(),
+        .Counted { mesh, places, arguments } => mesh.to_u64() < o.joints.len() && places.start + places.count <= f.places().len() && o.has_room(arguments.stream, arguments.at.to_u64() + ARGUMENTS, f)
+        .Listed { mesh, listing, indices, arguments } => mesh.to_u64() < o.joints.len() && listing.to_u64() < f.rows.len() && indices.to_u64() < o.runs.len() && o.has_room(arguments.stream, arguments.at.to_u64() + ARGUMENTS, f)
         .Moved { mesh, .. } => mesh.to_u64() < o.joints.len(),
         .Bent { mesh, figures } => bends((o.joints.get_cloned(mesh.to_u64()) ?? 0).to_u64(), figures, f)
         .Played { mesh, chosen } => o.casts(o.joints.get_cloned(mesh.to_u64()) ?? 0, chosen, f)
@@ -711,6 +731,11 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
             .None => false,
         },
     }
+}
+
+fn Outline.has_room(o: Outline, stream: u32, words: u64, f: Frame) -> bool {
+    let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { return false }
+    words <= run.vertices * run.words || run.grows && f.rooms.any({ room => room.0 == stream && words <= room.1 })
 }
 
 fn Span.fits(s: Span, count: u64) -> bool { s.start <= count && s.count <= count - s.start }

@@ -1,0 +1,419 @@
+namespace aion.world.culling
+
+pub const CLUSTER: u32 = 64
+pub const BLOCK: u32 = 64
+pub const CHUNK: u32 = 256
+pub const TALLY: u32 = 48
+pub const MOST_LEVELS: u32 = 12
+pub const ROW: u32 = 65536
+pub const WIDE: u32 = 1024
+const CLOSE: f32 = 0.02
+const NEARLY: f32 = 1.00001
+const DEEPER: f32 = 1.000001
+const BLUR: f32 = 0.0078125
+const SPREAD: f32 = 0.004
+const EDGE: f32 = 0.00390625
+const FLATTEST: f32 = 0.000001
+const FEW: u32 = 3
+const SEVERAL: u32 = 7
+const SPOTS: [simd<f32, 2>; 4] = [shade.vec2(0.375, 0.125), shade.vec2(0.875, 0.375), shade.vec2(0.125, 0.625), shade.vec2(0.625, 0.875)]
+
+pub const OF_INSTANCES: u32 = 0
+pub const OF_CLUSTERS: u32 = 1
+pub const OF_TRIANGLES: u32 = 2
+pub const OF_FRESH: u32 = 3
+pub const START: u32 = 4
+pub const CLUSTER_GROUPS: u32 = 8
+pub const COARSE_GROUPS: u32 = 12
+pub const EXACT_GROUPS: u32 = 16
+pub const LIST_DRAW: u32 = 20
+pub const FRESH_DRAW: u32 = 25
+pub const WHOLE_DRAW: u32 = 30
+pub const LAST_DRAW: u32 = 35
+
+pub const CULL: u64 = 2
+pub const STEP: u64 = 3
+pub const INDICES: u64 = 5
+pub const BOXES: u64 = 6
+pub const SEEN: u64 = 7
+pub const DEEP: u64 = 8
+pub const LISTED: u64 = 9
+pub const CLUSTERS: u64 = 10
+pub const TRIANGLES: u64 = 11
+pub const TALLIES: u64 = 12
+pub const ORDER: u64 = 13
+pub const FARTHEST: u64 = 0
+
+@repr(C) @derive(Copy, shade.Rows)
+pub struct Cull {
+    pub screen: simd<f32, 4>
+    pub ball: simd<f32, 4>
+    pub shape: simd<u32, 4>
+    pub listing: simd<u32, 4>
+    pub seen: simd<u32, 4>
+    pub lists: simd<u32, 4>
+    pub rooms: simd<u32, 4>
+    pub out: simd<u32, 4>
+    pub levels: [simd<u32, 4>; 12]
+}
+
+@repr(C) @derive(Copy)
+pub struct Step { pub step: simd<u32, 4> }
+
+fn least(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+fn most(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+fn ones(word: u32) -> u32 {
+    let pairs = word - ((word >> 1) & 0x55555555)
+    let fours = (pairs & 0x33333333) + ((pairs >> 2) & 0x33333333)
+    let bytes = (fours + (fours >> 4)) & 0x0f0f0f0f
+    let halves = bytes + (bytes >> 8)
+    (halves + (halves >> 16)) & 63
+}
+
+fn index(indices: [u32], cull: Cull, at: u32) -> u32 { if cull.listing.lane(2) == 1 { (indices[at >> 1] >> ((at & 1) * 16)) & 65535 } else { indices[at] } }
+
+fn corner(points: [f32], at: u32) -> simd<f32, 4> { shade.vec4(points[at * 9], points[at * 9 + 1], points[at * 9 + 2], 1.0) }
+
+fn stands(places: [simd<u32, 4>], cull: Cull, instance: u32, air: aion.world.light.Air) -> shade.Mat4 {
+    let row = (cull.shape.lane(3) + instance) * 2
+    let stance = aion.shaders.place.stance(places[row + 1])
+    let at = shade.with_w(shade.xyz(shade.from_bits(places[row])), 1.0)
+    let zero = 0.0
+    air.clip.mul(shade.mat4(
+        shade.with_w(stance.put(shade.vec3(1.0, 0.0, 0.0)), zero),
+        shade.with_w(stance.put(shade.vec3(0.0, 1.0, 0.0)), zero),
+        shade.with_w(stance.put(shade.vec3(0.0, 0.0, 1.0)), zero),
+        at,
+    ))
+}
+
+fn laid(at: simd<f32, 4>, cull: Cull) -> simd<f32, 4> {
+    let back = 1.0 / at.lane(3)
+    shade.vec4((at.lane(0) * back * 0.5 + 0.5) * cull.screen.lane(0), (0.5 - at.lane(1) * back * 0.5) * cull.screen.lane(1), at.lane(2) * back, at.lane(3))
+}
+
+fn far(farthest: shade.Texture, deep: [f32], cull: Cull, level: u32, x: u32, y: u32) -> f32 {
+    if level == 0 { return farthest.read(shade.uvec2(x, y)).lane(0) }
+    let row = cull.levels[level]
+    deep[row.lane(0) + y * row.lane(1) + x]
+}
+
+@derive(Copy)
+struct Cells { pub x: u32, pub y: u32, pub last_x: u32, pub last_y: u32, pub level: u32, pub some: bool }
+
+fn floored(at: simd<f32, 2>) -> simd<f32, 2> { shade.vec2(at.lane(0).floor(), at.lane(1).floor()) }
+
+fn cells(low: simd<f32, 2>, high: simd<f32, 2>, cull: Cull, span: u32) -> Cells {
+    let from = floored((low - BLUR).max(shade.vec2(0.0, 0.0)))
+    let to = floored((high + BLUR).min(shade.xy(cull.screen) - 1.0))
+    if from.lane(0) > to.lane(0) || from.lane(1) > to.lane(1) { return Cells { x: 0, y: 0, last_x: 0, last_y: 0, level: 0, some: false } }
+    let (x, y, last_x, last_y) = (from.lane(0).to_u32(), from.lane(1).to_u32(), to.lane(0).to_u32(), to.lane(1).to_u32())
+    let level = 0u32
+    let levels = cull.screen.lane(2).to_u32()
+    while level + 1 < levels && most((last_x >> level) - (x >> level), (last_y >> level) - (y >> level)) > span { level += 1 }
+    Cells { x: x >> level, y: y >> level, last_x: last_x >> level, last_y: last_y >> level, level, some: true }
+}
+
+fn is_open(low: simd<f32, 2>, high: simd<f32, 2>, near: f32, cull: Cull, farthest: shade.Texture, deep: [f32]) -> bool {
+    let c = cells(low, high, cull, FEW)
+    if !c.some { return false }
+    let limit = near * NEARLY
+    for y in c.y..c.last_y + 1 { for x in c.x..c.last_x + 1 { if far(farthest, deep, cull, c.level, x, y) <= limit { return true } } }
+    false
+}
+
+fn is_seen(low: simd<f32, 4>, high: simd<f32, 4>, stand: shade.Mat4, cull: Cull, farthest: shade.Texture, deep: [f32]) -> bool {
+    let (from, to, near, close) = (shade.vec2(1000000000.0, 1000000000.0), shade.vec2(-1000000000.0, -1000000000.0), -1.0f32, false)
+    for k in 0..8 {
+        let at = stand.apply(shade.vec4(
+            if k & 1 == 0 { low.lane(0) } else { high.lane(0) },
+            if k & 2 == 0 { low.lane(1) } else { high.lane(1) },
+            if k & 4 == 0 { low.lane(2) } else { high.lane(2) },
+            1.0,
+        ))
+        if at.lane(3) <= CLOSE { close = true } else {
+            let spot = laid(at, cull)
+            from = from.min(shade.xy(spot))
+            to = to.max(shade.xy(spot))
+            near = near.max(spot.lane(2))
+        }
+    }
+    if close { return to.lane(0) >= from.lane(0) }
+    is_open(from, to, near, cull, farthest, deep)
+}
+
+pub fn boxes_kernel(thread: simd<u32, 4>, cull: Cull, points: [f32], indices: [u32], mut boxes: [simd<f32, 4>]) {
+    let c = thread.lane(0)
+    if c >= cull.shape.lane(1) { return }
+    let low = shade.splat3(1000000000.0)
+    let high = shade.splat3(-1000000000.0)
+    for i in c * CLUSTER * 3..least((c + 1) * CLUSTER, cull.shape.lane(2)) * 3 {
+        let at = shade.xyz(corner(points, index(indices, cull, i)))
+        low = low.min(at)
+        high = high.max(at)
+    }
+    let row = cull.listing.lane(3) + c * 2
+    boxes[row] = shade.with_w(low, 0.0)
+    boxes[row + 1] = shade.with_w(high, 0.0)
+}
+
+pub fn wipe_kernel(thread: simd<u32, 4>, step: Step, mut seen: [simd<u32, 4>]) {
+    let at = thread.lane(1) * ROW + thread.lane(0)
+    if at < step.step.lane(1) { seen[step.step.lane(0) + at] = shade.uvec4(0, 0, 0, 0) }
+}
+
+pub fn reset_kernel(thread: simd<u32, 4>, step: Step, mut tallies: [u32]) { tallies[step.step.lane(0) + thread.lane(0)] = 0 }
+
+pub fn halve_kernel(thread: simd<u32, 4>, step: Step, cull: Cull, farthest: shade.Texture, mut deep: [f32]) {
+    let level = step.step.lane(0)
+    let row = cull.levels[level]
+    if thread.lane(0) >= row.lane(1) || thread.lane(1) >= row.lane(2) { return }
+    let from = cull.levels[level - 1]
+    let (x, y) = (thread.lane(0) * 2, thread.lane(1) * 2)
+    let (right, down) = (least(x + 1, from.lane(1) - 1), least(y + 1, from.lane(2) - 1))
+    let across = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if level == 1 {
+        across = shade.vec4(farthest.read(shade.uvec2(x, y)).lane(0), farthest.read(shade.uvec2(right, y)).lane(0), farthest.read(shade.uvec2(x, down)).lane(0), farthest.read(shade.uvec2(right, down)).lane(0))
+    } else {
+        across = shade.vec4(deep[from.lane(0) + y * from.lane(1) + x], deep[from.lane(0) + y * from.lane(1) + right], deep[from.lane(0) + down * from.lane(1) + x], deep[from.lane(0) + down * from.lane(1) + right])
+    }
+    deep[row.lane(0) + thread.lane(1) * row.lane(1) + thread.lane(0)] = across.lane(0).min(across.lane(1)).min(across.lane(2).min(across.lane(3)))
+}
+
+pub fn instances_kernel(thread: simd<u32, 4>, cull: Cull, air: aion.world.light.Air, places: [simd<u32, 4>], farthest: shade.Texture, deep: [f32], mut listed: [u32], mut tallies: shade.Atomics) {
+    let instance = thread.lane(0)
+    if instance >= cull.shape.lane(0) { return }
+    let middle = shade.xyz(cull.ball)
+    if !is_seen(middle - cull.ball.lane(3), middle + cull.ball.lane(3), stands(places, cull, instance, air), cull, farthest, deep) { return }
+    let at = tallies.add(cull.lists.lane(3) + OF_INSTANCES, 1)
+    if at < cull.rooms.lane(0) { listed[cull.lists.lane(0) + at] = instance }
+}
+
+pub fn groups_kernel(step: Step, cull: Cull, mut tallies: [u32]) {
+    let base = cull.lists.lane(3)
+    let kind = step.step.lane(0)
+    let room = if kind == OF_CLUSTERS { cull.rooms.lane(1) } else { cull.rooms.lane(2) }
+    let groups = (least(tallies[base + kind], room) + 63) / 64
+    if kind == OF_INSTANCES {
+        tallies[base + CLUSTER_GROUPS] = (cull.shape.lane(1) + 63) / 64
+        tallies[base + CLUSTER_GROUPS + 1] = least(tallies[base], cull.rooms.lane(0))
+        tallies[base + CLUSTER_GROUPS + 2] = 1
+    } else {
+        let to = base + (if kind == OF_CLUSTERS { COARSE_GROUPS } else { EXACT_GROUPS })
+        tallies[to] = least(groups, WIDE)
+        tallies[to + 1] = (groups + WIDE - 1) / WIDE
+        tallies[to + 2] = 1
+    }
+}
+
+pub fn clusters_kernel(thread: simd<u32, 4>, cull: Cull, air: aion.world.light.Air, places: [simd<u32, 4>], boxes: [simd<f32, 4>], farthest: shade.Texture, deep: [f32], listed: [u32], mut clusters: [u32], mut tallies: shade.Atomics) {
+    let c = thread.lane(0)
+    if c >= cull.shape.lane(1) { return }
+    let instance = listed[cull.lists.lane(0) + thread.lane(1)]
+    let row = cull.listing.lane(3) + c * 2
+    if !is_seen(shade.xyz(boxes[row]), shade.xyz(boxes[row + 1]), stands(places, cull, instance, air), cull, farthest, deep) { return }
+    let at = tallies.add(cull.lists.lane(3) + OF_CLUSTERS, 1)
+    if at < cull.rooms.lane(1) { clusters[cull.lists.lane(1) + at] = instance * cull.shape.lane(1) + c }
+}
+
+@derive(Copy)
+struct Triangle { pub a: simd<f32, 4>, pub b: simd<f32, 4>, pub c: simd<f32, 4> }
+
+fn triangle(points: [f32], indices: [u32], cull: Cull, stand: shade.Mat4, at: u32) -> Triangle {
+    Triangle {
+        a: laid(stand.apply(corner(points, index(indices, cull, at * 3))), cull)
+        b: laid(stand.apply(corner(points, index(indices, cull, at * 3 + 1))), cull)
+        c: laid(stand.apply(corner(points, index(indices, cull, at * 3 + 2))), cull)
+    }
+}
+
+fn close_corners(t: Triangle) -> u32 {
+    (if t.a.lane(3) <= CLOSE { 1u32 } else { 0 }) + (if t.b.lane(3) <= CLOSE { 1u32 } else { 0 }) + (if t.c.lane(3) <= CLOSE { 1u32 } else { 0 })
+}
+
+fn turn(t: Triangle) -> f32 {
+    let u = shade.xy(t.b) - shade.xy(t.a)
+    let w = shade.xy(t.c) - shade.xy(t.a)
+    u.lane(0) * w.lane(1) - u.lane(1) * w.lane(0)
+}
+
+pub fn coarse_kernel(thread: simd<u32, 4>, cull: Cull, air: aion.world.light.Air, points: [f32], indices: [u32], places: [simd<u32, 4>], farthest: shade.Texture, deep: [f32], clusters: [u32], mut triangles: [u32], mut tallies: shade.Atomics) {
+    let base = cull.lists.lane(3)
+    let k = thread.lane(1) * ROW + thread.lane(0)
+    if k >= least(tallies.load(base + OF_CLUSTERS), cull.rooms.lane(1)) { return }
+    let which = clusters[cull.lists.lane(1) + k]
+    let c = which % cull.shape.lane(1)
+    let stand = stands(places, cull, which / cull.shape.lane(1), air)
+    let (low, high) = (0u32, 0u32)
+    let first = c * CLUSTER
+    for t in 0..least(CLUSTER, cull.shape.lane(2) - first) {
+        let at = triangle(points, indices, cull, stand, first + t)
+        let near = close_corners(at)
+        if near == 3 { continue }
+        if near == 0 {
+            if cull.listing.lane(1) == 0 && turn(at) > 0.0 { continue }
+            let from = shade.xy(at.a).min(shade.xy(at.b)).min(shade.xy(at.c)) - SPREAD
+            let to = shade.xy(at.a).max(shade.xy(at.b)).max(shade.xy(at.c)) + SPREAD
+            if !is_open(from, to, at.a.lane(2).max(at.b.lane(2)).max(at.c.lane(2)), cull, farthest, deep) { continue }
+        }
+        if t < 32 { low = low | 1u32 << t } else { high = high | 1u32 << (t - 32) }
+    }
+    let count = ones(low) + ones(high)
+    if count == 0 { return }
+    let at = tallies.add(base + OF_TRIANGLES, count)
+    if at + count > cull.rooms.lane(2) { return }
+    at += cull.lists.lane(2)
+    while low != 0 {
+        triangles[at] = which << 6 | low.trailing_zeros()
+        low = low & (low - 1)
+        at += 1
+    }
+    while high != 0 {
+        triangles[at] = which << 6 | (high.trailing_zeros() + 32)
+        high = high & (high - 1)
+        at += 1
+    }
+}
+
+fn is_drawn(t: Triangle, cull: Cull, farthest: shade.Texture, deep: [f32]) -> bool {
+    let low = shade.xy(t.a).min(shade.xy(t.b)).min(shade.xy(t.c))
+    let high = shade.xy(t.a).max(shade.xy(t.b)).max(shade.xy(t.c))
+    let area = turn(t)
+    if area.abs() < FLATTEST { return false }
+    let c = cells(low, high, cull, SEVERAL)
+    if !c.some { return false }
+    let size = (1u32 << c.level).to_f32()
+    let corner = shade.vec2(c.x.to_f32(), c.y.to_f32()) * size
+    let (a, b, e) = (shade.xy(t.a) - corner, shade.xy(t.b) - corner, shade.xy(t.c) - corner)
+    let way = shade.sign(area)
+    let across = shade.vec3(b.lane(1) - e.lane(1), e.lane(1) - a.lane(1), a.lane(1) - b.lane(1)) * way
+    let down = shade.vec3(e.lane(0) - b.lane(0), a.lane(0) - e.lane(0), b.lane(0) - a.lane(0)) * way
+    let start = -(across * shade.vec3(b.lane(0), e.lane(0), a.lane(0)) + down * shade.vec3(b.lane(1), e.lane(1), a.lane(1)))
+    let (u, w) = (b - a, e - a)
+    let (rise_b, rise_c) = (t.b.lane(2) - t.a.lane(2), t.c.lane(2) - t.a.lane(2))
+    let slope = shade.vec2(rise_b * w.lane(1) - rise_c * u.lane(1), rise_c * u.lane(0) - rise_b * w.lane(0)) / area
+    let level = t.a.lane(2) - shade.dot2(slope, a) + EDGE * (slope.lane(0).abs() + slope.lane(1).abs())
+    let top = t.a.lane(2).max(t.b.lane(2)).max(t.c.lane(2))
+    let sides = start + (across.abs() + down.abs()) * EDGE
+    let first = sides + (across + down + across.abs() + down.abs()) * (0.5 * size)
+    let rise = level + 0.5 * size * (slope.lane(0) + slope.lane(1) + slope.lane(0).abs() + slope.lane(1).abs())
+    for y in 0..c.last_y - c.y + 1 {
+        for x in 0..c.last_x - c.x + 1 {
+            let at = shade.vec2(x.to_f32(), y.to_f32())
+            if shade.any(first + (across * at.lane(0) + down * at.lane(1)) * size < shade.splat3(0.0)) { continue }
+            let behind = far(farthest, deep, cull, c.level, c.x + x, c.y + y)
+            if behind > (rise + size * shade.dot2(slope, at)).min(top) * DEEPER { continue }
+            if c.level > 0 { return true }
+            for k in 0..4 {
+                let spot = at + SPOTS[k]
+                if shade.any(sides + across * spot.lane(0) + down * spot.lane(1) < shade.splat3(0.0)) { continue }
+                if (level + shade.dot2(slope, spot)).min(top) * DEEPER >= behind { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn exact_kernel(thread: simd<u32, 4>, cull: Cull, air: aion.world.light.Air, points: [f32], indices: [u32], places: [simd<u32, 4>], farthest: shade.Texture, deep: [f32], triangles: [u32], tallies: [u32], mut seen: shade.Atomics) {
+    let k = thread.lane(1) * ROW + thread.lane(0)
+    if k >= least(tallies[cull.lists.lane(3) + OF_TRIANGLES], cull.rooms.lane(2)) { return }
+    let entry = triangles[cull.lists.lane(2) + k]
+    let which = entry >> 6
+    let t = entry & 63
+    let at = triangle(points, indices, cull, stands(places, cull, which / cull.shape.lane(1), air), which % cull.shape.lane(1) * CLUSTER + t)
+    if close_corners(at) == 0 && !is_drawn(at, cull, farthest, deep) { return }
+    seen.or(cull.seen.lane(1) + which * 2 + (t >> 5), 1u32 << (t & 31))
+    let _ = seen.add(cull.seen.lane(2) + which / BLOCK, 1)
+}
+
+pub fn sums_kernel(thread: simd<u32, 4>, cull: Cull, mut seen: [u32], mut tallies: [u32]) {
+    let sum = 0
+    for b in thread.lane(0) * CHUNK..least((thread.lane(0) + 1) * CHUNK, cull.seen.lane(3)) {
+        let count = seen[cull.seen.lane(2) + b]
+        seen[cull.seen.lane(2) + b] = sum
+        sum += count
+    }
+    tallies[cull.lists.lane(3) + TALLY + thread.lane(0)] = sum
+}
+
+pub fn line_up_kernel(cull: Cull, mut tallies: [u32]) {
+    let base = cull.lists.lane(3)
+    let sum = 0
+    for chunk in 0..(cull.seen.lane(3) + CHUNK - 1) / CHUNK {
+        let count = tallies[base + TALLY + chunk]
+        tallies[base + TALLY + chunk] = sum
+        sum += count
+    }
+    let room = cull.rooms.lane(3)
+    let start = tallies[0]
+    let held = least(sum, room - start)
+    let whole = tallies[base + OF_CLUSTERS] > cull.rooms.lane(1) || tallies[base + OF_TRIANGLES] > cull.rooms.lane(2) || held < sum
+    tallies[0] = start + held
+    tallies[base + START] = start
+    tallies[base + LIST_DRAW] = if whole { 0 } else { sum * 3 }
+    tallies[base + LIST_DRAW + 1] = 1
+    tallies[base + LIST_DRAW + 2] = cull.out.lane(1) + start * 3
+    tallies[base + LIST_DRAW + 3] = 0
+    tallies[base + LIST_DRAW + 4] = 0
+    tallies[base + WHOLE_DRAW] = cull.shape.lane(2) * 3
+    tallies[base + WHOLE_DRAW + 1] = if whole { cull.shape.lane(0) } else { 0 }
+    tallies[base + WHOLE_DRAW + 2] = 0
+    tallies[base + WHOLE_DRAW + 3] = 0
+    tallies[base + WHOLE_DRAW + 4] = 0
+    tallies[base + LAST_DRAW] = held * 3
+    tallies[base + LAST_DRAW + 1] = 1
+    tallies[base + LAST_DRAW + 2] = cull.out.lane(1) + start * 3
+    tallies[base + LAST_DRAW + 3] = 0
+    tallies[base + LAST_DRAW + 4] = 0
+}
+
+pub fn write_kernel(thread: simd<u32, 4>, cull: Cull, indices: [u32], seen: [u32], mut order: [u32], mut tallies: shade.Atomics) {
+    let which = thread.lane(1) * ROW + thread.lane(0)
+    if which >= cull.shape.lane(0) * cull.shape.lane(1) { return }
+    let own = cull.seen.lane(1) + which * 2
+    let (low, high) = (seen[own], seen[own + 1])
+    if low == 0 && high == 0 { return }
+    let base = cull.lists.lane(3)
+    let block = which / BLOCK
+    let start = tallies.load(base + START)
+    let at = start + seen[cull.seen.lane(2) + block] + tallies.load(base + TALLY + block / CHUNK)
+    for w in block * BLOCK * 2..which * 2 { at += ones(seen[cull.seen.lane(1) + w]) }
+    let (new_low, new_high) = (low, high)
+    if cull.out.lane(3) == 1 {
+        new_low = low & ~seen[cull.seen.lane(0) + which * 2]
+        new_high = high & ~seen[cull.seen.lane(0) + which * 2 + 1]
+    }
+    let count = ones(new_low) + ones(new_high)
+    let room = cull.rooms.lane(3)
+    let next = start
+    if count > 0 { next += tallies.add(base + OF_FRESH, count) }
+    let instance = which / cull.shape.lane(1) << cull.listing.lane(0)
+    let first = which % cull.shape.lane(1) * CLUSTER
+    for half in 0u32..2 {
+        let bits = if half == 0 { low } else { high }
+        let new_bits = if half == 0 { new_low } else { new_high }
+        while bits != 0 {
+            let bit = bits.trailing_zeros()
+            let from = (first + half * 32 + bit) * 3
+            for k in 0u32..3 {
+                let one = instance | index(indices, cull, from + k)
+                if at < room { order[cull.out.lane(1) + at * 3 + k] = one }
+                if new_bits >> bit & 1 == 1 && next < room { order[cull.out.lane(2) + next * 3 + k] = one }
+            }
+            at += 1
+            next += new_bits >> bit & 1
+            bits = bits & (bits - 1)
+        }
+    }
+}
+
+pub fn ends_kernel(cull: Cull, mut tallies: [u32]) {
+    let base = cull.lists.lane(3)
+    tallies[base + FRESH_DRAW] = if tallies[base + LIST_DRAW] > 0 { tallies[base + OF_FRESH] * 3 } else { 0 }
+    tallies[base + FRESH_DRAW + 1] = 1
+    tallies[base + FRESH_DRAW + 2] = cull.out.lane(2) + tallies[base + START] * 3
+    tallies[base + FRESH_DRAW + 3] = 0
+    tallies[base + FRESH_DRAW + 4] = 0
+}

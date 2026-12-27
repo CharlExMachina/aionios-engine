@@ -1,0 +1,395 @@
+namespace aion.world
+
+const CULLING_STREAMS: u32 = if aion.world.uses.DENSE { 8 } else { 0 }
+priv const DEPTH_LEVELS: u32 = 0
+priv const TRIANGLE_BITS: u32 = 1
+priv const CLUSTER_BOXES: u32 = 2
+priv const LISTED_INSTANCES: u32 = 3
+priv const LISTED_CLUSTERS: u32 = 4
+priv const LISTED_TRIANGLES: u32 = 5
+priv const TALLIES: u32 = 6
+priv const INDEX_LISTS: u32 = 7
+priv const MEASURE_BOXES: u32 = 0
+priv const WIPE_BITS: u32 = 1
+priv const RESET_TALLIES: u32 = 2
+priv const HALVE_DEPTH: u32 = 3
+priv const TEST_INSTANCES: u32 = 4
+priv const GROUP_CLUSTERS: u32 = 5
+priv const TEST_CLUSTERS: u32 = 6
+priv const GROUP_COARSE: u32 = 7
+priv const TEST_COARSE: u32 = 8
+priv const GROUP_EXACT: u32 = 9
+priv const TEST_EXACT: u32 = 10
+priv const SUM_BLOCKS: u32 = 11
+priv const LINE_UP_LISTS: u32 = 12
+priv const WRITE_LISTS: u32 = 13
+priv const END_LISTS: u32 = 14
+priv const CULLING_KERNELS: u32 = 15
+priv const CULL_ROWS: u32 = shade.row_count<aion.world.culling.Cull>().to_u32()
+priv const HEADER: u32 = 64
+priv const DETAILED: u32 = 16384
+priv const WORTHWHILE: u64 = 1_000_000
+priv const DRAWN_WHOLE: u64 = 6_000_000
+priv const GUESSED: u64 = 7_000_000
+priv const MOST_CLUSTERS: u64 = 1 << 26
+priv const FEWEST_CLUSTERS: u64 = 4096
+priv const FEWEST_TRIANGLES: u64 = 65536
+
+struct Listings { twins: Vec<u32>, cuts: Vec<u32>, solid: u32 }
+
+@derive(Copy)
+struct Dense { run: u64, form: u32, piece: u64, count: u64, first: u64, visible: u64 }
+
+@derive(Copy)
+struct Listed { dense: Dense, mesh: u32, clusters: u32, blocks: u32, wiped: (u32, u32), tallies: u32, places: aion.scene.Span, block: u32, listing: u32 }
+
+@derive(Copy)
+struct Early { paint: u32, blocks: [u32; 2], count: u64, part: aion.scene.Part }
+
+struct Culling {
+    listings: Listings
+    open: Vec<bool>
+    size: (u32, u32)
+    dense: Vec<Dense>
+    held: Vec<Dense>
+    sees: Vec<u64>
+    saw: Vec<u64>
+    half: u32
+    knows: bool
+    waits: bool
+    guesses: bool
+    boxes: Vec<u32>
+    measured: Vec<bool>
+    box_rows: u32
+    each: Vec<Listed>
+    early: Vec<Early>
+    levels: u32
+    total: u64
+}
+
+fn Listings.new() -> Listings { Listings { twins: [], cuts: [], solid: 0 } }
+
+fn Culling.new(move listings: Listings, move open: Vec<bool>) -> Culling {
+    Culling { listings, open, size: (0, 0), dense: [], held: [], sees: [], saw: [], half: 0, knows: false, waits: false, guesses: false, boxes: [], measured: [], box_rows: 0, each: [], early: [], levels: 0, total: 0 }
+}
+
+fn is_detailed(piece: aion.scene.Piece) -> bool { piece.versions == 1 && piece.triangles >= DETAILED }
+
+fn Stock.is_dense(s: Stock) -> bool {
+    if !aion.world.uses.DENSE { return false }
+    for i in 0..s.forms.len() { if !s.forms[i].glass && s.forms[i].skin is .None && s.forms[i].mover is .None && !s.forms[i].live && is_detailed(s.piece(i)) { return true } }
+    false
+}
+
+fn culling_streams(mut look: aion.scene.Look, empty: [u8]) {
+    for _ in 0..CULLING_STREAMS { look.streams.push(aion.scene.Stream { cells: [.F32x4], data: .U8(empty), grows: true }) }
+}
+
+fn list_of(name: str, slot: u64, stream: u32) -> aion.scene.List { aion.scene.List { name: name.clone(), slot, stream } }
+
+fn culling_kernels() -> Vec<aion.scene.Kernel> {
+    let (cull, step) = (rows("cull", aion.world.culling.CULL, CULL_ROWS), rows("step", aion.world.culling.STEP, 1))
+    let farthest = read("farthest", aion.world.culling.FARTHEST, EARLY)
+    let mesh = Option.Some(aion.scene.MeshLists { points: BufferSlot.Points.slot(), indices: aion.world.culling.INDICES })
+    let places = Option.Some(BufferSlot.Places.slot())
+    let (deep, bits, boxes) = (list_of("deep", aion.world.culling.DEEP, DEPTH_LEVELS), list_of("seen", aion.world.culling.SEEN, TRIANGLE_BITS), list_of("boxes", aion.world.culling.BOXES, CLUSTER_BOXES))
+    let (instances, clusters, triangles) = (list_of("listed", aion.world.culling.LISTED, LISTED_INSTANCES), list_of("clusters", aion.world.culling.CLUSTERS, LISTED_CLUSTERS), list_of("triangles", aion.world.culling.TRIANGLES, LISTED_TRIANGLES))
+    let (tallies, order) = (list_of("tallies", aion.world.culling.TALLIES, TALLIES), list_of("order", aion.world.culling.ORDER, INDEX_LISTS))
+    let grouping = culler("groups_kernel", [step.clone(), cull.clone()], [], [tallies.clone()])
+    [
+        aion.scene.Kernel { mesh, ..culler("boxes_kernel", [cull.clone()], [], [boxes.clone()]) }
+        culler("wipe_kernel", [step.clone()], [], [bits.clone()])
+        culler("reset_kernel", [step.clone()], [], [tallies.clone()])
+        aion.scene.Kernel { group: [8, 8], art: [farthest.clone()], apart: false, ..culler("halve_kernel", [step, cull.clone()], [], [deep.clone()]) }
+        aion.scene.Kernel { places, art: [farthest.clone()], ..culler("instances_kernel", [cull.clone(), air()], [deep.clone()], [instances.clone(), tallies.clone()]) }
+        grouping.clone()
+        aion.scene.Kernel { places, art: [farthest.clone()], ..culler("clusters_kernel", [cull.clone(), air()], [boxes, deep.clone(), instances], [clusters.clone(), tallies.clone()]) }
+        grouping.clone()
+        aion.scene.Kernel { mesh, places, art: [farthest.clone()], ..culler("coarse_kernel", [cull.clone(), air()], [deep.clone(), clusters], [triangles.clone(), tallies.clone()]) }
+        grouping
+        aion.scene.Kernel { mesh, places, art: [farthest], ..culler("exact_kernel", [cull.clone(), air()], [deep, triangles, tallies.clone()], [bits.clone()]) }
+        culler("sums_kernel", [cull.clone()], [], [bits.clone(), tallies.clone()])
+        aion.scene.Kernel { apart: false, ..culler("line_up_kernel", [cull.clone()], [], [tallies.clone()]) }
+        aion.scene.Kernel { mesh, ..culler("write_kernel", [cull.clone()], [bits], [order, tallies.clone()]) }
+        culler("ends_kernel", [cull], [], [tallies])
+    ]
+}
+
+fn culler(name: str, move blocks: Vec<aion.scene.Block>, move reads: Vec<aion.scene.List>, move writes: Vec<aion.scene.List>) -> aion.scene.Kernel {
+    aion.scene.Kernel { before: SCENE, shaders: "aion.world.culling", name: name.clone(), group: [64, 1], blocks, reads, writes, apart: true }
+}
+
+fn can_list(paint: aion.scene.Paint) -> bool {
+    paint.pass == SCENE && paint.body is .Some(body) && body.places.is_some() && body.bends.is_none() && !paint.fill.is_glass() && paint.vertex_name() == "lit_vertex"
+        && (paint.vertex_home().starts_with("aion.world.light") || paint.vertex_home().starts_with(CLOTH))
+}
+
+fn listed(paint: aion.scene.Paint, pass: u32) -> aion.scene.Paint {
+    let own = paint.clone()
+    own.pass = pass
+    own.vertex = "${paint.vertex_home()}.listed_${paint.vertex_name()}"
+    if own.body is .Some(body) { own.body = .Some(aion.scene.Body { listing: .Some(BufferSlot.Listing.slot()), ..body }) }
+    own.blocks = []
+    for block in paint.blocks {
+        own.blocks.push(block.clone())
+        if block.slot == BufferSlot.Air.slot() { own.blocks.push(rows("listing", BufferSlot.Listing.slot(), 1)) }
+    }
+    own
+}
+
+fn list(mut all: Vec<aion.scene.Paint>) -> Listings {
+    let own = Listings.new()
+    for i in 0..all.len() {
+        own.twins.push(0)
+        own.cuts.push(0)
+        if !can_list(all[i]) { continue }
+        own.twins[i] = all.len().to_u32()
+        let twin = listed(all[i], SCENE)
+        if twin.meanwhile is .Some(other) { twin.meanwhile = .Some(own.twins[other.to_u64()]) }
+        all.push(twin)
+        if all[i].fill != .Mask { continue }
+        own.cuts[i] = all.len().to_u32()
+        all.push(listed(all[i], EARLY))
+        all.push(aion.scene.Paint { pass: EARLY, ..all[i].clone() })
+    }
+    own.solid = all.len().to_u32()
+    let solid = aion.scene.Paint { pass: EARLY, blocks: [air()], vertex: "lit_vertex", ..caster(EARLY) }
+    all.push(listed(solid, EARLY))
+    all.push(solid)
+    own
+}
+
+fn World.culling_kernels(w: World) -> u32 { if aion.world.uses.DENSE && !w.culling.listings.twins.is_empty() { CULLING_KERNELS } else { 0 } }
+
+fn Culling.forget(mut c: Culling) {
+    c.boxes.clear()
+    c.knows = false
+    c.waits = false
+}
+
+fn World.can_cull(w: World, run: Run) -> bool {
+    if run.count == 0 || w.bends(run.form) || run.form.to_u64() >= w.culling.open.len() { return false }
+    let (coat, piece) = (w.coats[run.form.to_u64()], w.pieces.each[run.piece])
+    let clusters = aion.scene.parts(piece.triangles, aion.world.culling.CLUSTER).to_u64()
+    coat.sides == 0 && is_detailed(piece) && w.culling.listings.twins[coat.paint.to_u64()] != 0 && !(aion.world.uses.MIRRORS && w.mirrors && coat.is_smooth())
+        && run.count * clusters < MOST_CLUSTERS && run.count << shift_of(piece.points) < 1 << 32
+}
+
+fn shift_of(points: u32) -> u64 { 32 - (std.num.max(points, 2) - 1).leading_zeros().to_u64() }
+
+fn Crowd.count_visible(c: Crowd, run: Run, sight: Sight, first: u64, mut sees: Vec<u64>) -> u64 {
+    let (count, herd, last) = (0u64, run.start / WIDE, (run.start + run.count + WIDE - 1) / WIDE)
+    while herd < last {
+        let herds = c.herds.seen[herd]
+        while herds != 0 {
+            let at = (herd + herds.trailing_zeros().to_u64()) * WIDE
+            herds &= herds - 1
+            let seen = within(sight.sees(c.balls(at, sight.eye)), run.start + run.count - at)
+            count += seen.popcount().to_u64()
+            while seen != 0 {
+                let i = first + c.of[at + seen.trailing_zeros().to_u64()].to_u64()
+                sees[i / 64] |= 1 << (i % 64)
+                seen &= seen - 1
+            }
+        }
+        herd += WIDE
+    }
+    count
+}
+
+fn Culling.is_same_scene(c: Culling, size: (u32, u32)) -> bool {
+    if !c.knows || c.size != size || c.dense.len() != c.held.len() { return false }
+    for i in 0..c.dense.len() {
+        let (now, was) = (c.dense[i], c.held[i])
+        if now.form != was.form || now.piece != was.piece || now.count != was.count { return false }
+    }
+    let (both, all) = (0u64, 0u64)
+    for i in 0..c.sees.len() {
+        both += (c.sees[i] & c.saw[i]).popcount()
+        all += c.sees[i].popcount()
+    }
+    both * 2 >= all
+}
+
+fn World.find_dense(mut w: World, view: aion.scene.Viewport, sight: Sight) -> u64 {
+    std.mem.swap(mut w.culling.dense, mut w.culling.held)
+    std.mem.swap(mut w.culling.sees, mut w.culling.saw)
+    w.culling.dense.clear()
+    w.culling.sees.clear()
+    w.culling.each.clear()
+    if w.culling.listings.twins.is_empty() || !w.occlusion_culling || !view.culls { return 0 }
+    let (total, first) = (0u64, 0u64)
+    for r in 0..w.runs.len() {
+        let run = w.runs[r]
+        if !w.can_cull(run) { continue }
+        while w.culling.sees.len() * 64 < first + run.count { w.culling.sees.push(0) }
+        let visible = w.crowd.count_visible(run, sight, first, mut w.culling.sees)
+        total += visible * w.pieces.each[run.piece].triangles.to_u64()
+        w.culling.dense.push(Dense { run: r, form: run.form, piece: run.piece, count: run.count, first, visible })
+        first += run.count
+    }
+    total
+}
+
+fn World.plan_culling(mut w: World, view: aion.scene.Viewport, sight: Sight, mut out: aion.scene.Frame) {
+    let total = w.find_dense(view, sight)
+    let (size, waited) = ((view.width, view.height), std.mem.replace(mut w.culling.waits, false))
+    let same = w.culling.is_same_scene(size)
+    w.culling.knows = false
+    if total < WORTHWHILE { return }
+    if !same && !waited && total <= DRAWN_WHOLE {
+        w.culling.waits = true
+        return
+    }
+    w.culling.knows = true
+    w.culling.guesses = !same
+    w.culling.size = size
+    w.culling.total = total
+    w.culling.half = 1 - w.culling.half
+    w.lay_boxes()
+    w.lay_out(mut out)
+}
+
+fn World.lay_boxes(mut w: World) {
+    if !w.culling.boxes.is_empty() { return }
+    w.culling.box_rows = 0
+    w.culling.measured.clear()
+    for piece in w.pieces.each {
+        w.culling.boxes.push(w.culling.box_rows)
+        w.culling.measured.push(false)
+        if is_detailed(piece) { w.culling.box_rows += 2 * aion.scene.parts(piece.triangles, aion.world.culling.CLUSTER) }
+    }
+}
+
+fn words(a: u32, b: u32, c: u32, d: u32) -> [f32; 4] { [std.f32.from_bits(a), std.f32.from_bits(b), std.f32.from_bits(c), std.f32.from_bits(d)] }
+
+fn World.lay_out(mut w: World, mut out: aion.scene.Frame) {
+    let (width, height) = w.culling.size
+    let pixels = width.to_u64() * height.to_u64()
+    let levels: [[f32; 4]; 12] = [[0.0; 4]; 12]
+    let (wide, high, deep) = (width, height, 0u32)
+    levels[0] = words(0, wide, high, 0)
+    w.culling.levels = 1
+    while std.num.max(wide, high) > 4 && w.culling.levels < aion.world.culling.MOST_LEVELS {
+        wide = aion.scene.parts(wide, 2)
+        high = aion.scene.parts(high, 2)
+        levels[w.culling.levels.to_u64()] = words(deep, wide, high, 0)
+        deep += wide * high
+        w.culling.levels += 1
+    }
+    let room = pixels / 2
+    let (bits, tallies, instances, clusters, triangles) = (0u32, HEADER, 0u32, 0u32, 0u32)
+    let at = aion.world.culling.Cull_ROW
+    for dense in w.culling.dense {
+        let piece = w.pieces.each[dense.piece]
+        let run = w.runs[dense.run]
+        let places = out.pick(run.count) { mut to =>
+            let _ = std.slice.copy_from(mut to[0..run.count], w.now[run.form.to_u64()][0..run.count])
+            aion.scene.Pick { count: run.count }
+        }
+        let own = aion.scene.parts(piece.triangles, aion.world.culling.CLUSTER)
+        let all = run.count.to_u32() * own
+        let words_of_half = aion.scene.parts(all * 2, 4) * 4
+        let blocks = aion.scene.parts(all, aion.world.culling.BLOCK)
+        let words_of_blocks = aion.scene.parts(blocks, 4) * 4
+        let (first_half, sums, last_half) = (bits, bits + words_of_half, bits + words_of_half + words_of_blocks)
+        let (was, now) = if w.culling.half == 0 { (last_half, first_half) } else { (first_half, last_half) }
+        let share = dense.visible * piece.triangles.to_u64()
+        let cluster_room = std.num.min(run.count * own.to_u64(), pixels / 4 * share / w.culling.total + FEWEST_CLUSTERS).to_u32()
+        let triangle_room = std.num.min(run.count * piece.triangles.to_u64(), pixels * share / w.culling.total + FEWEST_TRIANGLES).to_u32()
+        let block = out.rows.len().to_u32()
+        let rows = out.blank(CULL_ROWS)
+        rows[at.screen] = [width.to_f32(), height.to_f32(), w.culling.levels.to_f32(), 0.0]
+        rows[at.ball] = piece.ball
+        rows[at.shape] = words(run.count.to_u32(), own, piece.triangles, places.start.to_u32())
+        rows[at.listing] = words(shift_of(piece.points).to_u32(), if w.culling.open[run.form.to_u64()] { 1 } else { 0 }, if aion.scene.is_short(piece.points.to_u64()) { 1 } else { 0 }, w.culling.boxes[dense.piece])
+        rows[at.seen] = words(was, now, sums, blocks)
+        rows[at.lists] = words(instances, clusters, triangles, tallies)
+        rows[at.rooms] = words(run.count.to_u32(), cluster_room, triangle_room, room.to_u32())
+        rows[at.out] = words(0, w.culling.half * room.to_u32() * 3, 6 * room.to_u32(), if w.culling.guesses { 0 } else { 1 })
+        for k in 0..levels.len { rows[at.levels + k] = levels[k] }
+        let listing = out.block([words(shift_of(piece.points).to_u32(), (1 << shift_of(piece.points)).to_u32() - 1, places.start.to_u32(), 0)])
+        let wiped = (std.num.min(now, sums) / 4, (words_of_half + words_of_blocks) / 4)
+        w.culling.each.push(Listed { dense, mesh: piece.meshes[0], clusters: own, blocks, wiped, tallies, places, block, listing })
+        bits = last_half + words_of_half
+        tallies += aion.world.culling.TALLY + aion.scene.parts(blocks, aion.world.culling.CHUNK)
+        instances += run.count.to_u32()
+        clusters += cluster_room
+        triangles += triangle_room
+    }
+    for (stream, count) in [(DEPTH_LEVELS, deep), (TRIANGLE_BITS, bits), (CLUSTER_BOXES, w.culling.box_rows * 4), (LISTED_INSTANCES, instances), (LISTED_CLUSTERS, clusters), (LISTED_TRIANGLES, triangles), (TALLIES, tallies), (INDEX_LISTS, 9 * room.to_u32())] { out.rooms.push((stream, count.to_u64())) }
+}
+
+fn long(count: u32) -> aion.scene.Grid { .Of { wide: std.num.min(count, aion.world.culling.ROW), high: aion.scene.parts(count, aion.world.culling.ROW) } }
+
+fn World.run_culling(mut w: World, air: u32, mut out: aion.scene.Frame) {
+    if w.culling.each.is_empty() { return }
+    let first = TIDES + MIRROR_KERNELS + if aion.world.uses.MORPHS { w.playing.morphs[0].faces.len().to_u32() } else { 0 }
+    let steps = out.rows.len().to_u32()
+    for kind in [aion.world.culling.OF_INSTANCES, aion.world.culling.OF_CLUSTERS, aion.world.culling.OF_TRIANGLES] { let _ = out.block([words(kind, 0, 0, 0)]) }
+    for one in w.culling.each {
+        if w.culling.measured[one.dense.piece] { continue }
+        w.culling.measured[one.dense.piece] = true
+        out.run_on(one.mesh, first + MEASURE_BOXES, [one.block], long(one.clusters))
+    }
+    for one in w.culling.each { out.run(first + WIPE_BITS, [out.block([words(one.wiped.0, one.wiped.1, 0, 0)])], long(one.wiped.1)) }
+    out.run(first + RESET_TALLIES, [out.block([words(0, 0, 0, 0)])], .Of { wide: aion.world.culling.LAST_DRAW, high: 1 })
+    for one in w.culling.each { out.run(first + RESET_TALLIES, [out.block([words(one.tallies, 0, 0, 0)])], .Of { wide: aion.world.culling.LAST_DRAW, high: 1 }) }
+    let (wide, high) = w.culling.size
+    for level in 1..w.culling.levels {
+        wide = aion.scene.parts(wide, 2)
+        high = aion.scene.parts(high, 2)
+        out.run(first + HALVE_DEPTH, [out.block([words(level, 0, 0, 0)]), w.culling.each[0].block], .Of { wide, high })
+    }
+    for one in w.culling.each { out.run(first + TEST_INSTANCES, [one.block, air], .Of { wide: one.dense.count.to_u32(), high: 1 }) }
+    for one in w.culling.each { out.run(first + GROUP_CLUSTERS, [steps, one.block], .Of { wide: 1, high: 1 }) }
+    for one in w.culling.each { out.run(first + TEST_CLUSTERS, [one.block, air], one.told(aion.world.culling.CLUSTER_GROUPS)) }
+    for one in w.culling.each { out.run(first + GROUP_COARSE, [steps + 1, one.block], .Of { wide: 1, high: 1 }) }
+    for one in w.culling.each { out.run_on(one.mesh, first + TEST_COARSE, [one.block, air], one.told(aion.world.culling.COARSE_GROUPS)) }
+    for one in w.culling.each { out.run(first + GROUP_EXACT, [steps + 2, one.block], .Of { wide: 1, high: 1 }) }
+    for one in w.culling.each { out.run_on(one.mesh, first + TEST_EXACT, [one.block, air], one.told(aion.world.culling.EXACT_GROUPS)) }
+    for one in w.culling.each { out.run(first + SUM_BLOCKS, [one.block], .Of { wide: aion.scene.parts(one.blocks, aion.world.culling.CHUNK), high: 1 }) }
+    for one in w.culling.each { out.run(first + LINE_UP_LISTS, [one.block], .Of { wide: 1, high: 1 }) }
+    for one in w.culling.each { out.run_on(one.mesh, first + WRITE_LISTS, [one.block], long(one.dense.count.to_u32() * one.clusters)) }
+    for one in w.culling.each { out.run(first + END_LISTS, [one.block], .Of { wide: 1, high: 1 }) }
+}
+
+fn Listed.arguments(l: Listed, at: u32) -> aion.scene.Arguments { aion.scene.Arguments { stream: TALLIES, at: l.tallies + at } }
+
+fn Listed.told(l: Listed, at: u32) -> aion.scene.Grid { .Counted(l.arguments(at)) }
+
+fn Listed.part(l: Listed, at: u32) -> aion.scene.Part { .Listed { mesh: l.mesh, listing: l.listing, indices: INDEX_LISTS, arguments: l.arguments(at) } }
+
+fn Crowd.glance(mut c: Crowd, run: Run, piece: aion.scene.Piece, mut sight: Sight, turning: Option<u32>, mut traced: Vec<Traced>) {
+    c.sift(run, piece, mut sight)
+    if turning is .Some(turn) { c.moved_at(run, piece.meshes[0], 0, turn, mut traced) }
+    c.picks[0].clear()
+}
+
+fn World.model_listed(mut w: World, one: Listed, mut sight: Sight, stuff: u32, turning: Option<u32>, air: u32, mut out: aion.scene.Frame) {
+    let run = w.runs[one.dense.run]
+    let coat = w.coats[run.form.to_u64()]
+    if aion.world.uses.MARK && w.may_shine(coat) && w.now[run.form.to_u64()][0..run.count].any({ place => place.tint[3] != 0 }) { coat.sleek = .Some(0.0) }
+    let paint = if coat.cut is .Some(cut) { w.culling.listings.cuts[cut.to_u64()] } else { w.culling.listings.solid }
+    if w.culling.guesses {
+        let ends: [u64; 5] = [0; 5]
+        let near = out.pick(run.count) { mut room =>
+            let (own, piece): (view [aion.scene.Place], view aion.scene.Piece) = (w.now[run.form.to_u64()][0..run.count], w.pieces.each[run.piece])
+            w.crowd.nearest_first(own, run, piece, mut sight, mut w.queue, mut ends, mut room, turning, mut w.past.traced)
+        }
+        let count = std.num.min(near.count, (one.dense.visible * GUESSED + w.culling.total - 1) / w.culling.total)
+        if count > 0 { w.culling.early.push(Early { paint: paint + 1, blocks: [air, 0], count: 1, part: .Many { mesh: one.mesh, places: aion.scene.Span { start: near.start, count } } }) }
+    } else {
+        w.crowd.glance(run, w.pieces.each[run.piece], mut sight, turning, mut w.past.traced)
+        w.culling.early.push(Early { paint, blocks: [air, one.listing], count: 2, part: one.part(aion.world.culling.LAST_DRAW) })
+    }
+    let whole = aion.scene.Part.Counted { mesh: one.mesh, places: one.places, arguments: one.arguments(aion.world.culling.WHOLE_DRAW) }
+    let own = Dressed { coat, stuff: stuff + run.form * aion.world.light.KINDS, numbers: .None, part: one.part(aion.world.culling.LIST_DRAW), far: 0.0, fresh: .Some(one.part(aion.world.culling.FRESH_DRAW)) }
+    w.dress(own)
+    w.dress(Dressed { part: whole, fresh: .None, ..own })
+}
+
+fn World.draw_early(mut w: World, mut out: aion.scene.Frame) {
+    for one in w.culling.early { out.draw(one.paint, one.blocks[..one.count], one.part) }
+    w.culling.early.clear()
+}
