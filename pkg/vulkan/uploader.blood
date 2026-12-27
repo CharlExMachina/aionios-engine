@@ -1,0 +1,205 @@
+namespace aion.vulkan
+
+const STAGING_BYTES: u64 = 4 << 20
+const STAGING_SLOTS: u64 = 2
+const STAGING_ALIGNMENT: u64 = 16
+
+linear struct StagingSlot {
+    staging: MappedBuffer
+    immediate: ImmediateCommands
+    in_flight: bool
+}
+
+linear struct Uploader {
+    staging_slots: Vec<StagingSlot>
+    slot_index: u64
+    used: u64
+    open_images: Vec<(aion.vk.Image, u32)>
+    image_copies: Vec<(aion.vk.Image, aion.vk.BufferImageCopy)>
+    buffer_copies: Vec<(aion.vk.Buffer, aion.vk.BufferCopy)>
+    closed: Vec<(aion.vk.Image, u32)>
+}
+
+fn Uploader.new() -> Uploader { Uploader { staging_slots: Vec.new_linear(), slot_index: 0, used: 0, open_images: [], image_copies: [], buffer_copies: [], closed: [] } }
+
+fn Gpu.staging_slot(gpu: Gpu) -> StagingSlot needs { Live } fails { aion.vk.Refused, Error } {
+    let staging = gpu.staging_buffer(STAGING_BYTES, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    errdefer staging.release(gpu)
+    StagingSlot { immediate: gpu.immediate_commands()?, staging, in_flight: false }
+}
+
+fn StagingSlot.release(move staging_slot: StagingSlot, gpu: Gpu) needs { Live } {
+    let StagingSlot { staging, immediate, .. } = staging_slot
+    immediate.release(gpu)
+    staging.release(gpu)
+}
+
+fn Uploader.release(move uploader: Uploader, gpu: Gpu) needs { Live } {
+    if uploader.staging_slots.view_linear().any({ staging_slot => staging_slot.in_flight }) { report_close_error(try gpu.device.wait_idle()) }
+    let Uploader { staging_slots, .. } = uploader
+    staging_slots.drain_with() { move staging_slot => staging_slot.release(gpu) }
+}
+
+fn StagingSlot.wait_idle(mut staging_slot: StagingSlot, gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    if !staging_slot.in_flight { return }
+    gpu.wait(staging_slot.immediate.done)?
+    staging_slot.in_flight = false
+}
+
+fn Uploader.flush(mut uploader: Uploader, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    let staging_slot = uploader.staging_slots.view_linear()[uploader.slot_index]
+    let (from, runner) = (staging_slot.staging.raw, staging_slot.immediate.raw)
+    let work = gpu.record(runner)?
+    for (image, levels) in uploader.open_images { work.barrier(image, mips(aion.vk.ImageAspectFlags.COLOR, 0, levels), UNDEFINED_IMAGE, TRANSFER_TARGET) }
+    for (image, copy) in uploader.image_copies { work.raw.copy_buffer_to_image(from, image, TRANSFER_TARGET.layout, [copy]) }
+    for (buffer, copy) in uploader.buffer_copies { work.raw.copy_buffer(from, buffer, [copy]) }
+    for (image, levels) in uploader.closed { work.barrier(image, mips(aion.vk.ImageAspectFlags.COLOR, 0, levels), TRANSFER_TARGET, SHADER_READ) }
+    if uploader.buffer_copies.len() > 0 {
+        work.transfer_barrier(
+            aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.TRANSFER),
+            aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ.with(aion.vk.AccessFlags.INDEX_READ).with(aion.vk.AccessFlags.TRANSFER_READ),
+        )
+    }
+    gpu.submit([work.finish()?], [], uploader.staging_slots.view_linear()[uploader.slot_index].immediate.done)?
+    uploader.staging_slots[uploader.slot_index].in_flight = true
+    uploader.open_images.clear()
+    uploader.image_copies.clear()
+    uploader.buffer_copies.clear()
+    uploader.closed.clear()
+    uploader.slot_index = (uploader.slot_index + 1) % STAGING_SLOTS
+    uploader.used = 0
+    if uploader.slot_index < uploader.staging_slots.len_linear() { uploader.staging_slots[uploader.slot_index].wait_idle(gpu)? }
+}
+
+fn Uploader.finish(mut uploader: Uploader, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    if uploader.used > 0 { uploader.flush(mut gpu)? }
+    for i in 0..uploader.staging_slots.len_linear() { uploader.staging_slots[i].wait_idle(gpu)? }
+}
+
+fn Uploader.reserve(mut uploader: Uploader, mut gpu: Gpu, stride: u64, count: u64) -> (u64, u64) needs { Live } fails { aion.vk.Refused, Error } requires stride > 0 && stride <= STAGING_BYTES {
+    if (STAGING_BYTES - uploader.used) / stride == 0 { uploader.flush(mut gpu)? }
+    if uploader.slot_index == uploader.staging_slots.len_linear() { uploader.staging_slots.push_linear(gpu.staging_slot()?) }
+    let (at, room) = (uploader.used, std.num.min(count, (STAGING_BYTES - uploader.used) / stride))
+    uploader.used = std.num.min((at + room * stride + STAGING_ALIGNMENT - 1) / STAGING_ALIGNMENT * STAGING_ALIGNMENT, STAGING_BYTES)
+    (at, room)
+}
+
+fn Uploader.staging_address(uploader: Uploader, at: u64, bytes: u64) -> aion.vk.Address { uploader.staging_slots.view_linear()[uploader.slot_index].staging.address_at(at, bytes) }
+
+fn Uploader.copy_buffer(
+    mut uploader: Uploader,
+    mut gpu: Gpu,
+    into: GpuBuffer,
+    at: u64,
+    stride: u64,
+    count: u64,
+    write: (aion.vk.Address, u64, u64) -> (),
+) needs { Live } fails { aion.vk.Refused, Error } {
+    if into.at is .Some(room) { return write(aion.vk.Address { raw: room.raw + at }, 0, count) }
+    let done: u64 = 0
+    while done < count {
+        let (from, some) = uploader.reserve(mut gpu, stride, count - done)?
+        write(uploader.staging_address(from, some * stride), done, done + some)
+        uploader.buffer_copies.push((into.buffer.raw, aion.vk.BufferCopy { src_offset: from, dst_offset: at + done * stride, size: some * stride }))
+        done += some
+    }
+}
+
+fn Uploader.copy_data(mut uploader: Uploader, mut gpu: Gpu, into: GpuBuffer, at: u64, data: aion.scene.Data) needs { Live } fails { aion.vk.Refused, Error } {
+    match data {
+        .U8(v) => uploader.copy_buffer(mut gpu, into, at, 1, v.len()) { to, a, b => { let _ = aion.vk.Memory.put_bytes(to, v[a..b], size(b - a)) } }?,
+        .F32x2(v) => uploader.copy_buffer(mut gpu, into, at, 8, v.len()) { to, a, b => { let _ = Upload.pairs(to, v[a..b], size((b - a) * 8)) } }?,
+        .F32x3(v) => uploader.copy_buffer(mut gpu, into, at, 12, v.len()) { to, a, b => { let _ = Upload.triples(to, v[a..b], size((b - a) * 12)) } }?,
+        .F32x4(v) => uploader.copy_buffer(mut gpu, into, at, 16, v.len()) { to, a, b => { let _ = Upload.rows(to, v[a..b], size((b - a) * 16)) } }?,
+        .U8x4(v) => uploader.copy_buffer(mut gpu, into, at, 4, v.len()) { to, a, b => { let _ = Upload.colors(to, v[a..b], size((b - a) * 4)) } }?,
+    }
+}
+
+fn Uploader.copy_words(mut uploader: Uploader, mut gpu: Gpu, into: GpuBuffer, at: u64, words: [u32]) needs { Live } fails { aion.vk.Refused, Error } {
+    uploader.copy_buffer(mut gpu, into, at, 4, words.len()) { to, a, b => { let _ = aion.vk.Memory.put_words(to, words[a..b], size((b - a) * 4)) } }?
+}
+
+fn Uploader.copy_indices(mut uploader: Uploader, mut gpu: Gpu, into: GpuBuffer, room: aion.scene.IndexAllocation, indices: [u32]) needs { Live } fails { aion.vk.Refused, Error } {
+    if !room.short { return uploader.copy_words(mut gpu, into, room.at, indices)? }
+    uploader.copy_buffer(mut gpu, into, room.at, 2, indices.len()) { to, a, b => {
+        let shorts = [i.to_u16() for i in indices[a..b]]
+        let _ = Upload.shorts(to, shorts, size((b - a) * 2))
+    } }?
+}
+
+fn Uploader.upload_rows(
+    mut uploader: Uploader,
+    mut gpu: Gpu,
+    image: aion.vk.Image,
+    extent: aion.vk.Extent2D,
+    texture_format: TextureFormat,
+    texture_rows: aion.scene.texture.TextureRows,
+) needs { Live } fails { aion.vk.Refused, Error } {
+    let (wide, tall) = texture_format.row_layout(extent.width)
+    let (done, rows) = (0u64, texture_rows.texels.len() / wide)
+    while done < rows {
+        let (from, some) = uploader.reserve(mut gpu, wide, rows - done)?
+        let _ = aion.vk.Memory.put_bytes(uploader.staging_address(from, some * wide), texture_rows.texels[done * wide..(done + some) * wide], size(some * wide))
+        let row = texture_rows.row + done.to_u32() * tall
+        uploader.image_copies.push((image, aion.vk.BufferImageCopy {
+            buffer_offset: from
+            image_offset: aion.vk.Offset3D { y: row.to_i32() }
+            ..full_copy(aion.vk.Extent2D { width: extent.width, height: std.num.min(some.to_u32() * tall, extent.height - row) }, texture_rows.level)
+        }))
+        done += some
+    }
+}
+
+fn Gpu.texture_format(gpu: Gpu, texture_info: aion.scene.texture.TextureInfo, plain: TextureFormat) -> TextureFormat {
+    if texture_info.sky { return TextureFormat { format: if gpu.limits.blocks { aion.vk.Format.BC6H_UFLOAT_BLOCK } else { COLOR_FORMAT } } }
+    if texture_info.packed && gpu.limits.blocks { if texture_info.two_channels { BC5_TEXTURE } else { BC7_TEXTURE } } else if texture_info.is_srgb { COLOR_TEXTURE } else { plain }
+}
+
+fn Uploader.upload_image(
+    mut uploader: Uploader,
+    mut gpu: Gpu,
+    texture_info: aion.scene.texture.TextureInfo,
+    texture_format: TextureFormat,
+    feed: aion.scene.texture.TextureFeed,
+    gather: bool,
+    mut pixels: Vec<u8>,
+) -> Image needs { Live } fails { aion.vk.Refused, Error } {
+    let extent = aion.vk.Extent2D { width: texture_info.size.0, height: texture_info.size.1 }
+    let levels = texture_format.levels_of(texture_info)
+    let options = if texture_info.levels < levels { mip_image_options(gpu.picture(texture_format.format, false), levels, texture_format) } else {
+        ImageOptions { format: texture_format.format, light: texture_format.srgb, usage: SAMPLED_USAGE, levels }
+    }
+    let image = gpu.image(extent, options)?
+    errdefer image.release(gpu)
+    uploader.open_images.push((image.raw, texture_info.levels))
+    while (aion.scene.texture.next_rows(feed) catch { problem => fail Error.asset(problem) }) is .Some(row_batch) {
+        for texture_rows in row_batch.each() {
+            let extent = mip_extent(extent, texture_rows.level)
+            if aion.scene.ComputeSupport.traces() && gather && texture_rows.level == 0 {
+                if texture_info.packed { pixels.push_bytes(decoded_rows(texture_rows, extent, texture_info.two_channels)) } else { pixels.push_bytes(texture_rows.texels) }
+            }
+            if texture_info.packed && !gpu.limits.blocks {
+                let texels = if texture_info.sky { aion.scene.decode_sky(texture_rows.texels, extent.width) } else { decoded_rows(texture_rows, extent, texture_info.two_channels) }
+                uploader.upload_rows(mut gpu, image.raw, extent, texture_format, aion.scene.texture.TextureRows { level: texture_rows.level, row: texture_rows.row, texels })?
+            } else { uploader.upload_rows(mut gpu, image.raw, extent, texture_format, texture_rows)? }
+        }
+        feed.back(row_batch)
+    }
+    uploader.closed.push((image.raw, texture_info.levels))
+    image
+}
+
+fn Uploader.blank_image(mut uploader: Uploader, mut gpu: Gpu) -> Image needs { Live } fails { aion.vk.Refused, Error } {
+    let extent = aion.vk.Extent2D { width: 1, height: 1 }
+    let image = gpu.image(extent, ImageOptions { format: COLOR_TEXTURE.format, light: COLOR_TEXTURE.srgb, usage: SAMPLED_USAGE })?
+    errdefer image.release(gpu)
+    uploader.open_images.push((image.raw, 1))
+    uploader.upload_rows(mut gpu, image.raw, extent, COLOR_TEXTURE, aion.scene.texture.TextureRows { level: 0, row: 0, texels: WHITE })?
+    uploader.closed.push((image.raw, 1))
+    image
+}
+
+fn decoded_rows(texture_rows: aion.scene.texture.TextureRows, extent: aion.vk.Extent2D, pairs: bool) -> Vec<u8> {
+    let rows = std.num.min((texture_rows.texels.len() / aion.scene.texture.block_row(extent.width)).to_u32() * 4, extent.height - texture_rows.row)
+    aion.scene.texture.unpacked(texture_rows.texels, (extent.width, rows), pairs)
+}

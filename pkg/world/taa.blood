@@ -1,0 +1,434 @@
+namespace aion.world
+
+const TAA_HISTORY: u32 = REFLECTION + 1
+const TAA_OUTPUT: u32 = REFLECTION + 2
+const TAA_PIPELINE: u32 = FULL_POST_PROCESS_PIPELINE
+const PRESENT_PIPELINE: u32 = POST_PROCESS_PIPELINE
+priv const MOST_MOTION_VECTORS: u64 = shade.row_count<aion.world.taa.PreviousTransforms>() / aion.world.taa.MOTION_ROWS.to_u64()
+priv const MAX_MOVING_SAMPLES: f32 = 8.0
+priv const HOLD: f32 = 1.6
+priv const MAX_STILL_SAMPLES: f32 = 64.0
+priv const TAA_ROWS: u32 = shade.row_count<aion.world.taa.TaaParams>().to_u32()
+
+@derive(Copy)
+struct MotionVectorDraw {
+    mesh_index: u32
+    first_instance: u64
+    mesh: u32
+}
+
+struct TemporalHistory {
+    right: [f32; 4]
+    up: [f32; 4]
+    forward: [f32; 4]
+    size: (u32, u32)
+    jitter_index: u32
+    params_row: u32
+    is_valid: bool
+    is_static: bool
+    samples: u32 = 0
+    had_motion: bool
+    tick: u64
+    ticks_since_last: f32
+    instance_counts: Vec<u64>
+    static_batches: Vec<[f32; 4]>
+    visible_batches: Vec<[f32; 4]>
+    motion_vector_draws: Vec<MotionVectorDraw>
+    bones: Vec<aion.scene.Bone>
+    skinned_instances: Vec<Vec<aion.scene.SkinnedInstance>>
+    animated_instances: Vec<aion.scene.AnimatedInstance>
+    parts: Vec<Vec<u32>>
+    animated_draws: Vec<(u32, aion.scene.Span)>
+    instance_params: Vec<[f32; 4]>
+    shader_instances: Vec<aion.scene.InstanceShaderInstances>
+    moved_transparents: Vec<u32>
+}
+
+struct MotionVectorPipelines {
+    taa_pipeline: u32
+    rigid: [u32; 2]
+    skinned: [u32; 2]
+    animated: [u32; 2]
+    instance_shader_draws: Vec<Option<u32>>
+}
+
+fn TemporalHistory.new() -> TemporalHistory { TemporalHistory { right: [0.0; 4], up: [0.0; 4], forward: [0.0; 4], size: (0, 0), jitter_index: 0, params_row: 0, is_valid: false, is_static: false, had_motion: false, tick: 0, ticks_since_last: 0.0, instance_counts: [], static_batches: [], visible_batches: [], motion_vector_draws: [], bones: [], skinned_instances: [], animated_instances: [], parts: [], animated_draws: [], instance_params: [], shader_instances: [], moved_transparents: [] } }
+
+@overflow(wrap)
+fn TemporalHistory.jitter(p: TemporalHistory) -> [f32; 2] {
+    [(p.jitter_index * 0xc140_4eb3 >> 16).to_f32() / 65536.0 - 0.5, (p.jitter_index * 0x91e1_0da5 >> 16).to_f32() / 65536.0 - 0.5]
+}
+
+fn shifted_pass(pass: u32) -> u32 { if pass < POST_PROCESS_PASS { pass } else { pass + 2 } }
+
+fn taa_pipeline() -> aion.scene.Pipeline {
+    let uses = 1 << PostProcessFeature.Ao.bit() | 1 << PostProcessFeature.Bloom.bit() | 1 << PostProcessFeature.DepthOfField.bit() | 1 << PostProcessFeature.MotionBlur.bit()
+    let textures: Vec<aion.scene.TextureBinding> = [scene_color(), bloom(), ao(), depth(), bilinear_texture("defocus", PostProcessSlot.Defocus.slot(), DEFOCUS_FILL_PASS), read("motion_vectors", PostProcessSlot.MotionVectors.slot(), MOTION_VECTOR_PASS), motion_blur(), velocity_tiles()]
+    aion.scene.Pipeline { features: uses, ..taa_pass(shifted_pass(POST_PROCESS_PASS) - 2, "reset_fragment", [frame(), taa_params()], move textures) }
+}
+
+fn taa_resolve_pipeline() -> aion.scene.Pipeline {
+    let before = aion.scene.TextureBinding { name: "history", slot: PostProcessSlot.History.slot(), from: .PreviousFrame(TAA_OUTPUT), sampler: .Some(aion.scene.Sampler { slot: SamplerSlot.Bilinear.slot() }) }
+    taa_pass(shifted_pass(POST_PROCESS_PASS) - 1, "resolve_fragment", [taa_params()], [read("source", PostProcessSlot.Source.slot(), TAA_HISTORY), bloom(), read("motion_vectors", PostProcessSlot.MotionVectors.slot(), MOTION_VECTOR_PASS), before])
+}
+
+fn taa_params() -> aion.scene.UniformBlock { table<aion.world.taa.TaaParams>("taa_params", aion.world.taa.TAA_PARAMS) }
+
+fn taa_pass(pass: u32, fragment: str, move blocks: Vec<aion.scene.UniformBlock>, move textures: Vec<aion.scene.TextureBinding>) -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        pass
+        shaders: "aion.world.taa"
+        vertex: "aion.world.light.fullscreen_vertex"
+        fragment: fragment.clone()
+        uniforms: blocks
+        textures: textures
+    }
+}
+
+fn auto_exposed_taa(usual: aion.scene.Pipeline, meanwhile: u32) -> aion.scene.Pipeline {
+    let textures = usual.textures.clone()
+    textures.push(exposure_texture())
+    aion.scene.Pipeline { shaders: variant("aion.world.taa", AUTO_EXPOSURE_VARIANT), disabled: !aion.world.shader_features.HAS_AUTO_EXPOSURE, textures: textures, fallback: .Some(meanwhile), ..usual.clone() }
+}
+
+fn present_pipeline() -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        pass: shifted_pass(POST_PROCESS_PASS)
+        shaders: "aion.world.taa"
+        vertex: "aion.world.light.fullscreen_vertex"
+        fragment: "show_fragment"
+        textures: [read("source", PostProcessSlot.Source.slot(), TAA_OUTPUT)]
+        display: .Some(aion.scene.Display { signal: BufferSlot.OutputParams.slot() })
+    }
+}
+
+fn film_grain_pipeline() -> aion.scene.Pipeline { aion.scene.Pipeline { shaders: "aion.world.environment", uniforms: [environment()], fallback: .Some(PRESENT_PIPELINE), ..present_pipeline() } }
+
+fn motion_vector_pipeline(vertex: str, vertex_input: aion.scene.VertexInput, own: aion.scene.UniformBlock, alpha_mask: bool) -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        pass: MOTION_VECTOR_PASS
+        disabled: !aion.world.shader_features.HAS_MOTION_BLUR
+        shaders: if alpha_mask { "aion.world.alpha_mask" } else { "aion.world.taa" }
+        vertex: vertex.clone()
+        fragment: "motion_fragment"
+        vertex_input: .Some(vertex_input)
+        uniforms: [frame(), taa_params(), own.clone()]
+        textures: if alpha_mask { [texture()] } else { [] }
+        depth: true
+        cull_back: !alpha_mask
+    }
+}
+
+fn previous_transforms() -> aion.scene.UniformBlock { table<aion.world.taa.PreviousTransforms>("previous_transforms", aion.world.taa.PREVIOUS_TRANSFORMS) }
+
+fn motion_vertices(meshes: Vec<Mesh>, vertex_path: VertexPath, mut pipelines: Vec<aion.scene.Pipeline>, paint: (bool) -> aion.scene.Pipeline) -> [u32; 2] {
+    let at = [0u32; 2]
+    for alpha_mask in [false, true] {
+        if alpha_mask && !aion.world.shader_features.ALPHA_MASK || !meshes.any({ mesh => !mesh.transparent && mesh.alpha_mask == alpha_mask && mesh.supports_vertex_path(vertex_path) }) { continue }
+        at[if alpha_mask { 1u64 } else { 0 }] = pipelines.len().to_u32()
+        pipelines.push(paint(alpha_mask))
+    }
+    at
+}
+
+fn motion_vector_pipelines(meshes: Vec<Mesh>, mut pipelines: Vec<aion.scene.Pipeline>) -> MotionVectorPipelines {
+    let (vertices, places) = (BufferSlot.Vertices.slot(), Option.Some(BufferSlot.Instances.slot()))
+    let stiff = motion_vertices(meshes, .Rigid, mut pipelines) { alpha_mask => motion_vector_pipeline("aion.world.taa.motion_vertex", aion.scene.VertexInput { vertices, instances: places }, previous_transforms(), alpha_mask) }
+    let posed = Option.Some(aion.scene.VertexSource.Skinned { influences: BufferSlot.Influences.slot(), bones: BufferSlot.Bones.slot() })
+    let bent = motion_vertices(meshes, .Skinned, mut pipelines) { alpha_mask => motion_vector_pipeline("aion.world.taa.skinned_motion_vertex", aion.scene.VertexInput { vertices, instances: places, source: posed }, previous_transforms(), alpha_mask) }
+    let clips = Option.Some(aion.scene.VertexSource.Animated { influences: BufferSlot.Influences.slot(), animated_instances: BufferSlot.AnimatedInstances.slot(), clips: BufferSlot.Clips.slot() })
+    let played = motion_vertices(meshes, .Animated, mut pipelines) { alpha_mask =>
+        motion_vector_pipeline("aion.world.taa.animated_motion_vertex", aion.scene.VertexInput { vertices, instances: .Some(BufferSlot.VisibleInstances.slot()), source: clips }, table<aion.world.taa.AnimationParams>("animation_params", aion.world.taa.ANIMATION_PARAMS), alpha_mask)
+    }
+    let instance_shader_draws: Vec<Option<u32>> = []
+    for mesh in meshes {
+        if mesh.instance_shader is .Some(instance_shader) && instance_shader.parameter_count > 0 && !mesh.transparent {
+            instance_shader_draws.push(.Some(pipelines.len().to_u32()))
+            let size = aion.scene.parts(instance_shader.parameter_count, 4)
+            let pipeline = motion_vector_pipeline("${instance_shader.function}.world_${instance_shader.signature()}.motion_vertex", aion.scene.VertexInput { vertices }, uniform_block("instance_params", BufferSlot.InstanceParams.slot(), size), mesh.alpha_mask)
+            pipeline.uniforms.push(uniform_block("previous_transform", aion.world.taa.PREVIOUS_TRANSFORM, size))
+            pipelines.push(pipeline)
+            set_culling(mut pipelines, pipelines.len() - 1, mesh.shows_back_faces())
+        } else { instance_shader_draws.push(.None) }
+    }
+    MotionVectorPipelines { taa_pipeline: pipelines.len().to_u32(), rigid: stiff, skinned: bent, animated: played, instance_shader_draws }
+}
+
+fn taa_graph(graph: aion.scene.RenderGraph, environment_pipelines: Vec<u32>) -> aion.scene.GraphParts {
+    let targets = graph.render_targets.clone()
+    targets[MOTION_VECTOR_PASS.to_u64()].size = .Screen
+    for keeps_previous in [false, true] { targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Screen, keeps_previous: keeps_previous }) }
+    let passes: Vec<aion.scene.RenderPass> = []
+    for i in 0..graph.passes.len() {
+        passes.push(graph.passes[i])
+        if i == EXPOSURE_PASS.to_u64() { for target_index in [TAA_HISTORY, TAA_OUTPUT] { passes.push(aion.scene.RenderPass { target: .RenderTarget(target_index), clear: [0.0; 4], covers_every_pixel: true }) } }
+    }
+    let pipelines = [aion.scene.Pipeline { pass: shifted_pass(pipeline.pass), disabled: pipeline.disabled && pipeline.pass != MOTION_VECTOR_PASS, ..pipeline.clone() } for pipeline in graph.pipelines]
+    pipelines[PRESENT_PIPELINE.to_u64()] = present_pipeline()
+    pipelines[TAA_PIPELINE.to_u64()] = taa_pipeline()
+    pipelines[AUTO_EXPOSURE_FULL_POST_PROCESS_PIPELINE.to_u64()] = auto_exposed_taa(taa_pipeline(), TAA_PIPELINE)
+    pipelines[AUTO_EXPOSURE_POST_PROCESS_PIPELINE.to_u64()].disabled = true
+    if aion.world.shader_features.HAS_COLOR_GRADING {
+        pipelines[environment_pipelines[TAA_PIPELINE.to_u64()].to_u64()] = environment_pipeline(taa_pipeline(), TAA_PIPELINE)
+        pipelines[environment_pipelines[PRESENT_PIPELINE.to_u64()].to_u64()] = film_grain_pipeline()
+        pipelines[environment_pipelines[AUTO_EXPOSURE_FULL_POST_PROCESS_PIPELINE.to_u64()].to_u64()] = environment_pipeline(auto_exposed_taa(taa_pipeline(), TAA_PIPELINE), TAA_PIPELINE)
+        pipelines[environment_pipelines[AUTO_EXPOSURE_POST_PROCESS_PIPELINE.to_u64()].to_u64()].disabled = true
+        bind(mut pipelines, environment_pipelines[PRESENT_PIPELINE.to_u64()].to_u64())
+    }
+    pipelines.push(taa_resolve_pipeline())
+    pipelines.push(auto_exposed_taa(taa_resolve_pipeline(), graph.pipelines.len().to_u32()))
+    aion.scene.GraphParts { render_targets: targets, passes, pipelines, compute_shaders: graph.compute_shaders.clone() }
+}
+
+fn plane_through(line: [f32; 3], eye: [f32; 3]) -> [f32; 4] { with_w(line, -dot(line, eye)) }
+
+fn plane_distance(line: [f32; 4], at: [f32; 4]) -> f32 { line[0] * at[0] + line[1] * at[1] + line[2] * at[2] + line[3] * at[3] }
+
+fn TemporalHistory.placed(p: TemporalHistory, at: [f32; 4], shift: [f32; 2], view: aion.scene.Viewport, more: f32) -> [f32; 4] {
+    let (x, y, z) = (plane_distance(p.right, at), plane_distance(p.up, at), plane_distance(p.forward, at))
+    [0.5 * (z + x) * view.width.to_f32() - shift[0] * z, 0.5 * (z - y) * view.height.to_f32() - shift[1] * z, z, more]
+}
+
+fn World.has_camera_cut(w: World, camera_view: CameraView) -> bool {
+    let p = w.history
+    let to = with_w(w.target, 1.0)
+    let far = plane_distance(p.forward, to)
+    dot([p.forward[0], p.forward[1], p.forward[2]], cross(camera_view.up, camera_view.right)) < CAMERA_CUT_COSINE || plane_distance(p.right, to).abs() > far || plane_distance(p.up, to).abs() > far
+}
+
+fn World.motion_vertex(mut w: World, frame: u32, shift: [f32; 2], view: aion.scene.Viewport, tick: u64, shutter: f32, mut out: aion.scene.Frame) -> bool {
+    let camera_view = CameraView.of(w, view)
+    let own = (out.bones.len(), out.animated_instances.len())
+    let known = w.history.is_valid && w.history.size == (view.width, view.height) && (!view.full_redraw || w.history.ticks_since_last > 0.0)
+    let (first, at, to) = (frame.to_u64(), aion.world.light.FrameUniforms_ROW, aion.world.taa.TaaParams_ROW)
+    let seen = std.mem.replace(mut w.history.visible_batches, [])
+    seen.clear()
+    for i in 0..FRAME_UNIFORM_ROWS.to_u64() { if i != at.camera_ray_corner && (i < at.view_projection || i >= at.view_projection + 4) { seen.push(out.rows[first + i]) } }
+    for local_light in w.local_lights.previous { seen.push(local_light) }
+    if w.environment_block is .Some(environment_block) { for i in environment_block.to_u64()..environment_block.to_u64() + ENVIRONMENT_ROWS.to_u64() { seen.push(out.rows[i]) } }
+    if w.uses_auto_exposure() { seen.push([w.environment.auto_exposure, 0.0, 0.0, 0.0]) }
+    let rests = w.history.is_static && w.history.animated_instances == out.animated_instances && w.history.instance_params == w.instance_parameters && w.history.shader_instances == w.shader_instances
+    let calm = known && !view.is_compiling && rests && (!w.reflections || w.has_same_poses(out)) && seen == w.history.static_batches && !w.cascades.any({ level => level.last_change == w.frame_index }) && !w.light_shadows.states.any({ shadow => shadow.drawn_at == w.frame_index })
+    let still = w.auto_exposure.is_settled(calm, tick, w.uses_auto_exposure())
+    let forward = cross(camera_view.up, camera_view.right)
+    let right = plane_through(add_scaled(add_scaled([0.0; 3], camera_view.right, 1.0 / camera_view.tan_half_width), forward, -camera_view.jitter[0]), w.eye)
+    let up = plane_through(add_scaled(add_scaled([0.0; 3], camera_view.up, 1.0 / camera_view.tan_half_height), forward, -camera_view.jitter[1]), w.eye)
+    let ahead = plane_through(forward, w.eye)
+    let stands = w.history.right == right && w.history.up == up && w.history.forward == ahead
+    let holds = known && stands && rests && shutter > 0.0 && w.history.had_motion && tick == w.history.tick
+    let runs = known && !calm && !holds && shutter > 0.0 && !w.has_camera_cut(camera_view)
+    let motion_vectors = (if view.needs_composite { known && !still } else { runs }) && !(w.history.motion_vector_draws.is_empty() && w.history.animated_draws.is_empty() && w.history.moved_transparents.is_empty())
+    let p = w.history
+    let ticks = if p.ticks_since_last > 0.0 { p.ticks_since_last } else { std.num.max(tick.saturating_sub(std.num.max(p.tick, view.last_idle_tick)), 1).to_f32() }
+    let near = NEAR_PLANE * w.units_per_meter
+    let step = camera_view.pixel_size * near
+    let finish = out.rows[first + at.post_process]
+    let half = 0.5 * camera_view.pixel_size
+    let corner = add_scaled(add_scaled(CameraView.of(w, view, shift).forward, camera_view.right, half - camera_view.tan_half_width), camera_view.up, camera_view.tan_half_height - half)
+    let block = out.rows.len().to_u32()
+    let rows = out.blank(TAA_ROWS)
+    rows[to.right] = p.right
+    rows[to.up] = p.up
+    rows[to.forward] = p.forward
+    rows[to.reprojection_corner] = p.placed(with_w(add_scaled([0.0; 3], corner, near), 0.0), shift, view, HOLD)
+    rows[to.reprojection_right] = p.placed(with_w(add_scaled([0.0; 3], camera_view.right, step), 0.0), shift, view, if stands { 0.0 } else { finish[1] })
+    rows[to.reprojection_up] = p.placed(with_w(add_scaled([0.0; 3], camera_view.up, -step), 0.0), shift, view, finish[0])
+    rows[to.reprojection_origin] = p.placed(with_w(w.eye, 1.0), shift, view, shutter / ticks)
+    rows[to.jitter] = [shift[0], shift[1], view.width.to_f32(), view.height.to_f32()]
+    rows[to.blend_params] = [if !known { 0.0 } else if still { MAX_STILL_SAMPLES } else { MAX_MOVING_SAMPLES }, if motion_vectors { 1.0 } else { 0.0 }, if still { 1.0 } else { 0.0 }, if stands { 1.0 } else { 0.0 }]
+    w.history.params_row = block
+    if motion_vectors {
+        w.draw_motion_vectors(frame, mut out)
+        if aion.world.shader_features.HAS_SKINNING { w.draw_animated_motion_vectors(frame, mut out) }
+        if aion.world.shader_features.HAS_INSTANCE_SHADERS { w.draw_instance_shader_motion_vectors(frame, mut out) }
+    }
+    w.history.samples = if still && stands { std.num.min(w.history.samples + 1, MAX_STILL_SAMPLES.to_u32()) } else { 1 }
+    out.needs_redraw = out.needs_redraw || if view.needs_composite { w.history.samples < MAX_STILL_SAMPLES.to_u32() } else { runs }
+    w.history.right = right
+    w.history.up = up
+    w.history.forward = ahead
+    w.history.size = (view.width, view.height)
+    w.history.visible_batches = std.mem.replace(mut w.history.static_batches, seen)
+    w.history.jitter_index += 1
+    w.keep_motion_vectors(own, out)
+    if runs || holds { out.rows[first + at.scatter][3] = aion.scene.parts(view.height, DEPTH_OF_FIELD_HEIGHT).to_f32() }
+    w.history.had_motion = runs || holds
+    w.history.tick = tick
+    runs
+}
+
+fn World.keep_motion_vectors(mut w: World, own: (u64, u64), out: aion.scene.Frame) {
+    w.history.motion_vector_draws.clear()
+    w.history.animated_draws.clear()
+    w.history.moved_transparents.clear()
+    w.keep_skinned_instances(own, out)
+    w.history.instance_params.clear()
+    w.history.instance_params.append_copy(w.instance_parameters)
+    w.history.shader_instances.clear()
+    w.history.shader_instances.append_copy(w.shader_instances)
+}
+
+fn World.has_same_poses(w: World, out: aion.scene.Frame) -> bool {
+    if !aion.world.shader_features.HAS_SKINNING { return true }
+    if w.history.bones != out.bones || w.history.skinned_instances.len() < w.skinned_meshes.len() { return false }
+    for i in 0..w.skinned_meshes.len() { if w.history.skinned_instances[i] != w.skinned_meshes[i].instances { return false } }
+    true
+}
+
+fn World.keep_skinned_instances(mut w: World, own: (u64, u64), out: aion.scene.Frame) {
+    if !aion.world.shader_features.HAS_SKINNING { return }
+    w.history.bones.clear()
+    w.history.bones.append_copy(out.bones)
+    w.history.bones.truncate(own.0)
+    w.history.animated_instances.clear()
+    w.history.animated_instances.append_copy(out.animated_instances)
+    w.history.animated_instances.truncate(own.1)
+    while w.history.skinned_instances.len() < w.skinned_meshes.len() { w.history.skinned_instances.push([]) }
+    for i in 0..w.skinned_meshes.len() {
+        w.history.skinned_instances[i].clear()
+        w.history.skinned_instances[i].append_copy(w.skinned_meshes[i].instances)
+    }
+    while w.history.parts.len() < w.instances.len() { w.history.parts.push([]) }
+    for i in 0..w.instances.len() {
+        w.history.parts[i].clear()
+        w.history.parts[i].append_copy(w.instances[i].instances)
+    }
+}
+
+fn World.previous_transform(w: World, one: MotionVectorDraw, bones: u32) -> (aion.scene.Transform, u32) {
+    let mesh_index = one.mesh_index.to_u64()
+    if !w.is_skinned(one.mesh_index) { return (w.previous_instances[mesh_index][one.first_instance], 0) }
+    let mesh_index = mesh_index - w.skinned_meshes.len()
+    let now = w.skinned_meshes[mesh_index].instances[one.first_instance]
+    if mesh_index >= w.history.skinned_instances.len() || one.first_instance >= w.history.skinned_instances[mesh_index].len() { return (now.transform, now.bones) }
+    let was = w.history.skinned_instances[mesh_index][one.first_instance]
+    (was.transform, bones + was.bones)
+}
+
+fn World.draw_motion_vectors(mut w: World, frame: u32, mut out: aion.scene.Frame) {
+    let motion_vector_draw = std.mem.replace(mut w.history.motion_vector_draws, [])
+    let bones = out.bones.len().to_u32()
+    if motion_vector_draw.any({ one => w.is_skinned(one.mesh_index) }) { for bone in w.history.bones { out.bones.push(bone) } }
+    let at: u64 = 0
+    while at < motion_vector_draw.len() {
+        let end = std.num.min(at + MOST_MOTION_VECTORS, motion_vector_draw.len())
+        let moved = out.rows.len().to_u32()
+        for one in motion_vector_draw[at..end] {
+            let (was, first) = w.previous_transform(one, bones)
+            out.rows.push(with_w(was.position, std.f32.from_bits(first)))
+            out.rows.push([std.f32.from_bits(was.rotation_scale[0]), std.f32.from_bits(was.rotation_scale[1]), std.f32.from_bits(was.rotation_scale[2]), std.f32.from_bits(was.rotation_scale[3])])
+        }
+        for _ in end - at..MOST_MOTION_VECTORS { for _ in 0..aion.world.taa.MOTION_ROWS { out.rows.push([0.0; 4]) } }
+        let first = at
+        while at < end {
+            let last = at
+            while last < end && motion_vector_draw[last].mesh == motion_vector_draw[at].mesh && w.is_skinned(motion_vector_draw[last].mesh_index) == w.is_skinned(motion_vector_draw[at].mesh_index) { last += 1 }
+            w.add_motion_vectors(motion_vector_draw[at..last], at - first, [frame, w.history.params_row, moved], mut out)
+            at = last
+        }
+    }
+    w.history.motion_vector_draws = motion_vector_draw
+}
+
+fn tag_transform(transform: aion.scene.Transform, number: u64) -> aion.scene.Transform { aion.scene.Transform { tint: [(number & 255).to_u8(), (number >> 8).to_u8(), 0, 0], ..transform } }
+
+fn World.alpha_masked(w: World, mesh_index: u32) -> u64 { if aion.world.shader_features.ALPHA_MASK && w.surface_pipelines[mesh_index.to_u64()].alpha_mask_pipeline.is_some() { 1 } else { 0 } }
+
+fn World.add_motion_vectors(w: World, run: [MotionVectorDraw], first: u64, blocks: [u32], mut out: aion.scene.Frame) {
+    let alpha_masked = w.alpha_masked(run[0].mesh_index)
+    if w.is_skinned(run[0].mesh_index) {
+        let skinned_instances = out.pick_skinned(run.len) { mut room =>
+            for i in 0..run.len {
+                let skinned_instance = w.skinned_meshes[run[i].mesh_index.to_u64() - w.skinned_meshes.len()].instances[run[i].first_instance]
+                room[i] = aion.scene.SkinnedInstance { transform: tag_transform(skinned_instance.transform, first + i), bones: skinned_instance.bones }
+            }
+            aion.scene.VisibleList { count: run.len, ..aion.scene.VisibleList {} }
+        }
+        out.draw(w.motion_vector_pipelines.skinned[alpha_masked], blocks, .Skinned { mesh: run[0].mesh, instances: skinned_instances })
+        return
+    }
+    let instances = out.pick(run.len) { mut room =>
+        for i in 0..run.len { room[i] = tag_transform(w.current_instances[run[i].mesh_index.to_u64()][run[i].first_instance], first + i) }
+        aion.scene.VisibleList { count: run.len, ..aion.scene.VisibleList {} }
+    }
+    out.draw(w.motion_vector_pipelines.rigid[alpha_masked], blocks, .Instances { mesh: run[0].mesh, instances })
+}
+
+fn World.draw_animated_motion_vectors(w: World, frame: u32, mut out: aion.scene.Frame) {
+    if w.history.animated_draws.is_empty() { return }
+    let count = out.animated_instances.len()
+    for i in 0..count { out.animated_instances.push(out.animated_instances[i]) }
+    for mesh_index in 0..std.num.min(w.instances.len(), w.history.parts.len()) {
+        let (now, was) = (w.instances[mesh_index].instances.view_of(), w.history.parts[mesh_index].view_of())
+        for i in 0..std.num.min(now.len, was.len) { out.animated_instances[count + now[i].to_u64()] = w.history.animated_instances[was[i].to_u64()] }
+    }
+    let late = out.uniform_block([[count.to_f32(), 0.0, 0.0, 0.0]])
+    for (mesh, selected) in w.history.animated_draws { out.draw(w.motion_vector_pipelines.animated[w.alpha_masked(w.animated_mesh_index(mesh.to_u64()))], [frame, w.history.params_row, late], .Animated { mesh, instances: selected }) }
+}
+
+fn World.draw_instance_shader_motion_vectors(w: World, frame: u32, mut out: aion.scene.Frame) {
+    if w.history.moved_transparents.is_empty() { return }
+    let (numbers, then) = (out.uniform_block(w.instance_parameters.view_of()), out.uniform_block(w.history.instance_params.view_of()))
+    for i in w.history.moved_transparents {
+        let shader_instances = w.shader_instances[i.to_u64()]
+        let .Some(.Some(pipeline_index)) = w.motion_vector_pipelines.instance_shader_draws.get_cloned(shader_instances.mesh.to_u64()) else { continue }
+        let .Some(was) = w.history.shader_instances.get_cloned(i.to_u64()) else { continue }
+        if was.mesh != shader_instances.mesh { continue }
+        out.draw(pipeline_index, [frame, w.history.params_row, numbers + shader_instances.first_row, then + was.first_row], .InstanceShader { mesh: shader_instances.mesh, count: shader_instances.count })
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct DepthReconstruction {
+    pub origin: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+fn DepthReconstruction.of(rows: [[f32; 4]], k: u64) -> DepthReconstruction {
+    let at = aion.world.taa.TaaParams_ROW
+    DepthReconstruction { origin: rows[at.reprojection_corner][k], x: rows[at.reprojection_right][k], y: rows[at.reprojection_up][k], z: rows[at.reprojection_origin][k] }
+}
+
+pub fn DepthReconstruction.at(p: DepthReconstruction, x: f32, y: f32, depth: f32) -> f32 {
+    p.origin + p.x * x + p.y * y + p.z * depth
+}
+
+@derive(std.Json)
+pub struct History {
+    pub width: u32
+    pub height: u32
+    pub tick: u64
+    pub reset_frame: u32
+    pub motion_vectors: Option<u32>
+    pub is_valid: bool
+    pub near: f32
+    pub x: DepthReconstruction
+    pub y: DepthReconstruction
+    pub z: DepthReconstruction
+}
+
+pub fn World.history(w: World, frame: aion.scene.Frame) -> History fails { aion.scene.Error } {
+    let first = w.history.params_row.to_u64()
+    let joining = if frame.draws.len() < 2 { 0 } else { frame.draws[frame.draws.len() - 2].pipeline }
+    let joined = if aion.world.shader_features.DRAW_SPARKS {
+        frame.draws.any({ draw => draw.geometry == FULLSCREEN_TRIANGLE && (draw.pipeline == w.motion_vector_pipelines.taa_pipeline || draw.pipeline == w.motion_vector_pipelines.taa_pipeline + 1) })
+    } else { joining >= w.motion_vector_pipelines.taa_pipeline && joining <= w.motion_vector_pipelines.taa_pipeline + 1 }
+    if !joined || first + TAA_ROWS.to_u64() > frame.rows.len() {
+        fail aion.scene.Error { reason: "Take the history after showing this world with temporal anti-aliasing" }
+    }
+    let rows = frame.rows[first..first + TAA_ROWS.to_u64()]
+    History {
+        width: w.history.size.0
+        height: w.history.size.1
+        tick: frame.tick
+        reset_frame: TAA_HISTORY
+        motion_vectors: if rows[aion.world.taa.TaaParams_ROW.blend_params][1] > 0.0 { .Some(MOTION_VECTOR_PASS) } else { .None }
+        is_valid: rows[aion.world.taa.TaaParams_ROW.blend_params][0] > 0.0
+        near: NEAR_PLANE * w.units_per_meter
+        x: DepthReconstruction.of(rows, 0)
+        y: DepthReconstruction.of(rows, 1)
+        z: DepthReconstruction.of(rows, 2)
+    }
+}

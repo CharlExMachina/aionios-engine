@@ -2,16 +2,16 @@ namespace aion.player.speakers
 
 const FED: u64 = 8_192
 
-linear struct Board {
+linear struct AudioThread {
     cells: u64
-    deck: u64
-    desk: aion.audio.Desk
+    device_mixer: u64
+    bank: aion.audio.SoundBank
     waves: Vec<u64>
     waiting: Vec<aion.audio.Command>
-    bell: Option<(i32, i32)>
-    rest: aion.scene.Rest
+    wake_event: Option<(i32, i32)>
+    playback_state: aion.scene.PlaybackState
     muted: bool
-    ear: Option<aion.scene.Ear>
+    listener: Option<aion.scene.AudioListener>
 }
 
 fn made(count: u64, bytes: u64) -> u64 needs { Memory } {
@@ -20,72 +20,72 @@ fn made(count: u64, bytes: u64) -> u64 needs { Memory } {
     at
 }
 
-fn hung() -> Option<(i32, i32)> needs { Bell, std.sys.Stdio } {
+fn hung() -> Option<(i32, i32)> needs { WakeEvent, std.sys.Stdio } {
     let ends: [i32; 2] = [0; 2]
-    if (try Bell.hang(mut ends)) is .Err(problem) {
+    if (try WakeEvent.hang(mut ends)) is .Err(problem) {
         std.sys.Stdio.eprintln("Audio wakeups unavailable. pipe failed. ${problem.message()}")
         return .None
     }
     .Some((ends[0], ends[1]))
 }
 
-fn Board.new(files: [str]) -> Board needs { aion.audio.Formats, Bell, Counts, Memory, Seats, std.sys.Fs, std.sys.Stdio } {
+fn AudioThread.new(files: [str]) -> AudioThread needs { aion.audio.Formats, WakeEvent, SharedCounter, Memory, MixerSetup, std.sys.Fs, std.sys.Stdio } {
     let cells = page()
-    let bell = hung()
-    let deck = Seats.seat(Deck.new(cells, if bell is .Some((_, strikes)) { strikes } else { 0 }))
-    let board = Board { cells, deck, desk: aion.audio.Desk.new(FED), waves: [], waiting: [], bell, rest: .Plays, muted: false, ear: .None }
+    let wake_event = hung()
+    let device_mixer = MixerSetup.set_up_mixer(DeviceMixer.new(cells, if wake_event is .Some((_, strikes)) { strikes } else { 0 }))
+    let audio_thread = AudioThread { cells, device_mixer, bank: aion.audio.SoundBank.new(FED), waves: [], waiting: [], wake_event, playback_state: .Plays, muted: false, listener: .None }
     for path in files {
         let map = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
         match move map {
-            .Ok(map) => board.desk.add(std.path.file_name(path) ?? path, move map),
+            .Ok(map) => audio_thread.bank.add(std.path.file_name(path) ?? path, move map),
             .Err(problem) => std.sys.Stdio.eprintln("$problem"),
         }
-        board.settle()
+        audio_thread.settle()
     }
-    board
+    audio_thread
 }
 
-fn Board.close(move b: Board) needs { Bell, Counts, Memory, std.sys.Stdio } {
-    let Board { cells, deck, desk, waves, bell, .. } = b
-    if bell is .Some((hears, strikes)) {
+fn AudioThread.close(move b: AudioThread) needs { WakeEvent, SharedCounter, Memory, std.sys.Stdio } {
+    let AudioThread { cells, device_mixer, bank, waves, wake_event, .. } = b
+    if wake_event is .Some((hears, strikes)) {
         for end in [hears, strikes] {
-            if (try Bell.put_away(end)) is .Err(problem) { std.sys.Stdio.eprintln("Could not close audio pipe descriptor $end. ${problem.message()}") }
+            if (try WakeEvent.put_away(end)) is .Err(problem) { std.sys.Stdio.eprintln("Could not close audio pipe descriptor $end. ${problem.message()}") }
         }
     }
     for wave in waves { cleared(wave, WAVE) }
-    Memory.drop(deck)
+    Memory.drop(device_mixer)
     cleared(cells, COMMANDS)
-    desk.close()
+    bank.close()
 }
 
-fn Board.commit(mut b: Board, moment: aion.player.audio.Moment, orders: [aion.player.audio.Cued], traced: [aion.scene.Traced]) needs { aion.audio.Formats, Bell, Counts, Memory, Seats, std.sys.Stdio } fails { aion.player.audio.Refused } {
-    for wave in b.desk.streams() { b.desk.reached(wave, reached(b.waves[wave])) }
-    if moment.anew { b.desk.clear() }
-    if Seats.turns() && moment.ear is .Some(ear) && std.mem.replace(mut b.ear, moment.ear) != moment.ear { b.desk.hear(ear, 0, 1) }
-    for cued in orders {
-        if Seats.turns() { b.desk.place(cued.order, cued.at) }
-        b.desk.obey(cued.order, cued.from, cued.at)
+fn AudioThread.commit(mut b: AudioThread, snapshot: aion.player.audio.Snapshot, orders: [aion.player.audio.ScheduledCommand], traced: [aion.scene.TracedPaths]) needs { aion.audio.Formats, WakeEvent, SharedCounter, Memory, MixerSetup, std.sys.Stdio } fails { aion.player.audio.Refused } {
+    for wave in b.bank.streams() { b.bank.played_to(wave, reached(b.waves[wave])) }
+    if snapshot.anew { b.bank.clear() }
+    if MixerSetup.turns() && snapshot.listener is .Some(listener) && std.mem.replace(mut b.listener, snapshot.listener) != snapshot.listener { b.bank.set_listener(listener, 0, 1) }
+    for scheduled_command in orders {
+        if MixerSetup.turns() { b.bank.place(scheduled_command.command, scheduled_command.at) }
+        b.bank.command(scheduled_command.command, scheduled_command.from, scheduled_command.at)
     }
-    if Seats.traces() { for one in traced { b.desk.trace(one) } }
-    if std.mem.replace(mut b.rest, moment.rest) != moment.rest { b.desk.rest(moment.rest) }
-    if std.mem.replace(mut b.muted, moment.muted) != moment.muted { b.desk.mute(moment.muted) }
-    b.desk.balance(moment.loud)
+    if MixerSetup.traces() { for one in traced { b.bank.trace(one) } }
+    if std.mem.replace(mut b.playback_state, snapshot.playback_state) != snapshot.playback_state { b.bank.rest(snapshot.playback_state) }
+    if std.mem.replace(mut b.muted, snapshot.muted) != snapshot.muted { b.bank.mute(snapshot.muted) }
+    b.bank.set_volumes(snapshot.loud)
     b.settle()
-    if b.bell is .Some((hears, _)) { b.listen(hears, moment.rings)? }
+    if b.wake_event is .Some((hears, _)) { b.listen(hears, snapshot.rings)? }
 }
 
-fn Board.look(mut b: Board, device: aion.audio.Device, wish: aion.scene.AudioOutput) needs { Bell, Counts, Memory, std.sys.Stdio } {
-    b.desk.through(device, wish)
+fn AudioThread.look(mut b: AudioThread, device: aion.audio.Device, audio_output: aion.scene.AudioOutput) needs { WakeEvent, SharedCounter, Memory, std.sys.Stdio } {
+    b.bank.through(device, audio_output)
     b.settle()
 }
 
-fn Board.listen(b: Board, hears: i32, rings: bool) needs { Bell, Counts, Memory } fails { aion.player.audio.Refused } {
+fn AudioThread.listen(b: AudioThread, hears: i32, rings: bool) needs { WakeEvent, SharedCounter, Memory } fails { aion.player.audio.Refused } {
     let linux = std.os.target() is .Linux
     if !linux { write(b.cells, RINGS, if rings { 1 } else { 0 }) }
     if if linux { take(b.cells, RUNG) } else { read(b.cells, RUNG) != 0 } {
         let struck: [u8; 1] = [0]
         loop {
-            match try Bell.hear(hears, mut struck, 1) {
+            match try WakeEvent.hear(hears, mut struck, 1) {
                 .Ok(1) => break,
                 .Ok(_) => fail aion.player.audio.Refused { reason: "The audio wakeup pipe closed." },
                 .Err(problem) => if problem.code != std.os.EINTR { fail aion.player.audio.Refused { reason: "Reading the audio wakeup failed. ${problem.message()}" } }
@@ -99,15 +99,15 @@ fn Board.listen(b: Board, hears: i32, rings: bool) needs { Bell, Counts, Memory 
     }
 }
 
-fn Board.leave(mut b: Board) needs { Bell, Counts, Memory, std.sys.Stdio } {
-    b.desk.leave()
-    b.rest = .Plays
-    b.ear = .None
+fn AudioThread.leave(mut b: AudioThread) needs { WakeEvent, SharedCounter, Memory, std.sys.Stdio } {
+    b.bank.leave()
+    b.playback_state = .Plays
+    b.listener = .None
     b.settle()
 }
 
-fn Board.settle(mut b: Board) needs { Bell, Counts, Memory, std.sys.Stdio } {
-    let changes = b.desk.writes()
+fn AudioThread.settle(mut b: AudioThread) needs { WakeEvent, SharedCounter, Memory, std.sys.Stdio } {
+    let changes = b.bank.writes()
     for change in move changes {
         match move change {
             .Keep { wave, samples } => {
@@ -118,25 +118,25 @@ fn Board.settle(mut b: Board) needs { Bell, Counts, Memory, std.sys.Stdio } {
             .Put { wave, first, samples } => { let _ = Memory.put_samples(b.waves[wave] + HEAD + 4 * first, samples, 4 * samples.len()) }
             .Mark { wave, from, to } => mark(b.waves[wave], from, to),
             .Free { wave } => cleared(std.mem.replace(mut b.waves[wave], 0), WAVE),
-            .Tell { command } => b.waiting.push(if command.wave() is .Some(wave) { command.moved(b.waves[wave]) } else { command }),
+            .Tell { command } => b.waiting.push(if command.buffer() is .Some(wave) { command.moved(b.waves[wave]) } else { command }),
         }
     }
     b.send()
 }
 
-fn Board.hold(mut b: Board, wave: u64, samples: u64) needs { Counts, Memory } {
+fn AudioThread.hold(mut b: AudioThread, wave: u64, samples: u64) needs { SharedCounter, Memory } {
     let at = wave_page(samples)
     if wave < b.waves.len() { b.waves[wave] = at } else { b.waves.push(at) }
 }
 
-fn Board.room(b: Board, sent: u64) -> u64 needs { Counts, Memory } {
+fn AudioThread.room(b: AudioThread, sent: u64) -> u64 needs { SharedCounter, Memory } {
     if !(std.os.target() is .Linux) { return std.num.min(b.waiting.len(), QUEUED - (sent - read(b.cells, TAKEN))) }
     let room: u64 = 0
     while room < b.waiting.len() && take(b.cells, TAKEN) { room += 1 }
     room
 }
 
-fn Board.send(mut b: Board) needs { Bell, Counts, Memory } {
+fn AudioThread.send(mut b: AudioThread) needs { WakeEvent, SharedCounter, Memory } {
     let sent = read(b.cells, SENT)
     let count = b.room(sent)
     if count == 0 { return }
@@ -149,17 +149,17 @@ fn Board.send(mut b: Board) needs { Bell, Counts, Memory } {
     b.waiting = b.waiting[count..].to_vec()
 }
 
-fn Board.unheard(b: Board) -> u64 needs { Counts, Memory, std.sys.Stdio } {
+fn AudioThread.unheard(b: AudioThread) -> u64 needs { SharedCounter, Memory, std.sys.Stdio } {
     if !(std.os.target() is .Linux) { return read(b.cells, SENT) - read(b.cells, TAKEN) }
     let free: i32 = 0
-    if (try Counts.look(count_at(b.cells, TAKEN), mut free)) is .Err(problem) {
+    if (try SharedCounter.look(count_at(b.cells, TAKEN), mut free)) is .Err(problem) {
         std.sys.Stdio.eprintln("Audio queue length unavailable. sem_getvalue failed. ${problem.message()}")
         return 0
     }
     QUEUED - free.to_u64()
 }
 
-fn Board.counted(b: Board, cell: u64) -> u64 needs { Counts, Memory } {
+fn AudioThread.counted(b: AudioThread, cell: u64) -> u64 needs { SharedCounter, Memory } {
     if std.os.target() is .Linux {
         let count = read(b.cells, cell)
         while take(b.cells, cell) { count += 1 }
@@ -168,19 +168,17 @@ fn Board.counted(b: Board, cell: u64) -> u64 needs { Counts, Memory } {
     read(b.cells, cell)
 }
 
-fn Board.report(b: Board, delay: u64) -> aion.player.audio.Report needs { Counts, Memory, std.sys.Stdio } {
+fn AudioThread.report(b: AudioThread, delay: u64) -> aion.player.audio.Report needs { SharedCounter, Memory, std.sys.Stdio } {
     let blocks = b.counted(BLOCKS)
-    let (through, worn) = b.desk.outlet()
     aion.player.audio.Report {
         blocks
         missed: b.counted(MISSED)
         starved: b.counted(STARVED)
         waiting: b.unheard() + b.waiting.len()
         delay
-        through
-        worn
-        turn: if blocks > 0 { TURNS[read(b.cells, TURN)] } else { .Asked }
+        through: b.bank.outlet()
+        thread_priority: if blocks > 0 { TURNS[read(b.cells, TURN)] } else { .Asked }
     }
 }
 
-fn Board.wakes(b: Board) -> Option<i32> { if b.bell is .Some((hears, _)) { .Some(hears) } else { .None } }
+fn AudioThread.wakes(b: AudioThread) -> Option<i32> { if b.wake_event is .Some((hears, _)) { .Some(hears) } else { .None } }

@@ -1,0 +1,341 @@
+namespace aion.audio
+
+const WHOLE_SAMPLES: u64 = 262_144
+const TONES: u64 = 256
+
+struct Clip {
+    name: str
+    shape: PcmFormat
+    wave: Option<u64>
+    frames: u64
+    is_reported: bool
+}
+
+struct ActiveStream {
+    stream: ClipStream
+    clip: u64
+    wave: u64
+    since: u64
+}
+
+pub linear struct SoundBank {
+    maps: Vec<std.ReadMap>
+    clips: Vec<Clip>
+    rate_converters: Vec<RateConverter>
+    running: Vec<ActiveStream>
+    step: u64
+    epoch: u64
+    waves: u64
+    spare: Vec<u64>
+    uploads: Vec<StreamWrite>
+    remarks: Vec<str>
+    through: Option<(Device, aion.scene.AudioOutput)>
+    loud: aion.scene.Volumes
+}
+
+pub enum StreamWrite {
+    Keep { wave: u64, samples: Vec<f32> }
+    Ring { wave: u64, samples: u64 }
+    Put { wave: u64, first: u64, samples: Vec<f32> }
+    Mark { wave: u64, from: u64, to: u64 }
+    Free { wave: u64 }
+    Tell { command: Command }
+}
+
+pub fn SoundBank.new(step: u64) -> SoundBank { SoundBank { maps: Vec.new_linear(), clips: [], rate_converters: [], running: [], step, epoch: 1, waves: 0, spare: [], uploads: [], remarks: [], through: .None, loud: aion.scene.Volumes {} } }
+
+pub fn SoundBank.close(move d: SoundBank) {
+    let SoundBank { maps, .. } = d
+    maps.drain_with() { move map => aion.scene.close_map(move map) }
+}
+
+pub fn SoundBank.writes(mut d: SoundBank) -> Vec<StreamWrite> { std.mem.take(mut d.uploads) }
+
+fn SoundBank.push(mut d: SoundBank, command: Command) { d.uploads.push(.Tell { command }) }
+
+fn SoundBank.wave(mut d: SoundBank) -> u64 {
+    d.spare.pop() catch { std.NotFound => {
+        d.waves += 1
+        d.waves - 1
+    } }
+}
+
+fn SoundBank.keep(mut d: SoundBank, move samples: Vec<f32>) -> u64 {
+    let wave = d.wave()
+    d.uploads.push(.Keep { wave, samples })
+    wave
+}
+
+fn SoundBank.ring(mut d: SoundBank, channels: u64) -> u64 {
+    let wave = d.wave()
+    d.uploads.push(.Ring { wave, samples: channels * STREAM_BUFFER_FRAMES })
+    wave
+}
+
+fn write_ring(mut stream_writes: Vec<StreamWrite>, wave: u64, side: u64, frame: u64, samples: [f32]) {
+    let first = frame % STREAM_BUFFER_FRAMES
+    let count = std.num.min(samples.len, STREAM_BUFFER_FRAMES - first)
+    stream_writes.push(.Put { wave, first: side * STREAM_BUFFER_FRAMES + first, samples: samples[..count].to_vec() })
+    if count < samples.len { stream_writes.push(.Put { wave, first: side * STREAM_BUFFER_FRAMES, samples: samples[count..].to_vec() }) }
+}
+
+pub fn SoundBank.remarks(mut d: SoundBank) -> Vec<str> { std.mem.take(mut d.remarks) }
+
+fn SoundBank.rate_converter(mut d: SoundBank, rate: u32) -> u64 {
+    if d.rate_converters.find_index({ rate_converter => rate_converter.rate == rate }) is .Some(at) { return at }
+    d.rate_converters.push(RateConverter.new(rate))
+    d.rate_converters.len() - 1
+}
+
+pub fn SoundBank.add(mut d: SoundBank, name: str, move map: std.ReadMap) needs { Formats } {
+    let read = try d.read(name, map.view_of())
+    match move read {
+        .Ok(clip) => {
+            d.clips.push(clip)
+            d.maps.push_linear(move map)
+        }
+        .Err(problem) => {
+            d.remarks.push("The sound $name is silent, because ${problem.reason}.")
+            aion.scene.close_map(move map)
+        }
+    }
+}
+
+fn SoundBank.read(mut d: SoundBank, name: str, file: [u8]) -> Clip needs { Formats } fails { Unreadable } {
+    let reader = Reader.open(file)?
+    let shape = reader.shape()
+    let at = d.rate_converter(shape.rate)
+    let frames = d.rate_converters[at].length(shape.frames)
+    if frames >= LAP { fail unreadable("it lasts longer than six hours") }
+    let channels = shape.channels.to_u64()
+    let clip = Clip { name: name.clone(), shape, wave: .None, frames, is_reported: false }
+    if frames * channels > WHOLE_SAMPLES { return clip }
+    let whole = resample_file(file, move reader, d.rate_converters[at])?
+    let chunks = frames / LEVEL_CHUNK_FRAMES + 2
+    whole.append_copy(Vec.filled(chunks, 0.0f32))
+    for i in 0..frames * channels {
+        let chunk = frames * channels + i % frames / LEVEL_CHUNK_FRAMES
+        whole[chunk] = whole[chunk].max(whole[i].abs())
+    }
+    whole[frames * channels + chunks - 1] = whole[frames * channels]
+    clip.wave = .Some(d.keep(move whole))
+    clip
+}
+
+fn resample_file(file: [u8], move reader: Reader, rate_converter: RateConverter) -> Vec<f32> needs { Formats } fails { Unreadable } {
+    let shape = reader.shape()
+    let frames = rate_converter.length(shape.frames)
+    let whole = Vec.filled(frames * shape.channels.to_u64(), 0.0f32)
+    let stream = ClipStream.new(move reader, false)
+    stream.begin(file, rate_converter, 0)?
+    stream.fill(file, rate_converter, frames) { side, first, samples =>
+        for i in 0..samples.len { whole[side * frames + first + i] = samples[i] }
+    }?
+    whole
+}
+
+pub fn decoded(file: [u8]) -> (Vec<f32>, u32) fails { Unreadable } {
+    provide { WithFlac, WithOpus } {
+        let reader = Reader.open(file)?
+        let shape = reader.shape();
+        (resample_file(file, move reader, RateConverter.new(shape.rate))?, shape.channels)
+    }
+}
+
+fn blocks(ms: u64) -> u32 { std.num.max((std.num.min(ms, 3_600_000) * SAMPLE_RATE / 1_000 + BLOCK_FRAMES - 1) / BLOCK_FRAMES, 1).to_u32() }
+
+fn SoundBank.voice_key(d: SoundBank, voice: u32) -> u64 { d.epoch << 32 | voice.to_u64() }
+
+fn SoundBank.aimed(d: SoundBank, kind: CommandKind, on: aion.scene.AudioTarget, to: f64, ms: u64, held: bool) -> Command {
+    let (id, bus) = match on {
+        .Voice { id } => (d.voice_key(id), 0u32),
+        .Group { id } => (0u64, id.to_u32() % aion.scene.MAX_BUSES.to_u32()),
+    }
+    Command { kind, id, bus, to, blocks: blocks(ms), flag: if held { 1 } else { 0 } }
+}
+
+pub fn SoundBank.command(mut d: SoundBank, command: aion.scene.AudioCommand, from: u64, at: u64) needs { Formats } {
+    match command {
+        .Play { voice, noise: source, group: bus, volume, pitch, loops, spot: emitter } => {
+            let play = Command { placed: if emitter.is_some() { 1 } else { 0 }, kind: .Play, id: d.voice_key(voice), bus: bus.to_u32() % aion.scene.MAX_BUSES.to_u32(), to: volume, pitch, flag: if loops { 1 } else { 0 }, from, at }
+            match source {
+                .File { name } => d.play(name, play),
+                .Tones { tones: all } => d.play_tones(all, play),
+            }
+        }
+        .SetParameter { on, parameter, to, ms } => d.push(d.aimed(if parameter is .Volume { .Volume } else { .Pitch }, on, to, ms, false)),
+        .Pause { on, paused } => d.push(d.aimed(.PauseVoice, on, 0.0, 0, paused)),
+        .Stop { on, ms } => d.push(Command { at, ..d.aimed(.Stop, on, 0.0, ms, false) }),
+        .PauseGroup { group: bus, paused } => d.push(d.aimed(.PauseVoicesWithGame, .Group { id: bus }, 0.0, 0, paused)),
+        .Configure { max_voices, ceiling, release, .. } => for (kind, to) in [(CommandKind.MaxVoices, max_voices.to_f64()), (CommandKind.LimiterCeiling, ceiling), (CommandKind.LimiterRelease, release)] { d.push(Command { kind, to }) },
+        .SetPosition { .. } | .SetDirection { .. } | .SetListener { .. } | .SetOutput { .. } => {}
+    }
+}
+
+pub fn SoundBank.place(mut d: SoundBank, command: aion.scene.AudioCommand, at: u64) {
+    match command {
+        .Play { spot: .Some(emitter), .. } => d.place_voice(emitter, at),
+        .SetPosition { voice, to } => d.push(point_command(.Position, d.voice_key(voice), to, at)),
+        .SetDirection { voice, direction } => d.push(point_command(.Direction, d.voice_key(voice), direction, at)),
+        .SetListener { listener } => d.set_listener(listener, at, 0),
+        .Configure { doppler, .. } => d.push(Command { kind: .Doppler, to: doppler }),
+        _ => {}
+    }
+}
+
+pub fn SoundBank.trace(mut d: SoundBank, traced_paths: aion.scene.TracedPaths) {
+    match traced_paths {
+        .Ways { voice, ways, line, feeds } => for i in 0..ways.len() {
+            let aion.scene.Path { direction, distance, band_gains } = ways[i]
+            d.push(Command { flag: (line << 16 | ways.len() << 8 | i).to_u32(), pitch: distance.to_f64(), frames: feeds.to_bits().to_u64(), ..point_command(.PropagationPath, d.voice_key(voice), .of(direction), pack_gains(band_gains)) })
+        },
+        .Rings { seconds, level } => {
+            d.push(Command { kind: .Reverb, flag: 0, from: pack_gains(seconds) })
+            d.push(Command { kind: .Reverb, flag: 1, from: pack_gains(level) })
+        }
+    }
+}
+
+fn point_command(kind: CommandKind, id: u64, all: aion.scene.Point, from: u64) -> Command { Command { kind, id, begin: all.x.to_f64(), pitch_slope: all.y.to_f64(), to: all.z.to_f64(), from } }
+
+fn SoundBank.place_voice(mut d: SoundBank, emitter: aion.scene.SoundEmitter, since: u64) {
+    let aion.scene.SoundEmitter { position, near, attenuation, size, cone, .. } = emitter
+    let (on, far, steep) = match attenuation { .Inverse { rolloff: steep } => (0u32, 0.0f32, steep), .Linear { max_distance: far, rolloff: steep } => (1u32, far, steep), .Exponential { rolloff: steep } => (2u32, 0.0f32, steep) }
+    d.push(Command { pitch: size.to_f64(), ..point_command(.Position, 0, position, since) })
+    d.push(Command { flag: on, ..point_command(.Attenuation, 0, aion.scene.Point { x: near, y: far, z: steep }, 0) })
+    let .Some(cone) = cone else { return d.push(Command { kind: .Cone }) }
+    d.push(Command { flag: 1, ..point_command(.Cone, 0, aion.scene.Point { x: cone.inner_angle, y: cone.outer_angle, z: cone.outer_volume }, 0) })
+    d.push(point_command(.Direction, 0, cone.direction, 0))
+}
+
+pub fn SoundBank.set_listener(mut d: SoundBank, listener: aion.scene.AudioListener, at: u64, on: u32) {
+    let aion.scene.AudioListener { position: place, forward, up, .. } = listener
+    d.push(Command { flag: on + 2, ..point_command(.ListenerOrientation, 0, forward, 0) })
+    d.push(point_command(.ListenerOrientation, 0, up, 0))
+    d.push(Command { flag: on, pitch: listener.scale().to_f64(), ..point_command(.ListenerPosition, 0, place, at) })
+}
+
+pub fn SoundBank.rest(mut d: SoundBank, playback_state: aion.scene.PlaybackState) { d.push(Command { kind: .PauseGame, flag: match playback_state { .Plays => 0, .Paused => 1, .Away => 2 } }) }
+
+pub fn SoundBank.mute(mut d: SoundBank, muted: bool) { d.push(Command { kind: .Mute, flag: if muted { 1 } else { 0 } }) }
+
+pub fn SoundBank.set_volumes(mut d: SoundBank, loud: aion.scene.Volumes) {
+    let was = std.mem.replace(mut d.loud, loud)
+    if was.all != loud.all { d.push(Command { kind: .OutputVolume, bus: aion.scene.MAX_BUSES.to_u32(), to: loud.gain(.None) }) }
+    for g in 0..aion.scene.MAX_BUSES {
+        let bus = g.to_u32()
+        if was.groups[g] != loud.groups[g] { d.push(Command { kind: .OutputVolume, bus, to: loud.gain(.Some(bus)) }) }
+    }
+}
+
+pub fn SoundBank.clear(mut d: SoundBank) { d.push(Command { kind: .StopAll }) }
+
+pub fn SoundBank.leave(mut d: SoundBank) {
+    d.epoch += 1
+    d.push(Command { kind: .EndSession })
+}
+
+fn length(tone: aion.scene.Tone) -> u64 { std.num.min(tone.ms, 60_000) * SAMPLE_RATE / 1_000 }
+
+fn delay(tone: aion.scene.Tone) -> u64 { std.num.min(tone.delay_ms, 60_000) * SAMPLE_RATE / 1_000 }
+
+fn SoundBank.play_tones(mut d: SoundBank, tones: [aion.scene.Tone], play: Command) {
+    let all = tones[..std.num.min(tones.len, TONES)]
+    let round: u64 = 0
+    if play.flag != 0 { for tone in all { round = std.num.max(round, delay(tone) + length(tone)) } }
+    for tone in all {
+        let (delay, length) = (delay(tone), length(tone))
+        if length == 0 || ![tone.hz, tone.end_hz, tone.gain].all({ value => value.is_finite() }) { continue }
+        let (hz, end) = (tone.hz.clamp(0.0, 24_000.0), tone.end_hz.clamp(0.0, 24_000.0))
+        d.push(Command {
+            source: .Tone
+            frames: std.num.max(delay + length, round)
+            delay
+            length
+            begin: hz / SAMPLE_RATE.to_f64()
+            pitch_slope: (end - hz) / SAMPLE_RATE.to_f64() / (2.0 * length.to_f64())
+            gain: tone.gain
+            ..play
+        })
+    }
+}
+
+fn SoundBank.play(mut d: SoundBank, name: str, play: Command) needs { Formats } {
+    let .Some(at) = d.clips.find_index({ clip => clip.name == name }) else {
+        let remark = "The game's sound $name is not among its files."
+        if !d.remarks.contains(remark) { d.remarks.push(remark) }
+        return
+    }
+    let channels = d.clips[at].shape.channels
+    let even = d.rate_converter(d.clips[at].shape.rate)
+    if d.clips[at].wave is .Some(wave) && (play.flag == 0 || d.rate_converters[even].taps == 0) {
+        d.push(Command { buffer: wave, frames: d.clips[at].frames, channels, ..play })
+        return
+    }
+    if play.flag == 0 && play.from >= d.clips[at].frames { return }
+    let since = play.from.saturating_sub(CROWDED)
+    let started = try {
+        let file = d.maps[at].view_of()
+        let stream = ClipStream.new(Reader.begin(file, d.clips[at].shape.frames)?, play.flag != 0)
+        stream.begin(file, d.rate_converters[even], since)?
+        stream
+    }
+    match move started {
+        .Ok(stream) => {
+            let wave = d.ring(channels.to_u64())
+            let frames = stream.length(d.rate_converters[even])
+            d.running.push(ActiveStream { stream, clip: at, wave, since })
+            d.decode_ahead(d.running.len() - 1, d.step)
+            d.push(Command { source: .Streamed, buffer: wave, frames, channels, ..play })
+        }
+        .Err(problem) => d.report_broken_clip(at, problem),
+    }
+}
+
+fn SoundBank.report_broken_clip(mut d: SoundBank, clip: u64, problem: Unreadable) {
+    if d.clips[clip].is_reported { return }
+    d.clips[clip].is_reported = true
+    d.remarks.push("The sound ${d.clips[clip].name} breaks off, because ${problem.reason}.")
+}
+
+fn SoundBank.decode_ahead(mut d: SoundBank, i: u64, count: u64) needs { Formats } {
+    let (clip, wave) = (d.running[i].clip, d.running[i].wave)
+    let even = d.rate_converter(d.clips[clip].shape.rate)
+    let file = d.maps[clip].view_of()
+    let stream_writes = std.mem.take(mut d.uploads)
+    let fed = try d.running[i].stream.fill(file, d.rate_converters[even], count) { side, first, samples => write_ring(mut stream_writes, wave, side, first, samples) }
+    d.uploads = stream_writes
+    if fed is .Err(problem) {
+        d.report_broken_clip(clip, problem)
+        d.running[i].stream.ended = true
+    }
+    d.uploads.push(.Mark { wave, from: d.running[i].since, to: d.running[i].stream.out })
+}
+
+pub fn SoundBank.frames(d: SoundBank, name: str) -> u64 { if d.clips.find_index({ clip => clip.name == name }) is .Some(at) { d.clips[at].frames } else { 0 } }
+
+pub fn SoundBank.streams(d: SoundBank) -> Vec<u64> { [running.wave for running in d.running] }
+
+pub fn SoundBank.played_to(mut d: SoundBank, wave: u64, position: u64) needs { Formats } {
+    let .Some(i) = d.running.find_index({ running => running.wave == wave }) else { return }
+    if position != STREAM_FINISHED { return d.follow(i, position) }
+    d.uploads.push(.Free { wave })
+    d.spare.push(wave)
+    d.running.retain({ running => running.wave != wave })
+}
+
+fn SoundBank.follow(mut d: SoundBank, i: u64, place: u64) needs { Formats } {
+    let ahead = d.running[i].stream.out
+    if place > ahead {
+        let clip = d.running[i].clip
+        let even = d.rate_converter(d.clips[clip].shape.rate)
+        let since = place.saturating_sub(CROWDED)
+        let begun = try d.running[i].stream.begin(d.maps[clip].view_of(), d.rate_converters[even], since)
+        if begun is .Err(problem) { return d.report_broken_clip(clip, problem) }
+        d.running[i].since = since
+        d.uploads.push(.Mark { wave: d.running[i].wave, from: since, to: since })
+    }
+    let room = std.num.max(place, CROWDED) + STREAM_BUFFER_FRAMES - 2 * CROWDED - d.running[i].stream.out
+    let count = std.num.min(room, d.step)
+    if count >= BLOCK_FRAMES { d.decode_ahead(i, count) }
+}

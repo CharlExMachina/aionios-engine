@@ -1,0 +1,167 @@
+namespace aion.player.metal
+
+@derive(Copy)
+enum SkinningSource {
+    Posed { influences: aion.metal.Slot, bones: aion.metal.Slot }
+    Played { influences: aion.metal.Slot, animated_instances: aion.metal.Slot, clips: aion.metal.Slot }
+    Kept { shelf: aion.metal.Slot }
+}
+
+linear struct SkinningBuffers {
+    skinned_instances: aion.metal.Buffer<aion.scene.SkinnedInstance>
+    bones: aion.metal.Buffer<aion.scene.Bone>
+}
+
+linear struct AnimationBuffers {
+    animated_instances: aion.metal.Buffer<aion.scene.AnimatedInstance>
+    clips: aion.metal.Buffer<aion.metal.UniformRow>
+}
+
+linear struct StaticBatchBuffer { version: u64, capacity: u64, instances: aion.metal.Buffer<aion.scene.Transform> }
+
+linear struct StaticBatchBuffers {
+    selected_instances: aion.metal.Buffer<u32>
+    each: Vec<StaticBatchBuffer>
+}
+
+fn SkinningSource.of(b: aion.scene.VertexSource) -> SkinningSource fails { aion.metal.Error } {
+    match b {
+        .Skinned { influences, bones } => .Posed { influences: check_slot(influences)?, bones: check_slot(bones)? }
+        .Animated { influences, animated_instances, clips } => .Played { influences: check_slot(influences)?, animated_instances: check_slot(animated_instances)?, clips: check_slot(clips)? }
+        .StaticBatch { shelf } => .Kept { shelf: check_slot(shelf)? }
+    }
+}
+
+fn SkinningSource.influences(source: SkinningSource) -> Option<aion.metal.Slot> {
+    match source {
+        .Posed { influences, .. } | .Played { influences, .. } => .Some(influences)
+        .Kept { .. } => .None
+    }
+}
+
+fn StaticBatchBuffers.new(gpu: aion.metal.Gpu) -> StaticBatchBuffers needs { aion.metal.Live } fails { aion.metal.Error } { StaticBatchBuffers { selected_instances: gpu.zeroed<u32>(INITIAL_CAPACITY)?, each: Vec.new_linear() } }
+
+fn StaticBatchBuffer.release(move batch: StaticBatchBuffer) needs { aion.metal.Live } {
+    let StaticBatchBuffer { instances, .. } = batch
+    instances.release()
+}
+
+fn StaticBatchBuffers.release(move static_batches: StaticBatchBuffers) needs { aion.metal.Live } {
+    let StaticBatchBuffers { selected_instances, each } = static_batches
+    selected_instances.release()
+    each.drain_with() { move batch => batch.release() }
+}
+
+fn StaticBatchBuffers.fill(mut static_batches: StaticBatchBuffers, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    grow_buffer(mut static_batches.selected_instances, gpu, frame.chosen().len())?
+    static_batches.selected_instances.write(mut gpu, 0, frame.chosen())?
+    if frame.full_redraw {
+        std.mem.replace(mut static_batches.each, Vec.new_linear()).drain_with() { move batch => batch.release() }
+    }
+    while static_batches.each.len_linear() > frame.instance_buffers.len() {
+        let last = static_batches.each.pop_linear() catch { std.NotFound => break }
+        last.release()
+    }
+    for i in 0..frame.instance_buffers.len() {
+        let aion.scene.InstanceBuffer { generation, capacity, .. } = frame.instance_buffers[i]
+        if i < static_batches.each.len_linear() && static_batches.each.view_linear()[i].version == generation && static_batches.each.view_linear()[i].capacity == capacity { continue }
+        let batch = StaticBatchBuffer { version: generation, capacity, instances: gpu.zeroed<aion.scene.Transform>(std.num.max(capacity, 1))? }
+        if i < static_batches.each.len_linear() { std.mem.replace(mut static_batches.each[i], batch).release() } else { static_batches.each.push_linear(batch) }
+    }
+    for upload in frame.instance_uploads {
+        let shelf = upload.buffer.to_u64()
+        if upload.start >= static_batches.each.view_linear()[shelf].instances.filled() { static_batches.each[shelf].instances.extend(mut gpu, upload.start, upload.transforms.of(frame.uploaded_transforms))? }
+    }
+}
+
+fn AnimationBuffers.new(mut gpu: aion.metal.Gpu, graph: aion.scene.RenderGraph) -> AnimationBuffers needs { aion.metal.Live } fails { aion.metal.Error } {
+    let heads = graph.pass_header_rows()
+    let rows = heads.len()
+    for clip in graph.clips { rows += clip.bones.len() * 3 }
+    let clips = gpu.zeroed<aion.metal.UniformRow>(rows)?
+    errdefer clips.release()
+    clips.write(mut gpu, 0, heads.view_of())?
+    rows = heads.len()
+    for clip in graph.clips {
+        clips.write(mut gpu, rows, clip.bones)?
+        rows += clip.bones.len() * 3
+    }
+    let animated_instances = gpu.zeroed<aion.scene.AnimatedInstance>(INITIAL_CAPACITY)?
+    AnimationBuffers { animated_instances, clips }
+}
+
+fn AnimationBuffers.release(move animation_buffers: AnimationBuffers) needs { aion.metal.Live } {
+    let AnimationBuffers { animated_instances, clips } = animation_buffers
+    animated_instances.release()
+    clips.release()
+}
+
+fn AnimationBuffers.play(mut animation_buffers: AnimationBuffers, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    grow_buffer(mut animation_buffers.animated_instances, gpu, frame.animated_instances.len())?
+    animation_buffers.animated_instances.write(mut gpu, 0, frame.animated_instances.view_of())?
+}
+
+fn SkinningBuffers.new(gpu: aion.metal.Gpu) -> SkinningBuffers needs { aion.metal.Live } fails { aion.metal.Error } {
+    let skinned_instances = gpu.zeroed<aion.scene.SkinnedInstance>(INITIAL_CAPACITY)?
+    errdefer skinned_instances.release()
+    SkinningBuffers { skinned_instances, bones: gpu.zeroed<aion.scene.Bone>(INITIAL_CAPACITY)? }
+}
+
+fn SkinningBuffers.release(move skinning_buffers: SkinningBuffers) needs { aion.metal.Live } {
+    let SkinningBuffers { skinned_instances, bones } = skinning_buffers
+    skinned_instances.release()
+    bones.release()
+}
+
+fn SkinningBuffers.pose(mut skinning_buffers: SkinningBuffers, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    grow_buffer(mut skinning_buffers.skinned_instances, gpu, frame.skinned_instances().len())?
+    skinning_buffers.skinned_instances.write(mut gpu, 0, frame.skinned_instances())?
+    grow_buffer(mut skinning_buffers.bones, gpu, frame.bones.len())?
+    skinning_buffers.bones.write(mut gpu, 0, frame.bones.view_of())?
+}
+
+fn GraphRenderer.draw_skinned(
+    renderer: GraphRenderer,
+    graph_pipeline: GraphPipeline,
+    mut to: aion.metal.RenderPass,
+    from: FrameBindings,
+    mesh: u32,
+    skinned_instances: aion.scene.Span,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let (.Some(vertex_input), .Some(gpu_mesh)) = (graph_pipeline.vertex_input, from.meshes.each[mesh.to_u64()]) else { return }
+    let (.Some(source), .Some(instances), .Some(weights)) = (vertex_input.skinning, vertex_input.instances, gpu_mesh.weights) else { return }
+    if skinned_instances.count == 0 { return }
+    match source {
+        .Kept { .. } => { return }
+        .Posed { influences, bones } => {
+            to.vertex_buffer(influences, from.meshes.vertex_buffers[gpu_mesh.vertex_buffer].weights, weights)?
+            to.vertex_buffer(instances, renderer.skinning_buffers[0].skinned_instances, skinned_instances.start)?
+            to.vertex_buffer(bones, renderer.skinning_buffers[0].bones, 0)?
+        }
+        .Played { influences, animated_instances, clips } => {
+            to.vertex_buffer(influences, from.meshes.vertex_buffers[gpu_mesh.vertex_buffer].weights, weights)?
+            to.vertex_buffer(instances, renderer.static_batches[0].selected_instances, skinned_instances.start)?
+            to.vertex_buffer(animated_instances, renderer.animation_buffers[0].animated_instances, 0)?
+            to.vertex_buffer(clips, renderer.animation_buffers[0].clips, 0)?
+        }
+    }
+    if graph_pipeline.bind_mesh(mut to, from, mesh)? is .Some(at) { to.draw_indexed(from.meshes.indices[at], skinned_instances.count.to_u32())? }
+}
+
+fn GraphRenderer.draw_static_batch(
+    renderer: GraphRenderer,
+    graph_pipeline: GraphPipeline,
+    mut to: aion.metal.RenderPass,
+    from: FrameBindings,
+    mesh: u32,
+    size_class: u32,
+    selected: aion.scene.Span,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let .Some(vertex_input) = graph_pipeline.vertex_input else { return }
+    let (.Some(.Kept { shelf: slot }), .Some(instances)) = (vertex_input.skinning, vertex_input.instances) else { return }
+    if selected.count == 0 { return }
+    to.vertex_buffer(instances, renderer.static_batches[0].selected_instances, selected.start)?
+    let static_batches = renderer.static_batches[0].each.view_linear()
+    to.vertex_buffer(slot, static_batches[size_class.to_u64()].instances, 0)?
+    if graph_pipeline.bind_mesh(mut to, from, mesh)? is .Some(at) { to.draw_indexed(from.meshes.indices[at], selected.count.to_u32())? }
+}

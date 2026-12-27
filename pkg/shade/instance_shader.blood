@@ -1,0 +1,186 @@
+namespace aion.shade
+
+const INSTANCE_SHADER_SUFFIX: str = "_place"
+const TERRAIN_SUFFIX: str = "_heights"
+const STAGE: str = "aion.shaders.scene"
+const LIGHT: str = "aion.world.light"
+const IS_IN_CAMERA_VIEW: str = "aion.world.light.is_in_camera_view"
+const IS_IN_SHADOW_VIEW: str = "aion.world.light.is_in_shadow_view"
+const TRANSPARENT: str = "aion.world.transparent"
+const LIT: str = "lit_fragment"
+const TAA: str = "aion.world.taa"
+const ALPHA_MASK: str = "aion.world.alpha_mask"
+const CULLING: str = "aion.shaders.culling"
+const TAKES: str = ".takes_"
+const CULLED: str = ".culled_"
+const CULLED_WORLD: str = ".culled_world_"
+const WORLD: str = ".world_"
+const ALPHA_MASKED: str = ".alpha_mask_"
+const VISIBLE: str = "visible_indices[instance_index]"
+const COLORED_SHADOW: str = ".colored_shadow_"
+const COLORED_SHADOWS: str = "aion.world.colored_shadows"
+const RAYS: str = "aion.rays.instances"
+pub const RAY_SPACES: [str; 2] = [RAYS, "aion.rays.skinning"]
+const RAY_TRACED: str = ".ray_traced_"
+pub const MAX_INSTANCE_PARAMS: u64 = 28
+
+pub fn culled(space: str) -> str {
+    for (mark, sifted) in [(TAKES, CULLED), (WORLD, CULLED_WORLD)] {
+        let cut = space.rfind(mark) ?? continue
+        if space[..cut].ends_with(INSTANCE_SHADER_SUFFIX) { return "${space[..cut]}$sifted${space[cut + mark.len()..]}" }
+    }
+    space.clone()
+}
+
+pub fn is_culled(space: str) -> bool {
+    let cut = space.rfind(CULLED) ?? return false
+    space[..cut].ends_with(INSTANCE_SHADER_SUFFIX)
+}
+
+pub fn ray_traced(space: str) -> str {
+    let cut = space.rfind(WORLD) ?? return space.clone()
+    if !space[..cut].ends_with(INSTANCE_SHADER_SUFFIX) { return space.clone() }
+    let taken = space[cut + WORLD.len()..]
+    "${space[..cut]}$RAY_TRACED${taken[..taken.find(":") ?? taken.len()]}"
+}
+
+fn is_ray_traced(space: str) -> bool {
+    let cut = space.rfind(RAY_TRACED) ?? return false
+    space[..cut].ends_with(INSTANCE_SHADER_SUFFIX)
+}
+
+pub fn find_instance_shader(name: str, holds: (str) -> bool) -> (str, u64) fails { Error } {
+    for numbers in 0..MAX_INSTANCE_PARAMS + 1 {
+        let home = "$name$TAKES$numbers"
+        if holds(home) { return (home, numbers) }
+    }
+    fail Error { path: name.clone(), line: 0, column: 0, message: "places no model" }
+}
+
+fn SyntaxTree.counts(t: SyntaxTree, space: str) fails { CompileError } {
+    for mark in [CULLED_WORLD, WORLD, ALPHA_MASKED, COLORED_SHADOW, RAY_TRACED] {
+        let cut = space.rfind(mark) ?? continue
+        for f in t.fns {
+            if f.path == space[..cut] { refuse<()>(f.source_location, "`${f.name}` takes ${told(t.param_kind(f))}, and the signature says ${told(space[cut + mark.len()..])}")? }
+        }
+    }
+}
+
+fn SyntaxTree.closes(t: SyntaxTree, u: TranslationUnit, f: FnDecl, result: Type) fails { CompileError } {
+    if f.name != LIT || !t.has(LIGHT) { return }
+    if result is .Record(r) {
+        let made = t.records[u.records[r].decl].path.clone()
+        if made == "$LIGHT.FragmentOutput" || made == "$TRANSPARENT.Transparent" { return }
+    }
+    refuse<()>(f.source_location, "`$LIT` gives an `$LIGHT.FragmentOutput`, found ${result.show(u)}. `$LIGHT.fragment_output` makes one from the light and the sky, `$LIGHT.unlit_output` from a color as it is")?
+}
+
+priv fn SyntaxTree.takes(t: SyntaxTree, p: ParamDecl, type: str) -> bool { !p.writable && t.type_expr[p.spelled] is .Named(name) && name == type }
+
+priv fn SyntaxTree.param_kind(t: SyntaxTree, f: FnDecl) -> str {
+    let end = t.param_end(f)
+    "${end - 1}${if end < f.params.len() { TERRAIN_SUFFIX } else { "" }}"
+}
+
+pub fn told(taken: str) -> str { if taken.ends_with(TERRAIN_SUFFIX) { "${taken[..taken.len() - TERRAIN_SUFFIX.len()]} numbers and the heights" } else { "$taken numbers" } }
+
+priv fn SyntaxTree.param_end(t: SyntaxTree, f: FnDecl) -> u64 {
+    let n = f.params.len()
+    let grounded = n > 1 && f.params[n - 1].name == "heights" && !f.params[n - 1].writable && t.type_expr[f.params[n - 1].spelled] is .Slice(element)
+        && t.type_expr[element] is .Lanes { lane: "u32", width: 4 }
+    if grounded { n - 1 } else { n }
+}
+
+fn SyntaxTree.instance_shader(t: SyntaxTree, f: FnDecl) -> str fails { CompileError } {
+    let most = MAX_INSTANCE_PARAMS + 1
+    let end = t.param_end(f)
+    let grounded = end < f.params.len()
+    let fits = end > 0 && end <= most && t.takes(f.params[0], "u32") && f.params[1..end].all({ p => t.takes(p, "f32") })
+        && f.gives is .Some(gives) && t.type_expr[gives] is .Named(name) && name == "$STAGE.Transform"
+    if !fits { refuse<()>(f.source_location, "`${f.name}` is an instance shader: it takes the index of the instance as a `u32`, then at most $MAX_INSTANCE_PARAMS numbers as `f32`, optionally `heights: [simd<u32, 4>]`, and gives an `$STAGE.Transform`")? }
+    let count = end - 1
+    let taken = t.param_kind(f)
+    let rows = std.text.join(["pub row$row: simd<f32, 4>" for row in 0..(count + 3) / 4], ", ")
+    let held = "@repr(C) @derive(Copy) pub struct InstanceParams { pub view: simd<f32, 4>, $rows }"
+    let slots = "${t.slots(STAGE, ["vertices", "instance_params"], f.source_location)?}$held
+"
+    let all = if grounded { "" } else { "namespace ${f.path}$TAKES$count
+$slots${f.staged(count, "", "instance_index")}" }
+    let sifts = t.has(CULLING)
+    let sift = if sifts { t.slots(CULLING, ["cull_params", "visible_indices", "visibility_mask"], f.source_location)? } else { "" }
+    if sifts && !grounded {
+        all.push("namespace ${f.path}$CULLED$count
+$sift$slots${f.staged(count, "_visible", VISIBLE)}${seen("cull_vertex", "instance_params: InstanceParams", "$STAGE.is_in_view(cull_params.sphere, ${f.placed("i", count, "instance_params")}, instance_params.view)")}")
+    }
+    if !t.has(LIGHT) { return all }
+    let (held, takes) = if count == 0 { ("", "") } else { ("@repr(C) @derive(Copy) pub struct InstanceParams { $rows }\n", "instance_params: InstanceParams, ") }
+    if grounded {
+        held.push(t.slots(LIGHT, ["heights"], f.source_location)?)
+        takes.push("heights: [simd<u32, 4>], ")
+    }
+    let moves = if count == 0 { "" } else { t.slots(TAA, ["taa_params", "previous_transform"], f.source_location)? }
+    let slots = "$moves${t.slots(LIGHT, ["vertices", "instance_params", "frame", "shadow_view"], f.source_location)?}$held"
+    all.push("namespace ${f.path}$WORLD$taken
+$slots${f.lit(count, takes, "", "instance_index")}")
+    if sifts {
+        let one = f.placed("i", count, "instance_params")
+        let viewed = "$IS_IN_CAMERA_VIEW(cull_params.sphere, $one, frame)"
+        all.push("namespace ${f.path}$CULLED_WORLD$taken
+$sift$slots${f.lit(count, takes, "_visible", VISIBLE)}${seen("lit_cull_vertex", "${takes}frame: $LIGHT.FrameUniforms", viewed)}${seen("shadow_cull_vertex", "${takes}shadow_view: $LIGHT.ShadowView", "$IS_IN_SHADOW_VIEW(cull_params.sphere, $one, shadow_view)")}${if count == 0 { "" } else { seen("motion_cull_vertex", "${takes}frame: $LIGHT.FrameUniforms", viewed) }}")
+    }
+    if t.has(RAYS) {
+        all.push("namespace ${f.path}$RAY_TRACED$taken
+${t.slots(RAYS, ["instance_batch", "groups", "rows", "colors"], f.source_location)?}${t.slots(LIGHT, ["instance_params"], f.source_location)?}${held}pub fn shader_instances_compute(instance_batch: $RAYS.InstanceBatch, groups: [simd<u32, 4>], ${takes}mut rows: [u32], mut colors: [u32], thread: simd<u32, 4>) { $RAYS.write_shader_instance(mut rows, mut colors, instance_batch, groups, thread.lane(0), ${f.placed("thread.lane(0)", count, "instance_params")}) }
+")
+    }
+    if !t.has(ALPHA_MASK) { return all }
+    let one = f.placed("instance_index", count, "instance_params")
+    all.push("namespace ${f.path}$ALPHA_MASKED$taken
+${t.slots(LIGHT, ["vertices", "instance_params", "shadow_view"], f.source_location)?}$held${corner("shadow_vertex", LIGHT, "${takes}shadow_view: $LIGHT.ShadowView", "$ALPHA_MASK.AlphaMaskVarying", "$ALPHA_MASK.shadow_varying_of", "$one, shadow_view")}namespace ${f.path}$COLORED_SHADOW$taken
+${t.slots(COLORED_SHADOWS, ["vertices", "params"], f.source_location)?}${t.slots(LIGHT, ["instance_params"], f.source_location)?}$held${corner("shadow_vertex", LIGHT, "${takes}params: $COLORED_SHADOWS.ColoredShadowParams", "$COLORED_SHADOWS.ColoredShadow", "$COLORED_SHADOWS.project_instance", "$one, params")}")
+    all
+}
+
+fn FnDecl.staged(f: FnDecl, count: u64, kind: str, model: str) -> str {
+    let (takes, given) = ("instance_params: InstanceParams${listed(kind)}", "${f.placed(model, count, "instance_params")}, instance_params.view")
+    "${corner("instanced${kind}_vertex", STAGE, takes, "$STAGE.TexturedVarying", "$STAGE.textured_output", given)}${corner("plain${kind}_vertex", STAGE, takes, "$STAGE.ColorVarying", "$STAGE.color_output", given)}"
+}
+
+fn FnDecl.lit(f: FnDecl, count: u64, takes: str, kind: str, model: str) -> str {
+    let (place, list) = (f.placed(model, count, "instance_params"), listed(kind))
+    let both = "${corner("lit${kind}_vertex", LIGHT, "${takes}frame: $LIGHT.FrameUniforms$list", "$LIGHT.VertexOutput", "$LIGHT.instance_output", "$place, frame")}${corner("shadow${kind}_vertex", LIGHT, "${takes}shadow_view: $LIGHT.ShadowView$list", "simd<f32, 4>", "$LIGHT.instance_shadow_position", "$place, shadow_view")}"
+    if count == 0 { return both }
+    "$both${corner("motion${kind}_vertex", LIGHT, "${takes}previous_transform: InstanceParams, frame: $LIGHT.FrameUniforms, taa_params: $TAA.TaaParams$list", "$TAA.MotionVertex", "$TAA.instance_motion", "$place, ${f.placed(model, count, "previous_transform")}, frame, taa_params")}"
+}
+
+fn listed(kind: str) -> str { if kind == "" { "" } else { ", visible_indices: [u32]" } }
+
+fn FnDecl.placed(f: FnDecl, model: str, count: u64, from: str) -> str {
+    let call = "${f.path}($model"
+    for i in 0..count { call.push(", $from.row${i / 4}.lane(${i % 4})") }
+    if f.params.len() > count + 1 { call.push(", heights") }
+    call.push(")")
+    call
+}
+
+fn SyntaxTree.has(t: SyntaxTree, space: str) -> bool { t.fns.any({ f => f.space == space }) }
+
+fn SyntaxTree.slots(t: SyntaxTree, space: str, names: [str], source_location: SourceLocation) -> str fails { CompileError } {
+    let lines = ""
+    for name in names { lines.push("pub const ${name.upper()}: u64 = ${t.slot(space, name, source_location)?}\n") }
+    lines
+}
+
+fn corner(name: str, home: str, takes: str, result: str, helper: str, given: str) -> str {
+    "pub fn $name(vertex_index: u32, instance_index: u32, vertices: [$home.Vertex], $takes) -> $result { $helper(vertices[vertex_index], $given) }
+"
+}
+
+fn seen(name: str, takes: str, shown: str) -> str {
+    "pub fn $name(vertex_index: u32, $takes, cull_params: $CULLING.CullParams, mut visibility_mask: [u32]) {
+    let word = 0
+    for i in vertex_index * $CULLING.WORD..$CULLING.min(vertex_index * $CULLING.WORD + $CULLING.WORD, cull_params.count) { word = word | $shown << (i & 31) }
+    visibility_mask[vertex_index] = word
+}
+"
+}

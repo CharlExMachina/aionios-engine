@@ -1,0 +1,266 @@
+namespace aion.player.metal
+
+const COUNTER_ROW_WORDS: u64 = aion.metal.INDIRECT_ARGUMENT_WORDS + 1
+const INSTANCE_COUNT_WORD: u64 = 1
+const TOTAL_COUNT_WORD: u64 = 5
+const NO_COUNT: u32 = 4294967295
+const COUNT_PIPELINE: u64 = 0
+const PREFIX_SUM_PIPELINE: u64 = 1
+const COMPACT_PIPELINE: u64 = 2
+const WORD_BYTES: u64 = 4 + 4 * aion.shaders.culling.WORD.to_u64()
+
+@derive(Copy, Eq)
+struct CullTarget {
+    pipeline: u64
+    mesh: u32
+    tile: Option<aion.scene.Tile>
+}
+
+@derive(Copy)
+struct CullView {
+    target: CullTarget
+    frame: u64
+    heuristic: CullingHeuristic
+}
+
+@derive(Copy)
+struct CullBatch {
+    draw: u64 = 0
+    pipeline: u64 = 0
+    view: u64 = 0
+    word_count: u64 = 0
+    group_count: u64 = 0
+    first_word: u64 = 0
+    first_group: u64 = 0
+    first_index: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum ReadbackState { Sent, Ready, Heard }
+
+linear struct VisibleCounts {
+    counts: aion.metal.Buffer<u32>
+    view_count: u64
+    target_index: u64
+    readback: ReadbackState
+}
+
+linear struct GpuCulling {
+    cull_pipelines: Vec<aion.metal.WritePipeline>
+    draw_pipelines: Vec<aion.metal.RenderPipeline>
+    draw_to_cull: Vec<u64>
+    params: aion.metal.Buffer<aion.shaders.culling.CullParams>
+    visibility_masks: aion.metal.Scratch<u32>
+    prefix_sums: aion.metal.Scratch<u32>
+    visible_indices: aion.metal.Scratch<u32>
+    counts: Vec<VisibleCounts>
+    slot: u64
+    target_index: u64
+    views: Vec<CullView>
+    batches: Vec<CullBatch>
+    rows: Vec<u32>
+    frustum_planes: Vec<u32>
+}
+
+fn GpuCulling.new(
+    mut gpu: aion.metal.Gpu,
+    mut written: Vec<aion.metal.PendingCompile<aion.metal.IndirectRuns>>,
+    mut drawn: Vec<aion.metal.PendingCompile<aion.metal.PipelinePlan>>,
+    move sees: Vec<u64>,
+) -> GpuCulling needs { aion.metal.Live } fails { aion.metal.Error } {
+    let writes: Vec<aion.metal.WritePipeline> = Vec.new_linear()
+    errdefer writes.drain_with() { move each => each.release() }
+    while move written.try_remove(0) is .Some(later) { writes.push_linear(later.write_pipeline(gpu)?) }
+    let draws: Vec<aion.metal.RenderPipeline> = Vec.new_linear()
+    errdefer draws.drain_with() { move each => each.release() }
+    while move drawn.try_remove(0) is .Some(pending) { draws.push_linear(pending.pipeline(gpu)?) }
+    let asks = gpu.zeroed<aion.shaders.culling.CullParams>(1)?
+    errdefer asks.release()
+    let words = gpu.scratch<u32>(1)?
+    errdefer words.release()
+    let sums = gpu.scratch<u32>(1)?
+    errdefer sums.release()
+    GpuCulling {
+        cull_pipelines: writes, draw_pipelines: draws, draw_to_cull: sees, params: asks, visibility_masks: words, prefix_sums: sums, visible_indices: gpu.scratch<u32>(1)?, counts: Vec.new_linear()
+        slot: 0, target_index: 0, views: [], batches: [], rows: [], frustum_planes: []
+    }
+}
+
+fn GpuCulling.release(move gpu_culling: GpuCulling) needs { aion.metal.Live } {
+    let GpuCulling { cull_pipelines, draw_pipelines, params, visibility_masks, prefix_sums, visible_indices, counts, .. } = gpu_culling
+    cull_pipelines.drain_with() { move each => each.release() }
+    draw_pipelines.drain_with() { move each => each.release() }
+    params.release()
+    visibility_masks.release()
+    prefix_sums.release()
+    visible_indices.release()
+    counts.drain_with() { move count =>
+        let VisibleCounts { counts, .. } = count
+        counts.release()
+    }
+}
+
+fn VisibleCounts.row(count: VisibleCounts, mut gpu: aion.metal.Gpu, call: u64) -> Option<(u64, u64)> needs { aion.metal.Live } fails { aion.metal.Error } {
+    if count.readback != ReadbackState.Ready || call >= count.view_count { return .None }
+    let seen = count.number(mut gpu, call * COUNTER_ROW_WORDS + INSTANCE_COUNT_WORD)?
+    if seen == NO_COUNT { .None } else { .Some((seen.to_u64(), count.number(mut gpu, call * COUNTER_ROW_WORDS + TOTAL_COUNT_WORD)?.to_u64())) }
+}
+
+fn VisibleCounts.number(count: VisibleCounts, mut gpu: aion.metal.Gpu, at: u64) -> u32 needs { aion.metal.Live } fails { aion.metal.Error } {
+    let bytes = [0u8; 4]
+    count.counts.read(mut gpu, at * 4, mut bytes)?
+    bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+}
+
+fn GpuCulling.begin(mut s: GpuCulling, mut gpu: aion.metal.Gpu) needs { aion.metal.Live } fails { aion.metal.Error } {
+    s.target_index += 1
+    for k in 0..s.counts.len_linear() {
+        if s.counts.view_linear()[k].readback == ReadbackState.Sent && s.counts[k].counts.is_idle(mut gpu)? { s.counts[k].readback = .Ready }
+    }
+    for i in 0..s.views.len() {
+        let (newest, seen, of) = (0u64, 0u64, 0u64)
+        for k in 0..s.counts.len_linear() {
+            let target_index = s.counts.view_linear()[k].target_index
+            if target_index < newest { continue }
+            if s.counts[k].row(mut gpu, i)? is .Some(row) {
+                newest = target_index
+                seen = row.0
+                of = row.1
+            }
+        }
+        if newest > 0 { s.views[i].heuristic.update(s.target_index, newest, seen, of) }
+    }
+    for k in 0..s.counts.len_linear() { if s.counts.view_linear()[k].readback == ReadbackState.Ready { s.counts[k].readback = .Heard } }
+    s.batches.clear()
+    s.rows.clear()
+    s.frustum_planes.clear()
+}
+
+fn GpuCulling.batch(s: GpuCulling, draw: u64) -> Option<CullBatch> { s.batches.find({ batch => batch.draw == draw }) }
+
+fn GpuCulling.is_active(s: GpuCulling) -> bool { !s.batches.is_empty() }
+
+fn GpuCulling.last(s: GpuCulling) -> CullBatch { if s.is_active() { s.batches[s.batches.len() - 1] } else { CullBatch {} } }
+
+fn GpuCulling.view_index(mut s: GpuCulling, target: CullTarget) -> u64 {
+    let now = s.target_index
+    let i = s.views.find_index({ cull_view => cull_view.target == target && cull_view.frame != now }) ?? s.views.len()
+    if i == s.views.len() { s.views.push(CullView { target, frame: now, heuristic: CullingHeuristic { since_frame: now } }) }
+    s.views[i].frame = now
+    i
+}
+
+fn mask_words(models: u64) -> u64 { (models + aion.shaders.culling.WORD.to_u64() - 1) / aion.shaders.culling.WORD.to_u64() }
+
+fn groups(words: u64) -> u64 { (words + aion.shaders.culling.GROUP.to_u64() - 1) / aion.shaders.culling.GROUP.to_u64() }
+
+fn mask_bytes(models: u64) -> u64 { mask_words(models) * WORD_BYTES + groups(mask_words(models)) * 4 }
+
+fn GpuCulling.add_draw(mut s: GpuCulling, draw: u64, target: CullTarget, models: u64, indices: u32, sphere: [f32; 4]) {
+    let call = s.view_index(target)
+    if !s.views[call].heuristic.should_cull() { return }
+    while s.rows.len() < (call + 1) * COUNTER_ROW_WORDS { s.rows.push(NO_COUNT) }
+    let row = [indices, NO_COUNT, 0, 0, 0, models.to_u32()]
+    for k in 0..row.len { s.rows[call * COUNTER_ROW_WORDS + k] = row[k] }
+    let words = mask_words(models)
+    let groups = groups(words)
+    let last = s.last()
+    s.batches.push(CullBatch {
+        draw
+        pipeline: target.pipeline
+        view: call
+        word_count: words
+        group_count: groups
+        first_word: last.first_word + last.word_count
+        first_group: last.first_group + last.group_count
+        first_index: last.first_index + last.word_count * aion.shaders.culling.WORD.to_u64()
+    })
+    for edge in sphere { s.frustum_planes.push(edge.to_bits()) }
+    for word in [models.to_u32(), words.to_u32(), groups.to_u32(), 0] { s.frustum_planes.push(word) }
+}
+
+fn GpuCulling.finish(mut s: GpuCulling, mut gpu: aion.metal.Gpu, size_budget: aion.scene.SizeBudget) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if !s.is_active() { return }
+    let last = s.last()
+    let words = last.first_word + last.word_count
+    let most = words + size_budget.left / WORD_BYTES
+    grow_buffer(mut s.params, gpu, s.batches.len())?
+    s.params.write(mut gpu, 0, s.frustum_planes.view_of())?
+    stretch(mut s.visibility_masks, mut gpu, words, most)?
+    stretch(mut s.prefix_sums, mut gpu, last.first_group + last.group_count, std.u64.MAX)?
+    stretch(mut s.visible_indices, mut gpu, words * aion.shaders.culling.WORD.to_u64(), most * aion.shaders.culling.WORD.to_u64())?
+    s.slot = s.acquire_readback(mut gpu)?
+    grow_buffer(mut s.counts[s.slot].counts, gpu, s.rows.len())?
+    s.counts[s.slot].counts.write(mut gpu, 0, s.rows.view_of())?
+    s.counts[s.slot].view_count = s.rows.len() / COUNTER_ROW_WORDS
+    s.counts[s.slot].target_index = s.target_index
+    s.counts[s.slot].readback = .Sent
+}
+
+fn stretch<T>(
+    mut scratch: aion.metal.Scratch<T>,
+    mut gpu: aion.metal.Gpu,
+    count: u64,
+    most: u64,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if scratch.count() >= count { return }
+    std.mem.replace(mut scratch, gpu.scratch(std.num.min(next_power_of_two(count), most))?).release()
+}
+
+fn GpuCulling.acquire_readback(mut s: GpuCulling, mut gpu: aion.metal.Gpu) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
+    for k in 0..s.counts.len_linear() { if s.counts.view_linear()[k].readback == ReadbackState.Heard { return k } }
+    s.counts.push_linear(VisibleCounts { counts: gpu.answers<u32>(COUNTER_ROW_WORDS)?, view_count: 0, target_index: 0, readback: .Heard })
+    s.counts.len_linear() - 1
+}
+
+fn GpuCulling.run(
+    s: GpuCulling,
+    mut encoder: aion.metal.Encoder,
+    numbers: (mut aion.metal.WritePass, u64) -> () fails E,
+) needs { aion.metal.Live } fails { E, aion.metal.Error } {
+    encoder.write() { mut pass =>
+        for i in 0..s.batches.len() {
+            let batch = s.batches[i]
+            pass.pipeline(s.cull_pipelines[s.draw_to_cull[batch.pipeline]])?
+            numbers(mut pass, batch.draw)?
+            pass.buffer(aion.shaders.culling.CULL_PARAMS, s.params, i)?
+            pass.scratch(aion.shaders.culling.VISIBILITY_MASK, s.visibility_masks, batch.first_word)?
+            pass.run(batch.word_count.to_u32())?
+        }
+        pass.wait()
+        pass.pipeline(s.cull_pipelines[COUNT_PIPELINE])?
+        for i in 0..s.batches.len() {
+            let batch = s.batches[i]
+            pass.buffer(aion.shaders.culling.CULL_PARAMS, s.params, i)?
+            pass.scratch(aion.shaders.culling.VISIBILITY_MASK, s.visibility_masks, batch.first_word)?
+            pass.scratch(aion.shaders.culling.PREFIX_SUMS, s.prefix_sums, batch.first_group)?
+            pass.run(batch.group_count.to_u32())?
+        }
+        pass.wait()
+        pass.pipeline(s.cull_pipelines[PREFIX_SUM_PIPELINE])?
+        for i in 0..s.batches.len() {
+            let batch = s.batches[i]
+            pass.buffer(aion.shaders.culling.CULL_PARAMS, s.params, i)?
+            pass.scratch(aion.shaders.culling.PREFIX_SUMS, s.prefix_sums, batch.first_group)?
+            pass.buffer(aion.shaders.culling.VISIBLE_COUNT, s.counts[s.slot].counts, batch.view * COUNTER_ROW_WORDS + INSTANCE_COUNT_WORD)?
+            pass.run(1)?
+        }
+        pass.wait()
+        pass.pipeline(s.cull_pipelines[COMPACT_PIPELINE])?
+        for batch in s.batches {
+            pass.scratch(aion.shaders.culling.VISIBILITY_MASK, s.visibility_masks, batch.first_word)?
+            pass.scratch(aion.shaders.culling.PREFIX_SUMS, s.prefix_sums, batch.first_group)?
+            pass.scratch(aion.shaders.culling.VISIBLE_INDICES, s.visible_indices, batch.first_index)?
+            pass.run(batch.word_count.to_u32())?
+        }
+    }?
+}
+
+fn GpuCulling.bind_pipeline(s: GpuCulling, mut pass: aion.metal.RenderPass, batch: CullBatch) needs { aion.metal.Live } fails { aion.metal.Error } {
+    pass.pipeline(s.draw_pipelines[batch.pipeline])?
+}
+
+fn GpuCulling.draw(s: GpuCulling, mut pass: aion.metal.RenderPass, batch: CullBatch, indices: aion.metal.Indices, models: u32) needs { aion.metal.Live } fails { aion.metal.Error } {
+    pass.vertex_scratch(aion.shaders.culling.VISIBLE_INDICES, s.visible_indices, batch.first_index)?
+    pass.draw_indexed_indirect(indices, s.counts[s.slot].counts, batch.view * COUNTER_ROW_WORDS, models)?
+}

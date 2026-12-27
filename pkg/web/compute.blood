@@ -1,0 +1,204 @@
+namespace aion.web
+
+const COMPUTE_SHADERS_SEE: f64 = 4.0
+const STORAGE_BINDING: f64 = 8.0
+
+struct ComputeNode { compute_shader: aion.scene.ComputeShader, graph_pipeline: GraphPipeline, written: u64 }
+
+struct DispatchPlan { before: u64, run: Option<u64>, work: u64, texture_index: u64, blocks: u64, lists: u64, written: u64, turns: Vec<u32>, groups: (u32, u32) }
+
+fn sampled_entry(slot: u32, name: aion.wasm.Name, kind: aion.wasm.Arg) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    object_of([(.binding, .Num(slot.to_f64())), (.visibility, .Num(COMPUTE_SHADERS_SEE)), (name, kind)])?
+}
+
+fn storage_entry(slot: u32, format: aion.wasm.Arg) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let entry = aion.wasm.record([(.binding, .Num(slot.to_f64())), (.visibility, .Num(COMPUTE_SHADERS_SEE))])?
+    let kind = aion.wasm.record([(.format, format)])?
+    kind.assign(text("access"), text("write-only"))?
+    entry.assign(text("storageTexture"), .Of(kind))?
+    .Of(entry)
+}
+
+fn Layouts.open(mut l: Layouts, mut resources: GpuResources, entries: Vec<aion.wasm.Arg>) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if entries.is_empty() { return 0 }
+    l.made.push(resources.retain(resources.gpu.device.call(.createBindGroupLayout, [object_of([(.entries, array_of(entries)?)])?])?))
+    l.kinds.push([])
+    l.kinds.len() - 1
+}
+
+fn GpuContext.compute_node(mut d: GpuContext, graph: aion.scene.RenderGraph, passes: [aion.scene.RenderPass], compute_nodes: [ComputeNode], at: u64) -> ComputeNode needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    let (compute_shader, twin) = (graph.compute_shaders[at].clone(), graph.first_with_same_shader(at))
+    let (binding_entries, texture_conversions) = d.texture_entries(graph, passes, compute_shader.sampled_targets())?
+    if twin != at { return d.twin_compute_node(graph, compute_shader, compute_nodes[twin], move binding_entries) }
+    let entries: Vec<aion.wasm.Arg> = []
+    let lenses: Vec<u32> = []
+    for binding_entry in binding_entries {
+        entries.push(sampled_entry(binding_entry.slot, .texture, binding_entry.sample_type.texture()?)?)
+        let .Some(sampler_binding) = binding_entry.sampler_binding else { continue }
+        if lenses.contains(sampler_binding.slot) { continue }
+        lenses.push(sampler_binding.slot)
+        entries.push(sampled_entry(aion.shade.FIRST_SAMPLER + sampler_binding.slot, .sampler, sampler_binding.sample_type.sampler()?)?)
+    }
+    for storage_texture in compute_shader.storage_textures {
+        entries.push(storage_entry(storage_texture.slot.to_u32(), d.gpu.texture_format(texture_kind(graph.render_targets[storage_texture.base().to_u64()].format)))?)
+    }
+    let walls = d.pipelines.layouts.open(mut d.resources, entries)?
+    d.add_compute_bindings(graph, compute_shader, walls, move binding_entries)
+    let slots = [UniformSlot { slot: compute_shader.uniforms[k].slot.to_u32(), rows: compute_shader.uniforms[k].rows, at: .Some(k) } for k in 0..compute_shader.uniforms.len()]
+    slots.push(UniformSlot { slot: aion.shade.THREAD_GRID_SLOT, rows: 1, at: .None })
+    slots.sort_by({ a, b => a.slot.cmp(b.slot) })
+    entries = [sampled_entry(each.slot, .buffer, uniform(each.rows)?)? for each in slots]
+    d.bind_groups.frame_bind_groups.push(FrameBindGroup { layout: d.pipelines.layouts.open(mut d.resources, entries)?, slots, group: aion.wasm.NOTHING })
+    let gives = d.buffer_sources(compute_shader)
+    entries = [sampled_entry(give.0, .buffer, object_of([(.type, text("read-only-storage"))])?)? for give in gives]
+    d.bind_groups.buffer_bind_groups.push(BufferBindGroup.of(d.pipelines.layouts.open(mut d.resources, entries)?, move gives))
+    entries = [sampled_entry(list.slot.to_u32(), .buffer, object_of([(.type, text("storage"))])?)? for list in compute_shader.writes]
+    let written = d.pipelines.layouts.open(mut d.resources, entries)?
+    let graph_pipeline = GraphPipeline { pipelines: [0; 4], hanging: d.bind_groups.texture_bind_groups.len() - 1, sheet: d.bind_groups.frame_bind_groups.len() - 1, buffer_bind_group: d.bind_groups.buffer_bind_groups.len() - 1 }
+    graph_pipeline.pipelines[0] = d.pipelines.request(PipelineDescriptor {
+        vertex: if d.needs_ray_tracing(compute_shader) { compute_shader.tree_path() } else { compute_shader.path() }
+        group: .Some(compute_shader.workgroup_size)
+        groups: [d.bind_groups.texture_bind_groups[graph_pipeline.hanging].layout, d.bind_groups.frame_bind_groups[graph_pipeline.sheet].layout, d.bind_groups.buffer_bind_groups[graph_pipeline.buffer_bind_group].layout, written]
+        texture_conversions
+    })
+    d.bind_groups.buffer_bind_groups.push(BufferBindGroup.of(written, move stream_bindings(compute_shader.writes)))
+    ComputeNode { compute_shader, graph_pipeline, written: d.bind_groups.buffer_bind_groups.len() - 1 }
+}
+
+fn stream_bindings(lists: Vec<aion.scene.StorageBinding>) -> Vec<(u32, BufferSource)> { [(list.slot.to_u32(), .Stream(list.buffer)) for list in lists] }
+
+fn GpuContext.needs_ray_tracing(d: GpuContext, compute_shader: aion.scene.ComputeShader) -> bool needs { aion.scene.ComputeSupport } { aion.scene.ComputeSupport.traces() && compute_shader.ray_tracing && !d.storage_buffers.missing }
+
+fn GpuContext.buffer_sources(d: GpuContext, compute_shader: aion.scene.ComputeShader) -> Vec<(u32, BufferSource)> needs { aion.scene.ComputeSupport } {
+    let gives = stream_bindings(compute_shader.reads)
+    if d.needs_ray_tracing(compute_shader) { for i in 0..aion.rays.RAY_TRACING_SLOTS.len { gives.push((aion.rays.RAY_TRACING_SLOTS[i].to_u32(), .Bvh(i))) } }
+    gives
+}
+
+fn BufferBindGroup.of(layout: u64, move gives: Vec<(u32, BufferSource)>) -> BufferBindGroup { BufferBindGroup { layout, gives, stored: false, shelved: false, groups: [] } }
+
+fn GpuContext.add_compute_bindings(mut d: GpuContext, graph: aion.scene.RenderGraph, compute_shader: aion.scene.ComputeShader, layout: u64, move binding_entries: Vec<BindingEntry>) {
+    for storage_texture in compute_shader.storage_textures { binding_entries.push(BindingEntry { slot: storage_texture.slot.to_u32(), from: texture_source(.RenderTarget(storage_texture.base()), graph.render_targets), sample_type: .Exact }) }
+    d.bind_groups.texture_bind_groups.push(TextureBinding { layout, per_mesh: false, per_material: false, turns: binding_entries.any({ binding_entry => binding_entry.from is .Now(_) | .Before(_) }), binding_entries, groups: [] })
+}
+
+fn GpuContext.twin_compute_node(mut d: GpuContext, graph: aion.scene.RenderGraph, move compute_shader: aion.scene.ComputeShader, compute_node: ComputeNode, move binding_entries: Vec<BindingEntry>) -> ComputeNode needs { aion.scene.ComputeSupport } {
+    d.add_compute_bindings(graph, compute_shader, d.bind_groups.texture_bind_groups[compute_node.graph_pipeline.hanging].layout, move binding_entries)
+    let graph_pipeline = GraphPipeline { hanging: d.bind_groups.texture_bind_groups.len() - 1, ..compute_node.graph_pipeline }
+    if compute_shader.reads == compute_node.compute_shader.reads && compute_shader.writes == compute_node.compute_shader.writes { return ComputeNode { compute_shader, graph_pipeline, written: compute_node.written } }
+    d.bind_groups.buffer_bind_groups.push(BufferBindGroup.of(d.bind_groups.buffer_bind_groups[compute_node.graph_pipeline.buffer_bind_group].layout, move d.buffer_sources(compute_shader)))
+    graph_pipeline.buffer_bind_group = d.bind_groups.buffer_bind_groups.len() - 1
+    d.bind_groups.buffer_bind_groups.push(BufferBindGroup.of(d.bind_groups.buffer_bind_groups[compute_node.written].layout, move stream_bindings(compute_shader.writes)))
+    ComputeNode { compute_shader, graph_pipeline, written: d.bind_groups.buffer_bind_groups.len() - 1 }
+}
+
+fn PipelineCache.start_compute(mut w: PipelineCache, gpu: Gpu, layout: aion.wasm.Ref, descriptor: PipelineDescriptor, group: [u32; 2]) -> aion.wasm.Ref needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let stage = w.shader_module(gpu, descriptor.vertex, descriptor.texture_conversions, false, false, descriptor.uses, descriptor.groups)?
+    let constants = stage.get(.constants)?
+    if constants.is_none() {
+        constants = aion.wasm.record([])?
+        stage.set(.constants, .Of(constants))?
+    }
+    for i in 0..group.len { constants.assign(text(aion.shade.WORKGROUP_SIZE_NAMES[i]), .Num(group[i].to_f64()))? }
+    let options = aion.wasm.record([(.layout, .Of(layout))])?
+    options.assign(text("compute"), .Of(stage))?
+    call_by_name(gpu.device, "createComputePipelineAsync", [.Of(options)])?
+}
+
+fn GraphRenderer.is_compute_written(l: GraphRenderer, target_index: u32) -> bool { l.compute_nodes.any({ compute_node => compute_node.compute_shader.writes_target(target_index) }) }
+
+fn GraphRenderer.allocate_storage_textures(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame) -> bool needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    let changed = false
+    for k in 0u32..l.compute_nodes.len().to_u32() {
+        let rests = !frame.dispatches.any({ dispatch_node => dispatch_node.compute_shader == k })
+        for storage_texture in l.compute_nodes[k.to_u64()].compute_shader.storage_textures { if d.targets.allocate_target(l, storage_texture.base(), 1, rests, frame.double_resolution)? { changed = true } }
+    }
+    changed
+}
+
+fn GraphRenderer.plan_dispatches(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame) {
+    d.dispatches.clear()
+    for dispatch_node in frame.dispatches {
+        let compute_node: view ComputeNode = l.compute_nodes[dispatch_node.compute_shader.to_u64()]
+        let threads = compute_node.compute_shader.thread_count(dispatch_node.grid, l.targets, d.targets.size)
+        let turns: Vec<u32> = []
+        for slot in d.bind_groups.frame_bind_groups[compute_node.graph_pipeline.sheet].slots.clone() {
+            turns.push(if slot.at is .Some(k) {
+                let first = frame.blocks[dispatch_node.blocks.start + k].to_u64()
+                d.commands.add_instances(frame, first, slot.rows)
+                d.commands.instances[first].0
+            } else { d.commands.add_rows([[f32.from_bits(threads.0), f32.from_bits(threads.1), 0.0, 0.0]], 0) })
+        }
+        d.dispatches.push(DispatchPlan {
+            before: compute_node.compute_shader.before_pass.to_u64()
+            run: .None
+            work: compute_node.graph_pipeline.pipelines[0]
+            texture_index: compute_node.graph_pipeline.hanging
+            blocks: compute_node.graph_pipeline.sheet
+            lists: compute_node.graph_pipeline.buffer_bind_group
+            written: compute_node.written
+            turns
+            groups: compute_node.compute_shader.groups(threads)
+        })
+    }
+}
+
+fn GraphRenderer.dispatch_node(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame, pass: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for i in 0..d.dispatches.len() {
+        if d.dispatches[i].before != pass || d.dispatches[i].groups.0 == 0 || d.dispatches[i].groups.1 == 0 { continue }
+        d.dispatches[i].run = .Some(d.pipeline_runs.len())
+        let compute_node: view ComputeNode = l.compute_nodes[frame.dispatches[i].compute_shader.to_u64()]
+        d.bind_compute_mips(compute_node)?
+        for storage_texture in compute_node.compute_shader.storage_textures {
+            let pipeline = d.targets.current(storage_texture.base())
+            d.targets.target_textures[pipeline].drawn = true
+        }
+    }
+}
+
+fn GraphRenderer.has_compute_mips(l: GraphRenderer, target_index: u32) -> bool { l.targets[target_index.to_u64()].extra_mip_levels > 0 && l.is_compute_written(target_index) }
+
+fn GpuContext.bind_compute_mips(mut d: GpuContext, compute_node: ComputeNode) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let texture_binding: view TextureBinding = d.bind_groups.texture_bind_groups[compute_node.graph_pipeline.hanging]
+    let which = if texture_binding.turns { d.targets.history_index } else { 0 }
+    if texture_binding.layout == 0 || which < texture_binding.groups.len() && !texture_binding.groups[which].is_none() { return }
+    let steps = compute_node.compute_shader.steps()
+    for storage_texture in compute_node.compute_shader.storage_textures { steps.push(.Some((storage_texture.base(), storage_texture.level()))) }
+    let parts: Vec<(u32, aion.wasm.Arg)> = []
+    for i in 0..texture_binding.binding_entries.len() {
+        let binding_entry = texture_binding.binding_entries[i]
+        let view = d.texture_view(binding_entry, 0, 0)
+        if steps[i] is .Some((target_index, level)) {
+            let render_target_texture: view RenderTargetTexture = d.targets.target_textures[d.targets.current(target_index)]
+            if render_target_texture.mips > 1 { view = mip_view(render_target_texture.image, std.num.min(level, render_target_texture.mips - 1), 1)? }
+        }
+        parts.push((binding_entry.slot, .Of(view)))
+        let .Some(sampler_binding) = binding_entry.sampler_binding else { continue }
+        let slot = aion.shade.FIRST_SAMPLER + sampler_binding.slot
+        if !parts.any({ part => part.0 == slot }) { parts.push((slot, .Of(sampler_binding.sampler))) }
+    }
+    let made = create_bind_group(d.gpu, d.pipelines.layouts.made[texture_binding.layout], parts)?
+    file(mut d.bind_groups.texture_bind_groups[compute_node.graph_pipeline.hanging].groups, which, made)
+}
+
+fn GpuContext.compute(mut d: GpuContext, encoder: aion.wasm.Ref, run: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if !d.dispatches.any({ dispatch_node => dispatch_node.run == .Some(run) }) { return }
+    let pass = call_by_name(encoder, "beginComputePass", [])?
+    let (last, bound_groups): (Option<u64>, [aion.wasm.Ref; 3]) = (.None, [aion.wasm.NOTHING; 3])
+    for i in 0..d.dispatches.len() {
+        if d.dispatches[i].run != .Some(run) { continue }
+        let DispatchPlan { work, texture_index, blocks, lists, written, turns, groups, .. } = d.dispatches[i].clone()
+        if last != .Some(work) { call_method(pass, .setPipeline, [.Of(d.pipelines.pipeline(work))])? }
+        last = .Some(work)
+        let next = [d.texture(texture_index, 0, 0)?, d.storage_group(lists, 0, 0)?, d.storage_group(written, 0, 0)?]
+        for k in 0..next.len {
+            if next[k].is_none() || next[k] == bound_groups[k] { continue }
+            call_method(pass, .setBindGroup, [.Num([aion.shade.TEXTURE_GROUP, aion.shade.STORAGE_GROUP, aion.shade.WRITABLE_STORAGE_GROUP][k].to_f64()), .Of(next[k])])?
+            bound_groups[k] = next[k]
+        }
+        let offsets: Vec<aion.wasm.Arg> = [.Num(turn.to_f64()) for turn in turns]
+        call_method(pass, .setBindGroup, [.Num(aion.shade.UNIFORM_GROUP.to_f64()), .Of(d.uniform_group(blocks)?), array_of(offsets)?])?
+        let _ = call_by_name(pass, "dispatchWorkgroups", [.Num(groups.0.to_f64()), .Num(groups.1.to_f64())])?
+    }
+    call_method(pass, .end, [])?
+}

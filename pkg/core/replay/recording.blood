@@ -1,7 +1,7 @@
 namespace aion.core
 
 const MAX_HEADER: u64 = 8_192
-const STRIP: u64 = 64
+const TICKS_PER_STEP: u64 = 64
 
 @derive(Copy)
 priv struct Point {
@@ -13,7 +13,7 @@ priv struct Point {
 pub struct Recording<S, C> {
     priv identity: Identity
     priv start: u64
-    priv tape: Tape<C>
+    priv tape: CommandLog<C>
     priv marks: buf<u8>
     priv points: Vec<Point>
     priv states: buf<u8>
@@ -30,7 +30,7 @@ fn Recording.empty<S, C>(move identity: Identity, start: u64, ticks: u64) -> Rec
     Recording {
         identity,
         start,
-        tape: Tape { ticks, commands: [], batches: [] },
+        tape: CommandLog { ticks, commands: [], batches: [] },
         marks: std.buf.new(),
         points: [],
         states: std.buf.new(),
@@ -53,7 +53,7 @@ pub fn Recording.start<S, C>(r: Recording<S, C>) -> u64 { r.start }
 @inline
 pub fn Recording.end<S, C>(r: Recording<S, C>) -> u64 { r.start + r.tape.ticks }
 
-pub fn Recording.tape<S, C>(r: Recording<S, C>) -> view Tape<C> { r.tape }
+pub fn Recording.tape<S, C>(r: Recording<S, C>) -> view CommandLog<C> { r.tape }
 
 pub fn Recording.checkpoints<S, C>(r: Recording<S, C>) -> Vec<u64> {
     [r.start + point.offset for point in r.points[1..]]
@@ -94,9 +94,9 @@ fn unpack<T: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> T from {} fails { Er
     }
 }
 
-fn Recording.check_seal<S, C>(r: Recording<S, C>, point: u64, mut sealer: Sealer) fails { Error } {
+fn Recording.check_seal<S, C>(r: Recording<S, C>, point: u64, mut frame_hasher: FrameHasher) fails { Error } {
     let offset = r.points[point].offset
-    if sealer.seal(r.start + offset, r.mark(offset), r.state_at(point)) != r.points[point].seal {
+    if frame_hasher.seal(r.start + offset, r.mark(offset), r.state_at(point)) != r.points[point].seal {
         fail .BadFile("checkpoint seal mismatch")
     }
 }
@@ -147,8 +147,8 @@ pub fn Recording.seek<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack
     let offset = tick - r.start
     let next = r.points.view_of().partition_point { point => point.offset <= offset }
     let point = next - 1
-    let sealer = Sealer.new(r.identity)
-    r.check_seal(point, mut sealer)?
+    let frame_hasher = FrameHasher.new(r.identity)
+    r.check_seal(point, mut frame_hasher)?
     let state: S = unpack_state(r.state_at(point))?
     let from = r.points[point].offset
     let digest = r.mark(from)
@@ -157,7 +157,7 @@ pub fn Recording.seek<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack
         runtime: Runtime.from_checkpoint(move scene, r.start + from, move state),
         digest,
         frame: Frame.new(),
-        sealer,
+        frame_hasher,
         staged: [],
         batch: r.tape.first_after(from),
         point: next,
@@ -184,7 +184,7 @@ pub fn Recording.advance<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storab
     let digest = p.frame.link(p.digest, tick, commands, state, p.staged.view_of())
     expect(tick, r.mark(offset), digest)?
     if p.point < r.points.len() && r.points[p.point].offset == offset {
-        if p.sealer.seal(tick, digest, p.frame.state_bytes()) != r.points[p.point].seal {
+        if p.frame_hasher.seal(tick, digest, p.frame.state_bytes()) != r.points[p.point].seal {
             fail .BadFile("inconsistent checkpoint")
         }
         p.point += 1
@@ -200,28 +200,28 @@ priv fn Recording.run<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack
     mut p: Playback<G, S, E>,
     through: u64,
 ) fails { Error } {
-    let strip = Strip.new()
+    let record_index = RecordIndex.new()
     while p.runtime.tick < through {
         let from = p.runtime.tick - r.start
-        let end = std.num.min(from + STRIP, through - r.start)
+        let end = std.num.min(from + TICKS_PER_STEP, through - r.start)
         let sealed = p.point < r.points.len() && r.points[p.point].offset <= end
         if sealed { end = r.points[p.point].offset }
         let halted: Option<Halt> = .None
-        strip.clear()
+        record_index.clear()
         for offset in from + 1..=end {
             let commands = r.tape.next(mut p.batch, offset)
             if (try p.runtime.step(commands)) is .Err(stop) {
                 halted = .Some(stop)
                 break
             }
-            strip.push(r.mark(offset - 1), p.runtime.tick, commands, p.runtime.state, p.runtime.events.view_of())
+            record_index.push(r.mark(offset - 1), p.runtime.tick, commands, p.runtime.state, p.runtime.events.view_of())
         }
-        strip.seal()
-        for i in 0..strip.len() { expect(r.start + from + 1 + i, r.mark(from + 1 + i), strip.digest(i))? }
+        record_index.seal()
+        for i in 0..record_index.len() { expect(r.start + from + 1 + i, r.mark(from + 1 + i), record_index.digest(i))? }
         if halted is .Some(stop) { fail .Halted { tick: p.runtime.tick + 1, reason: stop.reason } }
         p.digest = r.mark(end)
         if sealed {
-            if p.sealer.seal(p.runtime.tick, p.digest, strip.last_state()) != r.points[p.point].seal {
+            if p.frame_hasher.seal(p.runtime.tick, p.digest, record_index.last_state()) != r.points[p.point].seal {
                 fail .BadFile("inconsistent checkpoint")
             }
             p.point += 1
@@ -265,7 +265,7 @@ pub struct Playback<G, S, E> {
     priv runtime: Runtime<G, S, E>
     priv digest: Digest
     priv frame: Frame
-    priv sealer: Sealer
+    priv frame_hasher: FrameHasher
     priv staged: Vec<E>
     priv batch: u64
     priv point: u64

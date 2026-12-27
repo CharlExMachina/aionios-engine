@@ -1,11 +1,11 @@
 namespace aion.audio
 
 pub const STEP: u64 = 32
-const TAPS: u64 = 12
-pub const DELAY: u64 = 72
+const TRUE_PEAK_TAPS: u64 = 12
+pub const LOOKAHEAD_FRAMES: u64 = 72
 const HELD: u64 = 32
 const BEND: f32 = 0.081
-const PEAK: [[f32; 12]; 4] = [
+const TRUE_PEAK_FILTER: [[f32; 12]; 4] = [
     [
         0.001708984375, 0.010986328125, -0.0196533203125, 0.033203125, -0.0594482421875, 0.1373291015625, 0.97200796875,
         -0.102294921875, 0.047607421875, -0.026611328125, 0.014892578125, -0.00830078125,
@@ -38,15 +38,15 @@ pub struct Limiter {
 fn Limiter.new() -> Limiter {
     let ceiling = Settings {}.limiter_ceiling.to_f64()
     let release = Settings {}.limiter_release.to_f64()
-    Limiter { past: [[0.0; 200]; 2], needs: [1.0; 32], turn: 0, knot: 1.0, ceiling: linear(ceiling), release: per_step(release), least: 1.0 }
+    Limiter { past: [[0.0; 200]; 2], needs: [1.0; 32], turn: 0, knot: 1.0, ceiling: linear(ceiling), release: smoothing_factor(release), least: 1.0 }
 }
 
 fn linear(decibels: f64) -> f32 { (aion.libm.pow(10.0, decibels / 20.0) * 0.999999).to_f32() }
 
-fn per_step(seconds: f64) -> f32 { (1.0 - aion.libm.exp(0.0 - STEP.to_f64() / (seconds * RATE.to_f64()))).to_f32() }
+fn smoothing_factor(seconds: f64) -> f32 { (1.0 - aion.libm.exp(0.0 - STEP.to_f64() / (seconds * SAMPLE_RATE.to_f64()))).to_f32() }
 
 @inline(always)
-fn magnitude(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(v, wide(0.0) - v) }
+fn abs8(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(v, splat8(0.0) - v) }
 
 fn greatest(v: simd<f32, 8>) -> f32 {
     let all = std.simd.f32x8.to_array(v)
@@ -57,14 +57,14 @@ fn greatest(v: simd<f32, 8>) -> f32 {
 
 @overflow(wrap)
 pub fn peaks(from: [f32], first: u64, count: u64) -> (f32, f32) {
-    let (plain, risen) = (wide(0.0), wide(0.0))
+    let (plain, risen) = (splat8(0.0), splat8(0.0))
     for v in 0..count / 8 {
         let n = first + 8 * v
-        plain = std.simd.f32x8.max(plain, magnitude(eight(from, n)))
+        plain = std.simd.f32x8.max(plain, abs8(load8(from, n)))
         for phase in 0..4 {
-            let sum = wide(0.0)
-            for i in 0..TAPS { sum = sum + wide(PEAK[phase][i]) * eight(from, n - i) }
-            risen = std.simd.f32x8.max(risen, magnitude(sum))
+            let sum = splat8(0.0)
+            for i in 0..TRUE_PEAK_TAPS { sum = sum + splat8(TRUE_PEAK_FILTER[phase][i]) * load8(from, n - i) }
+            risen = std.simd.f32x8.max(risen, abs8(sum))
         }
     }
     let sample = greatest(plain);
@@ -81,29 +81,29 @@ fn Limiter.need(l: Limiter, first: u64, others: (f32, f32)) -> f32 {
 }
 
 fn Limiter.before(l: Limiter, first: u64) -> f32 {
-    crest(l.past[0], first).max(crest(l.past[1], first))
+    peak(l.past[0], first).max(peak(l.past[1], first))
 }
 
-pub fn crest(from: [f32], first: u64) -> f32 {
+pub fn peak(from: [f32], first: u64) -> f32 {
     let most: f32 = 0.0
-    for i in first - TAPS..first { most = most.max(from[i].abs()) }
+    for i in first - TRUE_PEAK_TAPS..first { most = most.max(from[i].abs()) }
     most
 }
 
 @overflow(wrap)
-fn Limiter.pass<A: Around>(mut l: Limiter, around: A, room: [f32], left: [f32; 128], right: [f32; 128], mut out: [f32]) {
-    let sides = Around.sides(around)
-    for i in 0..DELAY {
-        l.past[0][i] = l.past[0][i + BLOCK]
-        l.past[1][i] = l.past[1][i + BLOCK]
+fn Limiter.pass<A: Spatializer>(mut l: Limiter, around: A, room: [f32], left: [f32; 128], right: [f32; 128], mut out: [f32]) {
+    let output_channels = Spatializer.output_channels(around)
+    for i in 0..LOOKAHEAD_FRAMES {
+        l.past[0][i] = l.past[0][i + BLOCK_FRAMES]
+        l.past[1][i] = l.past[1][i + BLOCK_FRAMES]
     }
-    for i in 0..BLOCK {
-        l.past[0][DELAY + i] = left[i]
-        l.past[1][DELAY + i] = right[i]
+    for i in 0..BLOCK_FRAMES {
+        l.past[0][LOOKAHEAD_FRAMES + i] = left[i]
+        l.past[1][LOOKAHEAD_FRAMES + i] = right[i]
     }
-    for part in 0..BLOCK / STEP {
-        let first = DELAY + part * STEP - 2
-        l.needs[l.turn % HELD] = l.need(first, Around.peaks(around, room, first))
+    for part in 0..BLOCK_FRAMES / STEP {
+        let first = LOOKAHEAD_FRAMES + part * STEP - 2
+        l.needs[l.turn % HELD] = l.need(first, Spatializer.extra_peaks(around, room, first))
         l.turn += 1
         let bound: f32 = 1.0
         for need in l.needs { bound = bound.min(need) }
@@ -111,13 +111,13 @@ fn Limiter.pass<A: Around>(mut l: Limiter, around: A, room: [f32], left: [f32; 1
         let next = bound.min(if risen > 0.999999 { 1.0 } else { risen })
         let slope = (next - l.knot) / STEP.to_f32()
         for i in 0..STEP {
-            let from = DELAY + part * STEP + i - DELAY
+            let from = LOOKAHEAD_FRAMES + part * STEP + i - LOOKAHEAD_FRAMES
             let gain = l.knot + slope * i.to_f32()
-            let to = sides.count * (part * STEP + i)
-            out[to + sides.left] = l.past[0][from] * gain
-            out[to + sides.right] = l.past[1][from] * gain
+            let to = output_channels.count * (part * STEP + i)
+            out[to + output_channels.left] = l.past[0][from] * gain
+            out[to + output_channels.right] = l.past[1][from] * gain
         }
-        Around.pour(around, room, part * STEP, l.knot, next, mut out)
+        Spatializer.write_extra_channels(around, room, part * STEP, l.knot, next, mut out)
         l.knot = next
         l.least = l.least.min(next)
     }

@@ -1,0 +1,180 @@
+namespace aion.audio.spatial
+
+@align(16)
+@repr(C)
+struct Spectrum {
+    re: [f32; 256]
+    im: [f32; 256]
+}
+
+@repr(C)
+struct EarSpectra {
+    left: Spectrum
+    right: Spectrum
+}
+
+@repr(C)
+struct Twiddles {
+    c1: [f32; 64]
+    s1: [f32; 64]
+    c2: [f32; 64]
+    s2: [f32; 64]
+    c3: [f32; 64]
+    s3: [f32; 64]
+    c: [f32; 132]
+    s: [f32; 132]
+}
+
+fn Spectrum.zero() -> Spectrum { Spectrum { re: [0.0; 256], im: [0.0; 256] } }
+
+fn Spectrum.clear(mut a: Spectrum) {
+    a.re.fill(0.0)
+    a.im.fill(0.0)
+}
+
+fn EarSpectra.zero() -> EarSpectra { EarSpectra { left: Spectrum.zero(), right: Spectrum.zero() } }
+
+fn EarSpectra.clear(mut a: EarSpectra) {
+    a.left.clear()
+    a.right.clear()
+}
+
+fn twiddle(k: u64, of: u64) -> (f32, f32) {
+    let (s, c) = aion.libm.sin_cos(std.f64.TAU * k.to_f64() / of.to_f64());
+    (c.to_f32(), s.to_f32())
+}
+
+fn Twiddles.new() -> Twiddles {
+    let w = Twiddles { c1: [0.0; 64], s1: [0.0; 64], c2: [0.0; 64], s2: [0.0; 64], c3: [0.0; 64], s3: [0.0; 64], c: [0.0; 132], s: [0.0; 132] }
+    for p in 0u64..64 {
+        let (a, b, c) = (twiddle(p, 256), twiddle(2 * p, 256), twiddle(3 * p, 256))
+        w.c1[p] = a.0
+        w.s1[p] = a.1
+        w.c2[p] = b.0
+        w.s2[p] = b.1
+        w.c3[p] = c.0
+        w.s3[p] = c.1
+    }
+    for k in 0u64..132 {
+        let (c, s) = twiddle(k, 512)
+        w.c[k] = c
+        w.s[k] = s
+    }
+    w
+}
+
+@inline(always)
+fn load4(xs: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(xs, at) }
+
+@inline(always)
+fn splat4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+@inline(always)
+fn reverse4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([a[3], a[2], a[1], a[0]])
+}
+
+@inline(always)
+fn store4(v: simd<f32, 4>, mut to: [f32], at: u64) { std.simd.f32x4.store_slice(v, mut to, at) }
+
+@inline(always)
+fn transpose4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, mut to: [f32], at: u64) {
+    let (p, q, r, s) = (std.simd.f32x4.to_array(a), std.simd.f32x4.to_array(b), std.simd.f32x4.to_array(c), std.simd.f32x4.to_array(d))
+    for i in 0u64..4 { store4(std.simd.f32x4.from_array([p[i], q[i], r[i], s[i]]), mut to, at + 4 * i) }
+}
+
+@inline(always)
+@overflow(wrap)
+fn fft_pass(w: Twiddles, stride: u64, xr: [f32; 256], xi: [f32; 256], mut yr: [f32; 256], mut yi: [f32; 256]) {
+    for p in 0..64 / stride {
+        let at = p * stride
+        let (c1, s1, c2, s2, c3, s3) = (splat4(w.c1[at & 63]), splat4(w.s1[at & 63]), splat4(w.c2[at & 63]), splat4(w.s2[at & 63]), splat4(w.c3[at & 63]), splat4(w.s3[at & 63]))
+        for j in 0..stride / 4 {
+            let (from, to) = (stride * p + 4 * j, stride * 4 * p + 4 * j)
+            let (ar, ai, br, bi) = (load4(xr, from), load4(xi, from), load4(xr, from + 64), load4(xi, from + 64))
+            let (cr, ci, dr, di) = (load4(xr, from + 128), load4(xi, from + 128), load4(xr, from + 192), load4(xi, from + 192))
+            let (sr, si, tr, ti) = (ar + cr, ai + ci, ar - cr, ai - ci)
+            let (ur, ui, vr, vi) = (br + dr, bi + di, br - dr, bi - di)
+            let (e1r, e1i, e2r, e2i, e3r, e3i) = (tr + vi, ti - vr, sr - ur, si - ui, tr - vi, ti + vr)
+            store4(sr + ur, mut yr, to)
+            store4(si + ui, mut yi, to)
+            store4(e1r * c1 + e1i * s1, mut yr, to + stride)
+            store4(e1i * c1 - e1r * s1, mut yi, to + stride)
+            store4(e2r * c2 + e2i * s2, mut yr, to + 2 * stride)
+            store4(e2i * c2 - e2r * s2, mut yi, to + 2 * stride)
+            store4(e3r * c3 + e3i * s3, mut yr, to + 3 * stride)
+            store4(e3i * c3 - e3r * s3, mut yi, to + 3 * stride)
+        }
+    }
+}
+
+@overflow(wrap)
+fn first_fft_pass(w: Twiddles, xr: [f32; 256], xi: [f32; 256], mut yr: [f32; 256], mut yi: [f32; 256]) {
+    for i in 0u64..16 {
+        let p = i * 4
+        let (ar, ai, br, bi) = (load4(xr, p), load4(xi, p), load4(xr, p + 64), load4(xi, p + 64))
+        let (cr, ci, dr, di) = (load4(xr, p + 128), load4(xi, p + 128), load4(xr, p + 192), load4(xi, p + 192))
+        let (sr, si, tr, ti) = (ar + cr, ai + ci, ar - cr, ai - ci)
+        let (ur, ui, vr, vi) = (br + dr, bi + di, br - dr, bi - di)
+        let (e1r, e1i, e2r, e2i, e3r, e3i) = (tr + vi, ti - vr, sr - ur, si - ui, tr - vi, ti + vr)
+        let (c1, s1, c2, s2, c3, s3) = (load4(w.c1, p), load4(w.s1, p), load4(w.c2, p), load4(w.s2, p), load4(w.c3, p), load4(w.s3, p))
+        transpose4(sr + ur, e1r * c1 + e1i * s1, e2r * c2 + e2i * s2, e3r * c3 + e3i * s3, mut yr, 4 * p)
+        transpose4(si + ui, e1i * c1 - e1r * s1, e2i * c2 - e2r * s2, e3i * c3 - e3r * s3, mut yi, 4 * p)
+    }
+}
+
+fn Twiddles.turned(w: Twiddles, mut re: [f32; 256], mut im: [f32; 256], mut other: Spectrum) {
+    first_fft_pass(w, re, im, mut other.re, mut other.im)
+    fft_pass(w, 4, other.re, other.im, mut re, mut im)
+    fft_pass(w, 16, re, im, mut other.re, mut other.im)
+    fft_pass(w, 64, other.re, other.im, mut re, mut im)
+}
+
+@overflow(wrap)
+fn Twiddles.forward(w: Twiddles, x: [f32], mut out: Spectrum, mut spare: Spectrum) requires x.len == 512 {
+    for i in 0u64..256 {
+        out.re[i] = x[2 * i]
+        out.im[i] = x[2 * i + 1]
+    }
+    w.turned(mut out.re, mut out.im, mut spare)
+    let (r0, i0) = (out.re[0], out.im[0])
+    for v in 0u64..32 {
+        let k = 4 * v + 1
+        let j = 253 - k
+        let (kr, ki, jr, ji) = (load4(out.re, k), load4(out.im, k), reverse4(load4(out.re, j)), reverse4(load4(out.im, j)))
+        let (er, ei, hr, hi) = (kr + jr, ki - ji, ki + ji, jr - kr)
+        let (c, s) = (load4(w.c, k), load4(w.s, k))
+        let (tr, ti) = (hr * c + hi * s, hi * c - hr * s)
+        store4(reverse4(er - tr), mut out.re, j)
+        store4(reverse4(ti - ei), mut out.im, j)
+        store4(er + tr, mut out.re, k)
+        store4(ei + ti, mut out.im, k)
+    }
+    out.re[0] = 2.0 * (r0 + i0)
+    out.im[0] = 2.0 * (r0 - i0)
+}
+
+@overflow(wrap)
+fn Twiddles.inverse(w: Twiddles, mut y: Spectrum, mut last: [f32; 128], mut spare: Spectrum) {
+    let (r0, n0) = (y.re[0], y.im[0])
+    for v in 0u64..32 {
+        let k = 4 * v + 1
+        let j = 253 - k
+        let (kr, ki, jr, ji) = (load4(y.re, k), load4(y.im, k), reverse4(load4(y.re, j)), reverse4(load4(y.im, j)))
+        let (er, ei, dr, di) = (kr + jr, ki - ji, kr - jr, ki + ji)
+        let (c, s) = (load4(w.c, k), load4(w.s, k))
+        let (hr, hi) = (dr * c - di * s, dr * s + di * c)
+        store4(reverse4(er + hi), mut y.re, j)
+        store4(reverse4(hr - ei), mut y.im, j)
+        store4(er - hi, mut y.re, k)
+        store4(ei + hr, mut y.im, k)
+    }
+    y.re[0] = r0 + n0
+    y.im[0] = r0 - n0
+    w.turned(mut y.im, mut y.re, mut spare)
+    for i in 0u64..64 {
+        last[2 * i] = y.re[192 + i]
+        last[2 * i + 1] = y.im[192 + i]
+    }
+}

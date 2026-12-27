@@ -18,19 +18,19 @@ struct Pose {
     mesh: u32
     instance: u32
     live: bool
-    kept: bool
+    keep_alive: bool
 }
 
-priv const FREE: u64 = std.u64.MAX
-const SHARE: u64 = 64
+priv const UNUSED_SLOT: u64 = std.u64.MAX
+const MODELS_PER_TASK: u64 = 64
 
-struct Moves { name: str, numbers: u64 }
+struct InstanceShaderInfo { name: str, parameter_count: u64 }
 
 @derive(Default)
 pub struct Geometry {
     priv textures: u64
-    priv shapes: Vec<Shape>
-    priv movers: Vec<Moves>
+    priv shapes: Vec<MeshInfo>
+    priv instance_shaders: Vec<InstanceShaderInfo>
     priv poses: Vec<Pose>
     priv groups: Vec<Group>
     priv posed: bool
@@ -39,25 +39,25 @@ pub struct Geometry {
 }
 
 pub fn Geometry.new(assets: RenderAssets) -> Geometry fails { Error } {
-    let geometry = Geometry { textures: assets.textures.len(), shapes: [], movers: [], poses: [], groups: [], posed: false, seen: [], epoch: 0 }
+    let geometry = Geometry { textures: assets.textures.len(), shapes: [], instance_shaders: [], poses: [], groups: [], posed: false, seen: [], epoch: 0 }
     geometry.extend(assets.meshes.view_of())?
     if assets.render_graph is .None && geometry.shapes.any({ shape => shape.live }) { fail Error { reason: "Only a render graph draws a mesh whose vertices change" } }
     geometry
 }
 
 pub fn Geometry.extend(mut g: Geometry, meshes: [Mesh]) fails { Error } {
-    let shapes: Vec<Shape> = []
+    let shapes: Vec<MeshInfo> = []
     for i in 0..meshes.len { shapes.push(meshes[i].shape(g.shapes.len() + i, g.textures)?) }
     g.shapes.append_move(shapes)
 }
 
-pub fn Geometry.moves(mut g: Geometry, name: str, numbers: u64) { g.movers.push(Moves { name: name.clone(), numbers }) }
+pub fn Geometry.moves(mut g: Geometry, name: str, numbers: u64) { g.instance_shaders.push(InstanceShaderInfo { name: name.clone(), parameter_count: numbers }) }
 
-pub fn Geometry.shapes(g: Geometry) -> [Shape] { g.shapes.view_of() }
+pub fn Geometry.shapes(g: Geometry) -> [MeshInfo] { g.shapes.view_of() }
 
 pub fn Geometry.groups(g: Geometry) -> [Group] { g.groups.view_of() }
 
-pub fn Geometry.is_posed(g: Geometry) -> bool { g.posed }
+pub fn Geometry.is_skinned(g: Geometry) -> bool { g.posed }
 
 pub fn Geometry.update(mut g: Geometry, frame: Frame) fails { Error } { g.update_each(frame) { _ => () }? }
 
@@ -65,35 +65,35 @@ pub fn Geometry.update_each(mut g: Geometry, frame: Frame, each: (Span) -> ()) f
     g.validate(frame)?
     g.gather(frame)?
     g.groups.clear()
-    let lineup = Lineup {}
+    let draw_order = DrawOrder {}
     let at: u64 = 0
     while at < frame.models.len() {
-        let share = Span { start: at, count: std.num.min(SHARE, frame.models.len() - at) }
-        g.line_up(frame, share, mut lineup)?
+        let share = Span { start: at, count: std.num.min(MODELS_PER_TASK, frame.models.len() - at) }
+        g.sort_draws(frame, share, mut draw_order)?
         each(share)
         at += share.count
     }
-    if !lineup.counted && !lineup.sorted && frame.repeats(mut g.seen) { fail Error { reason: "Invalid model instance" } }
+    if !draw_order.counted && !draw_order.sorted && frame.repeats(mut g.seen) { fail Error { reason: "Invalid model instance" } }
     let restart = frame.full_redraw || frame.epoch != g.epoch
     g.epoch = frame.epoch
-    g.posed = frame.patches.len() > 0 || !restart && g.poses.any({ p => p.live })
+    g.posed = frame.vertex_patches.len() > 0 || !restart && g.poses.any({ p => p.live })
     if g.posed { g.pose(frame, restart) }
     for pose in mut g.poses {
-        pose.live = pose.kept
-        pose.kept = false
+        pose.live = pose.keep_alive
+        pose.keep_alive = false
     }
 }
 
 @derive(Copy)
-struct Lineup {
+struct DrawOrder {
     counted: bool = true
     sorted: bool = true
     last: u64 = 0
-    shape: Shape = Shape { vertices: 0, joints: 0, drawn: false, live: false }
+    shape: MeshInfo = MeshInfo { vertices: 0, joints: 0, drawn: false, live: false }
 }
 
-fn Geometry.line_up(mut g: Geometry, frame: Frame, share: Span, mut lineup: Lineup) fails { Error } {
-    let Lineup { counted, sorted, last, shape } = lineup
+fn Geometry.sort_draws(mut g: Geometry, frame: Frame, share: Span, mut draw_order: DrawOrder) fails { Error } {
+    let DrawOrder { counted, sorted, last, shape } = draw_order
     let models = share.of(frame.models)
     for k in 0..models.len {
         let model: view Model = models[k]
@@ -105,8 +105,8 @@ fn Geometry.line_up(mut g: Geometry, frame: Frame, share: Span, mut lineup: Line
         }
         g.groups[g.groups.len() - 1].models.count += 1
         if model.joints.count != shape.joints { fail Error { reason: "Model and pose do not match" } }
-        for patch in model.patches.of(frame.patches) {
-            if patch.start > shape.vertices || patch.vertices.count > shape.vertices - patch.start {
+        for vertex_patch in model.patches.of(frame.vertex_patches) {
+            if vertex_patch.start > shape.vertices || vertex_patch.vertices.count > shape.vertices - vertex_patch.start {
                 fail Error { reason: "Pose exceeds model bounds" }
             }
         }
@@ -114,7 +114,7 @@ fn Geometry.line_up(mut g: Geometry, frame: Frame, share: Span, mut lineup: Line
         sorted = sorted && (i == 0 || last < key)
         last = key
     }
-    lineup = Lineup { counted, sorted, last, shape }
+    draw_order = DrawOrder { counted, sorted, last, shape }
 }
 
 fn Geometry.pose(mut g: Geometry, frame: Frame, restart: bool) {
@@ -135,10 +135,10 @@ fn Geometry.pose(mut g: Geometry, frame: Frame, restart: bool) {
 fn Geometry.place(mut g: Geometry, model: Model, restart: bool) -> Source {
     let held = g.poses.find_index { p => p.live && p.mesh == model.mesh && p.instance == model.instance }
     if model.patches.count == 0 && (restart || held.is_none()) { return .Mesh }
-    let fresh = Pose { mesh: model.mesh, instance: model.instance, live: false, kept: true }
+    let fresh = Pose { mesh: model.mesh, instance: model.instance, live: false, keep_alive: true }
     let slot = match held {
         .Some(i) => i,
-        .None => match g.poses.find_index({ p => !p.live && !p.kept && p.mesh == model.mesh }) {
+        .None => match g.poses.find_index({ p => !p.live && !p.keep_alive && p.mesh == model.mesh }) {
             .Some(i) => i,
             .None => {
                 g.poses.push(fresh)
@@ -152,7 +152,7 @@ fn Geometry.place(mut g: Geometry, model: Model, restart: bool) -> Source {
 
 fn Geometry.validate(g: Geometry, frame: Frame) fails { Error } {
     for s in frame.sprites {
-        if !(finite(s.area) && finite(s.source) && finite(s.tint) && finite(s.turn)) { fail Error { reason: "Nonfinite sprite value" } }
+        if !(finite(s.area) && finite(s.source) && finite(s.tint) && finite(s.rotation)) { fail Error { reason: "Nonfinite sprite value" } }
     }
     let paints = g.textures
     if frame.before.view_of().any({ b => b.texture >= paints }) || frame.after.view_of().any({ b => b.texture >= paints }) {
@@ -162,19 +162,19 @@ fn Geometry.validate(g: Geometry, frame: Frame) fails { Error } {
 }
 
 fn Geometry.gather(g: Geometry, frame: Frame) fails { Error } {
-    if !fits(frame.places().len()) { fail Error { reason: "Too many models" } }
-    for reshape in frame.reshapes {
+    if !fits(frame.transforms().len()) { fail Error { reason: "Too many models" } }
+    for reshape in frame.mesh_updates {
         let (start, count) = (reshape.start, reshape.vertices.count)
         let fits = g.shapes.get_cloned(reshape.mesh.to_u64()) is .Some(shape) && shape.live && start <= shape.vertices && count <= shape.vertices - start
         if !fits { fail Error { reason: "Invalid vertices for mesh ${reshape.mesh}" } }
     }
-    for crowd in frame.crowds { g.stands(crowd.mesh)? }
-    for herd in frame.herds {
-        g.stands(herd.mesh)?
-        if !fits(herd.count) { fail Error { reason: "Too many models" } }
-        if herd.mover.to_u64() >= g.movers.len() { fail Error { reason: "Missing instance shader" } }
-        let mover = g.movers[herd.mover.to_u64()]
-        if herd.numbers != mover.numbers { fail Error { reason: "`${mover.name}` takes ${mover.numbers} numbers, and the frame gives ${herd.numbers}" } }
+    for instance_list in frame.instance_lists { g.stands(instance_list.mesh)? }
+    for draw in frame.instance_shader_draws {
+        g.stands(draw.mesh)?
+        if !fits(draw.count) { fail Error { reason: "Too many models" } }
+        if draw.instance_shader.to_u64() >= g.instance_shaders.len() { fail Error { reason: "Missing instance shader" } }
+        let mover = g.instance_shaders[draw.instance_shader.to_u64()]
+        if draw.parameter_count != mover.parameter_count { fail Error { reason: "`${mover.name}` takes ${mover.parameter_count} numbers, and the frame gives ${draw.parameter_count}" } }
     }
 }
 
@@ -187,11 +187,11 @@ fn Frame.repeats(f: Frame, mut seen: Vec<u64>) -> bool {
     let last: u64 = 1
     while last < f.models.len() * 2 { last = last << 1 | 1 }
     seen.clear()
-    for _ in 0..last + 1 { seen.push(FREE) }
+    for _ in 0..last + 1 { seen.push(UNUSED_SLOT) }
     for model in f.models {
         let key = model.key()
-        let at = place_of(key) & last
-        while seen[at] != FREE {
+        let at = hash_slot(key) & last
+        while seen[at] != UNUSED_SLOT {
             if seen[at] == key { return true }
             at = at + 1 & last
         }
@@ -203,7 +203,7 @@ fn Frame.repeats(f: Frame, mut seen: Vec<u64>) -> bool {
 fn Model.key(m: Model) -> u64 { m.mesh.to_u64() << 32 | m.instance.to_u64() }
 
 @overflow(wrap)
-fn place_of(key: u64) -> u64 { (key ^ key >> 32) * 0x9e37_79b9_7f4a_7c15 >> 32 }
+fn hash_slot(key: u64) -> u64 { (key ^ key >> 32) * 0x9e37_79b9_7f4a_7c15 >> 32 }
 
 fn finite(v: [f32; 4]) -> bool {
     let row = std.simd.f32x4.from_array(v)

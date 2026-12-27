@@ -1,0 +1,289 @@
+namespace aion.world.motion_blur
+
+pub const TAA_PARAMS: u64 = 2
+
+priv const MOST: f32 = 0.06
+priv const JUMP: f32 = 0.5
+priv const ALIKE: f32 = 0.02
+priv const STILL: f32 = 0.25
+priv const TAPS: f32 = 6.0
+priv const MIN_TAPS: f32 = 2.0
+priv const GAP: f32 = 3.5
+priv const APART: f32 = 20.0
+priv const INSIDE: f32 = 0.02
+priv const EVEN: f32 = 0.6
+priv const BEYOND: f32 = 1.5
+priv const LOOSELY: f32 = 0.002
+
+pub fn velocity_fragment(
+    position: simd<f32, 4>,
+    depth: shade.Texture,
+    motion_vectors: shade.Texture,
+    frame: aion.world.light.FrameUniforms,
+    taa_params: aion.world.taa.TaaParams,
+) -> simd<f32, 4> {
+    let step = frame.scatter.lane(3)
+    let size = depth.size()
+    let first = shade.vec2(position.lane(0).floor(), position.lane(1).floor())
+    let at = first
+    let near: f32 = -1.0
+    for k in 0u32..4 {
+        let there = texel_of(first, k, step, size)
+        let own = depth.read(there).lane(0)
+        if own > near {
+            near = own
+            at = shade.vec2(there.lane(0).to_f32(), there.lane(1).to_f32())
+        }
+    }
+    let go = aion.world.taa.reproject(at, near, taa_params) - at - 0.5
+    if taa_params.blend_params.lane(1) > 0.0 {
+        for k in 0u32..4 {
+            let m = motion_vectors.read(texel_of(first, k, step, size))
+            if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < ALIKE * near { go = if shade.length2(shade.xy(m)) < JUMP * size.lane(1) { shade.xy(m) } else { shade.vec2(0.0, 0.0) } }
+        }
+    }
+    let way = go * (taa_params.reprojection_origin.lane(3) / step)
+    way = way * (MOST * size.lane(1) / step / shade.length2(way).max(0.001)).min(1.0)
+    shade.vec4(way.lane(0), way.lane(1), near, 0.0)
+}
+
+fn texel_of(first: simd<f32, 2>, k: u32, step: f32, size: simd<f32, 2>) -> simd<u32, 4> {
+    aion.world.light.texel((first + 0.25 + shade.vec2((k & 1).to_f32(), (k >> 1).to_f32()) * 0.5) * step, size)
+}
+
+pub fn tile_max_fragment(v: aion.world.light.FullscreenVertex, velocity_tiles: shade.Texture) -> simd<f32, 4> {
+    let size = velocity_tiles.size()
+    let tile = shade.vec2(v.position.lane(0).floor(), v.position.lane(1).floor())
+    let first = tile * (v.uv * size / shade.xy(v.position))
+    let best = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for k in 0u32..16 {
+        let way = shade.xy(velocity_tiles.read(aion.world.light.texel(first + shade.vec2((k % 4).to_f32(), (k / 4).to_f32()), size)))
+        let long = shade.dot2(way, way)
+        if long > best.lane(2) { best = shade.vec4(way.lane(0), way.lane(1), long, 0.0) }
+    }
+    shade.vec4(best.lane(0), best.lane(1), best.lane(2).sqrt(), 0.0)
+}
+
+pub fn neighbor_max_fragment(position: simd<f32, 4>, source: shade.Texture, velocity_tiles: shade.Texture) -> simd<f32, 4> {
+    let size = source.size()
+    let each = velocity_tiles.size() / size
+    let best = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for k in 0u32..25 {
+        let off = shade.vec2((k % 5).to_f32() - 2.0, (k / 5).to_f32() - 2.0)
+        let c = source.read(aion.world.light.texel(shade.xy(position) + off, size))
+        let gap = shade.vec2((off.lane(0).abs() - 1.0).max(0.0), (off.lane(1).abs() - 1.0).max(0.0)) * each
+        if c.lane(2) > best.lane(2) && shade.length2(gap) * 2.0 <= c.lane(2) { best = c }
+    }
+    best
+}
+
+fn compress_hdr(c: simd<f32, 4>) -> simd<f32, 4> { shade.xyz(c) / (1.0 + aion.world.light.highest(c)) }
+
+fn expand_hdr(c: simd<f32, 4>) -> simd<f32, 4> { shade.xyz(c) / (1.0 - aion.world.light.highest(c)).max(0.001) }
+
+pub fn downsample_fragment(position: simd<f32, 4>, source: shade.Texture, ao: shade.Texture, bilinear: shade.Sampler, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let step = frame.scatter.lane(3)
+    let first = shade.vec2(position.lane(0).floor(), position.lane(1).floor()) * step
+    let all = shade.splat3(0.0)
+    let told = shade.vec2(0.0, 0.0)
+    let side = step.to_u32()
+    for k in 0u32..side * side {
+        let c = source.read(aion.world.light.texel(first + shade.vec2((k % side).to_f32(), (k / side).to_f32()), source.size()))
+        all = all + shade.xyz(c)
+        told = told + aion.world.light.heard(c.lane(3), frame)
+    }
+    let much = 1.0 / (step * step)
+    shade.with_w(aion.world.light.closed(all * much, told * much, aion.world.light.nearest_ao(first + step * 0.5, ao, bilinear, frame), frame), 0.0)
+}
+
+pub fn defocus_fragment(position: simd<f32, 4>, source: shade.Texture, defocus: shade.Texture, bilinear: shade.Sampler) -> simd<f32, 4> {
+    let c = source.read(shade.to_uvec2(shade.xy(position)))
+    let around = aion.world.light.foreground_blur(shade.xy(position), defocus, bilinear)
+    shade.with_w(shade.mix(shade.xyz(c), shade.xyz(around), aion.world.light.circle_of_confusion(c.lane(3), around.lane(3))), 0.0)
+}
+
+@derive(Copy)
+struct BlurAccumulator { foreground: simd<f32, 4>, same_depth: simd<f32, 4>, background: simd<f32, 4> }
+
+fn accumulate_sample(
+    all: BlurAccumulator,
+    at: simd<f32, 2>,
+    way: simd<f32, 2>,
+    part: f32,
+    depth: f32,
+    front: f32,
+    level: f32,
+    source: shade.Texture,
+    velocity_tiles: shade.Texture,
+    bilinear: shade.Sampler,
+) -> BlurAccumulator {
+    let there = at + way * part
+    let size = velocity_tiles.size()
+    let w = velocity_tiles.read(aion.world.light.texel(there, size))
+    let c = shade.xyz(source.sample_level(bilinear, there / size, 0.0))
+    let long = shade.length2(way).max(0.001)
+    let along = shade.dot2(shade.xy(w), way).abs() / long
+    let cover = shade.saturate1(along * 0.5 - part.abs() * long + 0.5) * long / shade.length2(shade.xy(w)).max(1.0)
+    let off = (w.lane(2) - depth) / depth.max(0.000001) * APART
+    let nearer = shade.saturate1(off)
+    let farther = shade.saturate1(-off)
+    let own = cover * (1.0 - nearer) * (1.0 - farther) * level
+    let over = cover * nearer * front
+    let under = farther * level * (cover + 0.001)
+    BlurAccumulator { foreground: all.foreground + shade.with_w(c, 1.0) * over, same_depth: all.same_depth + shade.with_w(c, 1.0) * own, background: all.background + shade.with_w(c, 1.0) * under }
+}
+
+fn average(all: simd<f32, 4>, other: simd<f32, 4>) -> simd<f32, 4> { if all.lane(3) > 0.0001 { shade.xyz(all) / all.lane(3) } else { other } }
+
+pub fn motion_blur_fragment(
+    position: simd<f32, 4>,
+    source: shade.Texture,
+    velocity_tiles: shade.Texture,
+    motion_vectors: shade.Texture,
+    bilinear: shade.Sampler,
+) -> simd<f32, 4> {
+    let at = shade.xy(position)
+    let size = velocity_tiles.size()
+    let near = motion_vectors.read(aion.world.light.texel(at * motion_vectors.size() / size, motion_vectors.size()))
+    if near.lane(2) < STILL { return shade.vec4(0.0, 0.0, 0.0, -1.0) }
+    let own = velocity_tiles.read(shade.to_uvec2(at))
+    let pace = shade.length2(shade.xy(own))
+    let lead = shade.xy(near)
+    let back = if pace > STILL { shade.xy(own) } else { lead }
+    let alike = shade.saturate1(1.0 - 4.0 * shade.distance2(lead, back) / near.lane(2).max(1.0))
+    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let all = BlurAccumulator { foreground: none, same_depth: none, background: none }
+    let taps = ((near.lane(2) / GAP).floor() + 1.0).clamp(MIN_TAPS, TAPS)
+    let tile = at / size * motion_vectors.size()
+    let spot = (tile - shade.vec2(tile.lane(0).floor(), tile.lane(1).floor())) * size / motion_vectors.size()
+    let quarter = ((at.lane(0).to_u32() & 1) * 2 ^ (at.lane(1).to_u32() & 1) * 3).to_f32() * 0.25
+    let along = quarter - shade.dot2(spot, lead) * 2.0 * taps / near.lane(2) / near.lane(2)
+    let phase = (along - along.floor()) * 0.5
+    let other = phase + 0.5
+    for k in 0u32..taps.to_u32() {
+        all = accumulate_sample(all, at, lead, (k.to_f32() + phase) / taps - 0.5, own.lane(2), 1.0, alike, source, velocity_tiles, bilinear)
+        all = accumulate_sample(all, at, back, (k.to_f32() + other) / taps - 0.5, own.lane(2), alike, 1.0, source, velocity_tiles, bilinear)
+    }
+    let whole = (1.0 + alike) * taps
+    let over = shade.saturate1(all.foreground.lane(3) / whole)
+    let here = shade.xyz(source.sample_level(bilinear, at / size, 0.0))
+    let level = average(all.same_depth, here)
+    let behind = all.background.lane(3) > 0.0001
+    let under = level
+    if pace > STILL {
+        if behind { under = shade.mix(average(all.background, here), level, shade.saturate1(all.same_depth.lane(3) / whole)) }
+    } else { under = average(all.background, here) }
+    let open = shade.saturate1(pace - 0.5).max(0.02) * (1.0 - over)
+    shade.with_w(compress_hdr((under * open + average(all.foreground, under) * over) / (open + over)), over)
+}
+
+struct BlurNeighborhood {
+    top_left: simd<f32, 4>
+    top_right: simd<f32, 4>
+    bottom_left: simd<f32, 4>
+    bottom_right: simd<f32, 4>
+    weights: simd<f32, 4>
+    depths: simd<f32, 4>
+    velocities: simd<f32, 4>
+}
+
+fn blur_neighborhood(a: simd<f32, 2>, b: simd<f32, 2>, c: simd<f32, 2>, d: simd<f32, 2>, parts: simd<f32, 4>, motion_blur: shade.Texture, velocity_tiles: shade.Texture) -> BlurNeighborhood {
+    let size = velocity_tiles.size()
+    let first = velocity_tiles.read(aion.world.light.texel(a, size))
+    let right = velocity_tiles.read(aion.world.light.texel(b, size))
+    let under = velocity_tiles.read(aion.world.light.texel(c, size))
+    let last = velocity_tiles.read(aion.world.light.texel(d, size))
+    BlurNeighborhood {
+        top_left: motion_blur.read(aion.world.light.texel(a, size))
+        top_right: motion_blur.read(aion.world.light.texel(b, size))
+        bottom_left: motion_blur.read(aion.world.light.texel(c, size))
+        bottom_right: motion_blur.read(aion.world.light.texel(d, size))
+        weights: parts
+        depths: shade.vec4(first.lane(2), right.lane(2), under.lane(2), last.lane(2))
+        velocities: shade.vec4(motion_weight(shade.xy(first)), motion_weight(shade.xy(right)), motion_weight(shade.xy(under)), motion_weight(shade.xy(last)))
+    }
+}
+
+fn motion_weight(way: simd<f32, 2>) -> f32 {
+    let own = shade.saturate1(shade.length2(way) / 1.5 - 0.3)
+    own * own * (3.0 - 2.0 * own)
+}
+
+fn blur_amount(way: simd<f32, 2>, over: f32) -> f32 { 1.0 - (1.0 - motion_weight(way)) * (1.0 - shade.saturate1(over)) }
+
+fn BlurNeighborhood.interpolate(p: BlurNeighborhood, parts: simd<f32, 4>) -> simd<f32, 4> { p.top_left * parts.lane(0) + p.top_right * parts.lane(1) + p.bottom_left * parts.lane(2) + p.bottom_right * parts.lane(3) }
+
+fn component_sum(v: simd<f32, 4>) -> f32 { v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3) }
+
+fn smooth_offset(part: simd<f32, 2>) -> simd<f32, 2> { part + (shade.vec2(0.5, 0.5) - part) * EVEN }
+
+pub fn apply_motion_blur(
+    lens: simd<f32, 4>,
+    at: simd<f32, 2>,
+    depth: f32,
+    motion_blur: shade.Texture,
+    velocity_tiles: shade.Texture,
+    bilinear: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+) -> simd<f32, 4> {
+    let c = shade.xyz(lens)
+    let there = at / frame.scatter.lane(3) - 0.5
+    let low = shade.vec2(there.lane(0).floor(), there.lane(1).floor())
+    let uv = (low + smooth_offset(there - low) + 0.5) / velocity_tiles.size()
+    let run = motion_blur.sample_level(bilinear, uv, 0.0)
+    if run.lane(3) <= -1.0 { return c }
+    let way = velocity_tiles.sample_level(bilinear, uv, 0.0)
+    if (way.lane(2) - depth).abs() <= INSIDE * depth { return expand_hdr(shade.mix(compress_hdr(c), shade.xyz(run), blur_amount(shade.xy(way), run.lane(3)))) }
+    let part = smooth_offset(there - low)
+    let rest = shade.vec2(1.0, 1.0) - part
+    let parts = shade.vec4(rest.lane(0) * rest.lane(1), part.lane(0) * rest.lane(1), rest.lane(0) * part.lane(1), part.lane(0) * part.lane(1))
+    let four = blur_neighborhood(low, low + shade.vec2(1.0, 0.0), low + shade.vec2(0.0, 1.0), low + 1.0, parts, motion_blur, velocity_tiles)
+    let moving = four.velocities.lane(0).min(four.velocities.lane(1)).min(four.velocities.lane(2).min(four.velocities.lane(3)))
+    if moving >= 1.0 { return expand_hdr(shade.xyz(run)) }
+    expand_hdr(shade.mix(four.resolve(compress_hdr(c), there + 0.5, depth, lens.lane(3), motion_blur, velocity_tiles, frame), shade.xyz(run), moving))
+}
+
+fn BlurNeighborhood.resolve(
+    p: BlurNeighborhood,
+    c: simd<f32, 4>,
+    here: simd<f32, 2>,
+    depth: f32,
+    before: f32,
+    motion_blur: shade.Texture,
+    velocity_tiles: shade.Texture,
+    frame: aion.world.light.FrameUniforms,
+) -> simd<f32, 4> {
+    let known = p.depth_weights(depth, before, frame)
+    if component_sum(known) > 0.0 { return p.composite(c, known) }
+    let beyond = blur_neighborhood(
+        here - shade.vec2(BEYOND, 0.0)
+        here + shade.vec2(BEYOND, 0.0)
+        here - shade.vec2(0.0, BEYOND)
+        here + shade.vec2(0.0, BEYOND)
+        shade.vec4(0.25, 0.25, 0.25, 0.25)
+        motion_blur
+        velocity_tiles
+    )
+    known = beyond.depth_weights(depth, before, frame)
+    if component_sum(known) > 0.0 { return beyond.composite(c, known) }
+    p.composite(c, shade.vec4(LOOSELY, LOOSELY, LOOSELY, LOOSELY))
+}
+
+fn BlurNeighborhood.depth_weights(p: BlurNeighborhood, depth: f32, before: f32, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let all = shade.vec4(1.0, 1.0, 1.0, 1.0)
+    let behind = (all * depth - p.depths) / p.depths.max(all * depth.max(0.000001)) * APART
+    let alike = (all - behind.abs()).max(behind.clamp(0.0, 1.0) * LOOSELY)
+    if frame.depth_of_field.lane(3) <= 0.0 { return alike }
+    alike.max(aion.world.light.depth_of_field_weights(p.depths, before, frame) * aion.world.light.depth_of_field_weights(all * depth, before, frame))
+}
+
+fn BlurNeighborhood.composite(p: BlurNeighborhood, c: simd<f32, 4>, known: simd<f32, 4>) -> simd<f32, 4> {
+    let all = shade.vec4(1.0, 1.0, 1.0, 1.0)
+    let runs = p.weights * known * p.velocities
+    let rests = p.weights * (known - LOOSELY).max(all * 0.0) * (all - p.velocities) + 0.000001
+    let motion = component_sum(runs)
+    let stays = component_sum(rests)
+    let covers = rests * shade.vec4(p.top_left.lane(3), p.top_right.lane(3), p.bottom_left.lane(3), p.bottom_right.lane(3)).max(all * 0.0)
+    let still = c * (1.0 - shade.saturate1(component_sum(covers) / stays.max(0.000001))) + shade.xyz(p.interpolate(covers)) / stays.max(0.000001)
+    shade.mix(still, shade.xyz(p.interpolate(runs)) / motion.max(0.000001), shade.saturate1(4.0 * motion / (motion + stays)))
+}

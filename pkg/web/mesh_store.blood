@@ -1,0 +1,113 @@
+namespace aion.web
+
+const VERTEX_BYTES: u64 = 36
+const INFLUENCE_BYTES: u64 = 20
+
+@derive(Copy)
+struct MeshBuffers { points: aion.wasm.Ref, skin_weights: aion.wasm.Ref, indices: aion.wasm.Ref }
+
+@derive(Copy, Eq)
+struct MeshTextures { texture: u64, material_textures: [u64; 4] }
+
+@derive(Copy)
+struct MeshRange {
+    vertex_buffer: u64
+    texture_set: u64
+    untextured: bool
+    double_sided: bool
+    skinned: bool
+    base: u32
+    first: u32
+    is_u16: bool
+    count: u32
+    vertex_count: u64
+}
+
+struct MeshStore {
+    textures: Vec<aion.wasm.Ref>
+    views: Vec<aion.wasm.Ref>
+    lights: Vec<aion.wasm.Ref>
+    mesh_buffers: Vec<MeshBuffers>
+    mesh_textures: Vec<MeshTextures>
+    ranges: Vec<MeshRange>
+}
+
+fn MeshStore.new() -> MeshStore { MeshStore { textures: [], views: [], lights: [], mesh_buffers: [], mesh_textures: [], ranges: [] } }
+
+fn MeshStore.add(mut p: MeshStore, mut resources: GpuResources, meshes: [aion.scene.Mesh], bends: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (vertices, pulled, bytes) = (0u64, 0u64, 0u64)
+    for mesh in meshes {
+        vertices += mesh.vertices.len()
+        bytes = mesh.index_allocation(bytes).end()
+        if mesh.skin.is_some() { pulled += mesh.vertices.len() }
+    }
+    let points = resources.open(std.num.max(vertices, 1) * VERTEX_BYTES, STORAGE_USAGE + COPY_SOURCE)?
+    let skin_weights = resources.open(std.num.max(if bends { pulled } else { 0 }, 1) * INFLUENCE_BYTES, STORAGE_USAGE + COPY_SOURCE)?
+    let indices = resources.open(bytes, INDICES)?
+    let (bent, stiff, graph_buffers) = (0u64, pulled, 0u64)
+    for mesh in meshes {
+        let skinned = mesh.skin.is_some()
+        let base = if skinned { bent } else { stiff }
+        if skinned { bent += mesh.vertices.len() } else { stiff += mesh.vertices.len() }
+        points.write(base * VERTEX_BYTES, .Vertices(mesh.vertices))?
+        let room = mesh.index_allocation(graph_buffers)
+        if room.short {
+            let words = [i.to_u16() for i in mesh.indices]
+            indices.write(room.at, .Shorts(words))?
+        } else {
+            indices.write(room.at, .Words(mesh.indices))?
+        }
+        if mesh.skin is .Some(skin) && bends { skin_weights.write(base * INFLUENCE_BYTES, .Influences(skin.influences))? }
+        let skin = p.add_textures(MeshTextures { texture: encode_index(mesh.texture).to_u64(), material_textures: [encode_index(mesh.material_textures[0]).to_u64(), encode_index(mesh.material_textures[1]).to_u64(), encode_index(mesh.material_textures[2]).to_u64(), encode_index(mesh.material_textures[3]).to_u64()] })
+        p.ranges.push(MeshRange {
+            vertex_buffer: p.mesh_buffers.len()
+            texture_set: skin
+            untextured: mesh.texture.is_none()
+            double_sided: mesh.double_sided
+            skinned
+            base: base.to_u32()
+            first: room.first()
+            is_u16: room.short
+            count: mesh.indices.len().to_u32()
+            vertex_count: mesh.vertices.len()
+        })
+        graph_buffers = room.end()
+    }
+    p.mesh_buffers.push(MeshBuffers { points: points.close()?, skin_weights: skin_weights.close()?, indices: indices.close()? })
+}
+
+fn MeshStore.add_textures(mut p: MeshStore, mesh_textures: MeshTextures) -> u64 {
+    if p.mesh_textures.find_index({ known => known == mesh_textures }) is .Some(i) { return i }
+    p.mesh_textures.push(mesh_textures)
+    p.mesh_textures.len() - 1
+}
+
+fn MeshStore.texture_view(p: MeshStore, at: u64, light: bool) -> aion.wasm.Ref { if light { p.lights[at] } else { p.views[at] } }
+
+fn MeshStore.has_double_sided(p: MeshStore) -> bool { p.ranges.any({ range => range.double_sided }) }
+
+fn MeshStore.update_vertices(p: MeshStore, mut uploader: StagingUploader, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for reshape in frame.mesh_updates {
+        let range = p.ranges[reshape.mesh.to_u64()]
+        uploader.write(p.mesh_buffers[range.vertex_buffer].points, (range.base.to_u64() + reshape.start) * VERTEX_BYTES, .Vertices(reshape.vertices.of(frame.vertices)), reshape.vertices.count * VERTEX_BYTES)?
+    }
+}
+
+fn MeshStore.copy_vertices(mut p: MeshStore, mut resources: GpuResources, mesh: u64) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let range = p.ranges[mesh]
+    let points = resources.create_buffer(range.vertex_count * VERTEX_BYTES, STORAGE_USAGE)?
+    let skin_weights = resources.create_buffer(range.vertex_count * INFLUENCE_BYTES, STORAGE_USAGE)?
+    p.mesh_buffers.push(MeshBuffers { points, skin_weights, indices: p.mesh_buffers[range.vertex_buffer].indices })
+    p.mesh_buffers.len() - 1
+}
+
+fn MeshStore.restore_vertices(p: MeshStore, gpu: Gpu, mesh: u64, copy: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let range = p.ranges[mesh]
+    let (from, into) = (p.mesh_buffers[range.vertex_buffer], p.mesh_buffers[copy])
+    let encoder = gpu.device.call(.createCommandEncoder, [])?
+    call_method(encoder, .copyBufferToBuffer, [.Of(from.points), .Num((range.base.to_u64() * VERTEX_BYTES).to_f64()), .Of(into.points), .Num(0.0), .Num((range.vertex_count * VERTEX_BYTES).to_f64())])?
+    if range.skinned {
+        call_method(encoder, .copyBufferToBuffer, [.Of(from.skin_weights), .Num((range.base.to_u64() * INFLUENCE_BYTES).to_f64()), .Of(into.skin_weights), .Num(0.0), .Num((range.vertex_count * INFLUENCE_BYTES).to_f64())])?
+    }
+    gpu.submit([encoder.call(.finish, [])?])?
+}

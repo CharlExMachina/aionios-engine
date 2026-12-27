@@ -1,0 +1,158 @@
+namespace aion.audio.traced
+
+const MAX_REVERB_BOUNCES: u32 = 256
+const DECAY_BINS: u64 = 2_048
+const DECAY_BIN_SECONDS: f32 = 0.005
+const DECAY_BIN_METERS: f32 = DECAY_BIN_SECONDS * SPEED_OF_SOUND
+const MAX_DECAY_METERS: f32 = DECAY_BIN_METERS * 2_047.0
+const MIN_RAY_ENERGY: f32 = 1.0e-6
+const RING_LOST: f64 = 0.02
+const DECAY_FIT_FLOOR: f64 = 3.162_277_660_168_379_5e-4
+const DECAY_60_DB: f64 = 13.815_510_557_964_274
+
+@derive(Copy)
+struct ReverbSample { at: [f32; 3], normal: [f32; 3], power: f32 }
+
+pub struct ReverbTime { pub seconds: [f32; 6], pub level: [f32; 6], pub open: f32, reverb_samples: Vec<ReverbSample> }
+
+struct EnergyDecay {
+    there: Vec<[f64; 6]>
+    lost: Vec<[f64; 6]>
+    cubes: f64
+    open: f64
+    reverb_samples: Vec<ReverbSample>
+}
+
+pub fn Room.reverb_time(r: Room, from: [f32; 3], rays: u32, seed: u32) -> ReverbTime {
+    let f = EnergyDecay { there: Vec.filled(DECAY_BINS, [0.0f64; 6]), lost: Vec.filled(DECAY_BINS, [0.0f64; 6]), cubes: 0.0, open: 0.0, reverb_samples: [] }
+    for i in 0..rays { f.follow(r, from, fibonacci_direction(i, rays), hash_seed(seed.to_u64() << 32 | i.to_u64())) }
+    let reverb_time = ReverbTime { seconds: [0.0; 6], level: [0.0; 6], open: (f.open / std.num.max(rays, 1).to_f64()).to_f32(), reverb_samples: std.mem.take(mut f.reverb_samples) }
+    for band in 0u64..6 {
+        let (seconds, sum) = decay_line(f.curve(band))
+        reverb_time.seconds[band] = seconds.to_f32()
+        if sum > 0.0 { reverb_time.level[band] = (3.0 * DECAY_BIN_METERS.to_f64() * sum / f.cubes).to_f32() }
+    }
+    reverb_time
+}
+
+fn EnergyDecay.follow(mut f: EnergyDecay, r: Room, from: [f32; 3], toward: [f32; 3], key: u64) {
+    let (at, direction, gone) = (from, toward, 0.0f32)
+    let band_gains: [f32; 6] = [1.0; 6]
+    let (lamp, dim, sum) = (f.reverb_samples.len(), 0.0f32, 0.0f32)
+    f.reverb_samples.push(ReverbSample { at, normal: direction, power: 0.0 })
+    for bounce in 0..MAX_REVERB_BOUNCES {
+        let .Some(hit) = r.raycast(at, direction, MAX_DECAY_METERS) else {
+            f.open += mean_gain(band_gains)
+            return
+        }
+        let far = gone + hit.far
+        if bounce == 0 { f.cubes += (hit.far * hit.far * hit.far).to_f64() } else { f.pass(band_gains, gone, far) }
+        let material = r.materials[hit.material.to_u64()]
+        let most = 0.0f32
+        for band in 0u64..6 {
+            band_gains[band] *= 1.0 - material.absorption[band]
+            most = most.max(band_gains[band])
+        }
+        let own = middle(band_gains)
+        sum += own
+        if random_unit(hash_seed(key + 1 ^ bounce.to_u64())) * sum < own {
+            f.reverb_samples[lamp] = ReverbSample { at: hit.at, normal: hit.normal, power: 0.0 }
+            dim = middle(apply_air_absorption(band_gains, far)) / own
+        }
+        f.reverb_samples[lamp].power = dim * sum
+        if most < MIN_RAY_ENERGY || far >= MAX_DECAY_METERS { return }
+        direction = scatter_direction(direction, hit.normal, material.scattering, hash_seed(key ^ bounce.to_u64()))
+        at = hit.at
+        gone = far
+    }
+    add(mut f.lost[energy_bin(gone)], band_gains)
+}
+
+fn energy_bin(meters: f32) -> u64 { std.num.min((meters / DECAY_BIN_METERS).to_u64(), DECAY_BINS - 1) }
+
+fn EnergyDecay.pass(mut f: EnergyDecay, band_gains: [f32; 6], from: f32, to: f32) {
+    for k in energy_bin(from) + 1..energy_bin(to) + 1 { add(mut f.there[k], band_gains) }
+}
+
+fn add(mut sum: [f64; 6], band_gains: [f32; 6]) { for band in 0u64..6 { sum[band] += band_gains[band].to_f64() } }
+
+fn mean_gain(band_gains: [f32; 6]) -> f64 {
+    let sum = 0.0f64
+    for keep in band_gains { sum += keep.to_f64() }
+    sum / 6.0
+}
+
+fn scatter_direction(direction: [f32; 3], normal: [f32; 3], scattering: f32, luck: u64) -> [f32; 3] {
+    if random_unit(luck) >= scattering { return normalize(add_scaled(direction, normal, -2.0 * dot(direction, normal))) }
+    let flat = random_unit(luck >> 21)
+    let (s, c) = aion.libm.sin_cos(std.f64.TAU * random_unit(luck >> 42).to_f64())
+    let side = normalize(cross(normal, if normal[0].abs() < 0.6 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }))
+    let wide = flat.sqrt()
+    let up = scale(normal, (1.0 - flat).sqrt())
+    normalize(add_scaled(add_scaled(up, side, c.to_f32() * wide), cross(normal, side), s.to_f32() * wide))
+}
+
+fn random_unit(luck: u64) -> f32 { (luck & 0x1f_ffff).to_f32() / 2_097_152.0 }
+
+@overflow(wrap)
+fn hash_seed(number: u64) -> u64 {
+    let x = (number + 1) * 0x9e37_79b9_7f4a_7c15
+    x = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ x >> 27) * 0x94d0_49bb_1331_11eb
+    x ^ x >> 31
+}
+
+fn EnergyDecay.curve(f: EnergyDecay, band: u64) -> Vec<f64> {
+    let curve: Vec<f64> = Vec.with_capacity(DECAY_BINS)
+    let fall = aion.libm.exp(-(air_absorption(band.to_u32()) * DECAY_BIN_METERS).to_f64() * DECAY_60_DB / 60.0)
+    let (gain, lost, end) = (1.0f64, 0.0f64, 0u64)
+    for k in 0..DECAY_BINS {
+        lost += f.lost[k][band]
+        if lost <= RING_LOST * f.there[k][band] { end = k + 1 }
+        curve.push(f.there[k][band] * gain)
+        gain *= fall
+    }
+    curve.truncate(end)
+    curve
+}
+
+fn sum_of(xs: [f64]) -> f64 {
+    let sum = 0.0f64
+    for x in xs { sum += x }
+    sum
+}
+
+fn late_energy(curve: [f64]) -> f64 {
+    let (end, part) = (curve.len(), curve.len() / 4)
+    let (before, last) = (sum_of(curve[end - 2 * part..end - part]), sum_of(curve[end - part..end]))
+    if last < before { last * last / (before - last) } else { 0.0 }
+}
+
+fn decay_line(move curve: Vec<f64>) -> (f64, f64) {
+    let sum = late_energy(curve)
+    for i in 1..=curve.len() {
+        let k = curve.len() - i
+        sum += curve[k]
+        curve[k] = sum
+    }
+    if sum <= 0.0 { return (0.0, 0.0) }
+    let low = (curve[curve.len() - 1] / sum).max(DECAY_FIT_FLOOR)
+    let high = aion.libm.pow(low, 1.0 / 7.0)
+    let (first, n, x, y, xx, xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for k in 0..curve.len() {
+        let part = curve[k] / sum
+        if part <= high && part >= low {
+            if n == 0.0 { first = part }
+            let (at, height) = ((k.to_f64() - 0.5) * DECAY_BIN_SECONDS.to_f64(), aion.libm.ln(part / first))
+            n += 1.0
+            x += at
+            y += height
+            xx += at * at
+            xy += at * height
+        }
+    }
+    let (rise, run) = (n * xy - x * y, n * xx - x * x)
+    if rise >= 0.0 || run <= 0.0 { return (0.0, 0.0) }
+    let slope = rise / run;
+    (-DECAY_60_DB / slope, sum * first * aion.libm.exp((y - slope * x) / n))
+}

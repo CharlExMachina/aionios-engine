@@ -1,0 +1,114 @@
+namespace aion.vulkan
+
+@derive(Copy)
+enum PipelineKind {
+    Paint(aion.scene.VariantKey)
+    Face { front: u64, format: aion.vk.Format }
+}
+
+struct PendingPipeline {
+    pipeline: u64
+    descriptor: PipelineDescriptor
+}
+
+linear struct PipelineBatch {
+    kinds: Vec<PipelineKind>
+    result: std.sync.Channel<std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused>>
+}
+
+pub linear struct PipelineCompile {
+    priv device: aion.vk.Device
+    priv descriptors: Vec<PipelineDescriptor>
+    priv made: std.sync.Sink<std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused>>
+}
+
+pub fn PipelineCompile.run(move compile: PipelineCompile) needs { Live, std.tasks.Tasks } {
+    let PipelineCompile { device, descriptors, made } = compile
+    let baked: std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused> = try compiled(device, descriptors)
+    let _ = made.send(baked)
+    made.release()
+}
+
+pub fn PipelineCompile.release(move compile: PipelineCompile) {
+    let PipelineCompile { made, .. } = compile
+    made.release()
+}
+
+fn PipelineBatch.release(move pipeline_batches: PipelineBatch, gpu: Gpu) needs { Live } {
+    let PipelineBatch { result, .. } = pipeline_batches
+    if (try result.recv()) is .Ok(.Ok(baked)) { for raw in baked { gpu.device.destroy_pipeline(raw) } }
+    result.release()
+}
+
+fn GraphRenderer.graph_pipeline(renderer: GraphRenderer, draw: aion.scene.DrawCall) -> view GraphPipeline from { renderer } { renderer.graph_pipelines[renderer.variants.paint(draw)] }
+
+fn GraphRenderer.recipes(renderer: GraphRenderer, variants: Vec<aion.scene.VariantKey>) -> (Vec<PipelineKind>, Vec<PipelineDescriptor>) {
+    let (kinds, descriptors): (Vec<PipelineKind>, Vec<PipelineDescriptor>) = ([], [])
+    for variant in variants {
+        let .Some(pending_pipeline) = renderer.pending_pipelines.find({ each => each.pipeline == variant.pipeline }) else { continue }
+        kinds.push(.Paint(variant))
+        descriptors.push(PipelineDescriptor { raster: Raster { uses: variant.features, ..pending_pipeline.descriptor.raster.clone() }, ..pending_pipeline.descriptor.clone() })
+    }
+    if renderer.output_format == aion.vk.Format.UNDEFINED { return (kinds, descriptors) }
+    for i in 0..renderer.screen_passes.len_linear() {
+        let pipeline_index = renderer.screen_passes.view_linear()[i].pipeline_index
+        if !variants.any({ variant => variant.pipeline == pipeline_index }) { continue }
+        kinds.push(.Face { front: i, format: renderer.output_format })
+        descriptors.push(renderer.screen_pass_descriptor(i, renderer.output_format))
+    }
+    (kinds, descriptors)
+}
+
+fn GraphRenderer.set_compiled_pipelines(mut renderer: GraphRenderer, gpu: Gpu, instances: [PipelineKind], made: [aion.vk.Pipeline]) needs { Live } fails { aion.vk.Refused } {
+    for i in 0..instances.len {
+        match instances[i] {
+            .Paint(variant) => {
+                std.mem.replace(mut renderer.pipelines[variant.slot], Pipeline { raw: made[i], layout: renderer.layout.raw }).release(gpu)
+                renderer.variants.mark_ready([variant])
+            }
+            .Face { front, format } => {
+                renderer.screen_passes[front].pipeline.raw = made[i]
+                renderer.screen_passes[front].format = format
+            }
+        }
+    }
+    let format = renderer.output_format
+    renderer.add_output_format(gpu, format)?
+}
+
+fn GraphRenderer.update_pipelines(mut renderer: GraphRenderer, gpu: Gpu, frame: aion.scene.Frame, waits: bool) -> bool needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let taken = renderer.collect_compiled(gpu)?
+    let made = (!waits || !renderer.is_drawn) && renderer.compile_now(gpu, frame, !waits)?
+    renderer.is_drawn = true
+    renderer.variants.drawn(frame)
+    taken || made
+}
+
+fn GraphRenderer.compile_now(mut renderer: GraphRenderer, gpu: Gpu, frame: aion.scene.Frame, exact: bool) -> bool needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let variants = renderer.variants.now(frame, exact)
+    if variants.is_empty() { return false }
+    let (kinds, descriptors) = renderer.recipes(variants)
+    renderer.set_compiled_pipelines(gpu, kinds, compiled(gpu.device, descriptors)?)?
+    true
+}
+
+fn GraphRenderer.collect_compiled(mut renderer: GraphRenderer, gpu: Gpu) -> bool needs { Live } fails { aion.vk.Refused } {
+    if renderer.pipeline_batches.len_linear() == 0 { return false }
+    let .Ok(answer) = renderer.pipeline_batches.view_linear()[0].result.try_recv() else { return false }
+    let pipeline_batches = renderer.pipeline_batches.pop() ?? { return false }
+    let PipelineBatch { kinds, result } = pipeline_batches
+    result.release()
+    renderer.set_compiled_pipelines(gpu, kinds, answer?)?
+    true
+}
+
+fn GraphRenderer.request_pipelines(mut renderer: GraphRenderer, gpu: Gpu, frame: aion.scene.Frame) -> Option<PipelineCompile> {
+    if renderer.pipeline_batches.len_linear() > 0 { return .None }
+    let variants = renderer.variants.next_variants(frame)
+    if variants.is_empty() { return .None }
+    let (kinds, descriptors) = renderer.recipes(variants)
+    let made: std.sync.Channel<std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused>> = std.sync.Channel.new(1)
+    let sink = made.sink()
+    renderer.pipeline_batches.push_linear(PipelineBatch { kinds, result: made })
+    .Some(PipelineCompile { device: gpu.device, descriptors, made: sink })
+}

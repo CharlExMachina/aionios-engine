@@ -1,0 +1,143 @@
+namespace aion.web
+
+struct MeshMaterial {
+    texture: Option<u32>
+    material_textures: [Option<u32>; 4]
+    double_sided: bool
+    thins: bool
+    full: bool
+    emission_mask: u32
+    vertices: Vec<aion.scene.Vertex>
+    indices: Vec<u32>
+}
+
+struct MeshBundle {
+    meshes: Vec<MeshMaterial>
+    pieces: Option<aion.scene.Pieces>
+    is_last: bool
+}
+
+fn MeshBundle.meshes(b: MeshBundle) -> Vec<aion.scene.Mesh> from { b } {
+    [aion.scene.Mesh {
+        texture: mesh_material.texture
+        material_textures: mesh_material.material_textures
+        vertices: mesh_material.vertices.view_of()
+        skin: .None
+        indices: mesh_material.indices.view_of()
+        double_sided: mesh_material.double_sided
+        thins: mesh_material.thins
+        full: mesh_material.full
+        emission_mask: mesh_material.emission_mask
+    } for mesh_material in b.meshes]
+}
+
+fn encode_meshes(meshes: [aion.scene.Mesh], pieces: Option<aion.scene.Pieces>, is_last: bool) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let head: Vec<u32> = [if is_last { 1 } else { 0 }, meshes.len().to_u32()]
+    for mesh in meshes {
+        head.push(encode_index(mesh.texture))
+        for texture in mesh.material_textures { head.push(encode_index(texture)) }
+        head.push(if mesh.double_sided { 1 } else { 0 })
+        head.push(if mesh.thins { 1 } else { 0 })
+        head.push(if mesh.full { 1 } else { 0 })
+        head.push(mesh.emission_mask)
+        head.push(mesh.vertices.len().to_u32())
+        head.push(mesh.indices.len().to_u32())
+    }
+    if pieces is .Some(all) { write(mut head, all) } else { head.push(0) }
+    concat_meshes(head, meshes)?
+}
+
+fn encode_index(texture: Option<u32>) -> u32 { if texture is .Some(at) { at + 1 } else { 0 } }
+
+fn decode_index(word: u32) -> Option<u32> { if word == 0 { .None } else { .Some(word - 1) } }
+
+fn concat_meshes(head: [u32], meshes: [aion.scene.Mesh]) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let parts: Vec<aion.wasm.Arg> = Vec.with_capacity(1 + 2 * meshes.len())
+    parts.push(.Of(aion.wasm.Browser.copy(.Words(head))?))
+    for mesh in meshes {
+        parts.push(.Of(aion.wasm.Browser.copy(.Vertices(mesh.vertices))?))
+        parts.push(.Of(aion.wasm.Browser.copy(.Words(mesh.indices))?))
+    }
+    aion.wasm.create(.Blob, [.Of(aion.wasm.list(parts)?)])?
+}
+
+fn write(mut head: Vec<u32>, pieces: aion.scene.Pieces) {
+    head.push(pieces.ranges.len().to_u32())
+    for span in pieces.ranges {
+        head.push(span.start.to_u32())
+        head.push(span.count.to_u32())
+    }
+    head.push(pieces.each.len().to_u32())
+    for piece in pieces.each {
+        for x in piece.sphere { head.push(x.to_bits()) }
+        for vertex in [piece.half_size, piece.normal] { for x in vertex { head.push(x.to_bits()) } }
+        for vertex in [piece.occluder.min, piece.occluder.max, piece.occluder.outer_min, piece.occluder.outer_max] { for x in vertex { head.push(x.to_bits()) } }
+        head.push(piece.versions)
+        for mesh in piece.meshes { head.push(mesh) }
+        for x in piece.errors { head.push(x.to_bits()) }
+        for x in piece.error_steps { head.push(x.to_bits()) }
+    }
+}
+
+struct ByteReader { at: u64 }
+
+fn ByteReader.word(mut r: ByteReader, bytes: [u8]) -> u32 {
+    r.at += 4
+    std.bytes.load_u32_le(bytes, r.at - 4)
+}
+
+fn ByteReader.real(mut r: ByteReader, bytes: [u8]) -> f32 { std.f32.from_bits(r.word(bytes)) }
+
+fn ByteReader.vertex(mut r: ByteReader, bytes: [u8]) -> [f32; 3] { [r.real(bytes), r.real(bytes), r.real(bytes)] }
+
+fn ByteReader.five(mut r: ByteReader, bytes: [u8]) -> [f32; 5] { [r.real(bytes), r.real(bytes), r.real(bytes), r.real(bytes), r.real(bytes)] }
+
+fn ByteReader.point(mut r: ByteReader, bytes: [u8]) -> aion.scene.Vertex {
+    let (position, normal, uv) = (r.vertex(bytes), r.vertex(bytes), [r.real(bytes), r.real(bytes)])
+    r.at += 4
+    aion.scene.Vertex { position, normal, uv, color: [bytes[r.at - 4], bytes[r.at - 3], bytes[r.at - 2], bytes[r.at - 1]] }
+}
+
+fn ByteReader.piece(mut r: ByteReader, bytes: [u8]) -> aion.scene.Piece {
+    aion.scene.Piece {
+        sphere: [r.real(bytes), r.real(bytes), r.real(bytes), r.real(bytes)]
+        half_size: r.vertex(bytes)
+        normal: r.vertex(bytes)
+        occluder: aion.scene.OccluderBox { min: r.vertex(bytes), max: r.vertex(bytes), outer_min: r.vertex(bytes), outer_max: r.vertex(bytes) }
+        versions: r.word(bytes)
+        meshes: [r.word(bytes), r.word(bytes), r.word(bytes), r.word(bytes), r.word(bytes)]
+        errors: r.five(bytes)
+        error_steps: r.five(bytes)
+    }
+}
+
+fn decode_meshes(bytes: [u8]) -> MeshBundle {
+    let r = ByteReader { at: 0 }
+    let sizes: Vec<(u32, u32)> = []
+    let mesh_materials: Vec<MeshMaterial> = []
+    let is_last = r.word(bytes) == 1
+    for _ in 0..r.word(bytes) {
+        let texture = decode_index(r.word(bytes))
+        let material_textures: [Option<u32>; 4] = [.None; 4]
+        for texture in mut material_textures { texture = decode_index(r.word(bytes)) }
+        mesh_materials.push(MeshMaterial {
+            texture
+            material_textures
+            double_sided: r.word(bytes) == 1
+            thins: r.word(bytes) == 1
+            full: r.word(bytes) == 1
+            emission_mask: r.word(bytes)
+            vertices: []
+            indices: []
+        })
+        sizes.push((r.word(bytes), r.word(bytes)))
+    }
+    let pieces = aion.scene.Pieces.new()
+    for _ in 0..r.word(bytes) { pieces.ranges.push(aion.scene.Span { start: r.word(bytes).to_u64(), count: r.word(bytes).to_u64() }) }
+    if !pieces.ranges.is_empty() { for _ in 0..r.word(bytes) { pieces.each.push(r.piece(bytes)) } }
+    for i in 0..mesh_materials.len() {
+        mesh_materials[i].vertices = [r.point(bytes) for _ in 0..sizes[i].0]
+        mesh_materials[i].indices = [r.word(bytes) for _ in 0..sizes[i].1]
+    }
+    MeshBundle { meshes: mesh_materials, is_last, pieces: if pieces.ranges.is_empty() { .None } else { .Some(pieces) } }
+}

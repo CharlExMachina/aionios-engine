@@ -4,10 +4,10 @@ const SAMPLE: u64 = 4
 const LOUDSPEAKERS: u64 = 16
 
 @repr(C)
-pub struct Deck {
+pub struct DeviceMixer {
     priv mixer: aion.audio.Mixer
     priv cells: u64
-    priv bell: i32
+    priv wake_event: i32
     priv left: u64
     priv next: f64
     priv running: u64
@@ -15,24 +15,24 @@ pub struct Deck {
 }
 
 @repr(C)
-pub struct Plain {
-    priv deck: Deck
+pub struct StereoDevice {
+    priv device_mixer: DeviceMixer
     priv ready: [f32; 256]
 }
 
 @repr(C)
-pub struct Hall {
-    priv deck: Deck
+pub struct SpatialDevice {
+    priv device_mixer: DeviceMixer
     priv ready: [f32; 2048]
-    priv around: aion.audio.around.Hall
+    priv spatializer: aion.audio.spatial.PositionalMixer
     priv room: [f32; 848024]
 }
 
 @repr(C)
-pub struct House {
-    priv deck: Deck
+pub struct TracedDevice {
+    priv device_mixer: DeviceMixer
     priv ready: [f32; 2048]
-    priv around: aion.audio.traced.House
+    priv spatializer: aion.audio.traced.RayTracedMixer
     priv room: [f32; 1067866]
 }
 
@@ -42,87 +42,87 @@ fn order_bytes() -> u64 { NUMBER + command_bytes() }
 
 fn order_at(cells: u64, index: u64) -> u64 { cells + COMMANDS * CELL + index % QUEUED * order_bytes() }
 
-fn Deck.new(cells: u64, bell: i32) -> Deck {
-    Deck { mixer: aion.audio.Mixer.new(), cells, bell, left: 0, next: -1.0, running: 0, sides: 2 }
+fn DeviceMixer.new(cells: u64, wake_event: i32) -> DeviceMixer {
+    DeviceMixer { mixer: aion.audio.Mixer.new(), cells, wake_event, left: 0, next: -1.0, running: 0, sides: 2 }
 }
 
-fn warn(bytes: [u8]) needs { Bell } {
+fn warn(bytes: [u8]) needs { WakeEvent } {
     let sent: u64 = 0
     while sent < bytes.len {
-        let count = Bell.strike(2, bytes[sent..], bytes.len - sent) catch { std.os.Errno { .. } => return }
+        let count = WakeEvent.signal(2, bytes[sent..], bytes.len - sent) catch { std.os.Errno { .. } => return }
         if count == 0 { return }
         sent += count.to_u64()
     }
 }
 
-fn Deck.add(d: Deck, cell: u64) needs { Bell, Counts, Memory } {
+fn DeviceMixer.add(d: DeviceMixer, cell: u64) needs { WakeEvent, SharedCounter, Memory } {
     if !(std.os.target() is .Linux) { return write(d.cells, cell, read(d.cells, cell) + 1) }
     post(d.cells, cell)
 }
 
-fn Deck.sent(d: Deck, taken: u64) -> u64 needs { Counts, Memory } {
+fn DeviceMixer.sent(d: DeviceMixer, taken: u64) -> u64 needs { SharedCounter, Memory } {
     if !(std.os.target() is .Linux) { return read(d.cells, SENT) }
     let sent = taken
     while take(d.cells, SENT) { sent += read(order_at(d.cells, sent), 0) }
     sent
 }
 
-fn Deck.obey<A: aion.audio.Around>(mut d: Deck, mut around: A) needs { Bell, Counts, Memory } {
+fn DeviceMixer.obey<A: aion.audio.Spatializer>(mut d: DeviceMixer, mut spatializer: A) needs { WakeEvent, SharedCounter, Memory } {
     let taken = read(d.cells, TAKEN)
     let command = aion.audio.Command.still()
     for i in taken..d.sent(taken) {
         let _ = Memory.get_command(mut command, order_at(d.cells, i) + NUMBER, command_bytes())
-        d.mixer.obey(mut around, command) { wave, place => tell(wave, place) }
+        d.mixer.command(mut spatializer, command) { wave, place => tell(wave, place) }
         write(d.cells, TAKEN, i + 1)
         if std.os.target() is .Linux { post(d.cells, TAKEN) }
     }
 }
 
-fn Deck.asked(d: Deck) -> bool needs { Counts, Memory } {
+fn DeviceMixer.asked(d: DeviceMixer) -> bool needs { SharedCounter, Memory } {
     if std.os.target() is .Linux { take(d.cells, RINGS) } else { read(d.cells, RINGS) != 0 && read(d.cells, RUNG) == 0 }
 }
 
-fn Deck.ring(d: Deck) needs { Bell, Counts, Memory } {
+fn DeviceMixer.ring(d: DeviceMixer) needs { WakeEvent, SharedCounter, Memory } {
     if !d.asked() { return }
     let struck: [u8; 1] = [1]
-    let sent = Bell.strike(d.bell, struck, 1) catch { problem => {
+    let sent = WakeEvent.signal(d.wake_event, struck, 1) catch { problem => {
         warn("Audio wakeup failed. ${problem.message()}\n")
         return
     } }
     if sent == 1 { d.add(RUNG) }
 }
 
-fn Deck.fill<A: aion.audio.Around>(mut d: Deck, mut around: A, mut room: [f32], mut ready: [f32]) needs { Bell, Counts, Memory } {
-    d.obey(mut around)
+fn DeviceMixer.fill<A: aion.audio.Spatializer>(mut d: DeviceMixer, mut spatializer: A, mut room: [f32], mut ready: [f32]) needs { WakeEvent, SharedCounter, Memory } {
+    d.obey(mut spatializer)
     let starved = d.mixer.starved()
-    let count = aion.audio.Around.sides(around).count * aion.audio.BLOCK
+    let count = aion.audio.Spatializer.output_channels(spatializer).count * aion.audio.BLOCK_FRAMES
     ready.fill(0.0)
     d.mixer.mix(
-        mut around,
+        mut spatializer,
         mut room,
         mut ready[0..count],
         { wave, first, mut into => { let _ = Memory.get_samples(mut into, wave + HEAD + 4 * first, 4 * into.len) } },
         { wave => span(wave) },
         { wave, place => tell(wave, place) },
     )
-    d.left = aion.audio.BLOCK
+    d.left = aion.audio.BLOCK_FRAMES
     for _ in starved..d.mixer.starved() { d.add(STARVED) }
     d.add(BLOCKS)
     d.ring()
 }
 
-fn Deck.watch(mut d: Deck, sample: f64, frames: u64) needs { Bell, Counts, Memory } {
+fn DeviceMixer.watch(mut d: DeviceMixer, sample: f64, frames: u64) needs { WakeEvent, SharedCounter, Memory } {
     if d.next >= 0.0 && sample != d.next { d.add(MISSED) }
     d.next = sample + frames.to_f64()
 }
 
-fn Deck.pour<A: aion.audio.Around>(mut d: Deck, mut around: A, mut room: [f32], mut ready: [f32], out: Buffers, frames: u64) needs { Bell, Counts, Memory } {
+fn DeviceMixer.pour<A: aion.audio.Spatializer>(mut d: DeviceMixer, mut spatializer: A, mut room: [f32], mut ready: [f32], out: Buffers, frames: u64) needs { WakeEvent, SharedCounter, Memory } {
     let (done, sides) = (0u64, out.channels.to_u64())
     if std.mem.replace(mut d.sides, sides) != sides { d.left = 0 }
     while done < frames {
-        if d.left == 0 { d.fill(mut around, mut room, mut ready) }
+        if d.left == 0 { d.fill(mut spatializer, mut room, mut ready) }
         let count = std.num.min(d.left, frames - done)
-        let first = sides * (aion.audio.BLOCK - d.left)
+        let first = sides * (aion.audio.BLOCK_FRAMES - d.left)
         let _ = Memory.put_samples(out.samples + done * sides * SAMPLE, ready[first..first + sides * count], sides * count * SAMPLE)
         done += count
         d.left -= count

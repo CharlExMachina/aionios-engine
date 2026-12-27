@@ -1,0 +1,103 @@
+namespace aion.world
+
+const CASCADE_MARGIN: f32 = 1.2
+const CASCADE_BORDER_TEXELS: f32 = 8.0
+const SQRT_3: f32 = 1.7320508
+priv const CASCADE: f32 = 0.001
+priv const AO_MARGIN: f32 = 5.5
+priv const COLORED_SHADOW_BORDER_TEXELS: f32 = 3.0
+priv const CASCADE_WIDENING: [f32; 4] = [0.6, 0.35, 0.1, 0.22]
+priv const CASCADE_SLIDE_MARGINS: [f32; 4] = [5.0, 6.0, 7.0, 8.0]
+priv const GROUND_MARGIN: f32 = 2.0
+
+@derive(Copy)
+struct CasterFrustum {
+    camera_position: [f32; 3]
+    light: LightAxes
+    max_extent: f32
+    extra_reach: f32
+    min_extent: f32
+    margin: f32
+    ground_height: f32
+    inverse_slope: f32
+    corner_rays: [[f32; 3]; 4]
+    planes: [([f32; 3], f32); 5]
+}
+
+fn CasterFrustum.of(eye: [f32; 3], camera_view: CameraView, light: LightAxes, cascade: Cascade, cells: u32, meter: f32) -> CasterFrustum {
+    let spare = CASCADE_MARGIN * meter + cascade.cell(cells) * CASCADE_BORDER_TEXELS
+    let rays = [normalize(camera_view.through([-1.0, -1.0])), normalize(camera_view.through([1.0, -1.0])), normalize(camera_view.through([1.0, 1.0])), normalize(camera_view.through([-1.0, 1.0]))]
+    let frustum = CasterFrustum {
+        camera_position: eye
+        light
+        max_extent: cascade.half_size * aion.world.light.CASCADE_USED_RANGE * (1.0 + SQRT_3 * light.skew) + spare
+        extra_reach: 0.0
+        min_extent: -spare
+        margin: spare
+        ground_height: -INFINITE_DISTANCE
+        inverse_slope: if light.toward[1] > CASCADE { 1.0 / light.toward[1] } else { 1.0 }
+        corner_rays: rays
+        planes: [([0.0; 3], 0.0); 5]
+    }
+    for i in 0u64..4 { frustum.planes[i] = frustum.side(normalize(cross(rays[i], rays[(i + 1) % 4]))) }
+    frustum.planes[4] = frustum.side(add_scaled([0.0; 3], cross(camera_view.up, camera_view.right), -1.0))
+    frustum
+}
+
+fn CasterFrustum.past(f: CasterFrustum, nearer: f32, low: f32) -> CasterFrustum {
+    CasterFrustum { min_extent: nearer * (1.0 - SQRT_3 * f.light.skew) - f.margin, ground_height: if f.light.toward[1] > CASCADE { low - f.margin } else { f.ground_height }, ..f }
+}
+
+fn World.caster_frustum_of(w: World, camera_view: CameraView, light: LightAxes, cascade: Cascade, cells: u32, nearer: f32, low: f32) -> CasterFrustum {
+    let frustum = CasterFrustum.of(w.eye, camera_view, light, cascade, cells, w.units_per_meter).past(nearer, low)
+    if aion.world.shader_features.HAS_REFLECTIONS && w.reflections { CasterFrustum { ground_height: -INFINITE_DISTANCE, planes: [([0.0; 3], 1.0); 5], ..frustum } } else { frustum }
+}
+
+fn CasterFrustum.beside(f: CasterFrustum, by: f32) -> CasterFrustum { CasterFrustum { max_extent: f.max_extent + by, min_extent: f.min_extent - by, margin: f.margin + by, ground_height: f.ground_height - by, ..f } }
+
+fn CasterFrustum.holds(f: CasterFrustum, other: CasterFrustum) -> bool {
+    let (moved, slide) = (add_scaled(other.camera_position, f.camera_position, -1.0), f.margin - other.margin)
+    let room = (f.max_extent - other.max_extent).min(other.min_extent - f.min_extent)
+    for off in f.light.to_light_space(moved) { if off.abs() > room { return false } }
+    for (out, _) in f.planes {
+        if dot(out, moved) > slide { return false }
+        for ray in other.corner_rays { if dot(out, ray) > 0.0 { return false } }
+    }
+    other.ground_height + other.camera_position[1] >= f.ground_height + f.camera_position[1]
+}
+
+fn CameraView.widened(g: CameraView, by: f32) -> CameraView { CameraView { tan_half_width: (g.tan_half_width + by) / (1.0 - g.tan_half_width * by).max(0.1), tan_half_height: (g.tan_half_height + by) / (1.0 - g.tan_half_height * by).max(0.1), ..g } }
+
+fn World.caster_frustum(w: World, k: u64, camera_view: CameraView, shadow_bounds: ShadowBounds, effects: Effects) -> CasterFrustum {
+    let shades = (effects.ao || aion.world.shader_features.HAS_REFLECTIONS && w.reflections) && k == std.num.min(shadow_bounds.last, DYNAMIC_CASCADES - 1)
+    let frustum = w.caster_frustum_of(camera_view, w.cascade_axes[k], w.cascades[k], extent(k.to_u32()).0, if shades || k == 0 { 0.0 } else { cascade_fade_start(k - 1) * w.units_per_meter }, shadow_bounds.lowest_height)
+    if shades || k == CASCADES - 1 { frustum.max_extent = w.cascades[k].half_size * (1.0 + CASCADE_OVERLAP) + frustum.margin }
+    if k == CASCADES - 1 { frustum.extra_reach = INFINITE_DISTANCE }
+    let margin = if aion.world.shader_features.HAS_COLORED_SHADOWS && w.colored_shadows.count != 0 { w.cascades[k].cell(colored_shadow_rect(k.to_u32()).width) * COLORED_SHADOW_BORDER_TEXELS } else { 0.0 }
+    frustum.beside(margin.max(if shades { AO_MARGIN * w.units_per_meter } else { 0.0 }))
+}
+
+fn World.padded_caster_frustum(w: World, k: u64, camera_view: CameraView, shadow_bounds: ShadowBounds, effects: Effects) -> CasterFrustum {
+    let (frustum, slide) = (w.caster_frustum(k, camera_view.widened(CASCADE_WIDENING[k]), shadow_bounds, effects), CASCADE_SLIDE_MARGINS[k] * w.units_per_meter)
+    CasterFrustum { max_extent: frustum.max_extent + slide, min_extent: frustum.min_extent - slide, margin: frustum.margin + slide, ground_height: frustum.ground_height - GROUND_MARGIN * w.units_per_meter, ..frustum }
+}
+
+fn CasterFrustum.side(f: CasterFrustum, out: [f32; 3]) -> ([f32; 3], f32) {
+    let rate = dot(out, f.light.toward)
+    (out, 1.0 / if rate.abs() < 1e-9 { 1e-9 } else { rate })
+}
+
+@inline(always)
+fn CasterFrustum.reaches(f: CasterFrustum, b: Spheres) -> u32 {
+    let (x, y, z) = (unsigned(b.off(f.light.right)) + b.size, unsigned(b.off(f.light.up)) + b.size, b.off(f.light.toward))
+    let (wide, inner) = (b.size + b.size, all(f.min_extent))
+    let is_inside = (x < inner) & (y < inner) & (z + b.size < inner)
+    let first = std.simd.f32x8.select(is_inside, simd_max(z - b.size + inner, all(0.0)), all(0.0))
+    let last = smaller(z + b.size + all(f.max_extent + f.extra_reach), (b.y + b.size - all(f.ground_height)) * all(f.inverse_slope))
+    let room = b.size + all(f.margin)
+    for (out, pace) in f.planes {
+        let meets = (b.off(out) - room) * all(pace)
+        if pace > 0.0 { first = simd_max(first, meets) } else { last = smaller(last, meets) }
+    }
+    std.simd.boolx8.bitmask((x - wide <= all(f.max_extent)) & (y - wide <= all(f.max_extent)) & (first <= last))
+}

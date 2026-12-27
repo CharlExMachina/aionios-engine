@@ -1,0 +1,475 @@
+namespace aion.player.metal
+
+const SKINNING_SHADER: str = "aion.rays.skinning"
+priv const INSTANCE_PARAMS: str = "instance_params"
+priv const SKINNED_COMPUTE: u64 = 0
+priv const ANIMATED_COMPUTE: u64 = 1
+priv const MAX_NEW_TRIANGLES: u64 = 40000
+priv const MAX_HELD_TRIANGLES: u64 = 500000
+priv const UNUSED_FRAMES: u64 = 600
+priv const UNUSED_FRAMES_WHEN_FULL: u64 = 30
+priv const DIFFERENT_CLIP_DISTANCE: f32 = 2.0
+
+linear struct SkinnedGeometry {
+    mesh: u64
+    model: u32
+    gpu_mesh: Mesh
+    triangle_uvs: Vec<aion.metal.Buffer<u32>>
+    blas_list: Vec<aion.metal.SkinnedMeshStructure>
+    used: u64
+}
+
+linear struct AnimationPose {
+    mesh: u64
+    clip: u32
+    phase: f32
+    vertices: aion.metal.Buffer<aion.shaders.scene.Vertex>
+    blas: aion.metal.SkinnedMeshStructure
+    triangles: u64
+    last_frame: u64
+}
+
+@derive(Copy)
+enum Vertices { Live, Bent(u64), Held(u64) }
+
+@derive(Copy)
+struct SkinningJob { skinned_geometry: u64, blas: u64, vertices: Vertices, scratch_offset: u64 }
+
+@derive(Copy)
+struct SkinningDispatch { skinned_geometry: u64, source: u64, first: u64, count: u64, pose: Option<u64> }
+
+@derive(Copy)
+struct SkinnedStructure { skinned_geometry: u64, vertices: Vertices }
+
+linear struct SkinnedAccelerationStructures {
+    pipelines: Vec<u64>
+    source_pipelines: [Option<u64>; 2]
+    shader_pipelines: Vec<Option<u64>>
+    parameters: aion.metal.Slot
+    terrain: Option<BufferBinding>
+    skinned_geometries: Vec<SkinnedGeometry>
+    animation_poses: Vec<AnimationPose>
+    target_index: u64
+    new_builds: u64
+    held_triangles: u64
+    full: bool
+    skinning_jobs: Vec<SkinningJob>
+    skinning_dispatches: Vec<SkinningDispatch>
+    pending_materials: Vec<u64>
+    structures: Vec<SkinnedStructure>
+    rows: Vec<[u32; 4]>
+    transforms: Vec<aion.scene.Transform>
+    transform_buffer: aion.metal.Buffer<aion.scene.Transform>
+    blas_list: aion.metal.Buffer<[u32; 4]>
+    clip_rows: Vec<[u32; 4]>
+    clip_buffer: aion.metal.Buffer<[u32; 4]>
+    dispatch_buffer: aion.metal.Buffer<[u32; 4]>
+    parts: aion.metal.Buffer<[u32; 4]>
+    skinned_vertices: aion.metal.Buffer<aion.shaders.scene.Vertex>
+    scratch: aion.metal.Buffer<aion.metal.UniformRow>
+    vertex_count: u64
+    scratch_rows: u64
+}
+
+fn instance_shader_of(pipeline: aion.scene.Pipeline) -> Option<str> {
+    if pipeline.vertex_input is .None { return .None }
+    let home = pipeline.vertex_home().to_owned()
+    let flown = aion.shade.ray_traced(home)
+    if flown == home { .None } else { .Some(flown) }
+}
+
+fn ray_shader_files(graph: aion.scene.RenderGraph) -> Vec<str> {
+    let homes = [INSTANCES_SHADER.clone()]
+    for pipeline in graph.pipelines {
+        if pipeline.vertex_input is .Some(vertex_input) && vertex_input.source is .Some(.Skinned { .. }) | .Some(.Animated { .. }) && !homes.contains(SKINNING_SHADER) { homes.push(SKINNING_SHADER.clone()) }
+        if instance_shader_of(pipeline) is .Some(flown) && !homes.contains(flown) { homes.push(flown) }
+    }
+    homes
+}
+
+fn SkinnedAccelerationStructures.new(mut pipeline_cache: PipelineCache, gpu: aion.metal.Gpu, graph: aion.scene.RenderGraph) -> SkinnedAccelerationStructures needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let ways: Vec<u64> = []
+    let of: [Option<u64>; 2] = [.None; 2]
+    let (flights, homes, parameters): (Vec<Option<u64>>, Vec<(str, u64)>, aion.metal.Slot) = ([], [], check_slot(0)?)
+    let ground: Option<BufferBinding> = .None
+    for pipeline in graph.pipelines {
+        let .Some(vertex_input) = pipeline.vertex_input else {
+            flights.push(.None)
+            continue
+        }
+        for (way, name, wanted) in [(SKINNED_COMPUTE, "skinned_compute", vertex_input.source is .Some(.Skinned { .. })), (ANIMATED_COMPUTE, "animated_compute", vertex_input.source is .Some(.Animated { .. }))] {
+            if !wanted || of[way].is_some() { continue }
+            of[way] = .Some(ways.len())
+            ways.push(pipeline_cache.compile_compute(gpu, SKINNING_SHADER, name, false)?)
+        }
+        let .Some(flown) = instance_shader_of(pipeline) else {
+            flights.push(.None)
+            continue
+        }
+        let at = if homes.find_index({ known => known.0 == flown }) is .Some(known) { homes[known].1 } else {
+            homes.push((flown.clone(), ways.len()))
+            ways.push(pipeline_cache.compile_compute(gpu, flown, "shader_instances_compute", false)?)
+            ways.len() - 1
+        }
+        if pipeline.uniforms.find_index({ block => block.name == INSTANCE_PARAMS }) is .Some(own) { parameters = check_slot(pipeline.uniforms[own].slot)? }
+        if pipeline.buffers.find({ buffer_binding => !buffer_binding.table }) is .Some(heights) { ground = .Some(BufferBinding.of(heights)?) }
+        flights.push(.Some(at))
+    }
+    let transforms = gpu.zeroed<aion.scene.Transform>(INITIAL_CAPACITY)?
+    errdefer transforms.release()
+    let blas_list = gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)?
+    errdefer blas_list.release()
+    let cued = gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)?
+    errdefer cued.release()
+    let turns = gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)?
+    errdefer turns.release()
+    let parts = gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)?
+    errdefer parts.release()
+    let skinned_vertices = gpu.zeroed<aion.shaders.scene.Vertex>(INITIAL_CAPACITY)?
+    errdefer skinned_vertices.release()
+    SkinnedAccelerationStructures { pipelines: ways, source_pipelines: of, shader_pipelines: flights, parameters, terrain: ground, skinned_geometries: Vec.new_linear(), animation_poses: Vec.new_linear(), target_index: 0, new_builds: 0, held_triangles: 0, full: false, skinning_jobs: [], skinning_dispatches: [], pending_materials: [], structures: [], rows: [], transforms: [], transform_buffer: transforms, blas_list, clip_rows: [], clip_buffer: cued, dispatch_buffer: turns, parts, skinned_vertices, scratch: gpu.zeroed<aion.metal.UniformRow>(INITIAL_CAPACITY)?, vertex_count: 0, scratch_rows: 0 }
+}
+
+fn SkinnedGeometry.release(move skinned_geometry: SkinnedGeometry) needs { aion.metal.Live } {
+    let SkinnedGeometry { triangle_uvs, blas_list, .. } = skinned_geometry
+    triangle_uvs.drain_with() { move each => each.release() }
+    blas_list.drain_with() { move each => each.release() }
+}
+
+fn AnimationPose.release(move animation_pose: AnimationPose) needs { aion.metal.Live } {
+    let AnimationPose { vertices, blas, .. } = animation_pose
+    vertices.release()
+    blas.release()
+}
+
+fn SkinnedAccelerationStructures.release(move skinned_structures: SkinnedAccelerationStructures) needs { aion.metal.Live } {
+    let SkinnedAccelerationStructures { skinned_geometries, animation_poses, transform_buffer: transforms, blas_list, clip_buffer, dispatch_buffer, parts, skinned_vertices, scratch, .. } = skinned_structures
+    animation_poses.drain_with() { move each => each.release() }
+    clip_buffer.release()
+    skinned_geometries.drain_with() { move each => each.release() }
+    transforms.release()
+    blas_list.release()
+    dispatch_buffer.release()
+    parts.release()
+    skinned_vertices.release()
+    scratch.release()
+}
+
+fn SkinnedAccelerationStructures.begin(mut t: SkinnedAccelerationStructures) {
+    for i in 0..t.skinned_geometries.len_linear() { t.skinned_geometries[i].used = 0 }
+    t.skinning_jobs.clear()
+    t.skinning_dispatches.clear()
+    t.pending_materials.clear()
+    t.structures.clear()
+    t.rows.clear()
+    t.transforms.clear()
+    t.clip_rows.clear()
+    t.vertex_count = 0
+    t.scratch_rows = 0
+    t.new_builds = 0
+    t.target_index += 1
+}
+
+fn SkinnedAccelerationStructures.skinned_geometry(mut t: SkinnedAccelerationStructures, gpu: aion.metal.Gpu, meshes: Meshes, instance: aion.scene.SceneInstance, gpu_mesh: Mesh) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
+    let mesh = instance.mesh.to_u64()
+    for i in 0..t.skinned_geometries.len_linear() { if t.skinned_geometries[i].mesh == mesh { return i } }
+    let triangle_uvs: Vec<aion.metal.Buffer<u32>> = Vec.new_linear()
+    errdefer triangle_uvs.drain_with() { move each => each.release() }
+    if gpu_mesh.alpha_masked {
+        triangle_uvs.push_linear(gpu.zeroed<u32>(meshes.indices[gpu_mesh.indices].count().to_u64() * aion.metal.SKIN_STRIDE / 12)?)
+        t.pending_materials.push(t.skinned_geometries.len_linear())
+    }
+    t.skinned_geometries.push_linear(SkinnedGeometry { mesh, model: instance.model, gpu_mesh, triangle_uvs, blas_list: Vec.new_linear(), used: 0 })
+    t.skinned_geometries.len_linear() - 1
+}
+
+fn SkinnedGeometry.blas(skinned_geometry: SkinnedGeometry, gpu: aion.metal.Gpu, meshes: Meshes, follows: bool) -> aion.metal.SkinnedMeshStructure needs { aion.metal.Live } fails { aion.metal.Error } {
+    let gpu_mesh = skinned_geometry.gpu_mesh
+    let triangles = meshes.vertex_buffer(gpu_mesh).triangles(gpu_mesh.first_vertex, meshes.indices[gpu_mesh.indices].part(0, skinned_geometry.triangles(meshes)))
+    gpu.skinned_mesh_structure(if skinned_geometry.triangle_uvs.is_empty() { triangles } else { triangles.with_primitive_data(skinned_geometry.triangle_uvs[0]) }, follows)?
+}
+
+fn SkinnedGeometry.triangles(skinned_geometry: SkinnedGeometry, meshes: Meshes) -> u64 { meshes.indices[skinned_geometry.gpu_mesh.indices].count().to_u64() / 3 }
+
+fn SkinnedGeometry.next(mut skinned_geometry: SkinnedGeometry, gpu: aion.metal.Gpu, meshes: Meshes) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
+    if skinned_geometry.used == skinned_geometry.blas_list.len_linear() { skinned_geometry.blas_list.push_linear(skinned_geometry.blas(gpu, meshes, true)?) }
+    skinned_geometry.used += 1
+    skinned_geometry.used - 1
+}
+
+fn SkinnedAccelerationStructures.update_blend_shapes(mut t: SkinnedAccelerationStructures, gpu: aion.metal.Gpu, meshes: Meshes, skinned_geometry: u64, moved: bool) -> [u32; 2] needs { aion.metal.Live } fails { aion.metal.Error } {
+    let blas = t.skinned_geometries[skinned_geometry].next(gpu, meshes)?
+    let own: view aion.metal.SkinnedMeshStructure = t.skinned_geometries[skinned_geometry].blas_list[blas]
+    t.structures.push(SkinnedStructure { skinned_geometry, vertices: .Live })
+    if moved || !own.is_built() {
+        t.skinning_jobs.push(SkinningJob { skinned_geometry, blas, vertices: .Live, scratch_offset: t.scratch_rows })
+        t.scratch_rows += own.rows()
+    }
+    own.name()
+}
+
+fn SkinnedAccelerationStructures.add_skinned_instance(mut t: SkinnedAccelerationStructures, gpu: aion.metal.Gpu, meshes: Meshes, skinned_geometry: u64, poses: u32, transform: aion.scene.Transform) -> [u32; 2] needs { aion.metal.Live } fails { aion.metal.Error } {
+    let blas = t.skinned_geometries[skinned_geometry].next(gpu, meshes)?
+    let own: view aion.metal.SkinnedMeshStructure = t.skinned_geometries[skinned_geometry].blas_list[blas]
+    t.structures.push(SkinnedStructure { skinned_geometry, vertices: .Bent(t.vertex_count) })
+    t.skinning_jobs.push(SkinningJob { skinned_geometry, blas, vertices: .Bent(t.vertex_count), scratch_offset: t.scratch_rows })
+    t.rows.push([poses, t.vertex_count.to_u32(), 0, 0])
+    t.transforms.push(transform)
+    t.vertex_count += t.skinned_geometries[skinned_geometry].gpu_mesh.count
+    t.scratch_rows += own.rows()
+    own.name()
+}
+
+fn SkinnedAccelerationStructures.animation_pose(t: SkinnedAccelerationStructures, mesh: u64, clip: u32, phase: f32) -> Option<(u64, f32)> {
+    let nearest: Option<(u64, f32)> = .None
+    for i in 0..t.animation_poses.len_linear() {
+        let each: view AnimationPose = t.animation_poses[i]
+        if each.mesh != mesh { continue }
+        let off = if each.clip == clip { (each.phase - phase).abs() } else { DIFFERENT_CLIP_DISTANCE }
+        if nearest is .Some((_, least)) && off >= least { continue }
+        nearest = .Some((i, off))
+    }
+    nearest
+}
+
+fn SkinnedAccelerationStructures.pause(mut t: SkinnedAccelerationStructures, gpu: aion.metal.Gpu, meshes: Meshes, skinned_geometry: u64, clip: u32, phase: f32) -> [u32; 2] needs { aion.metal.Live } fails { aion.metal.Error } {
+    let count = t.skinned_geometries[skinned_geometry].triangles(meshes)
+    let (near, off) = t.animation_pose(t.skinned_geometries[skinned_geometry].mesh, clip, phase) ?? (0, std.f32.MAX)
+    let full = off > 0.0 && off < DIFFERENT_CLIP_DISTANCE && t.held_triangles + count > MAX_HELD_TRIANGLES
+    t.full = t.full || full
+    let at = if off == 0.0 || full || off <= DIFFERENT_CLIP_DISTANCE && t.new_builds > 0 && t.new_builds + count > MAX_NEW_TRIANGLES { near } else {
+        let gpu_mesh = t.skinned_geometries[skinned_geometry].gpu_mesh
+        let points = gpu.zeroed<aion.shaders.scene.Vertex>(gpu_mesh.count)?
+        errdefer points.release()
+        let blas = t.skinned_geometries[skinned_geometry].blas(gpu, meshes, false)?
+        let at = t.animation_poses.len_linear()
+        t.skinning_jobs.push(SkinningJob { skinned_geometry, blas: at, vertices: .Held(at), scratch_offset: t.scratch_rows })
+        t.skinning_dispatches.push(SkinningDispatch { skinned_geometry, source: ANIMATED_COMPUTE, first: t.rows.len(), count: 1, pose: .Some(at) })
+        t.rows.push([(t.clip_rows.len() / 3).to_u32(), 0, 0, 0])
+        t.transforms.push(aion.scene.Transform.new([0.0; 3], [0.0, 0.0, 0.0, 1.0], 1.0, [255; 4]))
+        for row in [[0u32; 4], [0; 4], [clip, phase.to_bits(), 0, 0]] { t.clip_rows.push(row) }
+        t.scratch_rows += blas.rows()
+        t.new_builds += count
+        t.held_triangles += count
+        t.animation_poses.push_linear(AnimationPose { mesh: t.skinned_geometries[skinned_geometry].mesh, clip, phase, vertices: points, blas, triangles: count, last_frame: 0 })
+        at
+    }
+    t.animation_poses[at].last_frame = t.target_index
+    t.structures.push(SkinnedStructure { skinned_geometry, vertices: .Held(at) })
+    let own: view AnimationPose = t.animation_poses[at]
+    own.blas.name()
+}
+
+fn SkinnedAccelerationStructures.forget(mut t: SkinnedAccelerationStructures) needs { aion.metal.Live } {
+    let (at, kept) = (0u64, if t.full { UNUSED_FRAMES_WHEN_FULL } else { UNUSED_FRAMES })
+    t.full = false
+    while at < t.animation_poses.len_linear() {
+        if t.animation_poses[at].last_frame + kept >= t.target_index {
+            at += 1
+            continue
+        }
+        t.held_triangles -= t.animation_poses[at].triangles
+        let last = t.animation_poses.pop_linear() catch { std.NotFound => break }
+        if at == t.animation_poses.len_linear() { last.release() } else { std.mem.replace(mut t.animation_poses[at], last).release() }
+    }
+}
+
+fn SkinnedAccelerationStructures.restart(mut t: SkinnedAccelerationStructures) needs { aion.metal.Live } {
+    std.mem.replace(mut t.skinned_geometries, Vec.new_linear()).drain_with() { move each => each.release() }
+    std.mem.replace(mut t.animation_poses, Vec.new_linear()).drain_with() { move each => each.release() }
+    t.held_triangles = 0
+}
+
+fn SkinnedAccelerationStructures.release_mesh(mut t: SkinnedAccelerationStructures, mesh: u64) needs { aion.metal.Live } {
+    for i in 0..t.skinned_geometries.len_linear() {
+        if t.skinned_geometries[i].mesh == mesh { std.mem.replace(mut t.skinned_geometries[i].blas_list, Vec.new_linear()).drain_with() { move each => each.release() } }
+    }
+}
+
+fn SkinnedAccelerationStructures.release_unused(mut t: SkinnedAccelerationStructures) needs { aion.metal.Live } {
+    for i in 0..t.skinned_geometries.len_linear() {
+        let most = if t.skinned_geometries[i].used == 0 { 0 } else { next_power_of_two(t.skinned_geometries[i].used) }
+        while t.skinned_geometries[i].blas_list.len_linear() > most {
+            let last = t.skinned_geometries[i].blas_list.pop_linear() catch { std.NotFound => break }
+            last.release()
+        }
+    }
+}
+
+fn SkinnedAccelerationStructures.write(mut t: SkinnedAccelerationStructures, mut gpu: aion.metal.Gpu, parts: Vec<[u32; 4]>) needs { aion.metal.Live } fails { aion.metal.Error } {
+    grow_buffer(mut t.transform_buffer, gpu, t.transforms.len())?
+    t.transform_buffer.write(mut gpu, 0, t.transforms.view_of())?
+    grow_buffer(mut t.blas_list, gpu, t.rows.len())?
+    t.blas_list.write(mut gpu, 0, t.rows.view_of())?
+    grow_buffer(mut t.clip_buffer, gpu, t.clip_rows.len())?
+    t.clip_buffer.write(mut gpu, 0, t.clip_rows.view_of())?
+    grow_buffer(mut t.dispatch_buffer, gpu, t.skinning_dispatches.len())?
+    t.dispatch_buffer.write(mut gpu, 0, [[dispatch_skinning.first.to_u32(), dispatch_skinning.count.to_u32(), 0, 0] for dispatch_skinning in t.skinning_dispatches].view_of())?
+    grow_buffer(mut t.parts, gpu, parts.len())?
+    t.parts.write(mut gpu, 0, parts.view_of())?
+    grow_buffer(mut t.skinned_vertices, gpu, t.vertex_count)?
+    grow_buffer(mut t.scratch, gpu, t.scratch_rows)?
+}
+
+fn SkinnedAccelerationStructures.structure_words(t: SkinnedAccelerationStructures, meshes: Meshes) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for skinned_structure in t.structures {
+        let skinned_geometry: view SkinnedGeometry = t.skinned_geometries[skinned_structure.skinned_geometry]
+        let vertices = match skinned_structure.vertices {
+            .Bent(first) => t.skinned_vertices.name(first)
+            .Live => meshes.vertex_buffer(skinned_geometry.gpu_mesh).name(skinned_geometry.gpu_mesh.first_vertex)
+            .Held(at) => {
+                let animation_pose: view AnimationPose = t.animation_poses[at]
+                animation_pose.vertices.name(0)
+            }
+        }
+        for word in geometry_words(vertices, meshes.indices[skinned_geometry.gpu_mesh.indices].name(), 0, skinned_geometry.model, skinned_geometry.gpu_mesh) { words.push(word) }
+    }
+    words
+}
+
+fn SkinnedAccelerationStructures.vertices_of(t: SkinnedAccelerationStructures, meshes: Meshes, own: Vertices, skinned_geometry: u64) -> view aion.metal.Buffer<aion.shaders.scene.Vertex> from { t, meshes } {
+    match own {
+        .Bent(_) => t.skinned_vertices
+        .Live => meshes.vertex_buffer(t.skinned_geometries[skinned_geometry].gpu_mesh)
+        .Held(at) => t.animation_poses[at].vertices
+    }
+}
+
+fn SkinnedAccelerationStructures.first_index(t: SkinnedAccelerationStructures, own: Vertices, skinned_geometry: u64) -> u64 {
+    match own {
+        .Bent(first) => first
+        .Live => t.skinned_geometries[skinned_geometry].gpu_mesh.first_vertex
+        .Held(_) => 0
+    }
+}
+
+fn SkinnedAccelerationStructures.is_read(t: SkinnedAccelerationStructures, mut pass: aion.metal.ComputePass, meshes: Meshes) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if t.vertex_count > 0 { pass.reads(t.skinned_vertices)? }
+    for skinned_structure in t.structures { if skinned_structure.vertices is .Live | .Held(_) { pass.reads(t.vertices_of(meshes, skinned_structure.vertices, skinned_structure.skinned_geometry))? } }
+}
+
+fn RayTracingScene.collect_dynamic_instances(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, pipeline_cache: PipelineCache, meshes: Meshes, textures: TextureTable, renderer: GraphRenderer, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    ray_tracing_scene.skinned_structures.begin()
+    ray_tracing_scene.skinned_structures.forget()
+    let (instance_rows, known) = (InstanceRows.new(), ray_tracing_scene.mesh_structures.len_linear())
+    for instance in frame.dynamic_instances {
+        let mesh = instance.mesh.to_u64()
+        let .Some(gpu_mesh) = meshes.each[mesh] else { continue }
+        let (first, body) = (ray_tracing_scene.skinned_structures.rows.len(), known + ray_tracing_scene.skinned_structures.structures.len())
+        match instance.source {
+            .Instances(instances) => if gpu_mesh.dynamic_buffer is .Some(_) {
+                let skinned_geometry = ray_tracing_scene.skinned_structures.skinned_geometry(gpu, meshes, instance, gpu_mesh)?
+                let name = ray_tracing_scene.skinned_structures.update_blend_shapes(gpu, meshes, skinned_geometry, frame.mesh_updates.any({ each => each.mesh.to_u64() == mesh }))?
+                instance_rows.add(.Placed, instances.start, instances.count, PreviousInstance { mesh_structure: body, opacity: instance.opacity, structure_id: name })
+            } else { ray_tracing_scene.add_instance(instance, .Placed, instances.start, instances.count, mut instance_rows) }
+            .StaticBatch { shelf: size_class, places: instances } => ray_tracing_scene.add_instance(instance, .Kept(size_class), instances.start, instances.count, mut instance_rows)
+            .InstanceShader { pipeline: pipeline_index, numbers, count } => if ray_tracing_scene.skinned_structures.shader_pipelines[pipeline_index.to_u64()] is .Some(flight) {
+                let at: Option<u64> = if numbers is .Some(row) { .Some(row.to_u64()) } else { .None }
+                ray_tracing_scene.add_instance(instance, .Flown { flight, numbers: at }, 0, count, mut instance_rows)
+            }
+            .PausedAnimation { clip, phase, places: instances } => {
+                let skinned_geometry = ray_tracing_scene.skinned_structures.skinned_geometry(gpu, meshes, instance, gpu_mesh)?
+                let name = ray_tracing_scene.skinned_structures.pause(gpu, meshes, skinned_geometry, clip, phase)?
+                instance_rows.add(.Placed, instances.start, instances.count, PreviousInstance { mesh_structure: body, opacity: instance.opacity, structure_id: name })
+            }
+            .Skinned(skinned_instances) => {
+                let skinned_geometry = ray_tracing_scene.skinned_structures.skinned_geometry(gpu, meshes, instance, gpu_mesh)?
+                for i in 0..skinned_instances.count {
+                    let skinned_instance = frame.skinned_instances()[skinned_instances.start + i]
+                    let name = ray_tracing_scene.skinned_structures.add_skinned_instance(gpu, meshes, skinned_geometry, skinned_instance.bones, skinned_instance.transform)?
+                    instance_rows.add(.Seated, first + i, 1, PreviousInstance { mesh_structure: body + i, opacity: instance.opacity, structure_id: name })
+                }
+                ray_tracing_scene.skinned_structures.skinning_dispatches.push(SkinningDispatch { skinned_geometry, source: SKINNED_COMPUTE, first, count: skinned_instances.count, pose: .None })
+            }
+            .Animated(selected) => {
+                let skinned_geometry = ray_tracing_scene.skinned_structures.skinned_geometry(gpu, meshes, instance, gpu_mesh)?
+                for i in 0..selected.count {
+                    let animated_instance = frame.chosen()[selected.start + i]
+                    let name = ray_tracing_scene.skinned_structures.add_skinned_instance(gpu, meshes, skinned_geometry, animated_instance, frame.animated_instances[animated_instance.to_u64()].transform)?
+                    instance_rows.add(.Seated, first + i, 1, PreviousInstance { mesh_structure: body + i, opacity: instance.opacity, structure_id: name })
+                }
+                ray_tracing_scene.skinned_structures.skinning_dispatches.push(SkinningDispatch { skinned_geometry, source: ANIMATED_COMPUTE, first, count: selected.count, pose: .None })
+            }
+        }
+    }
+    ray_tracing_scene.age = if instance_rows.has_same_meshes(ray_tracing_scene.dynamic_rows) { (ray_tracing_scene.age + 1) % REBUILD_INTERVAL } else { 0 }
+    ray_tracing_scene.dynamic_rows = instance_rows
+    ray_tracing_scene.skinned_structures.release_unused()
+    let arts = ray_tracing_scene.texture_ids.len()
+    let parts: Vec<[u32; 4]> = []
+    for i in 0..ray_tracing_scene.skinned_structures.pending_materials.len() {
+        let gpu_mesh = ray_tracing_scene.skinned_structures.skinned_geometries[ray_tracing_scene.skinned_structures.pending_materials[i]].gpu_mesh
+        parts.push(ray_tracing_scene.geometry_row(gpu_mesh, 0, meshes.indices[gpu_mesh.indices].count().to_u64() / 3))
+    }
+    if ray_tracing_scene.texture_ids.len() > arts { ray_tracing_scene.build_alpha_masks(mut gpu, pipeline_cache, textures)? }
+    ray_tracing_scene.skinned_structures.write(mut gpu, parts)?
+    let words = ray_tracing_scene.skinned_structures.structure_words(meshes)
+    grow_buffer(mut ray_tracing_scene.geometry_table, gpu, ray_tracing_scene.table.len() + words.len())?
+    ray_tracing_scene.geometry_table.write(mut gpu, 0, ray_tracing_scene.table.view_of())?
+    ray_tracing_scene.geometry_table.write(mut gpu, ray_tracing_scene.table.len(), words.view_of())?
+}
+
+fn RayTracingScene.dispatch_dynamic_instances(ray_tracing_scene: RayTracingScene, mut encoder: aion.metal.Encoder, renderer: GraphRenderer, from: FrameBindings) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let count = ray_tracing_scene.dynamic_rows.count.to_u64()
+    if count == 0 { return }
+    let skinned_structures: view SkinnedAccelerationStructures = ray_tracing_scene.skinned_structures
+    encoder.compute() { mut pass =>
+        for i in 0..skinned_structures.pending_materials.len() {
+            let skinned_geometry: view SkinnedGeometry = skinned_structures.skinned_geometries[skinned_structures.pending_materials[i]]
+            let triangle_uvs: view aion.metal.Buffer<u32> = skinned_geometry.triangle_uvs[0]
+            ray_tracing_scene.dispatch_mesh_materials(mut pass, from.pipeline_cache, from.meshes, skinned_geometry.gpu_mesh, skinned_structures.parts, i, triangle_uvs, from.meshes.indices[skinned_geometry.gpu_mesh.indices].count() / 3)?
+        }
+        for i in 0..skinned_structures.skinning_dispatches.len() { skinned_structures.dispatch_skinning(mut pass, renderer, from, i)? }
+        for i in 0..ray_tracing_scene.dynamic_rows.batches.len() {
+            match ray_tracing_scene.dynamic_rows.sources[i] {
+                .Placed => {
+                    ray_tracing_scene.dispatch_instances(mut pass, from.pipeline_cache.compute_shader(ray_tracing_scene.instances_pipeline), ray_tracing_scene.dynamic_table, i, ray_tracing_scene.dynamic_structure[0])?
+                    pass.buffer(aion.rays.instances.TRANSFORMS, from.instances, 0)?
+                }
+                .Kept(size_class) => {
+                    ray_tracing_scene.dispatch_instances(mut pass, from.pipeline_cache.compute_shader(ray_tracing_scene.instances_pipeline), ray_tracing_scene.dynamic_table, i, ray_tracing_scene.dynamic_structure[0])?
+                    pass.buffer(aion.rays.instances.TRANSFORMS, renderer.static_batches[0].instances(size_class), 0)?
+                }
+                .Seated => {
+                    ray_tracing_scene.dispatch_instances(mut pass, from.pipeline_cache.compute_shader(ray_tracing_scene.instances_pipeline), ray_tracing_scene.dynamic_table, i, ray_tracing_scene.dynamic_structure[0])?
+                    pass.buffer(aion.rays.instances.TRANSFORMS, skinned_structures.transform_buffer, 0)?
+                }
+                .Flown { flight, numbers: parameters } => {
+                    ray_tracing_scene.dispatch_instances(mut pass, from.pipeline_cache.compute_shader(skinned_structures.pipelines[flight]), ray_tracing_scene.dynamic_table, i, ray_tracing_scene.dynamic_structure[0])?
+                    if parameters is .Some(row) { pass.buffer(skinned_structures.parameters, renderer.rows, row)? }
+                    if skinned_structures.terrain is .Some(heights) { pass.buffer(heights.slot, renderer.storage_buffers[heights.buffer], 0)? }
+                }
+            }
+            pass.dispatch([ray_tracing_scene.dynamic_rows.batches[i][3], 1], THREADS_PER_GROUP)?
+        }
+    }?
+    if !skinned_structures.skinning_jobs.is_empty() {
+        encoder.refit() { refit_pass =>
+            for job in skinned_structures.skinning_jobs {
+                let skinned_geometry: view SkinnedGeometry = skinned_structures.skinned_geometries[job.skinned_geometry]
+                let blas: view aion.metal.SkinnedMeshStructure = if job.vertices is .Held(at) { skinned_structures.animation_poses[at].blas } else { skinned_geometry.blas_list[job.blas] }
+                let vertices: view aion.metal.Buffer<aion.shaders.scene.Vertex> = skinned_structures.vertices_of(from.meshes, job.vertices, job.skinned_geometry)
+                refit_pass.bend(blas, vertices, skinned_structures.first_index(job.vertices, job.skinned_geometry), skinned_structures.scratch, job.scratch_offset)?
+            }
+        }?
+    }
+    encoder.raise(ray_tracing_scene.dynamic_structure[0].structure, count, ray_tracing_scene.age == 0)?
+}
+
+fn SkinnedAccelerationStructures.dispatch_skinning(t: SkinnedAccelerationStructures, mut pass: aion.metal.ComputePass, renderer: GraphRenderer, from: FrameBindings, i: u64) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let dispatch_skinning = t.skinning_dispatches[i]
+    let gpu_mesh = t.skinned_geometries[dispatch_skinning.skinned_geometry].gpu_mesh
+    let (.Some(way), .Some(weights)) = (t.source_pipelines[dispatch_skinning.source], gpu_mesh.weights) else { return }
+    pass.pipeline(from.pipeline_cache.compute_shader(t.pipelines[way]))?
+    pass.buffer(aion.rays.skinning.SKINNING, t.dispatch_buffer, i)?
+    pass.buffer(aion.rays.skinning.PARTS, t.blas_list, 0)?
+    pass.buffer(aion.rays.skinning.POINTS, from.meshes.vertex_buffer(gpu_mesh), gpu_mesh.first_vertex)?
+    pass.buffer(aion.rays.skinning.INFLUENCES, from.meshes.vertex_buffers[gpu_mesh.vertex_buffer].weights, weights)?
+    if dispatch_skinning.source == SKINNED_COMPUTE { pass.buffer(aion.rays.skinning.BONES, renderer.skinning_buffers[0].bones, 0)? } else {
+        if dispatch_skinning.pose is .Some(_) { pass.buffer(aion.rays.skinning.ANIMATED_INSTANCES, t.clip_buffer, 0)? } else { pass.buffer(aion.rays.skinning.ANIMATED_INSTANCES, renderer.animation_buffers[0].animated_instances, 0)? }
+        pass.buffer(aion.rays.skinning.CLIPS, renderer.animation_buffers[0].clips, 0)?
+    }
+    if dispatch_skinning.pose is .Some(at) { pass.buffer(aion.rays.skinning.SKINNED_VERTICES, t.animation_poses[at].vertices, 0)? } else { pass.buffer(aion.rays.skinning.SKINNED_VERTICES, t.skinned_vertices, 0)? }
+    pass.dispatch([gpu_mesh.count.to_u32(), dispatch_skinning.count.to_u32()], THREADS_PER_GROUP)?
+}

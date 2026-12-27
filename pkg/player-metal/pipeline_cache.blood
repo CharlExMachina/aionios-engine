@@ -1,0 +1,199 @@
+namespace aion.player.metal
+
+@derive(Eq)
+struct PipelineKey {
+    vertex_module: str
+    fragment_module: str
+    features: u32 = aion.scene.ALL_FEATURES
+    position_invariant: bool = false
+    state: PipelineState
+}
+
+linear struct ShaderLibrary {
+    name: str
+    size: u64
+    features: u32
+    position_invariant: bool
+    pending: Vec<aion.metal.PendingCompile<aion.metal.WritePipelineId>>
+    ready: Vec<aion.metal.Library>
+}
+
+linear struct CachedPipeline {
+    pipeline_key: PipelineKey
+    pending: Vec<aion.metal.PendingCompile<aion.metal.PipelinePlan>>
+    ready: Vec<aion.metal.RenderPipeline>
+}
+
+linear struct CachedComputePipeline {
+    module: str
+    name: str
+    position_invariant: bool
+    pending: Vec<aion.metal.PendingCompile<aion.metal.CompileTask>>
+    ready: Vec<aion.metal.ComputePipeline>
+}
+
+linear struct PipelineCache {
+    reuses_libraries: bool
+    shader_libraries: Vec<ShaderLibrary>
+    cached_pipelines: Vec<CachedPipeline>
+    compute_pipelines: Vec<CachedComputePipeline>
+    pending_count: u64
+}
+
+fn PipelineCache.new(repeats: bool) -> PipelineCache { PipelineCache { reuses_libraries: repeats, shader_libraries: Vec.new_linear(), cached_pipelines: Vec.new_linear(), compute_pipelines: Vec.new_linear(), pending_count: 0 } }
+
+fn ShaderLibrary.release(move text: ShaderLibrary) needs { aion.metal.Live } {
+    let ShaderLibrary { pending, ready, .. } = text
+    pending.drain_with() { move each => each.release() }
+    ready.drain_with() { move each => each.release() }
+}
+
+fn PipelineCache.release(move f: PipelineCache) needs { aion.metal.Live } {
+    let PipelineCache { shader_libraries, cached_pipelines, compute_pipelines, .. } = f
+    shader_libraries.drain_with() { move text => text.release() }
+    cached_pipelines.drain_with() { move cached_pipeline =>
+        let CachedPipeline { pending, ready, .. } = cached_pipeline
+        pending.drain_with() { move each => each.release() }
+        ready.drain_with() { move each => each.release() }
+    }
+    compute_pipelines.drain_with() { move compute_pipeline =>
+        let CachedComputePipeline { pending, ready, .. } = compute_pipeline
+        pending.drain_with() { move each => each.release() }
+        ready.drain_with() { move each => each.release() }
+    }
+}
+
+fn PipelineCache.is_ready(f: PipelineCache) -> bool { f.pending_count == 0 }
+
+fn PipelineCache.count(f: PipelineCache) -> u64 { f.cached_pipelines.len_linear() }
+
+fn PipelineCache.is_made(f: PipelineCache, at: u64) -> bool {
+    let cached_pipeline: view CachedPipeline = f.cached_pipelines.view_linear()[at]
+    !cached_pipeline.ready.is_empty()
+}
+
+fn CachedPipeline.active(p: CachedPipeline) -> view aion.metal.RenderPipeline from { p } { p.ready[0] }
+
+fn PipelineCache.pipeline_for(f: PipelineCache, at: u64) -> view aion.metal.RenderPipeline from { f } { f.cached_pipelines[at].active() }
+
+fn PipelineCache.compute_shader(f: PipelineCache, at: u64) -> view aion.metal.ComputePipeline from { f } { f.compute_pipelines[at].ready[0] }
+
+fn PipelineCache.text(mut f: PipelineCache, gpu: aion.metal.Gpu, name: str, uses: u32, still: bool) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    for i in 0..f.shader_libraries.len_linear() {
+        let known: view ShaderLibrary = f.shader_libraries.view_linear()[i]
+        if known.name == name && known.features == uses && known.position_invariant == still { return i }
+    }
+    let source = shader_source(name, uses, f.reuses_libraries, still)?
+    let asked: Vec<aion.metal.PendingCompile<aion.metal.WritePipelineId>> = Vec.new_linear()
+    asked.push_linear(gpu.library_later(source, still))
+    f.shader_libraries.push_linear(ShaderLibrary { name: name.clone(), size: source.len(), features: uses, position_invariant: still, pending: asked, ready: Vec.new_linear() })
+    f.shader_libraries.len_linear() - 1
+}
+
+fn PipelineCache.find(f: PipelineCache, pipeline_key: PipelineKey) -> Option<u64> {
+    for i in 0..f.count() { if f.cached_pipelines.view_linear()[i].pipeline_key == pipeline_key { return .Some(i) } }
+    .None
+}
+
+fn PipelineCache.shader_libraries(mut f: PipelineCache, gpu: aion.metal.Gpu, pipeline_key: PipelineKey) -> (u64, u64) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    (f.text(gpu, pipeline_key.vertex_module, aion.scene.ALL_FEATURES, pipeline_key.position_invariant)?, f.text(gpu, pipeline_key.fragment_module, pipeline_key.features, pipeline_key.position_invariant)?)
+}
+
+fn PipelineCache.request(mut f: PipelineCache, gpu: aion.metal.Gpu, move pipeline_key: PipelineKey) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if f.find(pipeline_key) is .Some(i) { return i }
+    let _ = f.shader_libraries(gpu, pipeline_key)?
+    f.cached_pipelines.push_linear(CachedPipeline { pipeline_key, pending: Vec.new_linear(), ready: Vec.new_linear() })
+    f.pending_count += 1
+    f.count() - 1
+}
+
+fn PipelineCache.compile_compute(mut f: PipelineCache, gpu: aion.metal.Gpu, home: str, name: str, still: bool) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    for i in 0..f.compute_pipelines.len_linear() {
+        let known: view CachedComputePipeline = f.compute_pipelines.view_linear()[i]
+        if known.module == home && known.name == name && known.position_invariant == still { return i }
+    }
+    let _ = f.text(gpu, home, aion.scene.ALL_FEATURES, still)?
+    f.compute_pipelines.push_linear(CachedComputePipeline { module: home.clone(), name: name.clone(), position_invariant: still, pending: Vec.new_linear(), ready: Vec.new_linear() })
+    f.pending_count += 1
+    f.compute_pipelines.len_linear() - 1
+}
+
+fn PipelineCache.respecialize(mut f: PipelineCache, gpu: aion.metal.Gpu, at: u64, move pipeline_key: PipelineKey) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if f.find(pipeline_key) is .Some(i) { return i }
+    let _ = f.shader_libraries(gpu, pipeline_key)?
+    f.cached_pipelines[at].pipeline_key = pipeline_key
+    std.mem.replace(mut f.cached_pipelines[at].ready, Vec.new_linear()).drain_with() { move each => each.release() }
+    f.pending_count += 1
+    at
+}
+
+fn ShaderLibrary.is_ready(text: ShaderLibrary) -> bool needs { aion.metal.Live } { !text.ready.is_empty() || text.pending[0].is_ready() }
+
+fn ShaderLibrary.finish_next(mut text: ShaderLibrary) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if move text.pending.try_remove(0) is .Some(pending) { text.ready.push_linear(pending.library()?) }
+}
+
+fn PipelineCache.is_pending(f: PipelineCache, at: u64) -> bool {
+    let cached_pipeline: view CachedPipeline = f.cached_pipelines.view_linear()[at]
+    !cached_pipeline.pending.is_empty() || !cached_pipeline.ready.is_empty()
+}
+
+fn PipelineCache.ask(mut f: PipelineCache, gpu: aion.metal.Gpu, at: u64, waits: bool) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if f.is_pending(at) { return }
+    let pipeline_key = f.cached_pipelines.view_linear()[at].pipeline_key.clone()
+    let (home, fragments) = f.shader_libraries(gpu, pipeline_key)?
+    if !waits && !(f.shader_libraries[home].is_ready() && f.shader_libraries[fragments].is_ready()) { return }
+    f.shader_libraries[home].finish_next()?
+    f.shader_libraries[fragments].finish_next()?
+    f.cached_pipelines[at].pending.push_linear(pipeline_key.state.compile_async(gpu, f.shader_libraries[home].ready[0], f.shader_libraries[fragments].ready[0])?)
+}
+
+fn CachedComputePipeline.is_pending(compute_pipeline: CachedComputePipeline) -> bool { !compute_pipeline.pending.is_empty() || !compute_pipeline.ready.is_empty() }
+
+fn PipelineCache.prewarm_compute(mut f: PipelineCache, gpu: aion.metal.Gpu, at: u64, waits: bool) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if f.compute_pipelines[at].is_pending() { return }
+    let (home, name, still) = (f.compute_pipelines[at].module.clone(), f.compute_pipelines[at].name.clone(), f.compute_pipelines[at].position_invariant)
+    let text = f.text(gpu, home, aion.scene.ALL_FEATURES, still)?
+    if !waits && !f.shader_libraries[text].is_ready() { return }
+    f.shader_libraries[text].finish_next()?
+    f.compute_pipelines[at].pending.push_linear(gpu.compute_pipeline_later(f.shader_libraries[text].ready[0], name)?)
+}
+
+fn PipelineCache.start(mut f: PipelineCache, gpu: aion.metal.Gpu) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    for i in 0..f.count() { f.ask(gpu, i, false)? }
+    for i in 0..f.compute_pipelines.len_linear() { f.prewarm_compute(gpu, i, false)? }
+}
+
+fn PipelineCache.prewarm(mut f: PipelineCache, gpu: aion.metal.Gpu, wanted: [bool], launched: [bool]) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if f.is_ready() { return }
+    f.start(gpu)?
+    let line: Vec<(u64, u64)> = []
+    for i in 0..wanted.len() {
+        if !wanted[i] || f.is_pending(i) { continue }
+        let pipeline_key = f.cached_pipelines.view_linear()[i].pipeline_key.clone()
+        let (home, fragments) = f.shader_libraries(gpu, pipeline_key)?
+        line.push((std.num.max(f.shader_libraries[home].size, f.shader_libraries[fragments].size), i))
+    }
+    line.sort()
+    for (_, i) in line {
+        if f.is_pending(i) { continue }
+        f.ask(gpu, i, true)?
+        f.start(gpu)?
+    }
+    for i in 0..launched.len() {
+        if !launched[i] || f.compute_pipelines[i].is_pending() { continue }
+        f.prewarm_compute(gpu, i, true)?
+        f.start(gpu)?
+    }
+    for i in 0..wanted.len() {
+        if f.cached_pipelines[i].pending.is_empty() || !wanted[i] && !f.cached_pipelines[i].pending[0].is_ready() { continue }
+        if move f.cached_pipelines[i].pending.try_remove(0) is .Some(pending) { f.cached_pipelines[i].ready.push_linear(pending.pipeline(gpu)?) }
+        f.pending_count -= 1
+    }
+    for i in 0..launched.len() {
+        if f.compute_pipelines[i].pending.is_empty() || !launched[i] && !f.compute_pipelines[i].pending[0].is_ready() { continue }
+        if move f.compute_pipelines[i].pending.try_remove(0) is .Some(later) { f.compute_pipelines[i].ready.push_linear(later.compute_pipeline(gpu)?) }
+        f.pending_count -= 1
+    }
+    if f.is_ready() { std.mem.replace(mut f.shader_libraries, Vec.new_linear()).drain_with() { move text => text.release() } }
+}

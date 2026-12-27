@@ -1,0 +1,237 @@
+namespace aion.world
+
+pub enum Texture {
+    File(Vec<u8>)
+    Pixels { width: u32, height: u32, texels: Vec<u8> }
+}
+
+@derive(Copy)
+pub struct ShadowSettings {
+    pub light_shadows: bool = false
+    pub colored_shadows: bool = false
+    pub area_shadows: bool = false
+}
+
+pub struct Assets {
+    priv shadows: ShadowSettings
+    priv meshes: Vec<Mesh>
+    priv textures: Vec<Texture>
+    priv panorama: Vec<u8> = []
+    priv world: Option<World>
+    priv packed_textures: Vec<Option<u64>>
+    priv packed_meshes: Vec<PackedMesh>
+    priv model_textures: Vec<ModelTexture>
+    priv model_parts: Vec<ModelPart>
+    priv model_materials: Vec<NamedMaterial>
+    priv profiles: Profiles
+    priv model_lights: Vec<aion.pack.Light>
+    priv skinned_nodes: SkinnedNodes
+    priv model_clips: Vec<ModelClipName>
+    priv model_names: Vec<str>
+    priv decal_atlases: Vec<DecalAtlases> = []
+    priv blend_shapes: aion.world.shader_features.Library = aion.world.shader_features.Library {}
+    priv features: aion.world.shader_features.PlayingFeatures = aion.world.shader_features.PlayingFeatures {}
+}
+
+pub fn Assets.new(move meshes: Vec<Mesh>, move textures: Vec<Texture>, shadows: ShadowSettings = ShadowSettings {}) -> Assets requires !has_dynamic_skinning(meshes) {
+    for mesh in mut meshes { mesh.add_tangents() }
+    Assets { shadows: shadows, meshes: meshes, textures: textures, world: .None, packed_textures: [], packed_meshes: [], model_textures: [], model_parts: [], model_materials: [], profiles: Profiles { names: [], ies_profiles: [], rows: [] }, model_lights: [], skinned_nodes: SkinnedNodes { nodes: [], rest_poses: [], has_moved: [] }, model_clips: [], model_names: [] }
+}
+
+fn has_dynamic_skinning(meshes: Vec<Mesh>) -> bool {
+    for mesh in meshes { if mesh.dynamic && mesh.skin is .Some(skin) && !skin.clips.is_empty() { return true } }
+    false
+}
+
+fn ignored_map_warnings(meshes: Vec<Mesh>) -> Vec<str> {
+    let notes: Vec<str> = []
+    for i in 0..meshes.len() {
+        if meshes[i].transparent && !meshes[i].has_iridescence() && (meshes[i].metallic_roughness_map.is_some() || meshes[i].normal_map.is_some() || meshes[i].emission_map.is_some()) {
+            notes.push("Mesh $i is transparent, so its metallic roughness map, normal map and emission map are not drawn. It shows its base color map and its materials")
+        } else if meshes[i].normal_map is .Some(_) && meshes[i].metallic_roughness_map is .Some(surface) && surface.height_scale != 0.0 {
+            notes.push("Mesh $i has a normal map, so the height in its metallic roughness map is not drawn. Set `height_scale` to 0")
+        }
+        if !aion.world.shader_features.HAS_MATERIAL_LAYERS { continue }
+        if meshes[i].transparent && !meshes[i].has_iridescence() && meshes[i].materials.any({ material => !material.has_no_layers() }) { notes.push("Mesh $i is transparent, so the layers of its material are not drawn") }
+        let first = meshes[i].first()
+        first.add_warnings(i, mut notes)
+        if meshes[i].has_iridescence() && meshes[i].materials.any({ s => s.iridescence is .Some(iridescence) && iridescence.textured }) {
+            if meshes[i].metallic_roughness_map.is_none() { notes.push("Mesh $i needs a metallic roughness map with the iridescence weight in red and its thickness in alpha") }
+            else if meshes[i].has_height_map() { notes.push("Mesh $i uses red for both height and iridescence weight. Set `height_scale` to 0 and use a normal map") }
+        }
+        if meshes[i].has_material_layers() && meshes[i].normal_map.is_none() && first.kind() != 0.0 { notes.push("Mesh $i says that its normal map holds its anisotropy or its clearcoat, and it has no normal map. They are drawn without a texture") }
+        if meshes[i].has_material_layers() && meshes[i].materials.any({ material => material.differs_from(first) }) { notes.push("Mesh $i has textures in a later material. The textures of its first material are drawn") }
+    }
+    notes
+}
+
+pub fn Assets.with_render_assets(s: Assets, show: (aion.scene.RenderAssets) -> ()) {
+    if s.world.is_some() { return }
+    let textures: Vec<aion.scene.Texture> = []
+    for i in 0..s.textures.len() { textures.push(s.textures[i].texture()) }
+    for i in 0..s.model_textures.len() { textures.push(s.model_textures[i].texture()) }
+    let meshes: Vec<aion.scene.Mesh> = []
+    for i in 0..s.meshes.len() { meshes.push(s.mesh(i)) }
+    let empty: [u8; 16] = [0; 16]
+    let graph = compile_pipelines(s.meshes, s.shadows, s.has_sky()).graph
+    let reflection_materials: Vec<[f32; 4]> = if aion.world.shader_features.HAS_REFLECTIONS { Vec.filled(s.meshes.len() * reflection_material_rows(s.meshes.any({ f => f.has_iridescence() })).to_u64(), [0.0; 4]) } else { [] }
+    if aion.world.shader_features.HAS_REFLECTIONS { graph.buffers.push(aion.scene.Buffer { layout: [.F32x4], data: .F32x4(reflection_materials.view_of()), dynamic: true }) }
+    if aion.world.shader_features.BLEND_SHAPES && !s.blend_shapes.blend_shapes[0].changes.is_empty() { s.add_blend_shape_buffers(mut graph, empty) }
+    if aion.world.shader_features.ADD_DECAL && !s.decal_atlases.is_empty() { s.decal_atlases[0].bind_atlases(mut graph) }
+    if aion.world.shader_features.LOAD_IES && !s.profiles.rows.is_empty() {
+        let table = aion.scene.BufferBinding { slot: BufferSlot.Profiles.slot(), table: true, buffer: graph.buffers.len().to_u32() }
+        graph.buffers.push(aion.scene.Buffer { layout: [.F32x4], data: .F32x4(s.profiles.rows.view_of()) })
+        with_profiles(mut graph.pipelines, table)
+        if graph.parts is .Some(parts) {
+            let parts = parts.clone()
+            with_profiles(mut parts.pipelines, table)
+            graph.parts = .Some(parts)
+        }
+        if aion.world.shader_features.HAS_REFLECTIONS {
+            let copy = graph.buffers.len().to_u32()
+            graph.buffers.push(aion.scene.Buffer { layout: [.F32x4], data: .F32x4(s.profiles.rows.view_of()) })
+            add_light_profiles(mut graph.compute_shaders, copy)
+            if graph.parts is .Some(parts) {
+                let parts = parts.clone()
+                add_light_profiles(mut parts.compute_shaders, copy)
+                graph.parts = .Some(parts)
+            }
+        }
+    }
+    for i in 0..s.meshes.len() { if s.meshes[i].skin is .Some(skin) { for clip in skin.clips { if clip.like is .None { graph.clips.push(clip.as_scene_clip()) } } } }
+    if aion.world.shader_features.CREATE_TERRAIN && !s.blend_shapes.create_terrain[0].heights.is_empty() { bind_heights(mut graph, s.blend_shapes.create_terrain[0].heights.view_of()) }
+    let water_simulation = if aion.world.shader_features.DRAW_WATER { WaterSimulation.of(s, graph) } else { WaterSimulation {} }
+    if aion.world.shader_features.DRAW_SPARKS { add_spark_passes(mut graph) }
+    let blank: Vec<u8> = if aion.world.shader_features.LUT_TYPE { Vec.filled(texel_bytes(), 0) } else { [] }
+    if aion.world.shader_features.LUT_TYPE { graph.data_textures.push(aion.scene.DataTexture { width: aion.world.lut.WIDE, height: aion.world.lut.HIGH, texels: .Color(blank.view_of()) }) }
+    let grid = WaterGrid {}
+    let column: Vec<u8> = []
+    let facets: Vec<u8> = []
+    let detail: Vec<Vec<u8>> = []
+    if aion.world.shader_features.DRAW_WATER {
+        grid.build()
+        meshes.push(grid.mesh())
+        let shadow_view = graph.data_textures.len().to_u32()
+        for sea in [false, true] {
+            if !has_water(sea) { continue }
+            detail.push(capillary_waves(sea))
+            let source = if sea { aion.world.shader_features.SEA_LIGHT } else { aion.world.shader_features.LAKE_LIGHT }
+            let .Ok(table) = try std.enc.base64_decode_vec(std.bytes.of_str(source), .Standard) else { assert false }
+            column.append_move(table[..65536].to_vec())
+            facets.append_move(table[65536..].to_vec())
+        }
+        graph.data_textures.push(aion.scene.DataTexture { width: 8, height: column.len().to_u32() / 32, texels: .Color(column.view_of()) })
+        graph.data_textures.push(aion.scene.DataTexture { width: 128, height: facets.len().to_u32() / 512, texels: .Color(facets.view_of()) })
+        for i in 0..detail.len() { graph.data_textures.push(aion.scene.DataTexture { width: WAVE_TEXTURE_SIZE, height: WAVE_TEXTURE_SIZE, texels: .Color(detail[i].view_of()) }) }
+        for _ in 0u32..WAVE_CASCADES {
+            for i in 0..3 { graph.buffers.push(aion.scene.Buffer { layout: [.F32x4], data: .U8(empty), dynamic: i == 0, can_grow: true }) }
+        }
+        water_simulation.prepare(shadow_view, mut graph.render_targets, mut graph.compute_shaders, mut graph.pipelines)
+        if std.mem.replace(mut graph.parts, .None) is .Some(parts) {
+            water_simulation.prepare(shadow_view, mut parts.render_targets, mut parts.compute_shaders, mut parts.pipelines)
+            graph.parts = .Some(parts)
+        }
+    }
+    if s.has_sky() { s.bind_sky(mut textures, mut graph) }
+    show(aion.scene.RenderAssets {
+        textures
+        meshes
+        render_graph: .Some(graph)
+        warnings: ignored_map_warnings(s.meshes)
+    })
+}
+
+pub fn Assets.create_world(s: Assets) -> World {
+    if s.world is .Some(world) { return world.clone() }
+    let materials: Vec<[f32; 4]> = []
+    for mesh in s.meshes { for row in mesh.material_rows() { materials.push(row) } }
+    for mesh in s.meshes { if mesh.has_material_layers() { for row in mesh.material_layers() { materials.push(row) } } }
+    let world = World.from_parts([s.piece(i) for i in 0..s.meshes.len()], materials, surface_pipelines_for(s.meshes), StaticBatches.over(s.meshes))
+    if aion.world.shader_features.BLEND_SHAPES { world.features = s.features.clone() }
+    if aion.world.shader_features.HAS_REFLECTIONS && aion.world.shader_features.IRIDESCENCE { world.reflection_materials.iridescences = s.meshes.any({ f => f.has_iridescence() }) }
+    if aion.world.shader_features.ADD_DECAL && !s.decal_atlases.is_empty() {
+        let buffer_index = if aion.world.shader_features.BLEND_SHAPES && !s.blend_shapes.blend_shapes[0].changes.is_empty() { DEFORMED_VERTEX_STREAM + 1 + s.blend_shapes.blend_shapes[0].changes.len().to_u32() } else { WEIGHT_ROWS }
+        world.decals.push(s.decal_atlases[0].decals(buffer_index))
+    }
+    world.register_skinned_meshes(s.meshes)
+    let CompiledPipelines { instance_movements, lit_pipelines, environment_pipelines, normal_roughness_pipelines, motion_vector_pipelines, colored_shadows, graph } = compile_pipelines(s.meshes, s.shadows, s.has_sky())
+    if aion.world.shader_features.DRAW_WATER { world.features.draw_water[0] = WaterSimulation.of(s, graph) }
+    world.instance_movements = instance_movements
+    if aion.world.shader_features.CREATE_TERRAIN && !s.blend_shapes.create_terrain[0].heights.is_empty() { world.update_terrain(s.blend_shapes.create_terrain[0].heights.view_of()) }
+    world.environment_pipelines = environment_pipelines
+    world.normal_roughness_pipelines = normal_roughness_pipelines
+    world.motion_vector_pipelines = motion_vector_pipelines
+    world.light_shadows.environment_pipelines = lit_pipelines
+    world.light_shadows.enabled = s.shadows.light_shadows || s.shadows.area_shadows
+    world.light_shadows.has_area_shadows = s.shadows.area_shadows
+    world.colored_shadows = colored_shadows
+    if aion.world.shader_features.HAS_LIGHT_SHADOWS && world.light_shadows.enabled { world.light_shadows.emissive_shells = [s.emissive_shell(i) for i in 0..s.meshes.len()] }
+    world.prepare_dynamic_meshes(s.meshes)
+    world.model_parts = s.model_parts.clone()
+    world.model_materials = s.model_materials.clone()
+    world.skinned_nodes = s.skinned_nodes.clone()
+    world.model_names = s.model_names.clone()
+    world
+}
+
+fn Mesh.piece(f: Mesh, mesh: u32) -> aion.scene.Piece {
+    if f.dynamic || f.skin is .Some(_) || f.instance_shader is .Some(_) { return aion.scene.Piece.whole(mesh, aion.scene.sphere(f.vertices.view_of())) }
+    let piece = aion.scene.Piece.whole(mesh, [0.0; 4])
+    piece.fit(f.vertices, if f.shows_back_faces() { 0 } else { f.indices.len() / 3 }) { t => [f.indices[t * 3], f.indices[t * 3 + 1], f.indices[t * 3 + 2]] }
+    piece
+}
+
+pub fn Assets.free_memory(mut s: Assets) {
+    s.world = .Some(s.create_world())
+    s.meshes = []
+    s.textures = []
+    s.panorama = []
+    s.decal_atlases = []
+    s.packed_textures = []
+    s.profiles.rows = []
+    s.packed_meshes = []
+    s.model_textures = []
+    if aion.world.shader_features.BLEND_SHAPES || aion.world.shader_features.CREATE_TERRAIN { s.blend_shapes = aion.world.shader_features.Library {} }
+    if aion.world.shader_features.BLEND_SHAPES { s.features = aion.world.shader_features.PlayingFeatures {} }
+    s.model_parts = []
+    s.model_materials = []
+    s.skinned_nodes = SkinnedNodes { nodes: [], rest_poses: [], has_moved: [] }
+    s.model_names = []
+}
+
+fn Mesh.shows_back_faces(f: Mesh) -> bool { f.double_sided || f.alpha_mask }
+
+fn Mesh.mesh(f: Mesh) -> aion.scene.Mesh from { f } {
+    let glows: u32 = 0
+    for i in 0..std.num.min(f.materials.len(), 32) { if f.materials[i].emission_strength > 0.0 || f.emission_map.is_some() { glows |= 1 << i.to_u32() } }
+    aion.scene.Mesh {
+        texture: f.base_color_map
+        material_textures: [
+            if f.metallic_roughness_map is .Some(surface) { .Some(surface.texture) } else { .None }
+            if f.normal_map is .Some(normal_map) { .Some(normal_map.texture) } else { .None }
+            if f.emission_map is .Some(emission) { emission.texture } else { .None }
+            f.first().layer_color()
+        ]
+        vertices: f.vertices.view_of()
+        skin: f.skin_view()
+        indices: f.indices.view_of()
+        double_sided: f.shows_back_faces()
+        thins: f.skin is .None && f.instance_shader is .None && !f.dynamic && !f.alpha_mask && !f.transparent
+        full: f.full
+        dynamic: f.dynamic
+        alpha_mask: f.alpha_mask
+        emission_mask: glows
+        acoustic_material: f.acoustic_material
+    }
+}
+
+fn Texture.texture(p: Texture) -> aion.scene.Texture from { p } {
+    match p {
+        .File(bytes) => detect_image_format(bytes)
+        .Pixels { width, height, texels } => .Plain(aion.scene.Pixels { width, height, texels })
+    }
+}
+
+fn detect_image_format(bytes: [u8]) -> aion.scene.Texture from { bytes } {
+    if bytes.starts_with([0xffu8, 0xd8]) { .Jpeg(bytes) } else if bytes.starts_with("RIFF") { .Webp(bytes) } else { .Png(bytes) }
+}

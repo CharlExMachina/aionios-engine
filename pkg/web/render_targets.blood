@@ -1,0 +1,227 @@
+namespace aion.web
+
+priv const BLACK: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+
+struct RenderTargetTexture {
+    resources: GpuResources
+    image: aion.wasm.Ref
+    view: aion.wasm.Ref
+    face: aion.wasm.Ref
+    size: (u32, u32)
+    mips: u32
+    steps: Vec<MipStep>
+    drawn: bool
+}
+
+fn RenderTargetTexture.empty(gpu: Gpu) -> RenderTargetTexture {
+    RenderTargetTexture { resources: GpuResources.new(gpu), image: aion.wasm.NOTHING, view: aion.wasm.NOTHING, face: aion.wasm.NOTHING, size: (0, 0), mips: 1, steps: [], drawn: false }
+}
+
+fn RenderTargetTexture.drop(mut p: RenderTargetTexture) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    free_steps(mut p.steps)
+    p.resources.release()?
+    p = RenderTargetTexture.empty(p.resources.gpu)
+}
+
+fn RenderTargetTexture.resize(mut p: RenderTargetTexture, kind: TextureKind, smaller: u32, size: (u32, u32), samples: u32, usage: f64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    p.drop()?
+    p.size = size
+    p.mips = std.num.min(smaller + 1, mips(size))
+    p.image = p.resources.image(kind, size, p.mips, samples, usage)?
+    p.view = p.resources.view(p.image)?
+    p.face = if p.mips == 1 { p.view } else { p.resources.retain(mip_view(p.image, 0, 1)?) }
+}
+
+@derive(Copy)
+struct AttachmentView { view: aion.wasm.Ref = aion.wasm.NOTHING, clean: aion.wasm.Ref = aion.wasm.NOTHING, kept: aion.wasm.Ref = aion.wasm.NOTHING }
+
+struct RenderTargets {
+    resources: GpuResources
+    samples: u32
+    size: (u32, u32)
+    fxaa_color: Option<TextureKind>
+    msaa_color: aion.wasm.Ref
+    msaa_depth: aion.wasm.Ref
+    depth_views: Vec<aion.wasm.Ref>
+    target_textures: Vec<RenderTargetTexture>
+    history_targets: Vec<Option<u64>>
+    history_index: u64
+    light: AttachmentView
+    codes: AttachmentView
+    overlay: aion.wasm.Ref
+    background: [f64; 3] = [0.0; 3]
+    pass_descriptors: Vec<[aion.wasm.Ref; 2]>
+}
+
+fn RenderTargets.empty(gpu: Gpu, samples: u32) -> RenderTargets {
+    RenderTargets {
+        resources: GpuResources.new(gpu),
+        samples,
+        size: (0, 0),
+        fxaa_color: .None,
+        msaa_color: aion.wasm.NOTHING,
+        msaa_depth: aion.wasm.NOTHING,
+        depth_views: [],
+        target_textures: [],
+        history_targets: [],
+        history_index: 0,
+        light: AttachmentView {},
+        codes: AttachmentView {},
+        overlay: aion.wasm.NOTHING,
+        pass_descriptors: [],
+    }
+}
+
+fn RenderTargets.release(mut e: RenderTargets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    e.drop_descriptors()
+    e.resources.release()?
+    e.light = AttachmentView {}
+    e.codes = AttachmentView {}
+    e.overlay = aion.wasm.NOTHING
+    e.msaa_color = aion.wasm.NOTHING
+    e.msaa_depth = aion.wasm.NOTHING
+    e.depth_views.clear()
+}
+
+fn RenderTargets.clear(mut e: RenderTargets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    e.release()?
+    for i in 0..e.target_textures.len() { e.target_textures[i].drop()? }
+    e.target_textures.clear()
+    e.history_targets.clear()
+    e.size = (0, 0)
+}
+
+fn RenderTargets.drop_descriptors(mut e: RenderTargets) needs { aion.wasm.Browser } {
+    for pair in mut e.pass_descriptors {
+        for k in 0..pair.len {
+            if !pair[k].is_none() { aion.wasm.Browser.free(pair[k]) }
+            pair[k] = aion.wasm.NOTHING
+        }
+    }
+}
+
+fn RenderTargets.create_target(mut e: RenderTargets, kind: TextureKind) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let image = e.resources.image(kind, e.size, 1, 1, RENDER_ATTACHMENT + TEXTURE_BINDING)?
+    e.resources.view(image)?
+}
+
+fn RenderTargets.create_attachment(mut e: RenderTargets, kind: TextureKind) -> AttachmentView needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let view = e.create_target(kind)?
+    let kept = aion.wasm.record([(.loadOp, .Word(.load)), (.storeOp, .Word(.store)), (.view, .Of(view))])?
+    AttachmentView { view, clean: e.resources.retain(black_pass(view)?), kept: e.resources.retain(aion.wasm.record([(.colorAttachments, array_of([.Of(kept)])?)])?) }
+}
+
+fn black_pass(view: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.wasm.record([(.colorAttachments, array_of([.Of(color_attachment(view, aion.wasm.NOTHING, BLACK)?)])?)])?
+}
+
+fn texture_kind(format: aion.scene.TextureFormat) -> TextureKind { match format { .Rgba16Float => .Light, .R16Float => .Height, .Rgba8Unorm => .Color, .Rgba32Uint => .Uint, .Depth16Unorm => .DepthTexture, .Depth32Float => .Depth } }
+
+fn is_shadow_pass(pass: aion.scene.RenderPass, pictures: [aion.scene.RenderTarget]) -> bool { pass.target is .RenderTarget(i) && pictures[i.to_u64()].format is .Depth16Unorm }
+
+fn RenderTargets.allocate(mut e: RenderTargets, size: (u32, u32), fxaa_color: Option<TextureKind>, colors: bool, depths: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    e.release()?
+    e.size = size
+    e.fxaa_color = fxaa_color
+    if colors && e.samples > 1 { e.msaa_color = e.resources.render_target(.Light, size, e.samples)? }
+    if depths { e.msaa_depth = e.resources.render_target(.Depth, size, e.samples)? }
+    if fxaa_color is .Some(kind) { e.codes = e.create_attachment(kind)? }
+}
+
+fn RenderTargets.allocate_hdr(mut e: RenderTargets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { if e.light.view.is_none() { e.light = e.create_attachment(.Light)? } }
+
+fn RenderTargets.bind(mut e: RenderTargets, renderer: GraphRenderer, size: (u32, u32), fxaa_color: Option<TextureKind>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    e.allocate(size, fxaa_color, renderer.passes.any({ pass => pass.multisampled }), renderer.passes.any({ pass => pass.multisampled && pass.depth && pass.depth_target.is_none() }))?
+    if renderer.has_overlay() { e.overlay = e.create_target(.Color)? }
+    if e.history_targets.is_empty() { e.add_targets(renderer.targets) }
+    for i in 0..renderer.targets.len() {
+        if renderer.targets[i].size is .Fixed { .. } || e.target_textures[i].size == renderer.targets[i].size.on(size) { continue }
+        e.target_textures[i].drop()?
+        if e.history_targets[i] is .Some(twin) { e.target_textures[twin].drop()? }
+    }
+    while e.pass_descriptors.len() < renderer.passes.len() * if renderer.has_history() { 2 } else { 1 } { e.pass_descriptors.push([aion.wasm.NOTHING; 2]) }
+    for pass in renderer.passes {
+        let owns = pass.depth && !pass.multisampled && pass.depth_target.is_none() && !is_shadow_pass(pass, renderer.targets)
+        let sides = if pass.target is .RenderTarget(i) { renderer.targets[i.to_u64()].size.on(size) } else { size }
+        e.depth_views.push(if owns { e.resources.render_target(.Depth, sides, 1)? } else { aion.wasm.NOTHING })
+    }
+}
+
+fn RenderTargets.add_targets(mut e: RenderTargets, pictures: [aion.scene.RenderTarget]) {
+    for _ in pictures { e.target_textures.push(RenderTargetTexture.empty(e.resources.gpu)) }
+    for target in pictures {
+        e.history_targets.push(if target.keeps_previous { .Some(e.target_textures.len()) } else { .None })
+        if target.keeps_previous { e.target_textures.push(RenderTargetTexture.empty(e.resources.gpu)) }
+    }
+}
+
+fn RenderTargets.swap_history(mut e: RenderTargets) { e.history_index = 1 - e.history_index }
+
+fn RenderTargets.history_side(e: RenderTargets, into: aion.scene.Target) -> u64 { if into is .RenderTarget(i) && e.history_targets[i.to_u64()].is_some() { e.history_index } else { 0 } }
+
+fn RenderTargets.texture_index(e: RenderTargets, target_index: u32, side: u64) -> u64 { if side == 1 && e.history_targets[target_index.to_u64()] is .Some(twin) { twin } else { target_index.to_u64() } }
+
+fn RenderTargets.current(e: RenderTargets, target_index: u32) -> u64 { e.texture_index(target_index, e.history_index) }
+
+fn RenderTargets.previous(e: RenderTargets, target_index: u32) -> u64 { e.texture_index(target_index, 1 - e.history_index) }
+
+fn RenderTargets.allocate_target(mut e: RenderTargets, renderer: GraphRenderer, target_index: u32, samples: u32, rests: bool, doubled: bool) -> bool needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    let (at, kind) = (target_index.to_u64(), renderer.targets[target_index.to_u64()])
+    if rests && e.target_textures[at].size != (0, 0) { return false }
+    let size: (u32, u32) = if rests { (1, 1) } else { kind.on(e.size, doubled) }
+    if e.target_textures[at].size == size { return false }
+    let usage = if aion.scene.ComputeSupport.are_kept() && renderer.is_compute_written(target_index) { RENDER_ATTACHMENT + TEXTURE_BINDING + STORAGE_BINDING } else { RENDER_ATTACHMENT + TEXTURE_BINDING }
+    e.target_textures[at].resize(texture_kind(kind.format), kind.extra_mip_levels, size, samples, usage)?
+    if e.history_targets[at] is .Some(twin) { e.target_textures[twin].resize(texture_kind(kind.format), kind.extra_mip_levels, size, samples, usage)? }
+    e.drop_descriptors()
+    true
+}
+
+fn RenderTargets.is_drawn(e: RenderTargets, into: aion.scene.Target) -> bool { if into is .RenderTarget(i) { e.target_textures[e.current(i)].drawn } else { true } }
+
+fn RenderTargets.view(e: RenderTargets, into: aion.scene.Target) -> aion.wasm.Ref {
+    match into { .Screen => e.light.view, .Overlay => e.overlay, .RenderTarget(i) => e.target_textures[e.current(i)].face }
+}
+
+fn color_value(color: [f64; 4]) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { array_of([.Num(color[0]), .Num(color[1]), .Num(color[2]), .Num(color[3])])? }
+
+fn started(lasts: bool) -> aion.wasm.Arg { .Word(if lasts { .load } else { .clear }) }
+
+fn color_attachment(face: aion.wasm.Ref, smooth: aion.wasm.Ref, color: [f64; 4], lasts: bool = false) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let sheet = aion.wasm.record([(.loadOp, started(lasts)), (.clearValue, color_value(color)?), (.view, .Of(if smooth.is_none() { face } else { smooth }))])?
+    if smooth.is_none() { sheet.set(.storeOp, .Word(.store))? } else {
+        sheet.set(.resolveTarget, .Of(face))?
+        sheet.set(.storeOp, .Word(.discard))?
+    }
+    sheet
+}
+
+fn depth_attachment(view: aion.wasm.Ref, far: f64, stays: bool, lasts: bool = false) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    object_of([(.view, .Of(view)), (.depthLoadOp, started(lasts)), (.depthClearValue, .Num(far)), (.depthStoreOp, if stays { .Word(.store) } else { .Word(.discard) })])?
+}
+
+fn RenderTargets.pass_descriptor(mut e: RenderTargets, renderer: GraphRenderer, i: u64, second: bool) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let pass = renderer.passes[i]
+    let (at, which): (u64, u64) = (e.history_side(pass.target) * renderer.passes.len() + i, if second { 1 } else { 0 })
+    if !e.pass_descriptors[at][which].is_none() { return e.pass_descriptors[at][which] }
+    let (cast, lasts) = (is_shadow_pass(pass, renderer.targets), second && pass.load_action.keeps_contents())
+    let colors: Vec<aion.wasm.Arg> = if cast { [] } else { [.Of(color_attachment(e.view(pass.target), if pass.multisampled { e.msaa_color } else { aion.wasm.NOTHING }, clear_color(pass), lasts)?)] }
+    let pass_descriptor = retain(aion.wasm.record([(.colorAttachments, array_of(colors)?)])?)
+    if pass.depth {
+        let view = if cast { e.view(pass.target) } else if pass.depth_target is .Some(k) { e.target_textures[k.to_u64()].view } else if pass.multisampled { e.msaa_depth } else { e.depth_views[i] }
+        pass_descriptor.set(.depthStencilAttachment, depth_attachment(view, if pass.reversed_z { 0.0 } else { 1.0 }, cast || (second && !lasts), cast && lasts)?)?
+    }
+    e.pass_descriptors[at][which] = pass_descriptor
+    pass_descriptor
+}
+
+fn RenderTargets.clear_pass(e: RenderTargets, renderer: GraphRenderer, i: u64) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let pass = renderer.passes[i]
+    let face = e.view(pass.target)
+    if is_shadow_pass(pass, renderer.targets) {
+        return aion.wasm.record([(.colorAttachments, array_of([])?), (.depthStencilAttachment, depth_attachment(face, if pass.reversed_z { 0.0 } else { 1.0 }, true)?)])?
+    }
+    aion.wasm.record([(.colorAttachments, array_of([.Of(color_attachment(face, aion.wasm.NOTHING, clear_color(pass))?)])?)])?
+}
+
+fn clear_color(pass: aion.scene.RenderPass) -> [f64; 4] { [pass.clear[0].to_f64(), pass.clear[1].to_f64(), pass.clear[2].to_f64(), pass.clear[3].to_f64()] }

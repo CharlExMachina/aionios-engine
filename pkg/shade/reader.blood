@@ -1,14 +1,14 @@
 namespace aion.shade
 
 @derive(Copy, Eq, Show)
-pub enum Socket { Stream, List, Block, Texture, Numbers, Relief, Sampler, Canvas, NumberCanvas }
+pub enum BindingKind { Stream, List, Block, Texture, UintTexture, DepthTexture, Sampler, StorageTexture, UintStorageTexture }
 
 @derive(Copy, Eq, Show)
-pub enum Paints { Nothing, Color, Glass, Numbers }
+pub enum OutputKind { Nothing, Color, Transparent, UintTexture }
 
 @derive(Eq, Show)
-pub struct Reading {
-    pub socket: Socket
+pub struct ReflectedBinding {
+    pub binding_kind: BindingKind
     pub name: str
     pub slot: u64
     pub line: u64
@@ -23,21 +23,21 @@ pub struct Reader {
     pub file: str
     pub line: u64
     pub crosses: str
-    pub paints: Paints
-    pub reads: Vec<Reading>
-    pub asks: Vec<Asking>
+    pub output_kind: OutputKind
+    pub reads: Vec<ReflectedBinding>
+    pub asks: Vec<FeatureUse>
 }
 
-priv fn cells(unit: Unit, type: Type) -> (Vec<str>, u32) {
+priv fn cells(unit: TranslationUnit, type: Type) -> (Vec<str>, u32) {
     match type {
-        .Lanes { lane, width: 1 } => ([lane.show()], 4)
-        .Lanes { lane, width } | .Packed { lane, width } => (["[${lane.show()}; $width]"], if lane is .U8 { width } else { 4 * width })
+        .Lanes { lane: scalar_type, width: 1 } => ([scalar_type.show()], 4)
+        .Lanes { lane: scalar_type, width } | .Packed { lane: scalar_type, width } => (["[${scalar_type.show()}; $width]"], if scalar_type is .U8 { width } else { 4 * width })
         .Matrix(n) => (["[f32; $n]" for _ in 0..n], 4 * n * n)
         _ => ([type.show(unit)], unit.layout(type, .C).size)
     }
 }
 
-priv fn row(unit: Unit, type: Type) -> str {
+priv fn row(unit: TranslationUnit, type: Type) -> str {
     let types: Vec<Type> = [type]
     let starts: Vec<u32> = [0]
     if type is .Record(r) {
@@ -58,59 +58,59 @@ priv fn row(unit: Unit, type: Type) -> str {
     std.text.join(words, ", ")
 }
 
-priv fn reading(t: Tree, unit: Unit, input: Input) -> Option<Reading> {
-    let .Slot(n) = input.role else { return .None }
+priv fn reading(t: SyntaxTree, unit: TranslationUnit, input: Input) -> Option<ReflectedBinding> {
+    let .Slot(n) = input.param_role else { return .None }
     let slot = n.to_u64()
     let name = input.name.clone()
-    let line = t.line(input.at)
+    let line = t.line(input.source_location)
     .Some(match input.type {
-        .Texture => Reading { socket: .Texture, name, slot, line }
-        .Numbers => Reading { socket: .Numbers, name, slot, line }
-        .Relief => Reading { socket: .Relief, name, slot, line }
-        .Sampler => Reading { socket: .Sampler, name, slot, line }
-        .Array { element, length } if unit.nested[element] == U4 => Reading { socket: .List, name, slot, line, shape: "simd<u32, 4>", bytes: length.to_u64() * 16 }
-        .Canvas => Reading { socket: .Canvas, name, slot, line, writes: true }
-        .NumberCanvas => Reading { socket: .NumberCanvas, name, slot, line, writes: true }
-        .World => return .None
-        .Highest => Reading { socket: .Stream, name, slot, line, shape: "u32 that keeps the highest", writes: true }
+        .Texture => ReflectedBinding { binding_kind: .Texture, name, slot, line }
+        .UintTexture => ReflectedBinding { binding_kind: .UintTexture, name, slot, line }
+        .DepthTexture => ReflectedBinding { binding_kind: .DepthTexture, name, slot, line }
+        .Sampler => ReflectedBinding { binding_kind: .Sampler, name, slot, line }
+        .Array { element, length } if unit.nested[element] == U4 => ReflectedBinding { binding_kind: .List, name, slot, line, shape: "simd<u32, 4>", bytes: length.to_u64() * 16 }
+        .StorageTexture => ReflectedBinding { binding_kind: .StorageTexture, name, slot, line, writes: true }
+        .UintStorageTexture => ReflectedBinding { binding_kind: .UintStorageTexture, name, slot, line, writes: true }
+        .AccelerationStructure => return .None
+        .AtomicMax => ReflectedBinding { binding_kind: .Stream, name, slot, line, shape: "u32 that keeps the highest", writes: true }
         .Slice { element, writable } => match unit.nested[element] {
-            .Lanes { lane, width: 4 } => Reading { socket: .List, name, slot, line, shape: "simd<${lane.show()}, 4>", writes: writable }
-            type => Reading { socket: if input.listed { .List } else { .Stream }, name, slot, line, shape: row(unit, type), writes: writable }
+            .Lanes { lane: scalar_type, width: 4 } => ReflectedBinding { binding_kind: .List, name, slot, line, shape: "simd<${scalar_type.show()}, 4>", writes: writable }
+            type => ReflectedBinding { binding_kind: if input.listed { .List } else { .Stream }, name, slot, line, shape: row(unit, type), writes: writable }
         }
-        type => Reading { socket: .Block, name, slot, line, shape: type.show(unit), bytes: unit.layout(type, .Block).size.to_u64() }
+        type => ReflectedBinding { binding_kind: .Block, name, slot, line, shape: type.show(unit), bytes: unit.layout(type, .Block).size.to_u64() }
     })
 }
 
-priv fn crossing(unit: Unit, type: Type) -> str {
+priv fn crossing(unit: TranslationUnit, type: Type) -> str {
     if type is .Record(r) && unit.records[r].varying { "${unit.records[r].space}.${unit.records[r].name}" } else { "" }
 }
 
-fn Tree.line(t: Tree, at: At) -> u64 { locate(t.files, Refusal { at, message: "" }).line }
+fn SyntaxTree.line(t: SyntaxTree, source_location: SourceLocation) -> u64 { locate(t.files, CompileError { source_location, message: "" }).line }
 
-pub fn Tree.readers(t: Tree, spaces: [str]) -> Vec<Reader> fails { Error } {
+pub fn SyntaxTree.readers(t: SyntaxTree, spaces: [str]) -> Vec<Reader> fails { Error } {
     try {
         let sides = t.entered(spaces)?
-        let cast = t.cast([.Words("$side.${t.fns[entry].name}") for (side, entry) in sides], false)?
-        [cast.reader(t, k, sides[k].0)? for k in 0..sides.len()]
-    } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+        let compiler = t.cast([.Words("$side.${t.fns[entry].name}") for (side, entry) in sides], false)?
+        [compiler.reader(t, k, sides[k].0)? for k in 0..sides.len()]
+    } catch { CompileError { source_location, message } => fail locate(t.files, CompileError { source_location, message }) }
 }
 
-fn Unit.reader(unit: Unit, t: Tree, side: str) -> Reader fails { Refusal } {
+fn TranslationUnit.reader(unit: TranslationUnit, t: SyntaxTree, side: str) -> Reader fails { CompileError } {
     let entry = unit.entries[0]
-    let at = t.fns[entry.decl].at
+    let source_location = t.fns[entry.decl].source_location
     let result = unit.piece(entry.body).result
     let crosses = crossing(unit, result)
-    let paints: Paints = if entry.stage != .Fragment { .Nothing } else if result == U4 { .Numbers } else { match unit.colors(result) { 0 => .Nothing, 1 => .Color, _ => .Glass } }
-    let reads: Vec<Reading> = []
+    let output_kind: OutputKind = if entry.stage != .Fragment { .Nothing } else if result == U4 { .UintTexture } else { match unit.colors(result) { 0 => .Nothing, 1 => .Color, _ => .Transparent } }
+    let reads: Vec<ReflectedBinding> = []
     for input in entry.inputs {
-        if input.role == .Stage { crosses = crossing(unit, input.type) }
+        if input.param_role == .Stage { crosses = crossing(unit, input.type) }
         if !input.idle && reading(t, unit, input) is .Some(each) { reads.push(each) }
     }
-    Reader { path: "$side.${entry.name}", file: t.files[at.file].path.clone(), line: t.line(at), crosses, paints, reads, asks: t.askings(unit)? }
+    Reader { path: "$side.${entry.name}", file: t.files[source_location.file].path.clone(), line: t.line(source_location), crosses, output_kind, reads, asks: t.askings(unit)? }
 }
 
-priv fn Reading.written(r: Reading) -> str {
-    "aion.shade.Reading { socket: aion.shade.${r.socket}, name: \"${r.name}\", slot: ${r.slot}, line: ${r.line}, shape: \"${r.shape}\", bytes: ${r.bytes}, writes: ${r.writes} }"
+priv fn ReflectedBinding.written(r: ReflectedBinding) -> str {
+    "aion.shade.ReflectedBinding { binding_kind: aion.shade.${r.binding_kind}, name: \"${r.name}\", slot: ${r.slot}, line: ${r.line}, shape: \"${r.shape}\", bytes: ${r.bytes}, writes: ${r.writes} }"
 }
 
 pub fn written(readers: [Reader]) -> str {
@@ -119,10 +119,10 @@ pub fn written(readers: [Reader]) -> str {
     let calls = ""
     for r in readers {
         let lines = ""
-        lines.push("    aion.shade.Reader { path: path.clone(), file: \"${r.file}\", line: ${r.line}, crosses: \"${r.crosses}\", paints: aion.shade.${r.paints}, reads: [\n")
+        lines.push("    aion.shade.Reader { path: path.clone(), file: \"${r.file}\", line: ${r.line}, crosses: \"${r.crosses}\", output_kind: aion.shade.${r.output_kind}, reads: [\n")
         for each in r.reads { lines.push("        ${each.written()}\n") }
         lines.push("    ], asks: [\n")
-        for each in r.asks { lines.push("        aion.shade.Asking { part: ${each.part}, name: \"${each.name}\", file: \"${each.file}\", line: ${each.line} }\n") }
+        for each in r.asks { lines.push("        aion.shade.FeatureUse { part: ${each.part}, name: \"${each.name}\", file: \"${each.file}\", line: ${each.line} }\n") }
         lines.push("    ] }\n")
         let index = layouts.get(lines) ?? layouts.len()
         if index == layouts.len() {

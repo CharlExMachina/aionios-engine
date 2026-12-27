@@ -1,0 +1,127 @@
+namespace aion.web
+
+priv const INSTANCE_PARAM_ROWS: u32 = 1 + aion.shade.MAX_INSTANCE_PARAMS.to_u32() / 4
+priv const SCENE_SHADER: str = "aion.shaders.scene"
+
+struct SpritePipelines {
+    sprite: GraphPipeline
+    solid: GraphPipeline
+    skinned: GraphPipeline
+    instanced: GraphPipeline
+    plain: GraphPipeline
+    instance_shaders: Vec<[GraphPipeline; 2]>
+    copies: Vec<u64>
+}
+
+fn GpuContext.mesh_pipeline(mut d: GpuContext, vertex: str, plain: bool, rows: u32, move gives: Vec<(u32, BufferSource)>) -> GraphPipeline needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let sampler_binding = d.bind_groups.sampler(mut d.resources, aion.scene.Sampler { slot: aion.shaders.scene.BILINEAR }, d.pipelines.bare)?
+    let texture_entries: Vec<BindingEntry> = if plain { [] } else { [BindingEntry { slot: aion.shaders.scene.TEXTURE.to_u32(), from: .Mesh, sample_type: .Smooth, sampler_binding: .Some(sampler_binding) }] }
+    let descriptor = PipelineDescriptor {
+        vertex: vertex.clone()
+        fragment: if plain { "$SCENE_SHADER.plain_fragment" } else { "$SCENE_SHADER.model_fragment" }
+        into: .Some(.Light)
+        depth_stencil_state: .Some(DepthStencilState { kind: .Depth, compare: .Less })
+        samples: d.targets.samples
+        cull: .Back
+    }
+    let (descriptor, graph_pipeline) = d.graph_pipeline(move descriptor, move texture_entries, [UniformSlot { slot: aion.shaders.scene.CAMERA.to_u32(), rows, at: .Some(0) }], move gives)?
+    graph_pipeline.pipelines[0] = d.pipelines.request(descriptor.clone())
+    graph_pipeline.pipelines[1] = d.pipelines.request(PipelineDescriptor { cull: .Neither, ..descriptor })
+    graph_pipeline
+}
+
+fn SpritePipelines.new(mut d: GpuContext, mut geometry: aion.scene.Geometry, assets: aion.scene.RenderAssets) -> SpritePipelines needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let points = (aion.shaders.scene.VERTICES.to_u32(), BufferSource.Vertices)
+    let models = (aion.shaders.scene.MODELS.to_u32(), BufferSource.Models)
+    let instances = (aion.shaders.scene.INSTANCES.to_u32(), BufferSource.Instances)
+    let instance_shaders: Vec<[GraphPipeline; 2]> = []
+    for instance_shader in assets.instance_shaders {
+        let (home, parameters) = aion.shade.find_instance_shader(instance_shader, { home => (try aion.shade.Shaders.text(.Wgsl, "$home.instanced_vertex")).is_ok() }) catch { problem => fail aion.wasm.thrown(problem.text()) }
+        geometry.moves(instance_shader, parameters)
+        instance_shaders.push([d.mesh_pipeline("$home.instanced_vertex", false, INSTANCE_PARAM_ROWS, [points])?, d.mesh_pipeline("$home.plain_vertex", true, INSTANCE_PARAM_ROWS, [points])?])
+    }
+    SpritePipelines {
+        sprite: d.sprite_pipeline(PipelineDescriptor { vertex: "", depth_stencil_state: .Some(DepthStencilState { kind: .Depth, compare: .Always, writes: false }), samples: d.targets.samples })?
+        solid: d.mesh_pipeline("$SCENE_SHADER.solid_vertex", false, 1, [points, models])?
+        skinned: d.mesh_pipeline("$SCENE_SHADER.model_vertex", false, 1, [points, (aion.shaders.scene.WEIGHTS.to_u32(), .SkinWeights), (aion.shaders.scene.BONE.to_u32(), .Joints), models])?
+        instanced: d.mesh_pipeline("$SCENE_SHADER.instanced_vertex", false, 1, [points, instances])?
+        plain: d.mesh_pipeline("$SCENE_SHADER.plain_vertex", true, 1, [points, instances])?
+        instance_shaders
+        copies: []
+    }
+}
+
+fn SpritePipelines.needed_pipelines(m: SpritePipelines, d: GpuContext) -> Vec<u64> {
+    let wanted: Vec<u64> = [m.sprite.pipelines[0]]
+    for open in [false, true] {
+        let which: u64 = if open { 1 } else { 0 }
+        for range in d.meshes.ranges {
+            if range.count == 0 || range.double_sided != open { continue }
+            let graph_pipelines: Vec<GraphPipeline> = if range.skinned { [m.skinned] } else { [m.solid, if range.untextured { m.plain } else { m.instanced }] }
+            for instance_shader in m.instance_shaders { if !range.skinned { graph_pipelines.push(instance_shader[if range.untextured { 1u64 } else { 0 }]) } }
+            for graph_pipeline in graph_pipelines { if !wanted.contains(graph_pipeline.pipelines[which]) { wanted.push(graph_pipeline.pipelines[which]) } }
+        }
+    }
+    wanted
+}
+
+fn SpritePipelines.dispatch_skinning(mut m: SpritePipelines, mut d: GpuContext, geometry: aion.scene.Geometry, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for group in geometry.groups() {
+        let .Pose { slot, restart } = group.source else { continue }
+        let model: view aion.scene.Model = frame.models[group.models.start]
+        let mesh = model.mesh.to_u64()
+        if slot.to_u64() == m.copies.len() { m.copies.push(d.meshes.copy_vertices(mut d.resources, mesh)?) }
+        let copy = m.copies[slot.to_u64()]
+        if restart { d.meshes.restore_vertices(d.gpu, mesh, copy)? }
+        for vertex_patch in model.patches.of(frame.vertex_patches) { d.uploader.write(d.meshes.mesh_buffers[copy].points, vertex_patch.start * VERTEX_BYTES, .Vertices(vertex_patch.vertices.of(frame.vertices)), vertex_patch.vertices.count * VERTEX_BYTES)? }
+    }
+}
+
+fn SpritePipelines.draw(m: SpritePipelines, mut d: GpuContext, geometry: aion.scene.Geometry, frame: aion.scene.Frame, numbers: [u32]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let start = d.commands.draw_commands.len()
+    let bound_state = BoundState {}
+    bound_state.offsets[0] = numbers[0]
+    d.draw_batches(m.sprite, m.sprite.pipelines[0], frame.before, 0, frame.canvas.tile)?
+    for group in geometry.groups() {
+        let mesh = group.mesh.to_u64()
+        let range = d.meshes.ranges[mesh]
+        let graph_pipeline = if range.skinned { m.skinned } else { m.solid }
+        let copy: Option<u64> = if group.source is .Pose { slot, .. } { .Some(m.copies[slot.to_u64()]) } else { .None }
+        d.draw_instances(graph_pipeline, graph_pipeline.pipelines[if range.double_sided { 1u64 } else { 0 }], bound_state, mesh, copy, group.models.start, group.models.count)?
+    }
+    for instance_list in frame.instance_lists {
+        let range = d.meshes.ranges[instance_list.mesh.to_u64()]
+        let graph_pipeline = if range.untextured { m.plain } else { m.instanced }
+        d.draw_instances(graph_pipeline, graph_pipeline.pipelines[if range.double_sided { 1u64 } else { 0 }], bound_state, instance_list.mesh.to_u64(), .None, instance_list.transforms.start, instance_list.transforms.count)?
+    }
+    for i in 0..frame.instance_shader_draws.len() {
+        let draw = frame.instance_shader_draws[i]
+        let range = d.meshes.ranges[draw.mesh.to_u64()]
+        let graph_pipeline = m.instance_shaders[draw.instance_shader.to_u64()][if range.untextured { 1u64 } else { 0 }]
+        bound_state.offsets[0] = numbers[i + 1]
+        d.draw_instances(graph_pipeline, graph_pipeline.pipelines[if range.double_sided { 1u64 } else { 0 }], bound_state, draw.mesh.to_u64(), .None, 0, draw.count)?
+    }
+    d.run(0, d.targets.spare(frame)?, PassLayout { into: .Some(.Light), deep: .Some(.Depth), samples: d.targets.samples }, start)
+}
+
+fn GpuContext.number(mut d: GpuContext, frame: aion.scene.Frame) -> Vec<u32> {
+    let offsets = [d.commands.add_rows([frame.camera], 1)]
+    for draw in frame.instance_shader_draws {
+        let rows: Vec<[f32; 4]> = [frame.camera]
+        rows.append_move(draw.rows.of(frame.rows).to_vec())
+        offsets.push(d.commands.add_rows(rows, INSTANCE_PARAM_ROWS.to_u64()))
+    }
+    offsets
+}
+
+fn RenderTargets.spare(mut e: RenderTargets, frame: aion.scene.Frame) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if e.pass_descriptors.is_empty() { e.pass_descriptors.push([aion.wasm.NOTHING; 2]) }
+    if frame.background != e.background {
+        e.drop_descriptors()
+        e.background = frame.background
+    }
+    if !e.pass_descriptors[0][0].is_none() { return e.pass_descriptors[0][0] }
+    let color = color_attachment(e.light.view, e.msaa_color, frame.light())?
+    e.pass_descriptors[0][0] = retain(aion.wasm.record([(.colorAttachments, array_of([.Of(color)])?), (.depthStencilAttachment, depth_attachment(e.msaa_depth, 1.0, false)?)])?)
+    e.pass_descriptors[0][0]
+}

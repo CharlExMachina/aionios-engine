@@ -1,0 +1,224 @@
+namespace aion.vulkan.layers
+
+pub bundle Staging = { aion.vulkan.Live, aion.shade.Shaders, aion.build.Dev, std.tasks.Tasks }
+
+pub bundle Playing = {
+    aion.vulkan.Windowing, aion.vulkan.Inspect, aion.vulkan.GpuTimer, aion.shade.Shaders, aion.build.Kind, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    std.tasks.Tasks,
+}
+
+linear struct GameWindow {
+    window: aion.vulkan.SceneWindow
+    scene: Option<aion.vulkan.SceneResources>
+    lost: bool
+    full: bool
+}
+
+pub service Backstage { priv fn with_window(act: |mut GameWindow| -> ()) }
+
+fn scene_error(problem: aion.vulkan.Error) -> aion.scene.Error { aion.scene.Error { reason: problem.format() } }
+
+fn GameWindow.fail_with(mut p: GameWindow, problem: aion.vulkan.Error) -> aion.scene.Error {
+    p.lost = problem is .DeviceLost || problem is .SurfaceLost
+    scene_error(problem)
+}
+
+fn GameWindow.stopped(mut p: GameWindow, problem: aion.vulkan.Error) -> aion.scene.Error {
+    p.full = problem.is_full()
+    p.fail_with(problem)
+}
+
+fn GameWindow.open(
+    app_id: str,
+    title: str,
+    size: (u32, u32),
+    features: aion.present.Features,
+    shutdown: Option<i32>,
+    started: () -> Result<aion.vulkan.InstanceSetup, aion.vulkan.Error>,
+) -> GameWindow needs { Playing } fails { aion.scene.Error } {
+    let window = aion.vulkan.SceneWindow.open(app_id, title, size, features, started) catch { problem => fail scene_error(problem) }
+    window.watch_shutdown(shutdown)
+    GameWindow { window, scene: .None, lost: false, full: false }
+}
+
+fn GameWindow.close(move p: GameWindow) needs { aion.vulkan.Windowing, std.sys.Fs } {
+    let GameWindow { window, .. } = p
+    window.close()
+}
+
+fn GameWindow.prepare(
+    mut p: GameWindow,
+    assets: aion.scene.RenderAssets,
+    feed: aion.scene.texture.TextureFeed,
+) needs { Playing } fails { aion.scene.Error } {
+    p.scene = .Some(p.window.prepare(assets, feed) catch { problem => fail p.stopped(problem) })
+    p.lost = false
+}
+
+fn GameWindow.set_antialiasing(mut p: GameWindow, preferred: Option<aion.present.Antialiasing>) -> bool needs { Playing } fails { aion.scene.Error } {
+    let renews = p.window.set_antialiasing(preferred) catch { problem => fail p.fail_with(problem) }
+    if renews { p.scene = .None }
+    renews
+}
+
+fn GameWindow.lower_antialiasing(mut p: GameWindow) -> bool needs { Playing } fails { aion.scene.Error } {
+    if !std.mem.replace(mut p.full, false) { return false }
+    let steps = p.window.lower_antialiasing() catch { problem => fail p.fail_with(problem) }
+    if steps { p.scene = .None }
+    steps
+}
+
+fn GameWindow.extend(mut p: GameWindow, meshes: [aion.scene.Mesh]) needs { Playing } fails { aion.scene.Error } {
+    p.window.extend(meshes) catch { problem => fail p.fail_with(problem) }
+}
+
+fn GameWindow.wait(mut p: GameWindow, wake: aion.player.screen.Wake, external: [i32], mut events: Vec<aion.present.WindowEvent>) -> bool needs { Playing } fails { aion.scene.Error } {
+    p.window.wait(wake, external) { move event => events.push(event) } catch { problem => {
+        if !p.window.disconnected() { fail p.stopped(problem) }
+        events.push(.Quit)
+        false
+    } }
+}
+
+fn GameWindow.present(mut p: GameWindow, frame: aion.scene.Frame) -> bool needs { aion.vulkan.Windowing, aion.vulkan.GpuTimer, std.tasks.Tasks } fails { aion.scene.Error } {
+    let .Some(scene) = p.scene else { return false }
+    p.window.present(scene, frame) catch { problem => {
+        if p.window.disconnected() { return false }
+        fail p.stopped(problem)
+    } }
+}
+
+fn release_offscreens(move held: std.sync.Mutex<Vec<aion.vulkan.Offscreen>>) needs { aion.vulkan.Live } {
+    std.sync.Mutex.into_inner(held).drain_with() { move offscreen => offscreen.release() }
+}
+
+fn close_windows(move held: std.sync.Mutex<Vec<GameWindow>>) needs { aion.vulkan.Windowing, std.sys.Fs } {
+    std.sync.Mutex.into_inner(held).drain_with() { move window => window.close() }
+}
+
+fn close_instances(move held: std.sync.Mutex<Vec<aion.vulkan.InstanceSetup>>) needs { aion.vulkan.Live } {
+    std.sync.Mutex.into_inner(held).drain_with() { move setup => setup.close() }
+}
+
+fn send(orders: std.sync.Channel<aion.vulkan.PipelineCompile>, move compile: aion.vulkan.PipelineCompile) {
+    match move orders.send(compile) {
+        .Ok(_) => (),
+        .Err(.Closed { item } | .Full { item }) => item.release(),
+    }
+}
+
+fn drop_compiles(orders: std.sync.Channel<aion.vulkan.PipelineCompile>) {
+    orders.close()
+    let left: Vec<aion.vulkan.PipelineCompile> = Vec.new_linear()
+    let _ = orders.drain(mut left)
+    left.drain_with() { move compile => compile.release() }
+}
+
+fn clear(move orders: std.sync.Channel<aion.vulkan.PipelineCompile>) { orders.close_drain() { move compile => compile.release() } }
+
+fn take_instance(mut setups: Vec<aion.vulkan.InstanceSetup>) -> aion.vulkan.InstanceSetup needs { aion.vulkan.Live } fails { aion.vulkan.Error } {
+    setups.pop() catch { _ => aion.vulkan.InstanceSetup.windowed()? }
+}
+
+pub layer LayerDraw: aion.player.screen.OffscreenRenderer needs { Staging } {
+    let held: std.sync.Mutex<Vec<aion.vulkan.Offscreen>> = std.sync.Mutex.new(Vec.new_linear())
+    defer release_offscreens(move held)
+    fn open(assets: aion.scene.RenderAssets, feed: aion.scene.texture.TextureFeed, width: u32, height: u32) fails { aion.scene.Error } {
+        let offscreen = aion.vulkan.Offscreen.new(assets, feed, width, height, aion.player.screen.STUDIO_ANTIALIASING) catch { problem => fail scene_error(problem) }
+        held.with() { mut offscreens => offscreens.push_linear(offscreen) }
+    }
+    fn traces() -> bool { aion.scene.ComputeSupport.traces() && held.with() { mut offscreens => offscreens[0].scene.ray_tracing.len_linear() > 0 } }
+    fn draw(frame: aion.scene.Frame, mut light: Vec<u8>) fails { aion.scene.Error } {
+        held.with() { mut offscreens => offscreens[0].draw(frame, mut light) catch { problem => fail scene_error(problem) } }
+    }
+    fn close() {
+        held.with() { mut offscreens => std.mem.replace(mut offscreens, Vec.new_linear()) }.drain_with() { move offscreen => offscreen.release() }
+    }
+}
+
+pub layer LayerFrame(shutdown: Option<i32>): aion.player.screen.Renderer, aion.player.screen.Windows, aion.player.screen.PipelineCompiler, Backstage needs { Playing } {
+    let started: std.sync.Mutex<Vec<aion.vulkan.InstanceSetup>> = std.sync.Mutex.new(Vec.new_linear())
+    let held: std.sync.Mutex<Vec<GameWindow>> = std.sync.Mutex.new(Vec.new_linear())
+    let orders: std.sync.Channel<aion.vulkan.PipelineCompile> = std.sync.Channel.new(0)
+    defer close_instances(move started)
+    defer close_windows(move held)
+    defer clear(move orders)
+    fn name() -> str { "vulkan" }
+    fn start() {
+        started.with() { mut setups => {
+            let Result.Ok(setup) = try aion.vulkan.InstanceSetup.windowed() else { return }
+            setups.push_linear(setup)
+        } }
+    }
+    fn open(app_id: str, title: str, width: u32, height: u32, features: aion.present.Features) fails { aion.scene.Error } {
+        let window = GameWindow.open(app_id, title, (width, height), features, shutdown, { => started.with() { mut setups => try take_instance(mut setups) } })?
+        held.with() { mut windows => windows.push_linear(window) }
+    }
+    fn prepare(assets: aion.scene.RenderAssets, feed: aion.scene.texture.TextureFeed) fails { aion.scene.Error } {
+        held.with() { mut windows => windows[0].prepare(assets, feed)? }
+    }
+    fn extend(meshes: [aion.scene.Mesh]) fails { aion.scene.Error } { held.with() { mut windows => windows[0].extend(meshes)? } }
+    fn wait(wake: aion.player.screen.Wake, external: [i32], mut events: Vec<aion.present.WindowEvent>) -> bool fails { aion.scene.Error } {
+        held.with() { mut windows => windows[0].wait(wake, external, mut events)? }
+    }
+    fn capability_report(features: aion.present.Features, quality: aion.scene.Quality, mut seen: u64) -> Option<aion.present.CapabilityReport> {
+        held.with() { mut windows => windows[0].window.capability_report(features, quality, mut seen) }
+    }
+    fn antialiasing() -> aion.present.AntialiasingStatus { held.with() { mut windows => windows[0].window.antialiasing() } }
+    fn antialiasing_settings() -> (u32, aion.scene.AntialiasingChoice) { held.with() { mut windows => aion.player.screen.antialiasing_settings(windows[0].window.stages.view_linear()[0].antialiasing) } }
+    fn set_antialiasing(preferred: Option<aion.present.Antialiasing>) -> bool fails { aion.scene.Error } { held.with() { mut windows => windows[0].set_antialiasing(preferred)? } }
+    fn lower_antialiasing() -> bool fails { aion.scene.Error } { held.with() { mut windows => windows[0].lower_antialiasing()? } }
+    fn is_compiling() -> bool { held.with() { mut windows => windows[0].window.is_compiling() } }
+    fn pending_pipelines() -> Vec<u32> { held.with() { mut windows => windows[0].window.pending_pipelines() } }
+    fn traces() -> bool { aion.scene.ComputeSupport.traces() && held.with() { mut windows => windows[0].window.traces() } }
+    fn ready() -> bool { held.with() { mut windows => windows[0].window.ready() } }
+    fn size() -> (u32, u32) { held.with() { mut windows => windows[0].window.size() } }
+    fn is_device_lost() -> bool { held.with() { mut windows => windows[0].lost } }
+    fn save_folder() -> Option<str> { held.with() { mut windows => windows[0].window.folder() } }
+    fn data_folder(app_id: str) -> Option<str> { aion.settings.data(app_id) }
+    fn stored_setting(name: str) -> Option<str> { held.with() { mut windows => windows[0].window.stored_setting(name) } }
+    fn store_setting(name: str, word: str) fails { aion.scene.Error } { held.with() { mut windows => windows[0].window.store_setting(name, word)? } }
+    fn toggle_hdr() fails { aion.scene.Error } { held.with() { mut windows => windows[0].window.toggle_hdr()? } }
+    fn supports_hdr() -> bool { held.with() { mut windows => windows[0].window.supports_hdr() } }
+    fn wants_hdr() -> bool { held.with() { mut windows => windows[0].window.wants_hdr() } }
+    fn toggle_fullscreen() fails { aion.scene.Error } { held.with() { mut windows => windows[0].window.toggle_fullscreen() } }
+    fn is_full() -> Option<bool> { held.with() { mut windows => .Some(windows[0].window.is_full()) } }
+    fn vsync() -> Option<bool> { held.with() { mut windows => .Some(windows[0].window.vsync()) } }
+    fn set_vsync(on: bool) { held.with() { mut windows => windows[0].window.set_vsync(on) } }
+    fn present(frame: aion.scene.Frame) -> bool fails { aion.scene.Error } {
+        held.with() { mut windows =>
+            let shown = windows[0].present(frame)?
+            if move windows[0].window.request_pipelines(frame) is .Some(compile) { send(orders, compile) }
+            shown
+        }
+    }
+    fn compile_next() -> bool {
+        let compile = orders.recv() catch { std.sync.ChannelClosed { .. } => return false }
+        compile.run()
+        true
+    }
+    fn close() {
+        drop_compiles(orders)
+        held.with() { mut windows => std.mem.replace(mut windows, Vec.new_linear()) }.drain_with() { move window => window.close() }
+    }
+    fn with_window(act: |mut GameWindow| -> ()) { held.with() { mut windows => act(mut windows[0]) } }
+}
+
+pub layer Watched: aion.player.screen.Watch needs { Backstage, aion.build.Dev, std.sys.Fs } {
+    fn last_submission() -> Option<u64> {
+        let last: u64 = 0
+        Backstage.with_window() { mut window => last = window.window.last_submission() }
+        .Some(last)
+    }
+    fn present_timings(mut timings: Vec<aion.present.Timing>) {
+        Backstage.with_window() { mut window => window.window.feedback() { timing => timings.push(timing) } }
+    }
+    fn gpu_info() -> Option<aion.player.screen.GpuInfo> {
+        let gpu_info: Option<aion.player.screen.GpuInfo> = .None
+        Backstage.with_window() { mut window => gpu_info = window.window.gpu_info() }
+        gpu_info
+    }
+    fn frame_times(mut measured: Vec<aion.present.FrameTime>) {
+        Backstage.with_window() { mut window => window.window.timing() { time => measured.push(time) } }
+    }
+}

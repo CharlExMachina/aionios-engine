@@ -1,0 +1,174 @@
+namespace aion.player.metal
+
+const UI: str = "aion.shaders.ui_bindless"
+const UI_PIPELINES: [str; 2] = ["ui_fragment", "flat_fragment"]
+const QUAD_INDICES: [u32; 6] = [0, 1, 2, 2, 1, 3]
+
+linear struct UiRenderer {
+    formats: Vec<aion.metal.Format>
+    pipelines: Vec<u64>
+    sampler: aion.metal.Sampler
+    params: aion.metal.Buffer<aion.shaders.ui.UiParams>
+    size: (u32, u32)
+    marks: aion.metal.Buffer<aion.shaders.ui.UiPrimitive>
+    curve_ends: aion.metal.Buffer<aion.metal.UniformRow>
+    curve_controls: aion.metal.Buffer<aion.metal.UniformRow>
+    bands: aion.metal.Buffer<simd<u32, 4>>
+    cells: aion.metal.Buffer<simd<u32, 4>>
+    index_buffer: aion.metal.Indices
+    upload_state: aion.scene.UiUploadState
+    files: u64
+    first_data_texture: u64
+    texture_count: u64
+}
+
+fn has_ui_shaders() -> bool needs { aion.shade.Shaders } { (try aion.shade.Shaders.text(.Metal, UI)).is_ok() }
+
+fn UiRenderer.new(gpu: aion.metal.Gpu, assets: aion.scene.RenderAssets) -> UiRenderer needs { aion.metal.Live } fails { aion.metal.Error } {
+    let sampler = gpu.sampler([.Clamp; 2], 1)?
+    errdefer sampler.release()
+    let sheet = gpu.zeroed<aion.shaders.ui.UiParams>(1)?
+    errdefer sheet.release()
+    let marks = gpu.zeroed<aion.shaders.ui.UiPrimitive>(INITIAL_CAPACITY)?
+    errdefer marks.release()
+    let ends = gpu.zeroed<aion.metal.UniformRow>(INITIAL_CAPACITY)?
+    errdefer ends.release()
+    let mids = gpu.zeroed<aion.metal.UniformRow>(INITIAL_CAPACITY)?
+    errdefer mids.release()
+    let bands = gpu.zeroed<simd<u32, 4>>(INITIAL_CAPACITY)?
+    errdefer bands.release()
+    let cells = gpu.zeroed<simd<u32, 4>>(INITIAL_CAPACITY)?
+    errdefer cells.release()
+    UiRenderer {
+        index_buffer: gpu.indices(QUAD_INDICES, 4)?
+        formats: []
+        pipelines: []
+        sampler
+        params: sheet
+        size: (0, 0)
+        marks
+        curve_ends: ends
+        curve_controls: mids
+        bands
+        cells
+        upload_state: aion.scene.UiUploadState.new()
+        files: assets.textures.len()
+        first_data_texture: assets.sheets()
+        texture_count: assets.textures.len()
+    }
+}
+
+fn UiRenderer.release(move ui_renderer: UiRenderer) needs { aion.metal.Live } {
+    let UiRenderer { sampler, params, marks, curve_ends, curve_controls, bands, cells, index_buffer, .. } = ui_renderer
+    sampler.release()
+    params.release()
+    marks.release()
+    curve_ends.release()
+    curve_controls.release()
+    bands.release()
+    cells.release()
+    index_buffer.release()
+}
+
+fn UiRenderer.add_output_format(
+    mut ui_renderer: UiRenderer,
+    mut pipeline_cache: PipelineCache,
+    gpu: aion.metal.Gpu,
+    format: aion.metal.Format,
+) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if ui_renderer.formats.contains(format) { return }
+    for each in UI_PIPELINES { ui_renderer.pipelines.push(pipeline_cache.request(gpu, ui_pipeline(each, format))?) }
+    ui_renderer.formats.push(format)
+}
+
+fn ui_pipeline(fragment: str, format: aion.metal.Format) -> PipelineKey {
+    PipelineKey {
+        vertex_module: UI.clone()
+        fragment_module: UI.clone()
+        state: PipelineState {
+            vertex: "ui_vertex"
+            fragment: fragment.clone()
+            format
+            blend: .Some(.Premultiplied)
+            depth: .None
+            samples: 1
+            vertex_streams: [aion.metal.VertexStream { slot: aion.shaders.ui_bindless.MARKS, step_function: .Instance }]
+        }
+    }
+}
+
+fn prewarm_ui() needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if !has_ui_shaders() { return }
+    let gpu = aion.metal.Gpu.open()?
+    defer gpu.close()
+    let pipeline_cache = PipelineCache.new(false)
+    defer pipeline_cache.release()
+    for format in [aion.metal.Format.Bgra8Srgb, .Rgba16Float] { for each in UI_PIPELINES { let _ = pipeline_cache.request(gpu, ui_pipeline(each, format))? } }
+    pipeline_cache.prewarm(gpu, Vec.filled(pipeline_cache.count(), true), [])?
+}
+
+fn upload<T, E: aion.metal.Element + std.Copy>(
+    mut buffer: aion.metal.Buffer<T>,
+    mut gpu: aion.metal.Gpu,
+    all: [E],
+    due: aion.scene.Span,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let from = if buffer.count() < all.len() { 0 } else { due.start }
+    grow_buffer(mut buffer, gpu, all.len())?
+    buffer.write(mut gpu, from, all[from..due.start + due.count])?
+}
+
+fn UiRenderer.write(
+    mut ui_renderer: UiRenderer,
+    mut gpu: aion.metal.Gpu,
+    draw_list: aion.scene.UiDrawList,
+    size: (u32, u32),
+) needs { aion.metal.Live } fails { aion.metal.Error, aion.scene.Error } {
+    if draw_list.is_blank() { return }
+    let ui_upload = ui_renderer.upload_state.take(draw_list, ui_renderer.texture_count)?
+    upload(mut ui_renderer.marks, mut gpu, draw_list.primitives.view_of(), ui_upload.primitives)?
+    upload(mut ui_renderer.curve_ends, mut gpu, draw_list.curve_ends.view_of(), ui_upload.curves)?
+    upload(mut ui_renderer.curve_controls, mut gpu, draw_list.curve_controls.view_of(), ui_upload.curves)?
+    upload(mut ui_renderer.bands, mut gpu, draw_list.curve_bands.view_of(), ui_upload.curve_bands)?
+    upload(mut ui_renderer.cells, mut gpu, draw_list.glyph_cells.view_of(), ui_upload.glyph_cells)?
+    if ui_renderer.size == size { return }
+    ui_renderer.params.write(mut gpu, 0, [[2.0 / size.0.to_f32(), 2.0 / size.1.to_f32(), 0.0, 1.0]])?
+    ui_renderer.size = size
+}
+
+fn FrameBindings.draw_ui(
+    from: FrameBindings,
+    mut to: aion.metal.RenderPass,
+    draw_list: aion.scene.UiDrawList,
+    format: aion.metal.Format,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if !draw_list.is_blank() && !from.ui_renderer.is_empty() { from.ui_renderer[0].draw(mut to, from.pipeline_cache, from.textures, draw_list, format)? }
+}
+
+fn UiRenderer.draw(
+    ui_renderer: UiRenderer,
+    mut to: aion.metal.RenderPass,
+    pipeline_cache: PipelineCache,
+    textures: TextureTable,
+    draw_list: aion.scene.UiDrawList,
+    format: aion.metal.Format,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let .Some(face) = ui_renderer.formats.find_index({ known => known == format }) else { return }
+    to.vertex_buffer(aion.shaders.ui_bindless.PARAMS, ui_renderer.params, 0)?
+    to.fragment_buffer(aion.shaders.ui_bindless.ENDS, ui_renderer.curve_ends, 0)?
+    to.fragment_buffer(aion.shaders.ui_bindless.BANDS, ui_renderer.bands, 0)?
+    to.fragment_buffer(aion.shaders.ui_bindless.MIDS, ui_renderer.curve_controls, 0)?
+    to.fragment_buffer(aion.shaders.ui_bindless.CELLS, ui_renderer.cells, 0)?
+    to.fragment_sampler(aion.shaders.ui_bindless.LINEAR, ui_renderer.sampler)?
+    let bound_pipeline: Option<bool> = .None
+    for batch in draw_list.batches {
+        if batch.primitives.count == 0 { continue }
+        if bound_pipeline != .Some(batch.curved) { to.pipeline(pipeline_cache.pipeline_for(ui_renderer.pipelines[face * UI_PIPELINES.len + (if batch.curved { 0 } else { 1 })]))? }
+        bound_pipeline = .Some(batch.curved)
+        let texture_index = if batch.texture is .Some(t) { bindless_index(t.to_u64(), ui_renderer.files, ui_renderer.first_data_texture) } else { textures.linear_index.len() - 1 }
+        to.fragment_texture(aion.shaders.ui_bindless.TEXTURE, textures.each[texture_index])?
+        to.vertex_buffer(aion.shaders.ui_bindless.MARKS, ui_renderer.marks, batch.primitives.start)?
+        to.fragment_buffer(aion.shaders.ui_bindless.MARKS, ui_renderer.marks, batch.primitives.start)?
+        to.draw_indexed(ui_renderer.index_buffer, batch.primitives.count.to_u32())?
+    }
+}

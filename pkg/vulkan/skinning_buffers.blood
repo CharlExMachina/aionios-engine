@@ -1,0 +1,111 @@
+namespace aion.vulkan
+
+const CROWD_INSTANCE_BYTES: u64 = 36
+const BONE_BYTES: u64 = 48
+
+@derive(Copy, Eq)
+enum List { Bones, AnimatedInstances, Clips, Shelf, Stream(u32) }
+
+linear struct SkinningBuffers {
+    skinned_instances: MappedBuffer
+    bones: MappedBuffer
+}
+
+fn vertex_source(pipeline: aion.scene.Pipeline) -> Option<aion.scene.VertexSource> { if pipeline.vertex_input is .Some(vertex_input) { vertex_input.source } else { .None } }
+
+fn descriptor_bindings(pipeline: aion.scene.Pipeline) -> Vec<(u64, List)> {
+    let all: Vec<(u64, List)> = match vertex_source(pipeline) {
+        .None => []
+        .Some(.Skinned { bones, .. }) => [(bones, List.Bones)]
+        .Some(.Animated { animated_instances, clips, .. }) => [(animated_instances, List.AnimatedInstances), (clips, List.Clips)]
+        .Some(.StaticBatch { shelf }) => [(shelf, List.Shelf)]
+    }
+    for buffer_binding in pipeline.buffers { if buffer_binding.table || pipeline.vertex_input.is_some() { all.push((buffer_binding.slot, .Stream(buffer_binding.buffer))) } }
+    all
+}
+
+struct DescriptorLayouts {
+    each: Vec<Vec<(u64, List)>>
+    of: Vec<u64>
+}
+
+fn DescriptorLayouts.new(graph: aion.scene.RenderGraph) -> DescriptorLayouts {
+    let descriptor_layouts = DescriptorLayouts { each: [[]], of: [] }
+    for pipeline in graph.pipelines {
+        let wanted = descriptor_bindings(pipeline)
+        let at = descriptor_layouts.each.find_index({ table => table.all({ held => wanted.all({ list => list.0 != held.0 || list.1 == held.1 }) }) }) ?? descriptor_layouts.each.len()
+        if at == descriptor_layouts.each.len() { descriptor_layouts.each.push([]) }
+        for list in wanted { if !descriptor_layouts.each[at].contains(list) { descriptor_layouts.each[at].push(list) } }
+        descriptor_layouts.of.push(at)
+    }
+    descriptor_layouts
+}
+
+fn DescriptorLayouts.contains(descriptor_layouts: DescriptorLayouts, kind: List) -> bool { descriptor_layouts.each.any({ table => table.any({ list => list.1 == kind }) }) }
+
+fn DescriptorLayouts.slots(descriptor_layouts: DescriptorLayouts) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for table in descriptor_layouts.each { for (slot, _) in table { if !slots.contains(slot) { slots.push(slot) } } }
+    slots
+}
+
+fn DescriptorLayouts.descriptor_layouts(descriptor_layouts: DescriptorLayouts) -> u64 { if descriptor_layouts.contains(.Shelf) { aion.scene.MAX_INSTANCE_BUFFERS } else { 1 } }
+
+fn static_inputs(pipeline: aion.scene.Pipeline) -> (Vec<aion.vk.VertexInputBindingDescription>, Vec<aion.vk.VertexInputAttributeDescription>) {
+    let .Some(vertex_input) = pipeline.vertex_input else { return ([], []) }
+    match vertex_input.source {
+        .None => if vertex_input.instances is .Some(_) { (static().to_vec(), instanced_vertex_attributes().to_vec()) } else { ([static()[0]], vertex_attributes().to_vec()) }
+        .Some(.Skinned { .. }) => (skinned_instance_bindings().to_vec(), skinned_instance_attributes())
+        .Some(.Animated { .. }) => (animated_vertex_bindings().to_vec(), animated_vertex_attributes())
+        .Some(.StaticBatch { .. }) => (animated_vertex_bindings()[..2].to_vec(), numbered_vertex_attributes())
+    }
+}
+
+fn Gpu.bind_storage_buffer(mut gpu: Gpu, set: aion.vk.DescriptorSet, slot: u64, buffer: aion.vk.Buffer, offset: u64, range: u64 = aion.vk.WHOLE_SIZE) needs { Live } {
+    gpu.stack.clear()
+    gpu.device.update_descriptor_sets([aion.vk.WriteDescriptorSet {
+        dst_set: set
+        dst_binding: slot.to_u32()
+        descriptor_count: 1
+        descriptor_type: aion.vk.DescriptorType.STORAGE_BUFFER
+        buffer_info: aion.vk.DescriptorBufferInfo.place([aion.vk.DescriptorBufferInfo { buffer, offset, range }], mut gpu.stack)
+    }], [])
+}
+
+fn Gpu.skinning_buffers(gpu: Gpu) -> SkinningBuffers needs { Live } fails { aion.vk.Refused, Error } {
+    let skinned_instances = gpu.upload_buffer(PAGE, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    errdefer skinned_instances.release(gpu)
+    let bones = gpu.upload_buffer(PAGE, aion.vk.BufferUsageFlags.STORAGE_BUFFER)?
+    SkinningBuffers { skinned_instances, bones }
+}
+
+fn SkinningBuffers.release(move skinning_buffers: SkinningBuffers, gpu: Gpu) needs { Live } {
+    let SkinningBuffers { skinned_instances, bones } = skinning_buffers
+    skinned_instances.release(gpu)
+    bones.release(gpu)
+}
+
+fn SkinningBuffers.pose(mut skinning_buffers: SkinningBuffers, gpu: Gpu, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    let (skinned_instances, bones) = (frame.skinned_instances().len() * CROWD_INSTANCE_BYTES, frame.bones.len() * BONE_BYTES)
+    let grown = skinning_buffers.skinned_instances.grow_device_local(gpu, skinned_instances, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    let moved = skinning_buffers.bones.grow_device_local(gpu, bones, aion.vk.BufferUsageFlags.STORAGE_BUFFER)?
+    let _ = Upload.skinned_instances(skinning_buffers.skinned_instances.address_at(0, skinned_instances), frame.skinned_instances(), size(skinned_instances))
+    let _ = Upload.bones(skinning_buffers.bones.address_at(0, bones), frame.bones.view_of(), size(bones))
+    grown || moved
+}
+
+fn skinned_instance_bindings() -> [aion.vk.VertexInputBindingDescription; 3] {
+    [
+        stream(0, VERTEX_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX),
+        stream(1, CROWD_INSTANCE_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE),
+        stream(2, INFLUENCE_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX),
+    ]
+}
+
+fn skinned_instance_attributes() -> Vec<aion.vk.VertexInputAttributeDescription> {
+    let attributes = instanced_vertex_attributes().to_vec()
+    attributes.push(attribute(7, 1, aion.vk.Format.R32_UINT, TRANSFORM_BYTES.to_u32()))
+    attributes.push(attribute(8, 2, aion.vk.Format.R8G8B8A8_UINT, 0))
+    attributes.push(attribute(9, 2, aion.vk.Format.R32G32B32A32_SFLOAT, 4))
+    attributes
+}

@@ -1,0 +1,464 @@
+namespace aion.world.material_layers
+
+pub const CLEARCOAT_ROW: u32 = 0
+pub const SHEEN: u32 = 1
+pub const TRANSMISSION_ROW: u32 = 2
+pub const REFLECTION: u32 = 3
+pub const PARAMS_ROW: u32 = 4
+pub const ROWS_PER_MATERIAL: u32 = 5
+pub const LAYER_COLORS: u32 = 9
+pub const SHEEN_KIND: f32 = 1.0
+pub const CLEARCOAT_KIND: f32 = 2.0
+
+pub const DIELECTRIC_F0: f32 = 0.04
+priv const EPSILON: f32 = 0.0000000001
+priv const MIN_SHEEN_ROUGHNESS: f32 = 0.2
+
+@derive(Copy)
+pub struct MaterialLayers {
+    @shade.VariantFields(variant: "aion.world.light.IRIDESCENCE") pub iridescence: simd<f32, 4>
+    pub clearcoat: f32
+    @shade.VariantFields(variant: "aion.world.light.CLEARCOAT_NORMAL") pub clearcoat_normal: simd<f32, 4>
+    pub clearcoat_alpha: f32
+    pub anisotropy: simd<f32, 4>
+    pub sheen: simd<f32, 4>
+    pub diffuse_transmission: simd<f32, 4>
+    pub reflection: simd<f32, 4>
+}
+
+@derive(Copy)
+pub struct LayerData {
+    pub anisotropy: simd<f32, 4>
+    pub clearcoat: simd<f32, 4>
+    pub sheen: simd<f32, 4>
+    pub diffuse_transmission: simd<f32, 4>
+    pub clearcoat_weight: f32
+    pub coat_reflectance: f32
+    pub base_weight: f32
+    pub f90: f32
+    pub lean: f32
+}
+
+pub fn no_layers() -> MaterialLayers { empty_layers(shade.vec4(DIELECTRIC_F0, DIELECTRIC_F0, DIELECTRIC_F0, 1.0), shade.vec4(0.0, 1.0, 0.0, 0.0)) }
+
+fn empty_layers(reflection: simd<f32, 4>, film: simd<f32, 4>) -> MaterialLayers {
+    let empty = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    MaterialLayers { iridescence: film, clearcoat: 0.0, clearcoat_normal: empty, clearcoat_alpha: 1.0, anisotropy: empty, sheen: empty, diffuse_transmission: empty, reflection }
+}
+
+pub fn bare_layer() -> LayerData {
+    let empty = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    LayerData { anisotropy: empty, clearcoat: empty, sheen: empty, diffuse_transmission: empty, clearcoat_weight: 0.0, coat_reflectance: 0.0, base_weight: 1.0, f90: 1.0, lean: 0.0 }
+}
+
+fn surface_factors(v: aion.world.light.VertexOutput, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let factors = bindings.materials.rows[v.material]
+    (if aion.world.light.UV_TRANSFORMS { bindings.metallic_roughness_map.sample(bindings.surface_sampler, aion.world.material_maps.transform_uv(v.uv, bindings, 1)) } else { bindings.metallic_roughness_map.sample(bindings.trilinear, v.uv) }) * shade.vec4(1.0, factors.lane(0), factors.lane(1), 1.0)
+}
+
+fn perturb_normal(normal: simd<f32, 4>, own: simd<f32, 4>, across: simd<f32, 4>, down: simd<f32, 4>, here: f32, turn: f32, uv: simd<f32, 2>, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let facts = bindings.light_shapes_or_material_layers.each[PARAMS_ROW]
+    if facts.lane(0) > 0.0 { return aion.world.material_maps.normal_mapped(normal, own, across, down, if aion.world.light.UV_TRANSFORMS { aion.world.material_maps.transform_uv(uv, bindings, 2) } else { uv }, bindings) }
+    if shade.has_feature(aion.world.Feature.SurfaceMaps.bit()) && facts.lane(1) > 0.0 { return aion.world.material_maps.bump_mapped_normal(normal, across, down, here, uv, bindings) }
+    shade.with_w(normal, 0.5 * turn)
+}
+
+fn safe_normalize(v: simd<f32, 4>) -> simd<f32, 4> { v / shade.dot(v, v).max(EPSILON * EPSILON).sqrt() }
+
+pub fn with_tangent(p: aion.world.light.Vertex) -> aion.world.light.Vertex {
+    let given = shade.unpack3(p.normal)
+    let long = shade.dot(given, given).sqrt()
+    let n = given / long.max(EPSILON)
+    let side: f32 = if n.lane(2) < 0.0 { -1.0 } else { 1.0 }
+    let a = -1.0 / (side + n.lane(2))
+    let b = n.lane(0) * n.lane(1) * a
+    let turn = (long.fract() * 4.0 - 2.0).abs() - 1.0
+    let rest = if long.fract() < 0.5 { 1.0 - turn.abs() } else { turn.abs() - 1.0 }
+    let first = shade.vec3(1.0 + side * n.lane(0) * n.lane(0) * a, side * b, -side * n.lane(0))
+    let second = shade.vec3(b, side + n.lane(1) * n.lane(1) * a, -n.lane(1))
+    let share: f32 = if long < 1.5 { 0.0 } else { 1.0 }
+    aion.world.light.Vertex { position: p.position, normal: shade.pack3((first * turn + second * rest) * share), uv: p.uv, color: p.color }
+}
+
+pub fn with_strand_direction(output: aion.world.light.VertexOutput, rest: aion.world.light.Vertex, vertex: aion.world.light.Vertex, rotation_scale: aion.shaders.transform.RotationScale) -> aion.world.light.VertexOutput {
+    let given = shade.unpack3(rest.normal)
+    let hand: f32 = if shade.dot(given, given) < 12.25 { 1.0 } else { -1.0 }
+    aion.world.light.VertexOutput {
+        position: output.position
+        normal: output.normal
+        color: output.color
+        uv: output.uv
+        material: output.material
+        seed: output.seed
+        tangent: shade.with_w(safe_normalize(rotation_scale.apply(shade.unpack3(vertex.normal))), hand)
+    }
+}
+
+fn strand_direction(v: aion.world.light.VertexOutput, way: simd<f32, 2>) -> simd<f32, 4> {
+    let along = shade.xyz(v.tangent)
+    safe_normalize(along) * way.lane(0) + safe_normalize(shade.cross(shade.unpack3(v.normal), along)) * (way.lane(1) * v.tangent.lane(3))
+}
+
+pub fn has_reflections(bindings: aion.world.light.Bindings) -> bool { bindings.light_shapes_or_material_layers.each[PARAMS_ROW].lane(2) > 0.0 }
+
+fn layer_color(uv: simd<f32, 2>, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let color = bindings.shadow_mips_or_layer_color_map.sample(bindings.layer_color_sampler, aion.world.material_maps.transform_uv(uv, bindings, 4))
+    let strength = bindings.shadow_mips_or_layer_color_map.sample(bindings.layer_color_sampler, aion.world.material_maps.transform_uv(uv, bindings, 7))
+    shade.with_w(shade.xyz(color), strength.lane(3))
+}
+
+pub fn material_layers(v: aion.world.light.VertexOutput, normal: simd<f32, 4>, across: simd<f32, 4>, down: simd<f32, 4>, turn: f32, made: simd<f32, 4>, bindings: aion.world.light.Bindings) -> MaterialLayers {
+    let first = v.material * ROWS_PER_MATERIAL
+    let row = bindings.light_shapes_or_material_layers.each[first]
+    let share = row.lane(0)
+    let rough = row.lane(1)
+    let way = shade.vec2(row.lane(2), row.lane(3))
+    let sheen = bindings.light_shapes_or_material_layers.each[first + SHEEN]
+    let thin = bindings.light_shapes_or_material_layers.each[first + TRANSMISSION_ROW]
+    let reflection = bindings.light_shapes_or_material_layers.each[first + REFLECTION]
+    let second = bindings.light_shapes_or_material_layers.each[PARAMS_ROW].lane(3)
+    if second > 0.0 {
+        let more = if aion.world.light.UV_TRANSFORMS { bindings.normal_map.sample(bindings.normal_sampler, aion.world.material_maps.transform_uv(v.uv, bindings, 5)) } else { bindings.normal_map.sample(bindings.trilinear, v.uv) }
+        if second == SHEEN_KIND {
+            let x = (more.lane(2) * 255.0 - 128.0) / 127.0
+            let y = (more.lane(3) * 255.0 - 128.0) / 127.0
+            way = shade.vec2(x * way.lane(0) - y * way.lane(1), x * way.lane(1) + y * way.lane(0))
+        } else {
+            share *= more.lane(2)
+            rough *= if aion.world.light.UV_TRANSFORMS { bindings.normal_map.sample(bindings.normal_sampler, aion.world.material_maps.transform_uv(v.uv, bindings, 6)).lane(3) } else { more.lane(3) }
+        }
+    }
+    let dyed = bindings.light_shapes_or_material_layers.each[LAYER_COLORS]
+    if dyed.lane(3) > 0.0 {
+        let off = shade.half(if aion.world.light.UV_TRANSFORMS { layer_color(v.uv, bindings) } else { bindings.shadow_mips_or_layer_color_map.sample(bindings.trilinear, v.uv) }) - 1.0
+        sheen = sheen * (off * shade.half1(dyed.lane(0)) + 1.0)
+        thin = thin * (off * shade.half1(dyed.lane(1)) + 1.0)
+        reflection = reflection * (off * shade.half1(dyed.lane(2)) + 1.0)
+    }
+    let strands = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if shade.has_feature(aion.world.Feature.Anisotropy.bit()) { strands = shade.with_w(strand_direction(v, way), shade.dot2(way, way).min(1.0)) }
+    let top = shade.with_w(normal, 0.5 * turn)
+    if aion.world.light.CLEARCOAT_NORMAL {
+        let uv = aion.world.material_maps.transform_uv(v.uv, bindings, 5)
+        let pair = shade.zw(bindings.normal_map.sample(bindings.normal_sampler, uv))
+        let given = aion.world.material_maps.unpack_normal(shade.vec4(pair.lane(0), pair.lane(1), 0.0, 0.0), bindings.materials.rows[aion.world.material_maps.CLEARCOAT_NORMAL_ROW].lane(0))
+        top = aion.world.material_maps.apply_normal_map(normal, shade.unpack3(v.normal), across, down, uv, given)
+    }
+    let even = rough * rough
+    MaterialLayers {
+        clearcoat_normal: top
+        iridescence: aion.world.iridescence.film_params(v, made, bindings)
+        clearcoat: share
+        clearcoat_alpha: (even * even + top.lane(3).min(0.18)).clamp(0.0001, 1.0)
+        anisotropy: strands
+        sheen
+        diffuse_transmission: thin
+        reflection
+    }
+}
+
+pub fn surface(p: aion.world.light.ShadingPoint, m: MaterialLayers, color: simd<f32, 4>, rough: f32, metal: f32) -> aion.world.light.SurfaceData {
+    let normal = shade.xyz(p.mapped_normal)
+    let view = shade.xyz(p.view)
+    let facing = shade.dot(normal, view).max(0.001)
+    let a = rough * rough
+    let spread = (a * a + p.normal_variance).clamp(0.0001, 1.0)
+    let softness = spread.sqrt()
+    let strands = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if aion.world.light.MATERIAL_LAYERS && shade.has_feature(aion.world.Feature.Anisotropy.bit()) {
+        let way = shade.xyz(m.anisotropy)
+        let tangent = way - normal * shade.dot(way, normal)
+        let along = if shade.dot(tangent, tangent) > 0.0 { shade.mix1(softness, 1.0, m.anisotropy.lane(3)) } else { softness }
+        strands = shade.with_w(safe_normalize(tangent), along)
+        let side = shade.dot(shade.xyz(strands), view)
+        softness = (spread + (along * along - spread) * (0.49 - 0.188 * side * side)).sqrt()
+    }
+    let lobe = aion.world.light.environment_brdf(softness.sqrt(), facing)
+    let whole = lobe.lane(0)
+    let last = lobe.lane(1)
+    let hard = shade.half1(metal)
+    let share = shade.half1(m.reflection.lane(3))
+    let bare = shade.half(shade.xyz(m.reflection)).min(shade.splat3(1.0)) * share
+    let edge = shade.mix1(share, 1.0, hard)
+    let substrate = shade.mix(bare, shade.half(color), hard)
+    let response = if aion.world.light.IRIDESCENCE { aion.world.iridescence.thin_film_response(m.iridescence, substrate, facing, aion.world.iridescence.fresnel(1.0 - facing)) } else { aion.world.iridescence.no_film() }
+    let shine = if aion.world.light.IRIDESCENCE { shade.half(aion.world.iridescence.film_environment_color(m.iridescence, response, substrate, facing, edge)) } else { substrate }
+    let once = shine * (whole - last) + edge * last
+    let mean = shine + (edge - shine) * aion.world.light.AVERAGE_FRESNEL
+    let more = once * mean / (1.0 - mean * (1.0 - whole)) * (1.0 - whole)
+    let coat = if aion.world.light.CLEARCOAT_NORMAL { shade.xyz(m.clearcoat_normal) } else { shade.xyz(p.normal) }
+    let over = shade.half1(0.0)
+    if aion.world.light.MATERIAL_LAYERS && shade.has_feature(aion.world.Feature.Clearcoat.bit()) {
+        let top = aion.world.light.environment_brdf(m.clearcoat_alpha.sqrt().sqrt(), shade.dot(coat, view).max(0.001))
+        over = shade.half1(m.clearcoat) * shade.mix1(top.lane(1), top.lane(0), DIELECTRIC_F0)
+    }
+    let under = 1.0 - over
+    let sheen = shade.half(shade.splat3(0.0))
+    let nap: f32 = 0.0
+    let tight: f32 = 0.0
+    let lean: f32 = 0.0
+    if aion.world.light.MATERIAL_LAYERS && shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) && aion.world.light.highest(m.sheen) > 0.0 {
+        let y = m.sheen.lane(3).clamp(MIN_SHEEN_ROUGHNESS, 1.0)
+        tight = y * (0.1597 + 4.2611 * facing + 0.5907 * y) / (1.0 + facing * (2.011 + 2.5687 * y))
+        lean = (y - 1.0) * (0.7858 * y - 0.0151 + facing * (0.4266 * facing + 0.1593 * y - 0.9177))
+        nap = (-0.3194 + y * (0.0361 * y - 0.0091) + facing * (-11.5208 + y * (23.5365 - 13.0156 * y) + facing * (1.8893 + y * (6.2922 * y - 7.9647)))).exp().min(1.0)
+        sheen = shade.half(shade.xyz(m.sheen)) * under
+        under *= 1.0 - shade.half1(aion.world.light.highest(shade.xyz(m.sheen))) * shade.half1(nap)
+    }
+    let left = (1.0 - once - more) * ((1.0 - hard) * under)
+    if aion.world.light.IRIDESCENCE && m.iridescence.lane(0) > 0.0 {
+        let back = shade.half1(aion.world.light.highest(once + more))
+        left = shade.half(shade.splat3((1.0 - back) * ((1.0 - hard) * under)))
+    }
+    let through = shade.half(shade.splat3(0.0))
+    let base = shade.half(color) * left
+    if aion.world.light.MATERIAL_LAYERS && shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) {
+        let passing = shade.half1(m.diffuse_transmission.lane(3))
+        through = shade.half(shade.xyz(m.diffuse_transmission)) * left * passing
+        base = base * (1.0 - passing)
+    }
+    aion.world.light.SurfaceData {
+        normal: shade.with_w(normal, 0.0)
+        view: shade.with_w(view, 0.0)
+        diffuse: shade.with_w(base, 0.0)
+        iridescence: m.iridescence
+        iridescence_shell: response
+        f0: shade.with_w(substrate, 0.0)
+        single_scatter: shade.with_w(once * under, 0.0)
+        multi_scatter: shade.with_w(more * under, 0.0)
+        alpha_squared: spread
+        n_dot_v: facing
+        environment_scale: whole
+        non_metallic: 1.0 - metal
+        layer_data: LayerData {
+            anisotropy: strands
+            clearcoat: shade.with_w(coat, m.clearcoat_alpha)
+            sheen: shade.with_w(sheen, tight)
+            diffuse_transmission: shade.with_w(through, nap)
+            clearcoat_weight: m.clearcoat
+            coat_reflectance: over
+            base_weight: under
+            f90: edge
+            lean
+        }
+    }
+}
+
+pub fn clearcoat_transmittance(s: aion.world.light.SurfaceData, own: simd<f32, 4>) -> simd<f32, 4> {
+    if shade.has_feature(aion.world.Feature.Clearcoat.bit()) { return shade.xyz(own) * s.layer_data.coat_reflectance }
+    shade.splat3(0.0)
+}
+
+fn anisotropic_width(strands: simd<f32, 4>, spread: f32, v: simd<f32, 4>, up: f32) -> f32 {
+    let long = shade.dot(shade.xyz(strands), v)
+    let share = shade.saturate1(long * long / (1.0 - up * up).max(EPSILON))
+    shade.mix1(spread, strands.lane(3) * strands.lane(3), share)
+}
+
+fn anisotropic_ggx(strands: simd<f32, 4>, spread: f32, peak: f32, half: simd<f32, 4>, toward: simd<f32, 4>, view: simd<f32, 4>, level: f32, seen: f32) -> f32 {
+    let long = strands.lane(3) * strands.lane(3)
+    let mid = shade.dot(shade.xyz(strands), half)
+    let far = mid * mid
+    let near = peak * peak
+    let low = far / long + (1.0 - near - far).max(0.0) / spread + near
+    let hidden = level * aion.world.light.smith_g1(seen, anisotropic_width(strands, spread, view, seen)) + seen * aion.world.light.smith_g1(level, anisotropic_width(strands, spread, toward, level))
+    0.5 / (hidden.max(0.0001) * (long * spread).sqrt() * low * low)
+}
+
+pub fn layered_specular(s: aion.world.light.SurfaceData, toward: simd<f32, 4>) -> simd<f32, 4> {
+    let l = s.layer_data
+    let normal = shade.xyz(s.normal)
+    let view = shade.xyz(s.view)
+    let half = shade.normalize(toward + view)
+    let past = 1.0 - shade.half1(shade.saturate1(shade.dot(view, half)))
+    let graze = aion.world.light.schlick_weight(past)
+    let level = shade.dot(normal, toward).min(1.0)
+    let all = shade.splat3(0.0)
+    if level > 0.0 {
+        let peak = shade.saturate1(shade.dot(normal, half))
+        let shine = shade.half(shade.xyz(s.f0))
+        let whole = shade.half1(s.environment_scale)
+        let again = shine * ((1.0 - whole) / whole) + 1.0
+        let bright: f32 = 0.0
+        if shade.has_feature(aion.world.Feature.Anisotropy.bit()) && l.anisotropy.lane(3) > s.alpha_squared.sqrt() { bright = anisotropic_ggx(l.anisotropy, s.alpha_squared, peak, half, toward, view, level, s.n_dot_v) } else { bright = aion.world.light.ggx_specular(s.alpha_squared, peak, level, s.n_dot_v) }
+        let fresnel = shine + (shade.half1(l.f90) - shine) * graze
+        if aion.world.light.IRIDESCENCE { fresnel = shade.half(aion.world.iridescence.film_color(s.iridescence, s.iridescence_shell, 1.0 - past, fresnel)) }
+        all = fresnel * again * (bright * l.base_weight * level)
+        if shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) && l.sheen.lane(3) > 0.0 {
+            let tight = l.sheen.lane(3)
+            let along = (shade.dot(view, toward) - level * s.n_dot_v) / (1.0 - s.n_dot_v * s.n_dot_v).max(EPSILON).sqrt()
+            let pile = tight / (tight * tight * (1.0 - level * level) + level * (level * (1.0 + l.lean * l.lean) + 2.0 * tight * l.lean * along)).max(EPSILON)
+            all = all + shade.xyz(l.sheen) * (l.diffuse_transmission.lane(3) * level * pile * pile)
+        }
+    }
+    if shade.has_feature(aion.world.Feature.Clearcoat.bit()) {
+        let top = shade.xyz(l.clearcoat)
+        let high = shade.dot(top, toward).min(1.0)
+        if high > 0.0 { all = all + (DIELECTRIC_F0 + (1.0 - DIELECTRIC_F0) * graze) * (l.clearcoat_weight * high * aion.world.light.ggx_specular(l.clearcoat.lane(3), shade.saturate1(shade.dot(top, half)), high, shade.dot(top, view).max(0.001))) }
+    }
+    all
+}
+
+pub fn layered_light(s: aion.world.light.SurfaceData, toward: simd<f32, 4>, light: simd<f32, 4>) -> simd<f32, 4> {
+    let up = shade.dot(shade.xyz(s.normal), toward)
+    (shade.xyz(s.diffuse) * shade.saturate1(up) + shade.xyz(s.layer_data.diffuse_transmission) * shade.saturate1(-up) + layered_specular(s, toward)) * light
+}
+
+fn reflection_direction(s: aion.world.light.SurfaceData) -> simd<f32, 4> {
+    let normal = shade.xyz(s.normal)
+    let view = shade.xyz(s.view)
+    if !shade.has_feature(aion.world.Feature.Anisotropy.bit()) || s.layer_data.anisotropy.lane(3) <= s.alpha_squared.sqrt() { return shade.reflect(-view, normal) }
+    let beside = shade.cross(normal, shade.xyz(s.layer_data.anisotropy))
+    let bent = safe_normalize(shade.cross(shade.cross(beside, view), beside))
+    let round = shade.saturate1((1.0 - s.layer_data.anisotropy.lane(3)) / (1.0 - s.alpha_squared.sqrt()).max(0.0001))
+    shade.reflect(-view, shade.normalize(shade.mix(bent, normal, round * round)))
+}
+
+fn specular_roughness(s: aion.world.light.SurfaceData) -> f32 { if shade.has_feature(aion.world.Feature.Anisotropy.bit()) { (s.alpha_squared.sqrt() * s.layer_data.anisotropy.lane(3)).sqrt().sqrt() } else { s.alpha_squared.sqrt().sqrt() } }
+
+fn diffuse_albedo(s: aion.world.light.SurfaceData) -> simd<f32, 4> {
+    let own = shade.half(shade.xyz(s.multi_scatter)) + shade.half(shade.xyz(s.diffuse))
+    if shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) { own = own + shade.half(shade.xyz(s.layer_data.sheen)) * shade.half1(s.layer_data.diffuse_transmission.lane(3)) }
+    own
+}
+
+fn clearcoat_roughness(s: aion.world.light.SurfaceData) -> f32 { s.layer_data.clearcoat.lane(3).sqrt().sqrt() }
+
+fn is_clearcoat_dominant(s: aion.world.light.SurfaceData) -> bool {
+    if !shade.has_feature(aion.world.Feature.Clearcoat.bit()) { return false }
+    s.layer_data.coat_reflectance * aion.world.environment.sharp_reflection_weight(clearcoat_roughness(s)) > aion.world.light.bright(shade.xyz(s.single_scatter)) * aion.world.environment.sharp_reflection_weight(specular_roughness(s))
+}
+
+pub fn dominant_reflectance(s: aion.world.light.SurfaceData) -> simd<f32, 4> {
+    if is_clearcoat_dominant(s) { return shade.vec4(s.layer_data.coat_reflectance, s.layer_data.coat_reflectance, s.layer_data.coat_reflectance, clearcoat_roughness(s)) }
+    shade.with_w(shade.xyz(s.single_scatter), specular_roughness(s))
+}
+
+pub fn dominant_normal(s: aion.world.light.SurfaceData) -> simd<f32, 4> {
+    if is_clearcoat_dominant(s) { return shade.with_w(shade.xyz(s.layer_data.clearcoat), clearcoat_roughness(s)) }
+    shade.with_w(shade.normalize(reflection_direction(s) + shade.xyz(s.view)), specular_roughness(s))
+}
+
+fn clearcoat_reflection(s: aion.world.light.SurfaceData) -> simd<f32, 4> { shade.reflect(-shade.xyz(s.view), shade.xyz(s.layer_data.clearcoat)) }
+
+fn is_transmissive(s: aion.world.light.SurfaceData) -> bool { shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) && aion.world.light.highest(s.layer_data.diffuse_transmission) > 0.0 }
+
+fn sky_light(s: aion.world.light.SurfaceData, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment) -> aion.world.light.SkyLight {
+    let top = shade.splat3(0.0)
+    if shade.has_feature(aion.world.Feature.Clearcoat.bit()) { top = aion.world.environment.reflected_sky(clearcoat_reflection(s), shade.xyz(s.layer_data.clearcoat), clearcoat_roughness(s), frame, environment) }
+    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    aion.world.light.SkyLight { reflection: shade.with_w(aion.world.environment.reflected_sky(reflection_direction(s), shade.xyz(s.normal), specular_roughness(s), frame, environment), 0.0), coat_reflection: shade.with_w(top, 0.0), irradiance: none, transmitted_irradiance: none }
+}
+
+fn panorama_light(s: aion.world.light.SurfaceData, frame: aion.world.light.FrameUniforms, panorama: shade.Texture, trilinear: shade.Sampler) -> aion.world.light.SkyLight {
+    let normal = shade.xyz(s.normal)
+    let around = aion.world.light.sample_panorama(frame, normal, 1.0, panorama, trilinear)
+    let top = shade.splat3(0.0)
+    let below = shade.splat3(0.0)
+    if shade.has_feature(aion.world.Feature.Clearcoat.bit()) { top = aion.world.light.sample_panorama(frame, clearcoat_reflection(s), clearcoat_roughness(s), panorama, trilinear) }
+    if is_transmissive(s) { below = aion.world.light.sample_panorama(frame, -normal, 1.0, panorama, trilinear) }
+    aion.world.light.SkyLight {
+        reflection: shade.with_w(aion.world.light.reflected_panorama(s, reflection_direction(s), specular_roughness(s), around, frame, panorama, trilinear), 0.0)
+        coat_reflection: shade.with_w(top, 0.0)
+        irradiance: shade.with_w(around, 1.0)
+        transmitted_irradiance: shade.with_w(below, 0.0)
+    }
+}
+
+pub fn reflected_light(s: aion.world.light.SurfaceData, seen: simd<f32, 4>, sky: aion.world.light.SkyLight) -> simd<f32, 4> {
+    let led = seen.lane(3) > 0.0 && is_clearcoat_dominant(s)
+    let first = shade.half(shade.xyz(sky.reflection))
+    if !led { first = shade.half(shade.mix(shade.xyz(sky.reflection), shade.xyz(seen), seen.lane(3))) }
+    let all = shade.half(shade.xyz(s.single_scatter)) * first
+    if shade.has_feature(aion.world.Feature.Clearcoat.bit()) {
+        let top = shade.half(shade.xyz(sky.coat_reflection))
+        if led { top = shade.half(shade.mix(shade.xyz(sky.coat_reflection), shade.xyz(seen), seen.lane(3))) }
+        all = all + top * shade.half1(s.layer_data.coat_reflectance)
+    }
+    all
+}
+
+pub fn ambient_light(s: aion.world.light.SurfaceData, lustre: simd<f32, 4>, sky: aion.world.light.SkyLight, face: f32, between: f32, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment) -> simd<f32, 4> {
+    let normal = shade.xyz(s.normal)
+    let all = shade.half(lustre) + diffuse_albedo(s) * aion.world.environment.diffuse_sky(normal, face, sky, frame, environment) * shade.half1(1.0 - between)
+    if is_transmissive(s) {
+        let below = shade.half(shade.xyz(sky.transmitted_irradiance))
+        if !aion.world.light.PANORAMA_SKY || sky.irradiance.lane(3) <= 0.0 { below = aion.world.environment.ambient_light(-normal, 0.0, frame, environment) }
+        all = all + shade.half(shade.xyz(s.layer_data.diffuse_transmission)) * below
+    }
+    all
+}
+
+fn panorama_ambient(s: aion.world.light.SurfaceData, sky: aion.world.light.SkyLight) -> simd<f32, 4> {
+    let all = reflected_light(s, shade.vec4(0.0, 0.0, 0.0, 0.0), sky) + diffuse_albedo(s) * shade.half(shade.xyz(sky.irradiance))
+    if is_transmissive(s) { all = all + shade.half(shade.xyz(s.layer_data.diffuse_transmission)) * shade.half(shade.xyz(sky.transmitted_irradiance)) }
+    all
+}
+
+pub fn sky_ambient(s: aion.world.light.SurfaceData, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let normal = shade.xyz(s.normal)
+    let all = shade.xyz(s.single_scatter) * aion.world.light.reflected_sky(frame, reflection_direction(s), normal, specular_roughness(s)) + diffuse_albedo(s) * aion.world.light.ambient_sky(frame, normal)
+    if shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) && aion.world.light.highest(s.layer_data.diffuse_transmission) > 0.0 { all = all + shade.xyz(s.layer_data.diffuse_transmission) * aion.world.light.ambient_sky(frame, -normal) }
+    if shade.has_feature(aion.world.Feature.Clearcoat.bit()) { all = all + aion.world.light.reflected_sky(frame, clearcoat_reflection(s), shade.xyz(s.layer_data.clearcoat), clearcoat_roughness(s)) * s.layer_data.coat_reflectance }
+    all
+}
+
+fn is_back_lit(p: aion.world.light.ShadingPoint, up: f32) -> bool { shade.has_feature(aion.world.Feature.SheenOrTransmission.bit()) && up < 0.0 && p.layers.diffuse_transmission.lane(3) > 0.0 }
+
+fn flipped(p: aion.world.light.ShadingPoint) -> aion.world.light.ShadingPoint {
+    aion.world.light.ShadingPoint {
+        pixel: p.pixel
+        world_position: p.world_position
+        normal: -p.normal
+        view: p.view
+        color: p.color
+        distance: p.distance
+        face_normal: -p.face_normal
+        curvature_radius: p.curvature_radius
+        terminator_offset: p.terminator_offset
+        normal_variance: p.normal_variance
+        ramp: p.ramp
+        shading: p.shading
+        mapped_normal: p.mapped_normal
+        metallic_roughness: p.metallic_roughness
+        layers: p.layers
+    }
+}
+
+fn sun_shadow(p: aion.world.light.ShadingPoint, up: f32, bindings: aion.world.light.Bindings) -> f32 {
+    let seen = p
+    if is_back_lit(p, up) { seen = flipped(p) }
+    aion.world.light.sun_shadow(seen, bindings)
+}
+
+fn sun_light(p: aion.world.light.ShadingPoint, s: aion.world.light.SurfaceData, up: f32, sun: f32, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment) -> simd<f32, 4> {
+    if sun <= 0.0 { return shade.splat3(0.0) }
+    let all = layered_specular(s, shade.xyz(frame.sun_direction)) * sun
+    if is_back_lit(p, up) { all = all + shade.xyz(s.layer_data.diffuse_transmission) * (aion.world.environment.toon_ramp(-up, p, environment) * sun) }
+    all
+}
+
+fn local_light(p: aion.world.light.ShadingPoint, s: aion.world.light.SurfaceData, off: simd<f32, 4>, light: simd<f32, 4>, code: u32, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let away = shade.dot(off, off).sqrt()
+    let toward = off / away
+    let up = shade.dot(toward, shade.xyz(s.normal))
+    let behind = is_back_lit(p, up)
+    let from = p
+    let facing = up
+    if behind {
+        from = flipped(p)
+        facing = -up
+    }
+    if !aion.world.environment.receives_light(facing, p, bindings.environment) { return shade.splat3(0.0) }
+    let color = light
+    if aion.world.light.HAS_LIGHT_SHADOWS {
+        let keeps_previous = shade.has_feature(aion.world.Feature.LightWrap.bit()) && shade.dot(toward, shade.xyz(from.normal)) < 0.0
+        let reach = if keeps_previous { aion.world.light.back_light_shadow(from, off, code, away, bindings) } else { aion.world.light.light_shadow(from, off, code, bindings) }
+        if reach <= 0.0 { return shade.splat3(0.0) }
+        color = color * reach
+    }
+    if aion.world.light.COLORED_SHADOWS { color = color * aion.world.light.colored_light_shadow(p, off, code, bindings) }
+    let base = shade.xyz(s.diffuse)
+    if behind { base = shade.xyz(s.layer_data.diffuse_transmission) }
+    (base * aion.world.environment.toon_ramp(facing, p, bindings.environment) + layered_specular(s, toward)) * color
+}

@@ -1,0 +1,160 @@
+namespace aion.web
+
+@derive(Copy, Eq)
+enum BufferSource { Stream(u32), MaterialTable(u32), FragmentData(u32), Bvh(u64), Vertices, SkinWeights, Instances, SkinnedInstances, VisibleInstances, Bones, AnimatedInstances, Clips, Sprites, Models, Joints, UiPrimitives, CurveEnds, CurveControls, GlyphBands, Cells, StaticBatch }
+
+const TRANSFORM_BYTES: u64 = 32
+
+@derive(Copy)
+struct StaticBatchBuffer { buffer: aion.wasm.Ref, made: u64, room: u64 }
+
+fn BufferSource.visibility(g: BufferSource) -> ShaderVisibility { match g { .UiPrimitives => .Both, .FragmentData(_) | .CurveEnds | .CurveControls | .GlyphBands | .Cells => .Pixels, _ => .Vertices } }
+
+struct StorageBuffers {
+    streams: Vec<aion.wasm.Ref>
+    strides: Vec<u64>
+    capacities: Vec<u64> = []
+    uploaded: Vec<BufferRange>
+    clips: aion.wasm.Ref
+    pools: Vec<GrowingBuffer>
+    static_batches: Vec<StaticBatchBuffer>
+    bvh_buffers: Vec<GrowingBuffer>
+    bvh_scenes: Vec<aion.rays.BvhScene>
+    missing: bool
+}
+
+priv const POOLED_SOURCES: [BufferSource; 13] = [.Instances, .SkinnedInstances, .VisibleInstances, .Bones, .AnimatedInstances, .Sprites, .Models, .Joints, .UiPrimitives, .CurveEnds, .CurveControls, .GlyphBands, .Cells]
+
+fn StorageBuffers.new() -> StorageBuffers { StorageBuffers { streams: [], strides: [], uploaded: [], clips: aion.wasm.NOTHING, pools: [GrowingBuffer.new(STORAGE_USAGE) for _ in 0..POOLED_SOURCES.len], static_batches: [], bvh_buffers: [], bvh_scenes: [], missing: false } }
+
+fn changing(frame: aion.scene.Frame) -> [(aion.wasm.Block, u64); 8] from { frame } {
+    [
+        (.Places(frame.transforms()), frame.transforms().len() * TRANSFORM_BYTES)
+        (.Figures(frame.skinned_instances()), frame.skinned_instances().len() * 36)
+        (.Words(frame.chosen()), frame.chosen().len() * 4)
+        (.Bones(frame.bones), frame.bones.len() * 48)
+        (.Actors(frame.animated_instances), frame.animated_instances.len() * 48)
+        (.Sprites(frame.sprites), frame.sprites.len() * aion.scene.QUAD_BYTES)
+        (.Models(frame.models), frame.models.len() * 104)
+        (.Matrices(frame.joints), frame.joints.len() * 64)
+    ]
+}
+
+fn as_block(data: aion.scene.Data) -> aion.wasm.Block from { data } {
+    match data {
+        .U8(v) => .Bytes(v),
+        .F32x2(v) => .Pairs(v),
+        .F32x3(v) => .Triples(v),
+        .F32x4(v) => .Rows(v),
+        .U8x4(v) => .Quads(v),
+    }
+}
+
+fn StorageBuffers.open(mut l: StorageBuffers, mut resources: GpuResources, graph: aion.scene.RenderGraph, streams: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if streams {
+        for each in graph.buffers {
+            let table = !each.dynamic && graph.pipelines.any({ pipeline => pipeline.buffers.any({ buffer_binding => buffer_binding.table && buffer_binding.buffer.to_u64() == l.streams.len() }) })
+            let range = if table { resources.open(aion.scene.MAX_TABLE_ROWS * 16, UNIFORM_USAGE)? } else { resources.open(each.bytes(), STORAGE_USAGE)? }
+            if each.upload_bytes > 0 { l.uploaded.push(range) } else {
+                range.write(0, as_block(each.data))?
+                let _ = range.close()?
+            }
+            l.streams.push(range.buffer)
+            l.capacities.push(each.bytes())
+            l.strides.push(each.words() * 4)
+        }
+    }
+    if graph.clips.is_empty() { return }
+    let heads = graph.pass_header_rows()
+    let row = heads.len()
+    let rows = row
+    for clip in graph.clips { rows += clip.bones.len() * 3 }
+    let range = resources.open(rows * 16, STORAGE_USAGE)?
+    range.write(0, .Rows(heads))?
+    for clip in graph.clips {
+        range.write(row * 16, .Bones(clip.bones))?
+        row += clip.bones.len() * 3
+    }
+    l.clips = range.close()?
+}
+
+fn StorageBuffers.upload(l: StorageBuffers, buffer_index: u64, at: u64, rows: [[f32; 4]]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for range in l.uploaded { if range.buffer == l.streams[buffer_index] { range.write(at, .Rows(rows))? } }
+}
+
+fn StorageBuffers.finish_uploads(mut l: StorageBuffers) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for range in l.uploaded { let _ = range.close()? }
+    l.uploaded.clear()
+}
+
+fn StorageBuffers.write(mut l: StorageBuffers, mut resources: GpuResources, mut uploader: StagingUploader, frame: aion.scene.Frame, streams: bool) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if streams {
+        for update in frame.buffer_updates {
+            let at = update.buffer.to_u64()
+            uploader.write(l.streams[at], update.first.to_u64() * l.strides[at], .Words(update.words.of(frame.buffer_words)), update.words.count * 4)?
+        }
+    }
+    let (all, grown) = (changing(frame), false)
+    for i in 0..all.len { grown = l.pools[i].fill(mut resources, mut uploader, all[i].0, all[i].1)? || grown }
+    l.upload_static_batch(mut resources, mut uploader, frame)? || grown
+}
+
+fn StorageBuffers.upload_ray_scene(mut l: StorageBuffers, mut resources: GpuResources, frame: aion.scene.Frame) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let grown = false
+    if !l.bvh_scenes.is_empty() {
+        l.bvh_scenes[0].update_instances(frame)
+        for i in 0..aion.rays.RAY_TRACING_SLOTS.len {
+            if !l.bvh_scenes[0].changed(i) { continue }
+            let rows = l.bvh_scenes[0].rows(i)
+            let wider = l.bvh_buffers[i].grow(mut resources, std.num.max(16, rows.len * 16))?
+            grown = grown || wider
+            let start = if wider { 0u64 } else { l.bvh_scenes[0].begin(i) }
+            if rows.len > start { call_method(resources.gpu.queue, .writeBuffer, [.Of(l.bvh_buffers[i].buffer), .Num((start * 16).to_f64()), .Of(aion.wasm.Browser.copy(.Fours(rows[start..]))?)])? }
+        }
+        l.bvh_scenes[0].sent()
+    }
+    grown
+}
+
+fn StorageBuffers.upload_static_batch(mut l: StorageBuffers, mut resources: GpuResources, mut uploader: StagingUploader, frame: aion.scene.Frame) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let changed = l.static_batches.len() > frame.instance_buffers.len()
+    while l.static_batches.len() > frame.instance_buffers.len() { if (try l.static_batches.pop()) is .Ok(shelf) { resources.drop(shelf.buffer)? } }
+    for i in 0..frame.instance_buffers.len() {
+        let aion.scene.InstanceBuffer { generation, capacity, .. } = frame.instance_buffers[i]
+        if i == l.static_batches.len() { l.static_batches.push(StaticBatchBuffer { buffer: aion.wasm.NOTHING, made: 0, room: 0 }) } else if l.static_batches[i].made == generation && l.static_batches[i].room == capacity { continue }
+        resources.drop(l.static_batches[i].buffer)?
+        l.static_batches[i] = StaticBatchBuffer { buffer: resources.create_buffer(std.num.max(capacity, 1) * TRANSFORM_BYTES, STORAGE_USAGE)?, made: generation, room: capacity }
+        changed = true
+    }
+    for upload in frame.instance_uploads { uploader.write(l.static_batches[upload.buffer.to_u64()].buffer, upload.start * TRANSFORM_BYTES, .Places(upload.transforms.of(frame.uploaded_transforms)), upload.transforms.count * TRANSFORM_BYTES)? }
+    changed
+}
+
+fn pool_index(source: BufferSource) -> u64 { POOLED_SOURCES.find_index({ each => each == source }) ?? 0 }
+
+fn StorageBuffers.grow_pool(mut l: StorageBuffers, mut resources: GpuResources, source: BufferSource, bytes: u64) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { l.pools[pool_index(source)].grow(mut resources, std.num.max(bytes, 1))? }
+
+fn StorageBuffers.find(l: StorageBuffers, source: BufferSource) -> aion.wasm.Ref {
+    match source {
+        .Stream(i) | .MaterialTable(i) | .FragmentData(i) => l.streams[i.to_u64()]
+        .Bvh(i) => l.bvh_buffers[i].buffer
+        .Clips => l.clips
+        .Vertices | .SkinWeights | .StaticBatch => aion.wasm.NOTHING
+        .Instances | .SkinnedInstances | .VisibleInstances | .Bones | .AnimatedInstances | .Sprites | .Models | .Joints | .UiPrimitives | .CurveEnds | .CurveControls | .GlyphBands | .Cells => l.pools[pool_index(source)].buffer
+    }
+}
+
+fn StorageBuffers.grow(mut l: StorageBuffers, mut resources: GpuResources, frame: aion.scene.Frame) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let changed = false
+    for (buffer_index, words) in frame.growing_buffers {
+        let i = buffer_index.to_u64()
+        if words * 4 <= l.capacities[i] { continue }
+        let bytes = 1u64 << (64 - (words * 4 - 1).leading_zeros())
+        let fresh = resources.create_buffer(bytes, STORAGE_USAGE)?
+        resources.drop(l.streams[i])?
+        l.streams[i] = fresh
+        l.capacities[i] = bytes
+        changed = true
+    }
+    changed
+}

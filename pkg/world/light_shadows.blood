@@ -1,0 +1,507 @@
+namespace aion.world
+
+const MAX_TILES: u64 = 220
+priv const BASE_SHADOWED_LIGHTS: u64 = 64
+priv const MAX_LIGHT_TILES: u64 = 84
+priv const AREA_LIGHT_TILE_SIZE: u64 = 4
+priv const CUBE_FACES: u64 = 6
+priv const NO_TILE: u32 = 255
+priv const SHADOW_NEAR_PLANE: f32 = 0.04
+priv const GROWTH_FACTOR: f32 = 1.25
+const CONTACT_TOLERANCE: f32 = 0.25
+priv const MIN_CASTER_SIZE: f32 = 0.5
+const CASTS_STATIC: u32 = 1
+const CASTS_DYNAMIC: u32 = 2
+priv const ALL_LANES: u32 = 255
+const ALL_CUBE_FACES: u32 = 63
+
+@derive(Copy)
+struct ShadowTileSize {
+    first: u64
+    size: u32
+    atlas_y: u32
+    light_limit: u64
+    first_rank: u64
+    last_rank: u64
+}
+
+priv const TILE_SIZES: [ShadowTileSize; 6] = [
+    ShadowTileSize { first: 0, size: 512, atlas_y: 0, light_limit: 3, first_rank: 0, last_rank: 4 }
+    ShadowTileSize { first: 4, size: 256, atlas_y: 1536, light_limit: 16, first_rank: 2, last_rank: 18 }
+    ShadowTileSize { first: 20, size: 128, atlas_y: 3072, light_limit: 40, first_rank: 13, last_rank: 45 }
+    ShadowTileSize { first: 52, size: 64, atlas_y: 3840, light_limit: BASE_SHADOWED_LIGHTS, first_rank: 36, last_rank: 68 }
+    ShadowTileSize { first: MAX_LIGHT_TILES, size: 256, atlas_y: 0, light_limit: 6, first_rank: 0, last_rank: 8 }
+    ShadowTileSize { first: MAX_LIGHT_TILES + 8, size: 128, atlas_y: 768, light_limit: MAX_SHADOWED_LIGHTS, first_rank: 4, last_rank: MAX_SHADOWED_LIGHTS }
+]
+
+@derive(Copy)
+struct LightShadowState {
+    position: [f32; 3] = [0.0; 3]
+    size: f32 = 0.0
+    range: f32 = 0.0
+    moved_at: u32 = NEVER
+    drawn_at: u32 = NEVER
+    visible_at: u32 = NEVER
+    stale: bool = true
+    copied_at: u32 = 0
+    faces: u32 = ALL_CUBE_FACES
+}
+
+@derive(Copy)
+enum EmissiveShell {
+    Solid
+    Glowing
+    Mixed { center: [f32; 3], half_size: [f32; 3] }
+}
+
+struct LightShadows {
+    enabled: bool
+    has_area_shadows: bool
+    environment_pipelines: Vec<u32>
+    emissive_shells: Vec<EmissiveShell>
+    states: Vec<LightShadowState>
+    previous_tiles: Vec<u32>
+    tile_of_light: Vec<u32>
+    order: Vec<u64>
+    near_groups: Vec<VisibleGroup>
+    shadow_casters: [Vec<ShadowCaster>; 6]
+    visible_groups: [Vec<VisibleGroup>; 6]
+    has_transparent_casters: bool
+}
+
+@derive(Copy)
+struct LightShadowView {
+    position: [f32; 3]
+    range: f32
+    tile_size: u32
+    spread: f32
+    spare: f32
+    faces: u32
+}
+
+@derive(Copy)
+enum CasterSource { Instances(u64), StaticBatch(BatchPass), SkinnedMesh(u64), InstanceShader(u64) }
+
+@derive(Copy)
+struct ShadowCaster {
+    caster: CasterSource
+    visible_groups: aion.scene.Span
+    count: u64
+}
+
+@derive(Copy, Eq)
+enum CasterMotion { Static, Dynamic, All }
+
+fn LightShadows.new() -> LightShadows { LightShadows { enabled: false, has_area_shadows: false, environment_pipelines: [], emissive_shells: [], states: [], previous_tiles: [], tile_of_light: [], order: [], near_groups: [], shadow_casters: [[], [], [], [], [], []], visible_groups: [[], [], [], [], [], []], has_transparent_casters: false } }
+
+fn LightShadows.has_max_tiles(s: LightShadows) -> bool { s.states.len() == MAX_TILES }
+
+fn LightShadows.tile_size_for(s: LightShadows, rank: u64) -> u64 {
+    let k = if s.has_max_tiles() { AREA_LIGHT_TILE_SIZE } else { 0 }
+    while rank >= TILE_SIZES[k].light_limit { k += 1 }
+    k
+}
+
+fn tile_size_of(place: u64) -> u64 {
+    let k = TILE_SIZES.len - 1
+    while place < TILE_SIZES[k].first { k -= 1 }
+    k
+}
+
+fn mip_level(place: u64) -> u32 { (TILE_SIZES[0].size / TILE_SIZES[tile_size_of(place)].size).trailing_zeros() }
+
+fn is_double_height(place: u64) -> u32 { if place < MAX_LIGHT_TILES { 0 } else { 1 } }
+
+fn light_shadow_tile(place: u64) -> aion.scene.Tile {
+    let (tile, by) = (tile(place), is_double_height(place))
+    aion.scene.Tile { x: tile.x << by, y: tile.y << by, width: tile.width << by, height: tile.height << by }
+}
+
+fn tile(place: u64) -> aion.scene.Tile {
+    let shadow_tile_size = TILE_SIZES[tile_size_of(place)]
+    let (row, k, side) = ((aion.world.light.LIGHT_SHADOW_TEXELS / (shadow_tile_size.size * 2)).to_u64(), place - shadow_tile_size.first, shadow_tile_size.size)
+    aion.scene.Tile { x: (k % row).to_u32() * side * 2, y: shadow_tile_size.atlas_y + (k / row).to_u32() * side * 3, width: side * 2, height: side * 3 }
+}
+
+fn encode_tile(place: u64, casts: u32, transparent: u32) -> f32 {
+    let tile = tile(place)
+    (casts | tile.x / 128 << aion.world.light.TILE_X_SHIFT | tile.y / 64 << aion.world.light.TILE_Y_SHIFT | mip_level(place) << aion.world.light.TILE_SIZE_SHIFT | transparent << aion.world.light.TRANSPARENT | is_double_height(place) << aion.world.light.DOUBLE_HEIGHT_SHIFT).to_f32()
+}
+
+fn LightShadowState.touches(s: LightShadowState, sphere: [f32; 4]) -> bool {
+    let off = add_scaled([sphere[0], sphere[1], sphere[2]], s.position, -1.0)
+    dot(off, off) < (s.range + sphere[3]) * (s.range + sphere[3])
+}
+
+fn LightShadowState.is_unchanged(s: LightShadowState, at: [f32; 3], turn: u32) -> bool { s.position == at && s.range > 0.0 && s.visible_at != turn }
+
+fn LightShadowState.is_static(s: LightShadowState, turn: u32) -> bool { s.moved_at == NEVER || s.moved_at + STATIC_AFTER_FRAMES <= turn }
+
+fn LightShadows.invalidate_left(mut s: LightShadows, since: u32, sphere: [f32; 4]) {
+    for shadow in mut s.states { if !shadow.stale && since + STATIC_AFTER_FRAMES <= shadow.drawn_at && shadow.touches(sphere) { shadow.stale = true } }
+}
+
+fn LightShadows.invalidate_touching(mut s: LightShadows, sphere: [f32; 4]) { for shadow in mut s.states { if !shadow.stale && shadow.touches(sphere) { shadow.stale = true } } }
+
+fn World.invalidate_settled_shadows(mut w: World) {
+    for one in w.instance_bounds.dynamic_slots {
+        let at = one.to_u64()
+        let rested = std.simd.boolx8.bitmask(load_u32x8(w.instance_bounds.visible_since, at) + splat8(STATIC_AFTER_FRAMES) == splat8(w.frame_index))
+        if rested == 0 { continue }
+        for shadow in mut w.light_shadows.states { if !shadow.stale && w.instance_bounds.spheres(at, shadow.position).touches(shadow.range) & rested != 0 { shadow.stale = true } }
+    }
+}
+
+fn World.allocate_tiles(mut w: World) {
+    let (count, last) = (w.local_lights.shadow_casters.len(), w.frame_index - 1)
+    w.light_shadows.order.clear()
+    w.light_shadows.tile_of_light.clear()
+    while w.light_shadows.previous_tiles.len() < w.local_lights.lights.len() { w.light_shadows.previous_tiles.push(NO_TILE) }
+    for k in 0..count {
+        let light = w.local_lights.lights[w.local_lights.shadow_casters[k]]
+        let off = add_scaled(light.position, w.eye, -1.0)
+        w.light_shadows.order.push((dot(off, off) / (light.range * light.range)).to_bits().to_u64() << 32 | k)
+        let held = w.light_shadows.previous_tiles[w.local_lights.shadow_casters[k]].to_u64()
+        let found: Option<u64> = if held < w.light_shadows.states.len() && w.light_shadows.states[held].is_unchanged(light.position, w.frame_index) { .Some(held) } else { w.light_shadows.states.find_index({ shadow => shadow.is_unchanged(light.position, w.frame_index) }) }
+        if found is .Some(place) { w.light_shadows.states[place].visible_at = w.frame_index }
+        w.light_shadows.tile_of_light.push((found ?? NO_TILE.to_u64()).to_u32())
+    }
+    for k in 0..count {
+        let held = w.light_shadows.previous_tiles[w.local_lights.shadow_casters[k]].to_u64()
+        if w.light_shadows.tile_of_light[k] != NO_TILE || held >= w.light_shadows.states.len() || w.light_shadows.states[held].visible_at != last { continue }
+        w.light_shadows.states[held] = LightShadowState { position: w.local_lights.lights[w.local_lights.shadow_casters[k]].position, moved_at: w.frame_index, visible_at: w.frame_index, stale: true, ..w.light_shadows.states[held] }
+        w.light_shadows.tile_of_light[k] = held.to_u32()
+    }
+    w.light_shadows.order.sort()
+}
+
+fn LightShadows.light_at_rank(s: LightShadows, rank: u64) -> u64 { s.order[rank] & std.u32.MAX.to_u64() }
+
+fn World.assign_shadow_tiles(mut w: World) {
+    w.allocate_tiles()
+    let count = w.local_lights.shadow_casters.len()
+    let moved: [u32; 128] = [NEVER; 128]
+    for rank in 0..count {
+        let place = w.light_shadows.tile_of_light[w.light_shadows.light_at_rank(rank)].to_u64()
+        if place >= MAX_TILES { continue }
+        moved[rank] = w.light_shadows.states[place].moved_at
+        let shadow_tile_size = TILE_SIZES[tile_size_of(place)]
+        if rank >= shadow_tile_size.first_rank && rank < shadow_tile_size.last_rank { continue }
+        w.light_shadows.states[place].visible_at = w.frame_index - 1
+        w.light_shadows.tile_of_light[w.light_shadows.light_at_rank(rank)] = NO_TILE
+    }
+    for rank in 0..count {
+        let k = w.light_shadows.light_at_rank(rank)
+        let local_light = w.local_lights.shadow_casters[k]
+        if w.light_shadows.tile_of_light[k] == NO_TILE {
+            let place = w.light_shadows.least_recently_used(w.light_shadows.tile_size_for(rank))
+            w.light_shadows.states[place] = LightShadowState { position: w.local_lights.lights[local_light].position, moved_at: moved[rank], visible_at: w.frame_index }
+            w.light_shadows.tile_of_light[k] = place.to_u32()
+        }
+        w.light_shadows.previous_tiles[local_light] = w.light_shadows.tile_of_light[k]
+        let own = w.local_lights.lights[local_light]
+        w.light_shadows.states[w.light_shadows.tile_of_light[k].to_u64()].set_range(own.range, cube_face_mask(own), if w.light_shadows.has_area_shadows { own.radius } else { 0.0 })
+    }
+}
+
+fn LightShadows.least_recently_used(s: LightShadows, shelf: u64) -> u64 {
+    let best = TILE_SIZES[shelf].first
+    for i in best..if shelf + 1 < TILE_SIZES.len { TILE_SIZES[shelf + 1].first } else { MAX_TILES } { if s.states[i].visible_at < s.states[best].visible_at { best = i } }
+    best
+}
+
+fn LightShadowState.set_range(mut s: LightShadowState, reach: f32, ways: u32, size: f32) {
+    if size != s.size || ways & ~s.faces != 0 { s.stale = true }
+    s.size = size
+    if s.stale { s.faces = ways }
+    if reach <= s.range && reach * GROWTH_FACTOR * GROWTH_FACTOR >= s.range { return }
+    s.range = reach * GROWTH_FACTOR
+    s.stale = true
+}
+
+fn World.update_light_shadows(mut w: World, numbers: u32, mut out: aion.scene.Frame) {
+    w.light_shadows.has_transparent_casters = false
+    if !aion.world.shader_features.HAS_LIGHT_SHADOW_MAPS || w.light_shadows.environment_pipelines.is_empty() { return }
+    if w.light_shadows.states.is_empty() {
+        if w.local_lights.shadow_casters.is_empty() { return }
+        w.light_shadows.states = Vec.filled(MAX_LIGHT_TILES, LightShadowState {})
+    }
+    if w.local_lights.shadow_casters.len() > BASE_SHADOWED_LIGHTS && !w.light_shadows.has_max_tiles() { w.light_shadows.states = Vec.filled(MAX_TILES, LightShadowState {}) }
+    out.double_resolution = w.light_shadows.has_max_tiles()
+    w.invalidate_settled_shadows()
+    w.assign_shadow_tiles()
+    if w.light_shadows.has_area_shadows { w.light_shadows.has_transparent_casters = w.local_lights.shadow_casters.any({ local_light => w.local_lights.lights[local_light].radius > 0.0 }) }
+    let casts: [u32; 128] = [0; 128]
+    if aion.world.shader_features.HAS_LIGHT_SHADOWS && w.light_shadows.enabled { w.draw_light_shadows(mut casts[..w.local_lights.shadow_casters.len()], numbers, mut out) }
+    if aion.world.shader_features.HAS_AREA_SHADOWS && w.light_shadows.has_area_shadows { w.copy_all(casts[..w.local_lights.shadow_casters.len()], mut out) }
+    for k in 0..w.local_lights.shadow_casters.len() {
+        let place = w.light_shadows.tile_of_light[k].to_u64()
+        let transparent = if aion.world.shader_features.HAS_COLORED_SHADOWS && w.colored_shadows.count != 0 { w.draw_colored_light_shadow(place, casts[k], numbers, mut out) } else { 0 }
+        if (casts[k] | transparent) == 0 { continue }
+        w.local_lights.rows[FIRST_LOCAL_LIGHT + k * EACH_LOCAL_LIGHT + aion.world.light.LOCAL_LIGHT_COLOR.to_u64()][3] += encode_tile(place, casts[k], transparent)
+        w.light_shadows.has_transparent_casters = true
+    }
+}
+
+fn World.draw_light_shadows(mut w: World, mut casts: [u32], numbers: u32, mut out: aion.scene.Frame) {
+    for k in 0..casts.len() {
+        let place = w.light_shadows.tile_of_light[k].to_u64()
+        if !w.light_shadows.states[place].is_static(w.frame_index) { continue }
+        casts[k] = CASTS_STATIC
+        if !w.light_shadows.states[place].stale { continue }
+        w.light_shadows.states[place] = LightShadowState { drawn_at: w.frame_index, stale: false, ..w.light_shadows.states[place] }
+        out.draw_in(light_shadow_tile(place), w.light_shadows.environment_pipelines[w.light_shadows.environment_pipelines.len() - 1], [], FULLSCREEN_TRIANGLE)
+        let _ = w.draw_light_shadow(place, .Static, numbers, mut out)
+    }
+    for rank in 0..casts.len() {
+        let k = w.light_shadows.light_at_rank(rank)
+        let place = w.light_shadows.tile_of_light[k].to_u64()
+        if w.draw_light_shadow(place, if casts[k] == 0 { .All } else { .Dynamic }, numbers, mut out) { casts[k] |= CASTS_DYNAMIC }
+    }
+}
+
+@inline(always) fn InstanceBounds.static_mask(c: InstanceBounds, at: u64, drawn: u32) -> u32 { std.simd.boolx8.bitmask(load_u32x8(c.visible_since, at) + splat8(STATIC_AFTER_FRAMES) <= splat8(drawn)) }
+
+fn LightShadowView.new(shadow: LightShadowState, side: u32) -> LightShadowView {
+    let spread = 1.0 / (1.0 - 2.0 * aion.world.light.LIGHT_SHADOW_BORDER / side.to_f32())
+    LightShadowView { position: shadow.position, range: shadow.range, tile_size: side, spread, spare: (1.0 + spread * spread).sqrt(), faces: shadow.faces }
+}
+
+fn LightShadowView.shadow_view(b: LightShadowView, k: u64, near: f32) -> [[f32; 4]; 3] {
+    let sign: f32 = if k < 3 { 1.0 } else { -1.0 }
+    let (ahead, right, up) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+    ahead[k % 3] = sign
+    right[(k + 2) % 3] = sign
+    up[(k + 1) % 3] = 1.0
+    let flat = 1.0 / (b.spread * near)
+    let (rows, at) = ([[0.0f32; 4]; 3], aion.world.light.ShadowView_ROW)
+    rows[at.across] = with_w(add_scaled([0.0; 3], right, flat), -dot(right, b.position) * flat)
+    rows[at.along] = with_w(add_scaled([0.0; 3], up, flat), -dot(up, b.position) * flat)
+    rows[at.toward] = with_w(add_scaled([0.0; 3], ahead, 1.0 / near), -dot(ahead, b.position) / near)
+    rows
+}
+
+@inline(always)
+fn LightShadowView.sees(b: LightShadowView, spheres: Spheres) -> [u32; 6] {
+    let (x, y, z, size) = (spheres.x, spheres.y, spheres.z, spheres.size)
+    let reach = all(b.range) + size
+    let close = x * x + y * y + z * z < reach * reach
+    if !std.simd.boolx8.any(close) { return [0; 6] }
+    let (far, spare) = (size * all(b.tile_size.to_f32()), size * all(b.spare))
+    let (across, along, up) = (unsigned(x), unsigned(y), unsigned(z))
+    let deep = [x, y, z, -x, -y, -z]
+    let beside = [simd_max(along, up), simd_max(up, across), simd_max(across, along)]
+    let sides = [0u32; 6]
+    for k in 0..CUBE_FACES { if b.faces >> k.to_u32() & 1 != 0 { sides[k] = std.simd.boolx8.bitmask(close & (deep[k] > -size) & (far > deep[k]) & (beside[k % 3] < deep[k] * all(b.spread) + spare)) } }
+    sides
+}
+
+fn World.draw_light_shadow(mut w: World, place: u64, motion: CasterMotion, numbers: u32, mut out: aion.scene.Frame) -> bool {
+    let (whole, shadow) = (light_shadow_tile(place), w.light_shadows.states[place])
+    let part: u32 = if motion == .Static { 1 } else { 2 }
+    let light_shadow = LightShadowView.new(shadow, whole.width / 2 / part)
+    w.find_shadow_casters(light_shadow, motion, shadow.drawn_at)
+    let any = false
+    for k in 0..CUBE_FACES {
+        if w.light_shadows.shadow_casters[k].is_empty() { continue }
+        let into = aion.scene.Tile { x: whole.x / part + (k / 3).to_u32() * light_shadow.tile_size, y: whole.y / part + (k % 3).to_u32() * light_shadow.tile_size, width: light_shadow.tile_size, height: light_shadow.tile_size }
+        let near = SHADOW_NEAR_PLANE * w.units_per_meter
+        let rows = [out.uniform_block(light_shadow.shadow_view(k, near)), 0u32]
+        if w.light_shadows.has_area_shadows {
+            let half = light_shadow.tile_size.to_f32() * 0.5
+            rows[1] = out.uniform_block([[into.x.to_f32() + half, into.y.to_f32() + half, light_shadow.spread / half, shadow.size / near]])
+        }
+        let blocks = rows[..if w.light_shadows.has_area_shadows { 2 } else { 1 }]
+        for shadow_caster in w.light_shadows.shadow_casters[k] {
+            match shadow_caster.caster {
+                .Instances(r) => w.draw_shadow_run(r, shadow_caster, k, light_shadow, motion, into, blocks, mut out)
+                .StaticBatch(own) => if aion.world.shader_features.HAS_STATIC_BATCHES { out.draw_in(into, w.light_shadow_caster(w.surface_pipelines[own.mesh_index], motion, OVERHEAD_DEPTH_PASS), blocks, w.static_batch_draw(own, shadow_caster, k, mut out)) }
+                .SkinnedMesh(mesh_index) => if aion.world.shader_features.HAS_SKINNING { w.draw_animated_shadow_casters(mesh_index, shadow_caster, k, into, blocks, mut out) }
+                .InstanceShader(i) => if aion.world.shader_features.HAS_INSTANCE_SHADERS { w.draw_instance_shader_shadow(w.shader_instances[i], into, blocks, numbers, mut out) }
+            }
+        }
+        any = true
+    }
+    any
+}
+
+fn World.find_shadow_casters(mut w: World, light_shadow: LightShadowView, motion: CasterMotion, drawn: u32) {
+    w.light_shadows.clear_casters()
+    for r in 0..w.instance_runs.len() {
+        w.light_shadows.near_groups.clear()
+        w.instance_bounds.close_by(w.instance_runs[r], w.instance_bounds.dynamic_spans[r], light_shadow, motion, drawn, mut w.light_shadows.near_groups)
+        if w.light_shadows.near_groups.is_empty() { continue }
+        let instance_run = w.instance_runs[r]
+        let mesh_index = instance_run.mesh.to_u64()
+        if w.surface_pipelines[mesh_index].visible_sides > 0 { continue }
+        if w.is_skinned(instance_run.mesh) {
+            w.instance_bounds.around(w.light_shadows.near_groups, w.skinned_meshes[mesh_index - w.skinned_meshes.len()].instances[0..instance_run.count], light_shadow, 0.0, { _ => false }, mut w.light_shadows.visible_groups)
+        } else {
+            let (emissive_shell, meter) = (w.light_shadows.emissive_shells[mesh_index], w.units_per_meter)
+            if emissive_shell is .Glowing { continue }
+            w.instance_bounds.around(w.light_shadows.near_groups, w.current_instances[mesh_index][0..instance_run.count], light_shadow, CONTACT_TOLERANCE * meter, { transform => emissive_shell.contains_light(light_shadow.position, transform, meter) }, mut w.light_shadows.visible_groups)
+        }
+        w.light_shadows.add(.Instances(r))
+    }
+    if motion is .Static | .All { w.find_static_batches(light_shadow) }
+    if motion == .Static { return }
+    if aion.world.shader_features.HAS_SKINNING { w.find_animated_instances(light_shadow) }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS { w.find_instance_shader_draws(light_shadow) }
+}
+
+fn World.find_animated_instances(mut w: World, light_shadow: LightShadowView) {
+    for mesh_index in 0..w.instances.len() {
+        if w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].visible_sides > 0 { continue }
+        let (count, at) = (w.instances[mesh_index].instances.len(), 0u64)
+        while at < count {
+            push_visible_faces(mut w.light_shadows.visible_groups, at, light_shadow.sees(bounds_at(w.instances[mesh_index], at, light_shadow.position)), within(ALL_LANES, count - at))
+            at += SIMD_WIDTH
+        }
+        w.light_shadows.add(.SkinnedMesh(mesh_index))
+    }
+}
+
+fn World.find_instance_shader_draws(mut w: World, light_shadow: LightShadowView) {
+    for i in 0..w.shader_instances.len() {
+        let .InstanceShader(pipelines) = w.instance_movements[w.shader_instances[i].mesh.to_u64()] else { continue }
+        if !pipelines.shadow_pipeline { continue }
+        push_visible_faces(mut w.light_shadows.visible_groups, 0, light_shadow.sees(single_sphere(w.shader_instances[i].sphere, light_shadow.position)), 1)
+        w.light_shadows.add(.InstanceShader(i))
+    }
+}
+
+@inline(always)
+fn push_visible_faces(mut visible_groups: [Vec<VisibleGroup>; 6], at: u64, sides: [u32; 6], static_batches: u32) {
+    for k in 0..CUBE_FACES { if sides[k] & static_batches != 0 { visible_groups[k].push(VisibleGroup { index: at.to_u32(), visible: sides[k] & static_batches }) } }
+}
+
+fn LightShadows.clear_casters(mut s: LightShadows) {
+    for k in 0..CUBE_FACES {
+        s.shadow_casters[k].clear()
+        s.visible_groups[k].clear()
+    }
+}
+
+fn LightShadows.add(mut s: LightShadows, caster: CasterSource) {
+    for k in 0..CUBE_FACES {
+        let (before, start) = (s.shadow_casters[k].len(), 0u64)
+        if before > 0 { start = s.shadow_casters[k][before - 1].visible_groups.start + s.shadow_casters[k][before - 1].visible_groups.count }
+        let visible_groups = aion.scene.Span { start, count: s.visible_groups[k].len() - start }
+        if visible_groups.count > 0 { s.shadow_casters[k].push(ShadowCaster { caster, visible_groups, count: count_visible(visible_groups.of(s.visible_groups[k])) }) }
+    }
+}
+
+fn World.light_shadow_caster(w: World, pipelines: SurfacePipelines, motion: CasterMotion, map: u32 = DYNAMIC_SHADOW_PASS) -> u32 { w.light_shadows.environment_pipelines[(pipelines.shadow_caster + map).to_u64()] + if motion == .Static { 0 } else { 1 } }
+
+fn World.draw_shadow_run(w: World, r: u64, shadow_caster: ShadowCaster, k: u64, light_shadow: LightShadowView, motion: CasterMotion, into: aion.scene.Tile, blocks: [u32], mut out: aion.scene.Frame) {
+    let (instance_run, visible_groups) = (w.instance_runs[r], shadow_caster.visible_groups.of(w.light_shadows.visible_groups[k]))
+    let (pipeline_index, mesh_index) = (w.light_shadow_caster(w.surface_pipelines[instance_run.mesh.to_u64()], motion), instance_run.mesh.to_u64())
+    if w.is_skinned(instance_run.mesh) {
+        let skinned_mesh = mesh_index - w.skinned_meshes.len()
+        let skinned_instances = out.pick_skinned(shadow_caster.count) { mut room => w.instance_bounds.visible_instances(w.skinned_meshes[skinned_mesh].instances[0..instance_run.count], visible_groups, mut room) }
+        out.draw_in(into, pipeline_index, blocks, .Skinned { mesh: skinned_mesh.to_u32(), instances: skinned_instances })
+        return
+    }
+    let instances = out.pick(shadow_caster.count) { mut room => w.instance_bounds.visible_instances(w.current_instances[mesh_index][0..instance_run.count], visible_groups, mut room) }
+    out.draw_in(into, pipeline_index, blocks, .Instances { mesh: shadow_mesh(w.pieces.each[instance_run.mesh_piece], instance_run.max_radius, light_shadow.range / light_shadow.tile_size.to_f32() * MIN_CASTER_TEXELS), instances })
+}
+
+fn World.draw_animated_shadow_casters(w: World, mesh_index: u64, shadow_caster: ShadowCaster, k: u64, into: aion.scene.Tile, blocks: [u32], mut out: aion.scene.Frame) {
+    let selected = out.choose(shadow_caster.count) { mut room =>
+        let count = write_visible(shadow_caster.visible_groups.of(w.light_shadows.visible_groups[k]), mut room)
+        for i in 0..count { room[i] = w.instances[mesh_index].instances[room[i].to_u64()] }
+        count
+    }
+    out.draw_in(into, w.light_shadow_caster(w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()], .Dynamic), blocks, .Animated { mesh: mesh_index.to_u32(), instances: selected })
+}
+
+fn World.draw_instance_shader_shadow(w: World, shader_instances: aion.scene.InstanceShaderInstances, into: aion.scene.Tile, blocks: [u32], numbers: u32, mut out: aion.scene.Frame) {
+    let .InstanceShader(pipelines) = w.instance_movements[shader_instances.mesh.to_u64()] else { return }
+    let (pipeline_index, geometry) = (w.light_shadow_caster(pipelines.pipelines, .Dynamic), aion.scene.DrawGeometry.InstanceShader { mesh: shader_instances.mesh, count: shader_instances.count })
+    if pipelines.row(numbers, shader_instances) is .Some(own) {
+        if w.light_shadows.has_area_shadows { out.draw_in(into, pipeline_index, [blocks[0], own, blocks[1]], geometry) } else { out.draw_in(into, pipeline_index, [blocks[0], own], geometry) }
+    } else { out.draw_in(into, pipeline_index, blocks, geometry) }
+}
+
+fn InstanceBounds.close_by(c: InstanceBounds, instance_run: InstanceRun, strays: aion.scene.Span, light_shadow: LightShadowView, motion: CasterMotion, drawn: u32, mut close: Vec<VisibleGroup>) {
+    let end = instance_run.start + instance_run.count
+    if motion == .Dynamic {
+        for at in strays.of(c.dynamic_slots) {
+            let seen = within(c.spheres(at.to_u64(), light_shadow.position).touches(light_shadow.range) & ~c.static_mask(at.to_u64(), drawn), end - at.to_u64())
+            if seen != 0 { close.push(VisibleGroup { index: at, visible: seen }) }
+        }
+        return
+    }
+    let (instance_group, last) = (instance_run.start / SIMD_WIDTH, (end + SIMD_WIDTH - 1) / SIMD_WIDTH)
+    while instance_group < last {
+        let instance_groups = within(c.groups.spheres(instance_group, light_shadow.position).touches(light_shadow.range), last - instance_group)
+        while instance_groups != 0 {
+            let at = (instance_group + instance_groups.trailing_zeros().to_u64()) * SIMD_WIDTH
+            instance_groups &= instance_groups - 1
+            close.push(VisibleGroup { index: at.to_u32(), visible: within(if motion == .Static { c.static_mask(at, drawn) } else { ALL_LANES }, end - at) })
+        }
+        instance_group += SIMD_WIDTH
+    }
+}
+
+fn InstanceBounds.around<T: Copy>(c: InstanceBounds, close: Vec<VisibleGroup>, own: [T], light_shadow: LightShadowView, touch: f32, holds: (T) -> bool, mut visible_groups: [Vec<VisibleGroup>; 6]) {
+    for one in close {
+        let at = one.index.to_u64()
+        let sphere = c.spheres(at, light_shadow.position)
+        push_visible_faces(mut visible_groups, at, light_shadow.sees(sphere), one.visible & ~sphere.holders(one.visible, touch, { k => holds(own[c.owners[at + k].to_u64()]) }))
+    }
+}
+
+@inline(always)
+fn Spheres.holders(b: Spheres, near: u32, touch: f32, holds: (u64) -> bool) -> u32 {
+    let (holders, around) = (0u32, near & b.touches(touch))
+    while around != 0 {
+        let k = around.trailing_zeros()
+        if holds(k.to_u64()) { holders |= 1 << k }
+        around &= around - 1
+    }
+    holders
+}
+
+fn InstanceBounds.visible_instances<T: Copy>(c: InstanceBounds, own: [T], visible_groups: [VisibleGroup], mut room: [T]) -> aion.scene.VisibleList {
+    let visible = aion.scene.VisibleList {}
+    for one in visible_groups { c.append_visible(own, one.index.to_u64(), one.visible, mut room, mut visible) }
+    visible
+}
+
+fn EmissiveShell.contains_light(g: EmissiveShell, local_light: [f32; 3], transform: aion.scene.Transform, meter: f32) -> bool {
+    let (middle, extent) = match g {
+        .Solid | .Glowing => return false
+        .Mixed { center, half_size } => (center, half_size)
+    }
+    let rotation_scale = transform.rotation_scale()
+    let size = rotation_scale.sizes
+    let half = [extent[0] * size[0], extent[1] * size[1], extent[2] * size[2]]
+    if sum_of(half) - half[0].max(half[1]).max(half[2]) - half[0].min(half[1]).min(half[2]) > MIN_CASTER_SIZE * meter { return false }
+    let off = rotation_scale.inverse_rotated(add_scaled(local_light, transform.position, -1.0))
+    for k in 0u64..3 { if (off[k] - middle[k] * size[k]).abs() > half[k] + CONTACT_TOLERANCE * meter { return false } }
+    true
+}
+
+fn sum_of(v: [f32; 3]) -> f32 { v[0] + v[1] + v[2] }
+
+fn Mesh.emissive_shell(f: Mesh) -> EmissiveShell {
+    let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for v in f.vertices {
+        for k in 0u64..3 {
+            low[k] = low[k].min(v.position[k])
+            high[k] = high[k].max(v.position[k])
+        }
+    }
+    f.emissive_shell_in(add_scaled(add_scaled([0.0; 3], low, 0.5), high, 0.5), add_scaled(add_scaled([0.0; 3], high, 0.5), low, -0.5))
+}
+
+fn Mesh.emissive_shell_in(f: Mesh, middle: [f32; 3], half: [f32; 3]) -> EmissiveShell {
+    if f.emission_map is .Some(emission) {
+        if emission.texture.is_none() { return .Glowing }
+    } else {
+        if !f.materials.any({ material => material.emission_strength > 0.0 }) { return .Solid }
+        if f.materials.all({ material => material.emission_strength > 0.0 }) { return .Glowing }
+    }
+    .Mixed { center: middle, half_size: half }
+}

@@ -1,0 +1,122 @@
+namespace aion.player.metal
+
+linear struct AntialiasingPass {
+    pipeline_cache: PipelineCache
+    fxaa_prepare: u64
+    formats: Vec<aion.metal.Format>
+    pipelines: Vec<u64>
+    fxaa_params: aion.metal.Buffer<aion.shaders.present.OutputParams>
+    linear_params: aion.metal.Buffer<aion.shaders.present.OutputParams>
+    blank_texture: aion.metal.Texture
+    texture: aion.metal.Texture
+}
+
+const ANTIALIASING_SHADER: str = "aion.shaders.antialiasing"
+const MAX_HALF_FLOAT: f32 = 65504.0
+
+fn fxaa_format(display: aion.metal.Format) -> (aion.metal.Format, f32, f32) {
+    if display == .Rgba16Float { (.Rgba16Float, -MAX_HALF_FLOAT, MAX_HALF_FLOAT) } else { (.Rgba8Unorm, 0.0, 1.0) }
+}
+
+fn whole(fragment: str, format: aion.metal.Format) -> PipelineKey {
+    PipelineKey { vertex_module: ANTIALIASING_SHADER.clone(), fragment_module: ANTIALIASING_SHADER.clone(), state: PipelineState { vertex: "fxaa_vertex", fragment: fragment.clone(), format, depth: .None, samples: 1, vertex_streams: [] } }
+}
+
+fn AntialiasingPass.new(
+    mut gpu: aion.metal.Gpu,
+    size: (u32, u32),
+    display: aion.metal.Format,
+    repeats: bool,
+) -> AntialiasingPass needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let (format, least, most) = fxaa_format(display)
+    let pipeline_cache = PipelineCache.new(repeats)
+    errdefer pipeline_cache.release()
+    let fxaa_prepare = pipeline_cache.request(gpu, whole("fxaa_color_fragment", format))?
+    let fxaa_params = gpu.buffer_of<aion.shaders.present.OutputParams, u32>([aion.shaders.present.FXAA_COLOR, 0, least.to_bits(), most.to_bits()])?
+    errdefer fxaa_params.release()
+    let lit = gpu.buffer_of<aion.shaders.present.OutputParams, u32>([aion.shaders.present.LIGHT, 0, 0, 0])?
+    errdefer lit.release()
+    let blank = gpu.texture(aion.metal.TextureDescriptor { width: 1, height: 1, format: .Rgba8Unorm })?
+    errdefer blank.release()
+    let texture = gpu.texture(aion.metal.TextureDescriptor { width: size.0, height: size.1, format })?
+    errdefer texture.release()
+    let faces: Vec<u64> = [pipeline_cache.request(gpu, whole("fxaa_fragment", .Rgba16Float))?]
+    let formats: Vec<aion.metal.Format> = [.Rgba16Float]
+    if display != .Rgba16Float {
+        faces.push(pipeline_cache.request(gpu, whole("fxaa_fragment", display))?)
+        formats.push(display)
+    }
+    AntialiasingPass { pipeline_cache, fxaa_prepare, formats, pipelines: faces, fxaa_params, linear_params: lit, blank_texture: blank, texture }
+}
+
+fn AntialiasingPass.add_output_format(mut s: AntialiasingPass, gpu: aion.metal.Gpu, format: aion.metal.Format) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if s.formats.contains(format) { return }
+    s.pipelines.push(s.pipeline_cache.request(gpu, whole("fxaa_fragment", format))?)
+    s.formats.push(format)
+}
+
+fn AntialiasingPass.prewarm(mut s: AntialiasingPass, gpu: aion.metal.Gpu) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if !s.pipeline_cache.is_ready() { s.pipeline_cache.prewarm(gpu, Vec.filled(s.pipeline_cache.count(), true), [])? }
+}
+
+fn AntialiasingPass.release(move s: AntialiasingPass) needs { aion.metal.Live } {
+    let AntialiasingPass { pipeline_cache, fxaa_params, linear_params, blank_texture, texture, .. } = s
+    pipeline_cache.release()
+    fxaa_params.release()
+    linear_params.release()
+    blank_texture.release()
+    texture.release()
+}
+
+fn AntialiasingPass.resize(mut s: AntialiasingPass, mut gpu: aion.metal.Gpu, size: (u32, u32)) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let held = s.texture.descriptor()
+    if (held.width, held.height) == size { return }
+    let fresh = gpu.texture(aion.metal.TextureDescriptor { width: size.0, height: size.1, ..held })?
+    std.mem.replace(mut s.texture, fresh).release()
+}
+
+fn AntialiasingPass.draw(
+    s: AntialiasingPass,
+    mut gpu: aion.metal.Gpu,
+    mut encoder: aion.metal.Encoder,
+    resources: SceneResources,
+    canvas: RenderTargetSet,
+    frame: aion.scene.Frame,
+) -> Option<aion.metal.CommitTicket> needs { aion.metal.Live, aion.scene.ComputeSupport } fails { aion.metal.Error } {
+    let cut = resources.draw(mut gpu, mut encoder, canvas, frame, false)?
+    if resources.draws_to_screen() {
+        resources.show(mut encoder, frame, PresentTarget { target: s.texture, signal: s.fxaa_params, last: false })?
+    } else {
+        encoder.render(aion.metal.Pass { color: s.texture.stored(.Clear([0.0; 4])) }) { mut pass =>
+            pass.pipeline(s.pipeline_cache.pipeline_for(s.fxaa_prepare))?
+            pass.fragment_texture(aion.shaders.antialiasing.SOURCE, canvas.hdr_target())?
+            pass.fragment_buffer(aion.shaders.antialiasing.OUTPUT_PARAMS, s.fxaa_params, 0)?
+            pass.draw(3, 1)?
+        }?
+    }
+    cut
+}
+
+fn AntialiasingPass.hdr_target(s: AntialiasingPass, canvas: RenderTargetSet) -> PresentTarget { PresentTarget { target: canvas.hdr_target(), signal: s.linear_params, last: false } }
+
+fn AntialiasingPass.show(
+    s: AntialiasingPass,
+    mut encoder: aion.metal.Encoder,
+    resources: SceneResources,
+    frame: aion.scene.Frame,
+    present_target: PresentTarget,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let format = present_target.target.descriptor().format
+    let .Some(face) = s.formats.find_index({ known => known == format }) else { fail aion.metal.Error { text: "the antialiasing pass was not made for ${format.name()}" } }
+    encoder.render(aion.metal.Pass { color: present_target.target.stored(.Clear([0.0, 0.0, 0.0, 1.0])) }) { mut pass =>
+        pass.pipeline(s.pipeline_cache.pipeline_for(s.pipelines[face]))?
+        pass.fragment_texture(aion.shaders.antialiasing.SOURCE, s.texture)?
+        match resources.overlay() {
+            .Some(words) => pass.fragment_texture(aion.shaders.antialiasing.HUD, words)?
+            .None => pass.fragment_texture(aion.shaders.antialiasing.HUD, s.blank_texture)?
+        }
+        pass.fragment_buffer(aion.shaders.antialiasing.OUTPUT_PARAMS, present_target.signal, 0)?
+        pass.draw(3, 1)?
+        if present_target.last { resources.bindings.draw_ui(mut pass, frame.ui, format)? } else { resources.draw_text(mut pass, frame)? }
+    }?
+}

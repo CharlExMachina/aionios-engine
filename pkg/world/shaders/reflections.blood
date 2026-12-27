@@ -1,0 +1,784 @@
+namespace aion.world.reflections
+
+pub const NORMAL_ROUGHNESS: u64 = 0
+pub const BLURRED: u64 = 1
+pub const FIRST_LIGHT: u64 = 2
+pub const FIRST_GUIDE: u64 = 3
+pub const REFLECTION: u64 = 8
+pub const GROUND_NEAR: u64 = 5
+pub const GROUND_WIDE: u64 = 6
+pub const NEAR: u64 = 5
+pub const WIDE: u64 = 6
+pub const GROUND_CELLS: u32 = 256
+priv const WHOLE_CELLS: u32 = aion.world.light.OVERHEAD_TEXELS
+pub const LIGHT: u64 = 0
+pub const GUIDE: u64 = 1
+pub const HALF_LIGHT: u64 = 2
+pub const HALF_GUIDE: u64 = 3
+pub const LIGHT_1: u64 = 4
+pub const LIGHT_2: u64 = 5
+pub const LIGHT_3: u64 = 6
+pub const LIGHT_4: u64 = 7
+pub const LIGHT_5: u64 = 8
+pub const LIGHT_6: u64 = 9
+pub const GUIDE_1: u64 = 10
+pub const GUIDE_2: u64 = 11
+pub const GUIDE_3: u64 = 12
+pub const GUIDE_4: u64 = 13
+pub const GUIDE_5: u64 = 14
+pub const GUIDE_6: u64 = 15
+pub const LOCAL_LIGHTS: u64 = 5
+pub const MATERIAL_ROWS: u64 = 6
+pub const MOST_LOCAL_LIGHTS: u32 = 64
+pub const LOCAL_LIGHT_PLACE: u32 = 0
+pub const LOCAL_LIGHT_COLOR: u32 = 1
+pub const LOCAL_LIGHT_SIZE: u32 = 2
+pub const LIGHT_SHADOW_ROWS: u32 = 3
+pub const ROWS: u32 = 17
+pub const BASE_COLOR_MAP_KIND: f32 = 1.0
+pub const EMISSION_MAP_KIND: f32 = 2.0
+pub const PANORAMA: bool = aion.world.light.PANORAMA_SKY
+pub const LIGHT_PROFILES: bool = aion.world.light.LIGHT_PROFILES
+priv const MAX_RAY_DISTANCE: f32 = 2000.0
+priv const RAY_OFFSET: f32 = 0.005
+priv const BLUR_SAMPLES: u32 = 8
+priv const SPARSE_BLUR_RADIUS: f32 = 2.0
+priv const SMOOTH_NORMAL_TOLERANCE: f32 = 0.002
+priv const LIGHT_HIT_MARGIN: f32 = 1.1
+priv const ROUGH_NORMAL_TOLERANCE: f32 = 0.04
+priv const VARYING_NORMAL: f32 = 32.0
+priv const RESOLVED_BIT: f32 = 64.0
+priv const CURVED_SURFACE_RAYS: u32 = 3
+priv const SHARP_BLUR_RADIUS: f32 = 1.0
+priv const MIN_ROUGH_REFLECTION: f32 = 0.3
+pub const WORKGROUP_SIZE: u32 = 16
+priv const GROUND_FALLOFF: f32 = 0.3
+priv const MAX_RADIANCE: f32 = 64.0
+priv const HEMISPHERE_SAMPLES: [simd<f32, 4>; 12] = [
+    shade.vec4(0.00000, 1.00000, 0.00000, 0.50),
+    shade.vec4(0.87150, 0.44721, 0.20120, 0.08),
+    shade.vec4(0.07795, 0.44721, 0.89102, 0.73),
+    shade.vec4(-0.82332, 0.44721, 0.34948, 0.31),
+    shade.vec4(-0.58680, 0.44721, -0.67503, 0.92),
+    shade.vec4(0.46066, 0.44721, -0.76667, 0.54),
+    shade.vec4(0.00000, -1.00000, 0.00000, 0.42),
+    shade.vec4(-0.87150, -0.44721, -0.20120, 0.19),
+    shade.vec4(-0.07795, -0.44721, -0.89102, 0.85),
+    shade.vec4(0.82332, -0.44721, -0.34948, 0.62),
+    shade.vec4(0.58680, -0.44721, 0.67503, 0.27),
+    shade.vec4(-0.46066, -0.44721, 0.76667, 0.96)
+]
+priv const NEIGHBOR_OFFSETS: [simd<f32, 2>; 4] = [shade.vec2(1.0, 0.0), shade.vec2(0.0, 1.0), shade.vec2(-1.0, 0.0), shade.vec2(0.0, -1.0)]
+priv const GOLDEN_ANGLE_ROTATION: simd<f32, 2> = shade.vec2(-0.7373688, 0.6754903)
+
+@repr(C) @derive(Copy, shade.UniformRows)
+pub struct LocalLights { pub count: simd<f32, 4>, pub each: [simd<u32, 4>; 192] }
+
+@derive(Copy)
+struct ReflectionPoint { position: simd<f32, 4>, normal: simd<f32, 4>, view_ray: simd<f32, 4>, distance: f32, softness: f32 }
+
+fn reflection_point(own: simd<f32, 4>, pixel: simd<f32, 2>, frame: aion.world.light.FrameUniforms) -> ReflectionPoint {
+    let ahead = shade.normalize(aion.world.light.ray(shade.vec4(pixel.lane(0), pixel.lane(1), 0.0, 0.0), frame))
+    ReflectionPoint { position: shade.with_w(shade.xyz(frame.camera_position) + ahead * own.lane(3), 1.0), normal: shade.with_w(aion.world.light.octahedral_decode(shade.xy(own)), 0.0), view_ray: shade.with_w(ahead, 0.0), distance: own.lane(3), softness: roughness_of(own) }
+}
+
+@derive(shade.BindGroup)
+pub struct ReflectionSceneTextures {
+    pub overhead_shadow: shade.DepthTexture
+    pub ground_near: shade.Texture
+    pub ground_wide: shade.Texture
+    @shade.BindGroup(variant: "PANORAMA") pub coarser: shade.Texture
+    @shade.BindGroup(variant: "PANORAMA") pub trilinear: shade.Sampler
+}
+
+fn reflected_sky(d: simd<f32, 4>, normal: simd<f32, 4>, blur: f32, scene_textures: ReflectionSceneTextures, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment) -> simd<f32, 4> {
+    if PANORAMA {
+        if aion.world.environment.is_panorama(frame, environment) { return aion.world.light.sample_panorama(frame, d, blur, scene_textures.coarser, scene_textures.trilinear) }
+    }
+    aion.world.environment.reflected_sky(d, normal, blur, frame, environment)
+}
+
+fn reflected_sky_light(s: aion.world.light.SurfaceData, scene_textures: ReflectionSceneTextures, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment) -> aion.world.light.SkyLight {
+    if PANORAMA {
+        if aion.world.environment.is_panorama(frame, environment) { return aion.world.light.panorama_light(s, frame, scene_textures.coarser, scene_textures.trilinear) }
+    }
+    aion.world.environment.sky_light(s, frame, environment)
+}
+
+fn apply_reflected_fog(c: simd<f32, 4>, at: simd<f32, 4>, view: simd<f32, 4>, away: f32, scene_textures: ReflectionSceneTextures, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment) -> simd<f32, 4> {
+    if PANORAMA {
+        if frame.aureole.lane(3) < 0.0 && shade.has_feature(aion.world.Feature.Fog.bit()) { return aion.world.environment.panorama_fog(c, at, view, away, frame, environment, scene_textures.coarser, scene_textures.trilinear) }
+    }
+    aion.world.environment.apply_fog(c, at, view, away, frame, environment)
+}
+
+fn ground_height(cell: simd<f32, 2>, overhead_depth: shade.Texture, frame: aion.world.light.FrameUniforms) -> f32 { aion.world.light.overhead_height_at_texel(cell, overhead_depth, frame) - frame.camera_position.lane(1) }
+
+fn first_cell(frame: aion.world.light.FrameUniforms) -> simd<f32, 2> {
+    let own = shade.xy(aion.world.light.is_below_overhead(shade.xyz(frame.camera_position), frame.overhead_view)) * WHOLE_CELLS.to_f32()
+    shade.vec2(own.lane(0).floor(), own.lane(1).floor()) - 0.5 * GROUND_CELLS.to_f32()
+}
+
+fn sun_shadow_at(cell: simd<f32, 2>, height: f32, static: StaticShadowMaps, shadow_compare: shade.Sampler, frame: aion.world.light.FrameUniforms) -> f32 {
+    let wide = 2.0 * frame.overhead_view.lane(3)
+    let off = (cell + 0.5) / WHOLE_CELLS.to_f32() - 0.5
+    let at = shade.vec3(frame.overhead_view.lane(0) + off.lane(0) * wide, frame.camera_position.lane(1) + height + 0.05 * frame.ao.lane(2), off.lane(1) * wide - frame.overhead_view.lane(1))
+    1.0 - aion.world.light.sun_occlusion(at, static.static_shadow_near, static.static_shadow_mid, static.static_shadow_far, shadow_compare, frame)
+}
+
+@derive(shade.BindGroup)
+pub struct StaticShadowMaps {
+    pub static_shadow_near: shade.DepthTexture
+    pub static_shadow_mid: shade.DepthTexture
+    pub static_shadow_far: shade.DepthTexture
+}
+
+pub fn ground_clipmap_compute(
+    overhead_depth: shade.Texture,
+    static: StaticShadowMaps,
+    shadow_compare: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+    mut near: shade.StorageTexture,
+    mut wide: shade.StorageTexture,
+    thread: simd<u32, 4>,
+) {
+    let place = shade.uvec2(thread.lane(0), thread.lane(1))
+    let own = shade.vec2(thread.lane(0).to_f32(), thread.lane(1).to_f32())
+    near.write(place, ground_cell(first_cell(frame) + own, overhead_depth, static, shadow_compare, frame))
+    wide.write(place, ground_block(own * 4.0, overhead_depth, static, shadow_compare, frame))
+}
+
+fn ground_cell(cell: simd<f32, 2>, overhead_depth: shade.Texture, static: StaticShadowMaps, shadow_compare: shade.Sampler, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let height = ground_height(cell, overhead_depth, frame)
+    shade.vec4(height, 0.0, sun_shadow_at(cell, height, static, shadow_compare, frame), 1.0)
+}
+
+fn ground_block(cell: simd<f32, 2>, overhead_depth: shade.Texture, static: StaticShadowMaps, shadow_compare: shade.Sampler, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let sum: f32 = 0.0
+    let square: f32 = 0.0
+    let light: f32 = 0.0
+    for i in 0u32..16 {
+        let own = cell + shade.vec2((i % 4).to_f32(), (i / 4).to_f32())
+        let height = ground_height(own, overhead_depth, frame)
+        sum += height * 0.0625
+        square += height * height * 0.0625
+        if i % 5 == 0 { light += sun_shadow_at(own, height, static, shadow_compare, frame) * 0.25 }
+    }
+    shade.vec4(sum, (square - sum * sum).max(0.0).sqrt(), light, 1.0)
+}
+
+fn sample_ground(q: simd<f32, 4>, fine: bool, scene_textures: ReflectionSceneTextures, bilinear: shade.Sampler, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let uv = shade.xy(aion.world.light.is_below_overhead(q, frame.overhead_view))
+    if fine {
+        let at = (uv * WHOLE_CELLS.to_f32() - first_cell(frame)) / GROUND_CELLS.to_f32()
+        if is_within(at, shade.vec2(1.0, 1.0)) { return scene_textures.ground_near.sample_level(bilinear, at, 0.0) }
+    }
+    scene_textures.ground_wide.sample_level(bilinear, uv, 0.0)
+}
+
+fn ground_occlusion(ground: simd<f32, 4>, height: f32, far: f32) -> f32 {
+    let even = GROUND_FALLOFF * far + 1.2 * ground.lane(1)
+    shade.smoothstep(-even, even, ground.lane(0) - height)
+}
+
+fn sky_visibility(at: simd<f32, 4>, normal: simd<f32, 4>, scene_textures: ReflectionSceneTextures, bilinear: shade.Sampler, shadow_compare: shade.Sampler, frame: aion.world.light.FrameUniforms) -> f32 {
+    if frame.ao.lane(3) <= 0.0 { return 1.0 }
+    let meter = frame.ao.lane(2)
+    let off = at - shade.xyz(frame.camera_position)
+    let edge = aion.world.light.OVERHEAD_VIEW_FADE * frame.overhead_view.lane(3)
+    let left = shade.smoothstep(0.7 * edge, edge, shade.dot(off, off).sqrt())
+    if left >= 1.0 { return 1.0 }
+    let from = at + normal * (0.01 * meter)
+    let high = from.lane(1) - frame.camera_position.lane(1)
+    let high_up = shade.vec2(0.0, 0.001)
+    let low_down = shade.vec2(0.0, 0.0)
+    let whole: f32 = 0.0
+    for i in 0u32..12 {
+        let d = shade.xyz(HEMISPHERE_SAMPLES[i])
+        let other = HEMISPHERE_SAMPLES[i].lane(3)
+        let part = shade.dot(normal, d)
+        if part > 0.0 {
+            whole += part
+            if i < 6 {
+                let step = from + d * (meter * (0.1 + 1.2 * other))
+                let rise = (sample_ground(step, true, scene_textures, bilinear, frame).lane(0) - high).max(0.1 * meter)
+                let roof = aion.world.light.overhead_coverage(shade.vec3(step.lane(0), from.lane(1) + 0.05 * meter, step.lane(2)), scene_textures.overhead_shadow, shadow_compare, frame)
+                if roof > 0.0 {
+                    let under = (0.8 * rise / d.lane(1)).clamp(0.8 * meter, 4.0 * meter)
+                    let lifted = shade.vec3(d.lane(0) * under, 0.0, d.lane(2) * under)
+                    let height = shade.vec3(from.lane(0), from.lane(1) + 0.8 * rise, from.lane(2))
+                    roof *= 0.5 * (aion.world.light.overhead_coverage(height + lifted * 0.5, scene_textures.overhead_shadow, shadow_compare, frame) + aion.world.light.overhead_coverage(height + lifted, scene_textures.overhead_shadow, shadow_compare, frame))
+                }
+                let far = meter * (3.0 + 6.0 * other)
+                let hit = roof.max(ground_occlusion(sample_ground(from + d * far, false, scene_textures, bilinear, frame), high + d.lane(1) * far, far))
+                high_up = high_up + shade.vec2(1.0 - hit, 1.0) * part
+            } else {
+                let far = meter * (0.5 + 5.0 * other)
+                let ground = sample_ground(from + d * far, other < 0.3, scene_textures, bilinear, frame)
+                let inside = ground_occlusion(ground, high + d.lane(1) * far, far)
+                low_down = low_down + shade.vec2(1.0 - inside, (1.0 - aion.world.light.OVERHEAD_LIGHT_LOSS) * inside) * ((1.0 - frame.ao.lane(1) * shade.mix1(1.0 - ground.lane(2), 1.0, inside)) * part)
+            }
+        }
+    }
+    shade.mix1(aion.world.light.sky_visibility(high_up, low_down, shade.smoothstep(0.0, 0.25 * whole, high_up.lane(1)), whole), 1.0, left)
+}
+
+@derive(shade.BindGroup)
+pub struct WithLocalLights {
+    pub local_lights: LocalLights
+    @shade.BindGroup(variant: "LIGHT_PROFILES") pub profiles: [simd<u32, 4>; 4096]
+}
+
+fn local_light_share(own: simd<u32, 4>, off: simd<f32, 4>, lit: WithLocalLights) -> f32 {
+    if LIGHT_PROFILES { if aion.world.light.is_spot_light(own) && aion.world.light.has_ies_profile(own) { return aion.world.light.ies_falloff(lit.profiles, own, off) } }
+    aion.world.light.spot_falloff(own, off)
+}
+
+struct ReflectedLight { light: simd<f32, 4>, direction: simd<f32, 4> }
+
+fn light_arrives(each: ReflectedLight, from: simd<f32, 4>, ray_scene: aion.rays.ray_query.RayScene) -> simd<f32, 4> {
+    if each.light.lane(3) > 0.0 && aion.rays.ray_query.is_open(ray_scene, shade.with_w(from, 0.0), each.direction, aion.rays.ray_query.SHADING) { return each.light }
+    shade.vec4(0.0, 0.0, 0.0, 0.0)
+}
+
+fn sum_local_lights(p: aion.world.light.ShadingPoint, s: aion.world.light.SurfaceData, from: simd<f32, 4>, lit: WithLocalLights, ray_scene: aion.rays.ray_query.RayScene, environment: aion.world.environment.Environment) -> simd<f32, 4> {
+    let one = ReflectedLight { light: shade.vec4(0.0, 0.0, 0.0, 0.0), direction: shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let two = one
+    let three = one
+    let all = shade.splat3(0.0)
+    for k in 0u32..lit.local_lights.count.lane(0).to_u32() {
+        let local_light = shade.from_bits(lit.local_lights.each[k * LIGHT_SHADOW_ROWS])
+        let off = shade.xyz(local_light) - shade.xyz(p.world_position)
+        let share = shade.dot(off, off) * local_light.lane(3)
+        let up = shade.dot(off, shade.xyz(s.normal))
+        if share < 1.0 && (up > 0.0 || environment.shaded_zenith.lane(3) > 0.0) {
+            let size = shade.from_bits(lit.local_lights.each[k * LIGHT_SHADOW_ROWS + LOCAL_LIGHT_SIZE]).lane(0)
+            let color = aion.world.light.light_color(lit.local_lights.each[k * LIGHT_SHADOW_ROWS + LOCAL_LIGHT_COLOR]) * local_light_share(lit.local_lights.each[k * LIGHT_SHADOW_ROWS + LOCAL_LIGHT_COLOR], off, lit) * (aion.world.light.edge_fade(share) / share.max(size * size * local_light.lane(3)))
+            let away = shade.dot(off, off).sqrt()
+            let gift = aion.world.environment.local_light_radiance(p, s, off / away, color, shade.splat3(0.0), environment)
+            let bright = aion.world.light.bright(gift)
+            all = all + gift
+            if bright > three.light.lane(3) {
+                three = ReflectedLight { light: shade.with_w(gift, bright), direction: shade.with_w(off / away, (away - size).clamp(0.0, away * 0.98)) }
+                if bright > two.light.lane(3) {
+                    let less = two
+                    two = three
+                    three = less
+                }
+                if two.light.lane(3) > one.light.lane(3) {
+                    let less = one
+                    one = two
+                    two = less
+                }
+            }
+        }
+    }
+    if lit.local_lights.count.lane(1) <= 0.0 { return all }
+    let asked = one.light + two.light + three.light
+    let open = light_arrives(one, from, ray_scene) + light_arrives(two, from, ray_scene) + light_arrives(three, from, ray_scene)
+    shade.xyz(open) + (all - shade.xyz(asked)) * (open.lane(3) / asked.lane(3).max(0.000001))
+}
+
+fn light_glints(glow: simd<f32, 4>, at: simd<f32, 4>, eye: simd<f32, 4>, lit: WithLocalLights) -> simd<f32, 4> {
+    let left = glow
+    for k in 0u32..lit.local_lights.count.lane(0).to_u32() {
+        let local_light = shade.from_bits(lit.local_lights.each[k * LIGHT_SHADOW_ROWS])
+        let size = shade.from_bits(lit.local_lights.each[k * LIGHT_SHADOW_ROWS + LOCAL_LIGHT_SIZE]).lane(0).max(aion.world.light.LEAST_LIGHT_RADIUS)
+        let deep = shade.xyz(local_light) - at
+        if shade.dot(deep, deep) <= size * size * LIGHT_HIT_MARGIN {
+            let own = lit.local_lights.each[k * LIGHT_SHADOW_ROWS + LOCAL_LIGHT_COLOR]
+            let off = shade.xyz(local_light) - eye
+            let share = shade.dot(off, off) * local_light.lane(3)
+            if share < 1.0 { left = left - aion.world.light.light_color(own) * (local_light_share(own, off, lit) * aion.world.light.edge_fade(share) / (size * size * local_light.lane(3))) }
+        }
+    }
+    left.max(shade.splat3(0.0))
+}
+
+fn shade_hit(
+    point: ReflectionPoint,
+    start: simd<f32, 4>,
+    dir: simd<f32, 4>,
+    hit: aion.rays.ray_query.RayHit,
+    ray_scene: aion.rays.ray_query.RayScene,
+    scene_textures: ReflectionSceneTextures,
+    bilinear: shade.Sampler,
+    shadow_compare: shade.Sampler,
+    material_rows: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    lit: WithLocalLights,
+) -> simd<f32, 4> {
+    let meter = frame.ao.lane(2)
+    let view = -dir
+    let side = if shade.dot(shade.xyz(hit.face_normal), view) < 0.0 { -shade.xyz(hit.face_normal) } else { shade.xyz(hit.face_normal) }
+    let up = if shade.dot(shade.xyz(hit.up), side) < 0.0 { -shade.xyz(hit.up) } else { shade.xyz(hit.up) }
+    let lobe = point.softness * point.softness
+    let wide = (frame.ground_color.lane(3) * (point.distance + hit.distance) + 2.0 * lobe * hit.distance) / shade.dot(side, view).max(0.1).sqrt()
+    let stride = if aion.world.light.IRIDESCENCE { ROWS + aion.world.iridescence.ROWS } else { ROWS }
+    let row = hit.model * stride
+    let index = if hit.kind < aion.world.light.MATERIALS_PER_MESH { hit.kind } else { 0 }
+    let kind = material_rows[row + index]
+    let glow = material_rows[row + ROWS - 1]
+    let color = shade.xyz(hit.color) * shade.xyz(aion.rays.ray_query.sample_base_color(ray_scene, hit, aion.rays.ray_query.COLOR, wide))
+    let made = shade.vec4(1.0, 1.0, 1.0, 1.0)
+    if glow.lane(3) >= BASE_COLOR_MAP_KIND { made = aion.rays.ray_query.sample_base_color(ray_scene, hit, aion.rays.ray_query.METALLIC_ROUGHNESS, wide) }
+    let at = start + dir * hit.distance
+    let from = at + side * (RAY_OFFSET * meter + 0.0005 * hit.distance)
+    let p = aion.world.light.ShadingPoint {
+        pixel: shade.vec4(0.0, 0.0, 0.0, 0.0)
+        world_position: shade.with_w(at, 1.0)
+        normal: shade.with_w(up, 0.0)
+        view: shade.with_w(view, 0.0)
+        color: shade.with_w(color, 1.0)
+        distance: hit.distance
+        face_normal: shade.with_w(side, 0.0)
+        curvature_radius: 0.0
+        terminator_offset: 0.0
+        normal_variance: lobe * lobe
+        ramp: aion.world.environment.ramp_params(0.0, environment)
+        shading: kind.lane(3)
+        mapped_normal: shade.with_w(up, 0.0)
+        metallic_roughness: made
+        layers: aion.world.material_layers.no_layers()
+    }
+    let rough = kind.lane(0) * made.lane(1)
+    let metal = kind.lane(1) * made.lane(2)
+    let s = aion.world.light.surface(p.normal, p.view, p.color, rough, metal, p.normal_variance)
+    if aion.world.light.IRIDESCENCE {
+        let first = row + ROWS + aion.world.iridescence.ROWS_PER_MATERIAL * index
+        let coating = material_rows[first]
+        if coating.lane(0) > 0.0 {
+            let base = material_rows[first + aion.world.iridescence.BASE_ROW]
+            let film = aion.world.iridescence.film_layer(coating, 1.0, 1.0)
+            if aion.rays.ray_query.HARDWARE_RAYS && base.lane(3) > 0.0 {
+                let basis = row + ROWS + aion.world.iridescence.ROWS_PER_MATERIAL * aion.world.light.MATERIALS_PER_MESH
+                let shift = material_rows[basis + aion.world.iridescence.UV_OFFSET_ROW]
+                let share = aion.world.iridescence.transform_uv(hit.uv, material_rows[basis], shade.xy(shift))
+                let thick = aion.world.iridescence.transform_uv(hit.uv, material_rows[basis + aion.world.iridescence.THICKNESS_ROW], shade.zw(shift))
+                let a = ray_scene.models.hit_texture(hit.model, aion.rays.ray_query.METALLIC_ROUGHNESS, share, wide * hit.roughness)
+                let b = ray_scene.models.hit_texture(hit.model, aion.rays.ray_query.METALLIC_ROUGHNESS, thick, wide * hit.roughness)
+                film = aion.world.iridescence.film_layer(coating, a.lane(0), b.lane(3))
+            }
+            s = aion.world.material_layers.surface(p, aion.world.material_layers.empty_layers(shade.with_w(shade.xyz(base), 1.0), film), color, rough, metal)
+        }
+    }
+    let light = aion.world.environment.unlit_color(p, environment).all
+    if !aion.world.environment.is_unlit(p) {
+        let sun: f32 = 0.0
+        if aion.world.environment.receives_light(shade.dot(up, shade.xyz(frame.sun_direction)), p, environment) {
+            if frame.post_process.lane(3) < 0.0 || aion.rays.ray_query.is_open(ray_scene, shade.with_w(from, 0.0), shade.with_w(shade.xyz(frame.sun_direction), MAX_RAY_DISTANCE * meter), aion.rays.ray_query.SOLID) { sun = 1.0 }
+        }
+        let sky = reflected_sky_light(s, scene_textures, frame, environment)
+        let day = aion.world.environment.shade_daylight(p, s, sun, shade.splat3(1.0), aion.world.environment.reflected_light(s, shade.vec4(0.0, 0.0, 0.0, 0.0), sky), sky, frame, environment)
+        light = aion.world.environment.apply_camera_light(p, day.local_lights(sum_local_lights(p, s, from, lit, ray_scene, environment)), environment).all
+        let whole = aion.world.light.bright(shade.xyz(light)).max(0.0001)
+        if light.lane(3) > 0.0 { light = light * (1.0 - (light.lane(3) / whole).min(1.0) * (1.0 - sky_visibility(at, up, scene_textures, bilinear, shadow_compare, frame))) }
+    }
+    let own = color * kind.lane(2)
+    if glow.lane(3) >= EMISSION_MAP_KIND { own = shade.xyz(aion.rays.ray_query.sample_base_color(ray_scene, hit, aion.rays.ray_query.EMISSION, wide)) * shade.xyz(glow) * kind.lane(2) }
+    if aion.world.light.highest(own) > 0.0 { own = light_glints(own, at, shade.xyz(point.position), lit) }
+    apply_reflected_fog(shade.xyz(light) + own, at, view, hit.distance, scene_textures, frame, environment)
+}
+
+fn trace_reflection(
+    own: simd<f32, 4>,
+    pixel: simd<f32, 2>,
+    ray_scene: aion.rays.ray_query.RayScene,
+    scene_textures: ReflectionSceneTextures,
+    bilinear: shade.Sampler,
+    shadow_compare: shade.Sampler,
+    material_rows: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    lit: WithLocalLights,
+) -> simd<f32, 4> {
+    let meter = frame.ao.lane(2)
+    let point = reflection_point(own, pixel, frame)
+    let dir = shade.reflect(shade.xyz(point.view_ray), shade.xyz(point.normal))
+    let from = shade.xyz(point.position) + shade.xyz(point.normal) * (RAY_OFFSET * meter + 0.001 * point.distance)
+    let hit = aion.rays.ray_query.trace_ray(ray_scene, shade.with_w(from, 0.0), shade.with_w(dir, MAX_RAY_DISTANCE * meter), aion.rays.ray_query.SOLID)
+    if hit.distance >= MAX_RAY_DISTANCE * meter { return shade.with_w(reflected_sky(dir, shade.xyz(point.normal), 0.3 * point.softness, scene_textures, frame, environment), 1.0) }
+    let light = shade_hit(point, from, dir, hit, ray_scene, scene_textures, bilinear, shadow_compare, material_rows, frame, environment, lit)
+    shade.with_w(shade.xyz(light), (hit.distance / (hit.distance + point.distance)).max(0.0001))
+}
+
+fn first_pixel(quad: simd<u32, 4>, normal_roughness: shade.Texture) -> simd<u32, 4> {
+    let size = normal_roughness.size()
+    for k in 0u32..4 {
+        let at = shade.uvec2(quad.lane(0) * 2 + (k & 1), quad.lane(1) * 2 + (k >> 1))
+        if at.lane(0).to_f32() < size.lane(0) && at.lane(1).to_f32() < size.lane(1) && normal_roughness.read(at).lane(3) > 0.0 { return at }
+    }
+    shade.uvec2(quad.lane(0) * 2, quad.lane(1) * 2)
+}
+
+fn quad_pixel(block: simd<u32, 4>, k: u32) -> simd<u32, 4> { shade.uvec2(block.lane(0) * 2 + (k & 1), block.lane(1) * 2 + (k >> 1)) }
+
+fn pack_rays(thread: simd<u32, 4>, size: simd<f32, 2>) -> simd<u32, 4> {
+    let from = shade.uvec2(thread.lane(0) & 65520, thread.lane(1) & 65520)
+    if (from.lane(0) + WORKGROUP_SIZE).to_f32() * 2.0 > size.lane(0) || (from.lane(1) + WORKGROUP_SIZE).to_f32() * 2.0 > size.lane(1) { return shade.uvec2(thread.lane(0), thread.lane(1)) }
+    let n = (thread.lane(1) & 15) * WORKGROUP_SIZE + (thread.lane(0) & 15)
+    let k = if n < 64 { 0 } else { 1 + (n - 64) % 3 }
+    let block = if n < 64 { n } else { (n - 64) / 3 }
+    shade.uvec2(from.lane(0) + (block & 7) * 2 + (k & 1), from.lane(1) + (block >> 3) * 2 + (k >> 1))
+}
+
+fn representative_pixel(quad: simd<u32, 4>, guides: shade.Texture) -> simd<u32, 4> {
+    if guides.read(quad).lane(2) > 0.0 { return quad }
+    let block = shade.uvec2(quad.lane(0) >> 1, quad.lane(1) >> 1)
+    for k in 0u32..4 { if guides.read(quad_pixel(block, k)).lane(2) > 0.0 { return quad_pixel(block, k) } }
+    quad
+}
+
+fn clamp_fireflies(light: simd<f32, 4>) -> simd<f32, 4> { shade.with_w(shade.xyz(light) * (MAX_RADIANCE / aion.world.light.highest(shade.xyz(light)).max(MAX_RADIANCE)), 1.0) }
+
+fn roughness_of(own: simd<f32, 4>) -> f32 { own.lane(2).abs() }
+
+fn is_curved(own: simd<f32, 4>) -> bool { own.lane(2) < 0.0 && own.lane(2) > -MIN_ROUGH_REFLECTION }
+
+fn is_rough(own: simd<f32, 4>) -> bool { own.lane(3) > 0.0 && roughness_of(own) >= MIN_ROUGH_REFLECTION }
+
+fn first_rough_pixel(block: simd<u32, 4>, normal_roughness: shade.Texture) -> u32 {
+    for k in 0u32..4 { if is_rough(normal_roughness.read(first_pixel(quad_pixel(block, k), normal_roughness))) { return k } }
+    4
+}
+
+fn pixel_center(pixel: simd<u32, 4>) -> simd<f32, 2> { shade.vec2(pixel.lane(0).to_f32() + 0.5, pixel.lane(1).to_f32() + 0.5) }
+
+fn curvature(pixel: simd<u32, 4>, normal: simd<f32, 4>, normal_roughness: shade.Texture) -> f32 {
+    let x = normal_roughness.read(shade.uvec2(if pixel.lane(0) > 0 { pixel.lane(0) - 1 } else { 1 }, pixel.lane(1)))
+    let y = normal_roughness.read(shade.uvec2(pixel.lane(0), if pixel.lane(1) > 0 { pixel.lane(1) - 1 } else { 1 }))
+    if x.lane(3) <= 0.0 || y.lane(3) <= 0.0 { return 0.0 }
+    let aside = aion.world.light.octahedral_decode(shade.xy(x)) - normal
+    let along = aion.world.light.octahedral_decode(shade.xy(y)) - normal
+    shade.dot(aside, aside).max(shade.dot(along, along)).sqrt().min(0.2)
+}
+
+pub fn trace_compute(
+    ray_scene: aion.rays.ray_query.RayScene,
+    normal_roughness: shade.Texture,
+    scene_textures: ReflectionSceneTextures,
+    bilinear: shade.Sampler,
+    shadow_compare: shade.Sampler,
+    material_rows: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    lit: WithLocalLights,
+    mut half_light: shade.StorageTexture,
+    mut half_guide: shade.StorageTexture,
+    thread: simd<u32, 4>,
+) {
+    let quad = pack_rays(thread, normal_roughness.size())
+    let pixel = first_pixel(quad, normal_roughness)
+    let own = normal_roughness.read(pixel)
+    let asks = own.lane(3) > 0.0
+    let writes = true
+    let is_first = ((quad.lane(0) | quad.lane(1)) & 1) == 0
+    if (is_first && !asks) || (!is_first && is_rough(own)) {
+        let block = shade.uvec2(quad.lane(0) >> 1, quad.lane(1) >> 1)
+        let led = first_rough_pixel(block, normal_roughness)
+        if is_first {
+            if led < 4 {
+                half_light.write(quad, shade.vec4(0.0, 0.0, 0.0, 0.0))
+                half_guide.write(quad, shade.vec4(0.0, 0.0, 0.0, 0.0))
+                quad = quad_pixel(block, led)
+                pixel = first_pixel(quad, normal_roughness)
+                own = normal_roughness.read(pixel)
+                asks = true
+            }
+        } else {
+            let is_led = led == (quad.lane(0) & 1) + (quad.lane(1) & 1) * 2
+            let first = normal_roughness.read(first_pixel(quad_pixel(block, 0), normal_roughness))
+            asks = is_led && first.lane(3) > 0.0
+            writes = asks || !is_led
+        }
+    }
+    let light = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let guide = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if asks {
+        let here = pixel
+        let there = own
+        let k: u32 = if is_curved(own) { CURVED_SURFACE_RAYS } else { 1 }
+        while k > 0 {
+            k -= 1
+            let one = trace_reflection(there, pixel_center(here), ray_scene, scene_textures, bilinear, shadow_compare, material_rows, frame, environment, lit)
+            if light.lane(3) == 0.0 { guide = shade.vec4(own.lane(0), own.lane(1), one.lane(3), own.lane(3)) }
+            light = light + clamp_fireflies(one)
+            if k > 0 {
+                here = quad_pixel(quad, k + 1)
+                there = normal_roughness.read(here)
+                if (there.lane(3) / own.lane(3) - 1.0).abs() >= 0.05 { k = 0 }
+            }
+        }
+        light = light / light.lane(3)
+    }
+    if writes {
+        half_light.write(quad, light)
+        half_guide.write(quad, guide)
+    }
+}
+
+pub fn downsample_compute(light: shade.Texture, guide: shade.Texture, bilinear: shade.Sampler, mut half_light: shade.StorageTexture, mut half_guide: shade.StorageTexture, thread: simd<u32, 4>) {
+    let uv = (shade.vec2(thread.lane(0).to_f32(), thread.lane(1).to_f32()) * 2.0 + 1.0) / light.size()
+    half_light.write(shade.uvec2(thread.lane(0), thread.lane(1)), light.sample_level(bilinear, uv, 0.0))
+    half_guide.write(shade.uvec2(thread.lane(0), thread.lane(1)), guide.sample_level(bilinear, uv, 0.0))
+}
+
+@derive(shade.BindGroup)
+pub struct DenoiserMips {
+    pub light_1: shade.Texture
+    pub light_2: shade.Texture
+    pub light_3: shade.Texture
+    pub light_4: shade.Texture
+    pub light_5: shade.Texture
+    pub light_6: shade.Texture
+    pub guide_1: shade.Texture
+    pub guide_2: shade.Texture
+    pub guide_3: shade.Texture
+    pub guide_4: shade.Texture
+    pub guide_5: shade.Texture
+    pub guide_6: shade.Texture
+}
+
+@derive(Copy)
+struct DenoiserSample { light: simd<f32, 4>, guide: simd<f32, 4> }
+
+fn sample_mip(light: shade.Texture, guide: shade.Texture, bilinear: shade.Sampler, at: simd<f32, 2>, shrunk: f32) -> DenoiserSample {
+    let uv = at / (light.size() * shrunk)
+    DenoiserSample { light: light.sample_level(bilinear, uv, 0.0), guide: guide.sample_level(bilinear, uv, 0.0) }
+}
+
+fn sample_level(level: u32, at: simd<f32, 2>, mips: DenoiserMips, bilinear: shade.Sampler) -> DenoiserSample {
+    if level <= 1 { return sample_mip(mips.light_1, mips.guide_1, bilinear, at, 2.0) }
+    if level == 2 { return sample_mip(mips.light_2, mips.guide_2, bilinear, at, 4.0) }
+    if level == 3 { return sample_mip(mips.light_3, mips.guide_3, bilinear, at, 8.0) }
+    if level == 4 { return sample_mip(mips.light_4, mips.guide_4, bilinear, at, 16.0) }
+    if level == 5 { return sample_mip(mips.light_5, mips.guide_5, bilinear, at, 32.0) }
+    sample_mip(mips.light_6, mips.guide_6, bilinear, at, 64.0)
+}
+
+fn normal_weight(point: ReflectionPoint, guide: simd<f32, 4>, at: simd<f32, 2>, frame: aion.world.light.FrameUniforms) -> f32 {
+    let off = aion.world.light.octahedral_decode(shade.xy(guide)) - shade.xyz(point.normal)
+    let ahead = shade.normalize(aion.world.light.ray(shade.vec4(at.lane(0), at.lane(1), 0.0, 0.0), frame))
+    let aside = shade.xyz(frame.camera_position) + ahead * guide.lane(3) - shade.xyz(point.position)
+    let far = shade.dot(aside, aside).sqrt()
+    let rise = shade.dot(aside, shade.xyz(point.normal)).abs()
+    let a = point.softness * point.softness
+    shade.saturate1(1.5 - shade.dot(off, off) / (0.01 + 4.0 * a * a)) * shade.saturate1(1.5 - rise / (0.01 * point.distance + 0.2 * far))
+}
+
+fn blur_radius(share: f32, wide: f32, small: f32, bend: f32) -> f32 { wide * share / (small + 2.0 * share * bend) }
+
+fn similarity(one: f32, other: f32) -> f32 { shade.saturate1(2.0 * one.min(other) / one.max(other).max(0.0001) - 0.3) }
+
+fn mip_level(wide: f32) -> u32 { (wide.clamp(1.0, 64.0).log2() + 0.5).to_u32() }
+
+fn is_within(at: simd<f32, 2>, size: simd<f32, 2>) -> bool { at.lane(0) >= 0.0 && at.lane(1) >= 0.0 && at.lane(0) < size.lane(0) && at.lane(1) < size.lane(1) }
+
+pub fn denoise_compute(normal_roughness: shade.Texture, mips: DenoiserMips, bilinear: shade.Sampler, frame: aion.world.light.FrameUniforms, mut blurred: shade.StorageTexture, thread: simd<u32, 4>) {
+    let pixel = shade.uvec2(thread.lane(0), thread.lane(1))
+    blurred.write(pixel, denoise(pixel, normal_roughness, mips, bilinear, frame))
+}
+
+fn max_normal_change(quad: simd<u32, 4>, normal: simd<f32, 4>, normal_roughness: shade.Texture) -> f32 {
+    let most: f32 = 0.0
+    for k in 0u32..4 {
+        let place = shade.vec2(quad.lane(0).to_f32() * 2.0 - 1.0 + 3.0 * (k & 1).to_f32(), quad.lane(1).to_f32() * 2.0 - 1.0 + 3.0 * (k >> 1).to_f32())
+        let other = normal_roughness.read(aion.world.light.texel(place, normal_roughness.size()))
+        let off = aion.world.light.octahedral_decode(shade.xy(other)) - normal
+        if other.lane(3) > 0.0 { most = most.max(shade.dot(off, off)) }
+    }
+    most
+}
+
+fn curvature_of(turned: f32) -> f32 { 0.5 * turned.min(0.08).sqrt() }
+
+fn gather_samples(quad: simd<u32, 4>, away: f32, cone: f32, small: f32, bend: f32, mips: DenoiserMips, bilinear: shade.Sampler) -> simd<f32, 4> {
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for k in 0u32..9 {
+        let step = shade.vec2((k % 3).to_f32() - 1.0, (k / 3).to_f32() - 1.0)
+        let one = sample_mip(mips.light_1, mips.guide_1, bilinear, (pixel_center(quad) + step * 1.5) * 2.0, 2.0)
+        let valid = one.light.lane(3)
+        if valid > 0.02 && (one.guide.lane(3) / (valid * away) - 1.0).abs() < 0.05 {
+            let much = blur_radius(one.guide.lane(2) / valid, cone, small, bend)
+            let off = 1.0 + 9.0 * shade.dot2(step, step) / (much * much + 1.6)
+            all = all + one.light * ((1.0 + step.lane(0).abs()) * (1.0 + step.lane(1).abs()) / (off * off))
+        }
+    }
+    shade.xyz(all) / all.lane(3)
+}
+
+fn denoise(quad: simd<u32, 4>, normal_roughness: shade.Texture, mips: DenoiserMips, bilinear: shade.Sampler, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let pixel = first_pixel(quad, normal_roughness)
+    let own = normal_roughness.read(pixel)
+    if own.lane(3) <= 0.0 { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let asked = representative_pixel(quad, mips.guide_1)
+    let seen = mips.light_1.read(asked)
+    let sharp = shade.with_w(shade.xyz(seen) / seen.lane(3), VARYING_NORMAL)
+    let led = mips.guide_1.read(asked) / seen.lane(3)
+    let share = led.lane(2)
+    let cone = 2.0 * roughness_of(own) * roughness_of(own)
+    let small = frame.ground_color.lane(3)
+    if is_curved(own) { return shade.with_w(gather_samples(quad, led.lane(3), cone, small, curvature_of(max_normal_change(quad, aion.world.light.octahedral_decode(shade.xy(own)), normal_roughness)), mips, bilinear), RESOLVED_BIT) }
+    if cone * share < SHARP_BLUR_RADIUS * small { return sharp }
+    let size = normal_roughness.size()
+    let center = pixel_center(pixel)
+    let point = reflection_point(own, center, frame)
+    let turned = max_normal_change(quad, shade.xyz(point.normal), normal_roughness)
+    let bend = curvature_of(turned)
+    if blur_radius(share, cone, small, bend) < SHARP_BLUR_RADIUS { return sharp }
+    let facing = (-shade.dot(shade.xyz(point.normal), shade.xyz(point.view_ray))).clamp(0.05, 1.0)
+    let lean = shade.vec2(shade.dot(shade.xyz(point.normal), shade.xyz(frame.camera_ray_right)), shade.dot(shade.xyz(point.normal), shade.xyz(frame.camera_ray_down)))
+    let steep = shade.dot2(lean, lean).sqrt()
+    let way = if steep > 0.0001 * small { lean / steep } else { shade.vec2(0.0, 1.0) }
+    let aside = shade.vec2(-way.lane(1), way.lane(0)) * facing
+    let grown = facing.sqrt()
+    let near = share
+    let probed = 0.7 * blur_radius(share, cone, small, bend)
+    for k in 0u32..4 {
+        let turn = NEIGHBOR_OFFSETS[k]
+        let at = center + (way * turn.lane(0) + aside * turn.lane(1)) * probed
+        if is_within(at, size) {
+            let one = sample_level(mip_level(probed * grown), at, mips, bilinear)
+            if one.light.lane(3) > 0.02 {
+                let guide = one.guide / one.light.lane(3)
+                if normal_weight(point, guide, at, frame) > 0.5 { near = near.min(guide.lane(2)) }
+            }
+        }
+    }
+    let is_even = if roughness_of(own) >= MIN_ROUGH_REFLECTION { turned < ROUGH_NORMAL_TOLERANCE } else { turned < SMOOTH_NORMAL_TOLERANCE && blur_radius(share, cone, small, bend) >= SPARSE_BLUR_RADIUS }
+    let whole = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let turn = shade.vec2(1.0, 0.0)
+    let low = 0.5 * cone * (1.0 - facing * facing).max(0.0).sqrt() / facing
+    for k in 0u32..BLUR_SAMPLES {
+        let part = (k.to_f32() + 0.5) / BLUR_SAMPLES.to_f32()
+        let square = part / (1.0 - part)
+        let off = square.sqrt().min(3.0)
+        let out = (way * turn.lane(0) + aside * turn.lane(1)) * off
+        let much = (1.0 - low * off * turn.lane(0)).max(0.0)
+        let wide = 0.51 * (1.0 + square.min(9.0)) * grown
+        turn = shade.vec2(turn.lane(0) * GOLDEN_ANGLE_ROTATION.lane(0) - turn.lane(1) * GOLDEN_ANGLE_ROTATION.lane(1), turn.lane(0) * GOLDEN_ANGLE_ROTATION.lane(1) + turn.lane(1) * GOLDEN_ANGLE_ROTATION.lane(0))
+        let far = near
+        let kept = shade.vec4(0.0, 0.0, 0.0, 0.0)
+        let again = true
+        for step in 0u32..2 {
+            let long = blur_radius(far, cone, small, bend)
+            let at = center + out * long
+            let looks = again && is_within(at, size)
+            again = false
+            if looks {
+                let one = sample_level(mip_level(wide * long), at, mips, bilinear)
+                let valid = one.light.lane(3)
+                if valid > 0.02 {
+                    let guide = one.guide / valid
+                    let fits = if step == 0 { 1.0 } else { similarity(guide.lane(2), far) }
+                    kept = kept * (1.0 - fits) + one.light * (normal_weight(point, guide, at, frame) / valid * fits)
+                    again = step == 0 && guide.lane(2) > 1.5 * far
+                    far = far.max(guide.lane(2))
+                }
+            }
+        }
+        whole = whole + kept * much
+    }
+    if whole.lane(3) > 0.01 { shade.with_w(shade.xyz(whole) / whole.lane(3), if is_even { 1.0 } else { VARYING_NORMAL }) } else { sharp }
+}
+
+@derive(shade.BindGroup)
+pub struct HalfResTextures {
+    pub blurred: shade.Texture
+    pub first_light: shade.Texture
+    pub first_guide: shade.Texture
+}
+
+@derive(Copy)
+struct UpsampledLight { light: simd<f32, 4>, min_roughness: f32 }
+
+fn is_uniform(even: simd<f32, 4>) -> bool { even.lane(3) <= 1.001 }
+
+fn blurred_light(pixel: simd<u32, 4>, half_res: HalfResTextures, bilinear: shade.Sampler) -> simd<f32, 4> {
+    half_res.blurred.sample_level(bilinear, pixel_center(pixel) * 0.5 / half_res.blurred.size(), 0.0)
+}
+
+fn upsample(pixel: simd<u32, 4>, own: simd<f32, 4>, normal_roughness: shade.Texture, half_res: HalfResTextures) -> UpsampledLight {
+    let normal = if own.lane(3) > 0.0 { aion.world.light.octahedral_decode(shade.xy(own)) } else { shade.splat3(0.0) }
+    let at = (pixel_center(pixel) - 1.0) * 0.5
+    let first = shade.vec2(at.lane(0).floor(), at.lane(1).floor())
+    let part = at - first
+    let least: f32 = 2.0
+    let wide = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for k in 0u32..4 {
+        let step = shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())
+        let place = aion.world.light.texel(first + step, half_res.blurred.size())
+        let light = half_res.blurred.read(place)
+        if light.lane(3) > 0.0 {
+            let guide = half_res.first_guide.read(place)
+            if guide.lane(2) > 0.0 { least = least.min(guide.lane(2)) } else { guide = normal_roughness.read(first_pixel(place, normal_roughness)) }
+            let off = aion.world.light.octahedral_decode(shade.xy(guide)) - normal
+            let near = (1.0 - (part.lane(0) - step.lane(0)).abs()) * (1.0 - (part.lane(1) - step.lane(1)).abs())
+            wide = wide + shade.with_w(shade.xyz(light), 1.0) * ((near + 0.01) * shade.saturate1(1.2 - 8.0 * shade.dot(off, off)).max(0.001))
+        }
+    }
+    UpsampledLight { light: wide / wide.lane(3).max(0.000001), min_roughness: least }
+}
+
+pub fn upsample_compute(normal_roughness: shade.Texture, half_res: HalfResTextures, bilinear: shade.Sampler, mut reflection: shade.StorageTexture, thread: simd<u32, 4>) {
+    for k in 0u32..4 {
+        let pixel = quad_pixel(shade.uvec2(thread.lane(0), thread.lane(1)), k)
+        let light = blurred_light(pixel, half_res, bilinear)
+        light = if is_uniform(light) { light / light.lane(3).max(0.000001) } else { upsample(pixel, normal_roughness.read(pixel), normal_roughness, half_res).light }
+        reflection.write(pixel, light)
+    }
+}
+
+fn upsample_or_trace(
+    pixel: simd<u32, 4>,
+    ray_scene: aion.rays.ray_query.RayScene,
+    normal_roughness: shade.Texture,
+    half_res: HalfResTextures,
+    scene_textures: ReflectionSceneTextures,
+    bilinear: shade.Sampler,
+    shadow_compare: shade.Sampler,
+    material_rows: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    lit: WithLocalLights,
+) -> simd<f32, 4> {
+    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let own = normal_roughness.read(pixel)
+    if own.lane(3) <= 0.0 || roughness_of(own) >= MIN_ROUGH_REFLECTION || is_uniform(blurred_light(pixel, half_res, bilinear)) { return none }
+    let cone = 2.0 * roughness_of(own) * roughness_of(own)
+    let small = frame.ground_color.lane(3)
+    let half = shade.uvec2(pixel.lane(0) >> 1, pixel.lane(1) >> 1)
+    if is_curved(own) && half_res.blurred.read(half).lane(3) >= RESOLVED_BIT { return none }
+    let all = upsample(pixel, own, normal_roughness, half_res)
+    let bend = curvature(pixel, aion.world.light.octahedral_decode(shade.xy(own)), normal_roughness)
+    if all.min_roughness <= 1.0 && blur_radius(all.min_roughness, cone, small, bend) >= SPARSE_BLUR_RADIUS { return none }
+    let sharp = if ((pixel.lane(0) | pixel.lane(1)) & 1) == 0 {
+        shade.with_w(shade.xyz(half_res.first_light.read(half)), half_res.first_guide.read(half).lane(2))
+    } else {
+        trace_reflection(own, pixel_center(pixel), ray_scene, scene_textures, bilinear, shadow_compare, material_rows, frame, environment, lit)
+    }
+    let much = if all.min_roughness <= 1.0 { shade.smoothstep(SHARP_BLUR_RADIUS, SPARSE_BLUR_RADIUS, blur_radius(sharp.lane(3), cone, small, bend)) } else { 0.0 }
+    shade.with_w(shade.mix(shade.xyz(sharp), shade.xyz(all.light), much), 1.0)
+}
+
+pub fn mirror_compute(
+    ray_scene: aion.rays.ray_query.RayScene,
+    normal_roughness: shade.Texture,
+    half_res: HalfResTextures,
+    scene_textures: ReflectionSceneTextures,
+    bilinear: shade.Sampler,
+    shadow_compare: shade.Sampler,
+    material_rows: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    lit: WithLocalLights,
+    mut reflection: shade.StorageTexture,
+    thread: simd<u32, 4>,
+) {
+    for k in 0u32..4 {
+        let pixel = quad_pixel(shade.uvec2(thread.lane(0), thread.lane(1)), k)
+        let light = upsample_or_trace(pixel, ray_scene, normal_roughness, half_res, scene_textures, bilinear, shadow_compare, material_rows, frame, environment, lit)
+        if light.lane(3) > 0.0 { reflection.write(pixel, light) }
+    }
+}

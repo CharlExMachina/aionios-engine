@@ -1,0 +1,212 @@
+namespace aion.world
+
+const LIGHT_GRID_SIZE: u64 = 128
+priv const LIGHT_DEPTH_SLICES: u64 = 256
+priv const LIGHT_GRID_WORDS: u64 = FIRST_LOCAL_LIGHT - aion.world.light.LightGrid_ROW.across
+const MAX_SHADOWED_LIGHTS: u64 = 128
+const MEDIUM_LOCAL_LIGHTS: u64 = 32
+const LOW_LOCAL_LIGHTS: u64 = 8
+priv const LIGHT_INTENSITY_SCALE: f32 = 0.075
+priv const NEAR: f32 = 1.0 / 64.0
+priv const NIGHT_EXPOSURE: f32 = 14.0
+priv const MIN_VISIBLE_LIGHT: f32 = 1.0 / (255.0 * NIGHT_EXPOSURE)
+const MAX_LIGHT_STRENGTH: f32 = 1000000.0
+const FIRST_LOCAL_LIGHT: u64 = aion.world.light.LightGrid_ROW.each
+const EACH_LOCAL_LIGHT: u64 = aion.world.light.LOCAL_LIGHT_ROWS.to_u64()
+
+struct LocalLights {
+    lights: Vec<aion.scene.Light>
+    previous: Vec<[f32; 4]>
+    clusters: Vec<ClusterRange>
+    arrives: [f32; 3]
+    shadow_casters: Vec<u64>
+    grid_bits: Vec<[u32; 4]>
+    rows: Vec<[f32; 4]>
+    shapes: Vec<[f32; 4]>
+    area_light_rows: Option<u32>
+    has_spot_lights: bool
+}
+
+@derive(Copy)
+struct ClusterRange {
+    local_light: u64
+    columns: (u64, u64)
+    rows: (u64, u64)
+    slices: (u64, u64)
+}
+
+fn LocalLights.new() -> LocalLights { LocalLights { lights: [], previous: [], clusters: [], arrives: [0.0; 3], shadow_casters: [], grid_bits: [], rows: [], shapes: [], area_light_rows: .None, has_spot_lights: false } }
+
+@derive(Copy)
+pub struct LightShape {
+    pub radius: f32 = 0.0
+    pub direction: [f32; 3] = [0.0; 3]
+    pub cone_half_angles: [f32; 2] = [0.0; 2]
+}
+
+pub fn World.draw_light(mut w: World, position: [f32; 3], color: [u8; 4], range: f32, shape: LightShape = LightShape {}) {
+    w.local_lights.lights.push(aion.scene.Light { position, color: srgb_to_linear(color), range, radius: shape.radius, direction: shape.direction, cone_half_angles: shape.cone_half_angles })
+}
+
+priv const COLOR_TEMPERATURES: [[f32; 3]; 9] = [
+    [183.0, 208.0, 255.0]
+    [255.0, 255.0, 255.0]
+    [255.0, 219.0, 180.0]
+    [255.0, 192.0, 125.0]
+    [255.0, 169.0, 81.0]
+    [255.0, 148.0, 43.0]
+    [255.0, 130.0, 0.0]
+    [255.0, 113.0, 0.0]
+    [255.0, 97.0, 0.0]
+]
+
+pub fn kelvin(temperature: f32) -> [u8; 4] requires temperature >= 1500.0 && temperature <= 13000.0 {
+    let at = 13000.0 / temperature - 1.0
+    let from = std.num.min(at.to_u64(), 7)
+    let c = lerp(COLOR_TEMPERATURES[from], COLOR_TEMPERATURES[from + 1], at - from.to_f32())
+    [c[0].round().to_u8(), c[1].round().to_u8(), c[2].round().to_u8(), 255]
+}
+
+pub fn World.draw_light_at(mut w: World, light: aion.scene.Light, transform: aion.scene.Transform) {
+    let rotation_scale = transform.rotation_scale()
+    let toward = rotation_scale.put(light.direction)
+    w.local_lights.lights.push(aion.scene.Light { position: add_scaled(transform.position, rotation_scale.put(light.position), 1.0), range: light.range * rotation_scale.size(), radius: light.radius * rotation_scale.size(), direction: toward, profile: if aion.world.shader_features.LOAD_IES { rotated_profile(light, rotation_scale, toward) } else { .None }, ..light })
+}
+
+fn radiance_of(light: [f32; 3], strength: f32, reach: f32) -> [f32; 3] {
+    let share = strength / (std.f32.PI * LIGHT_INTENSITY_SCALE * reach * reach)
+    [light[0] * share, light[1] * share, light[2] * share]
+}
+
+fn light_from_pack(local_light: aion.pack.Light, strength: f32) -> aion.scene.Light {
+    let light = [local_light.color.0, local_light.color.1, local_light.color.2]
+    let most = light[0].max(light[1]).max(light[2]) * strength / std.f32.PI
+    let reach = local_light.range ?? (most / MIN_VISIBLE_LIGHT).sqrt()
+    aion.scene.Light { position: [local_light.position.0, local_light.position.1, local_light.position.2], color: radiance_of(light, strength, reach), range: reach, direction: [local_light.direction.0, local_light.direction.1, local_light.direction.2], cone_half_angles: [local_light.cone.0, local_light.cone.1] }
+}
+
+pub fn Assets.lights(s: Assets, model: Model, strength: f32) -> Vec<aion.scene.Light> requires strength > 0.0 && strength <= MAX_LIGHT_STRENGTH { [light_from_pack(local_light, strength) for local_light in model.lights.of(s.model_lights)] }
+
+fn edge(x: f32, z: f32, wide: f32, aside: f32) -> f32 {
+    if z > 0.0 { (x / (z * wide) - aside).clamp(-1.0, 1.0) } else if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+fn cluster_range(x: f32, z: f32, reach: f32, wide: f32, aside: f32) -> Option<(u64, u64)> {
+    let outside = x * x + z * z - reach * reach
+    if outside <= 0.0 { return .Some((0, LIGHT_GRID_SIZE - 1)) }
+    let to = outside.sqrt()
+    let (low, high) = (edge(x * to - z * reach, z * to + x * reach, wide, aside), edge(x * to + z * reach, z * to - x * reach, wide, aside))
+    if low >= 1.0 || high <= -1.0 { return .None }
+    .Some((cluster_index(low), cluster_index(high)))
+}
+
+fn cluster_index(x: f32) -> u64 { std.num.min(((x * 0.5 + 0.5) * LIGHT_GRID_SIZE.to_f32()).to_u64(), LIGHT_GRID_SIZE - 1) }
+
+fn LocalLights.find(mut l: LocalLights, eye: [f32; 3], camera_view: CameraView, meter: f32) {
+    let ahead = cross(camera_view.up, camera_view.right)
+    l.clusters.clear()
+    l.arrives = [0.0; 3]
+    for i in 0..l.lights.len() {
+        let (at, reach) = sphere_of(l.lights[i])
+        let off = add_scaled(at, eye, -1.0)
+        let wide = l.lights[i].range * l.lights[i].range
+        l.arrives = add_scaled(l.arrives, l.lights[i].color, LIGHT_INTENSITY_SCALE * wide / (dot(off, off) + NEAR * wide).max(0.000001))
+        let (x, y, z, far) = (dot(off, camera_view.right), dot(off, camera_view.up), dot(off, ahead), dot(off, off).sqrt())
+        let .Some(across) = cluster_range(x, z, reach, camera_view.tan_half_width, camera_view.jitter[0]) else { continue }
+        let .Some(down) = cluster_range(-y, z, reach, camera_view.tan_half_height, -camera_view.jitter[1]) else { continue }
+        l.clusters.push(ClusterRange { local_light: i, columns: across, rows: down, slices: (depth_slice(far - reach, meter), depth_slice(far + reach, meter)) })
+    }
+}
+
+fn LocalLights.nearest(l: LocalLights, most: u64) -> (u64, u64) {
+    if l.clusters.len() <= most { return (LIGHT_DEPTH_SLICES, 0) }
+    let counts: [u64; 256] = [0; 256]
+    for one in l.clusters { counts[one.slices.0] += 1 }
+    let (last, spare) = (0u64, most)
+    while counts[last] <= spare {
+        spare -= counts[last]
+        last += 1
+    }
+    (last, spare)
+}
+
+fn depth_slice(distance: f32, meter: f32) -> u64 { aion.world.light.depth_slice((distance / meter).max(0.0)).to_u64() }
+
+fn LocalLights.toggle_bits(mut l: LocalLights, first: u64, count: u64, from: (u64, u64), word: u64, bit: u32) {
+    l.grid_bits[first + from.0][word] ^= bit
+    if from.1 + 1 < count { l.grid_bits[first + from.1 + 1][word] ^= bit }
+}
+
+fn LocalLights.fill(mut l: LocalLights, first: u64, count: u64) {
+    for i in first + 1..first + count { for word in 0u64..4 { l.grid_bits[i][word] ^= l.grid_bits[i - 1][word] } }
+}
+
+fn LocalLights.sort(mut l: LocalLights, eye: [f32; 3], camera_view: CameraView, meter: f32, view: aion.scene.Viewport, most: u64, wanted: bool) -> bool {
+    l.find(eye, camera_view, meter)
+    l.shadow_casters.clear()
+    l.has_spot_lights = false
+    if l.clusters.is_empty() && !wanted { return false }
+    if l.rows.is_empty() {
+        l.grid_bits = Vec.filled(LIGHT_GRID_WORDS, [0; 4])
+        l.rows = Vec.filled(shade.row_count<aion.world.light.LightGrid>(), [0.0; 4])
+    }
+    for i in 0..LIGHT_GRID_WORDS { l.grid_bits[i] = [0; 4] }
+    let (last, spare) = l.nearest(most)
+    let lit: u64 = 0
+    for i in 0..l.clusters.len() {
+        let cluster_range = l.clusters[i]
+        if cluster_range.slices.0 > last || cluster_range.slices.0 == last && spare == 0 { continue }
+        if cluster_range.slices.0 == last { spare -= 1 }
+        let (word, bit) = (lit / 32, 1u32 << (lit % 32).to_u32())
+        l.toggle_bits(0, LIGHT_GRID_SIZE, cluster_range.columns, word, bit)
+        l.toggle_bits(LIGHT_GRID_SIZE, LIGHT_GRID_SIZE, cluster_range.rows, word, bit)
+        l.toggle_bits(LIGHT_GRID_SIZE * 2, LIGHT_DEPTH_SLICES, cluster_range.slices, word, bit)
+        let light = l.lights[cluster_range.local_light]
+        let aion.scene.Light { position: at, range: reach, radius: size, .. } = light
+        l.rows[FIRST_LOCAL_LIGHT + lit * EACH_LOCAL_LIGHT + aion.world.light.LOCAL_LIGHT_PLACE.to_u64()] = with_w(at, 1.0 / (reach * reach))
+        l.rows[FIRST_LOCAL_LIGHT + lit * EACH_LOCAL_LIGHT + aion.world.light.LOCAL_LIGHT_COLOR.to_u64()] = packed_color(light)
+        l.has_spot_lights = l.has_spot_lights || aion.world.shader_features.HAS_SPOT_LIGHTS && is_spot_light(light)
+        if !l.shapes.is_empty() { l.shapes[lit] = [size, 0.0, 0.0, 0.0] }
+        l.shadow_casters.push(cluster_range.local_light)
+        lit += 1
+    }
+    l.fill(0, LIGHT_GRID_SIZE)
+    l.fill(LIGHT_GRID_SIZE, LIGHT_GRID_SIZE)
+    l.fill(LIGHT_GRID_SIZE * 2, LIGHT_DEPTH_SLICES)
+    let at = aion.world.light.LightGrid_ROW
+    l.rows[at.size] = [LIGHT_GRID_SIZE.to_f32() / view.width.to_f32().max(1.0), LIGHT_GRID_SIZE.to_f32() / view.height.to_f32().max(1.0), 1.0 / meter, SHADOW_NEAR_PLANE * meter]
+    for i in 0..LIGHT_GRID_WORDS { for lane in 0u64..4 { l.rows[at.across + i][lane] = std.f32.from_bits(l.grid_bits[i][lane]) } }
+    true
+}
+
+fn packed_color(light: aion.scene.Light) -> [f32; 4] {
+    let shine = [light.color[0] * LIGHT_INTENSITY_SCALE, light.color[1] * LIGHT_INTENSITY_SCALE, light.color[2] * LIGHT_INTENSITY_SCALE]
+    if aion.world.shader_features.HAS_SPOT_LIGHTS && is_spot_light(light) { pack_light(light, shine) } else { with_w(shine, 0.0) }
+}
+
+fn World.build_light_grid(mut w: World, camera_view: CameraView, view: aion.scene.Viewport, most: u64, numbers: u32, mut out: aion.scene.Frame) -> Option<u32> {
+    if !aion.world.shader_features.HAS_LIGHT_GRID { return .None }
+    let wanted = false
+    for mesh_index in 0..w.instance_counts.len() { wanted = wanted || w.instance_counts[mesh_index] > 0 && w.surface_pipelines[mesh_index].has_custom_shader }
+    if aion.world.shader_features.HAS_SKINNING { for mesh_index in 0..w.instances.len() { wanted = wanted || !w.instances[mesh_index].instances.is_empty() && w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].has_custom_shader } }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS { for shader_instances in w.shader_instances { wanted = wanted || w.instance_movements[shader_instances.mesh.to_u64()] is .InstanceShader(pipelines) && pipelines.pipelines.has_custom_shader } }
+    if aion.world.shader_features.HAS_STATIC_BATCHES { for static_batch in w.static_batches.batches { wanted = wanted || static_batch.is_live && static_batch.batch_meshes.any({ batch_mesh => w.surface_pipelines[w.static_batch_mesh_index(batch_mesh.mesh).to_u64()].has_custom_shader }) } }
+    if aion.world.shader_features.HAS_AREA_SHADOWS && w.light_shadows.has_area_shadows && w.local_lights.shapes.is_empty() { w.local_lights.shapes = Vec.filled(MAX_SHADOWED_LIGHTS, [0.0; 4]) }
+    let lit = w.local_lights.sort(w.eye, camera_view, w.units_per_meter, view, most, wanted)
+    w.local_lights.previous.clear()
+    if view.needs_composite {
+        for light in w.local_lights.lights {
+            w.local_lights.previous.push(with_w(light.position, light.range))
+            w.local_lights.previous.push(with_w(light.color, light.radius))
+            if aion.world.shader_features.HAS_SPOT_LIGHTS && is_spot_light(light) {
+                w.local_lights.previous.push(with_w(light.direction, light.cone_half_angles[0]))
+                let traits = if aion.world.shader_features.LOAD_IES && light.profile is .Some(profile) { [profile.first.to_f32() + 1.0, profile.roll, 0.0f32] } else { [0.0f32; 3] }
+                w.local_lights.previous.push(with_w(traits, light.cone_half_angles[1]))
+            }
+        }
+    }
+    w.update_light_shadows(numbers, mut out)
+    w.local_lights.area_light_rows = if lit && w.light_shadows.has_area_shadows { .Some(out.uniform_block(w.local_lights.shapes)) } else { .None }
+    w.local_lights.lights.clear()
+    if lit { .Some(out.uniform_block(w.local_lights.rows)) } else { .None }
+}

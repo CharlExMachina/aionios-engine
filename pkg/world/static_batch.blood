@@ -1,0 +1,1124 @@
+namespace aion.world
+
+priv const REMOVED_BATCH_ERROR: str = "A static batch was used after `remove_static`, or in a world that did not add it"
+const ALREADY_STATIC_ERROR: str = "These instances are in a static batch at the same transforms already, and a batch stays until `remove_static`. Add it once, where the world is created, not in every frame"
+priv const INSTANCE_GROUP: u64 = 8
+priv const INSTANCE_BLOCK: u64 = 64
+priv const FULL_GROUP: u32 = 0xffff
+priv const EMPTY_SLOT_SIZE: f32 = -1e30
+priv const NONE: u32 = 0
+priv const STATIC_BATCHES: u64 = 65536
+priv const LANE_INDICES: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+
+@derive(Copy, Eq, Show)
+pub struct StaticBatch {
+    priv world_id: u64
+    priv slot: u32
+    priv id: u32
+    pub count: u64
+}
+
+struct BoundingBoxes {
+    center: [Vec<f32>; 3]
+    half_size: [Vec<f32>; 3]
+}
+
+@derive(Copy)
+struct BatchMesh {
+    mesh: u32
+    instances: aion.scene.Span
+}
+
+@derive(Copy)
+struct BatchDraw {
+    batch_mesh: u64
+    mesh_piece: u64
+    first: u64
+    max_radius: f32
+}
+
+@derive(Copy, Eq, Hash)
+struct BatchKey {
+    mesh: u32
+    batch_meshes: u64
+    count: u64
+    first: [u32; 3]
+    last: [u32; 3]
+}
+
+struct StaticBatchData {
+    id: u32
+    key: BatchKey
+    parts: u64
+    batch_meshes: Vec<BatchMesh>
+    transforms: Vec<aion.scene.Transform>
+    draw_order: Vec<u32>
+    hidden_bits: Vec<u8>
+    hidden_counts: Vec<u8>
+    batch_draws: Vec<BatchDraw>
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    size: Vec<f32>
+    version: Vec<f32>
+    groups: BoundingBoxes
+    blocks: BoundingBoxes
+    draw_bounds: BoundingBoxes
+    sizes: Vec<(f32, f32)>
+    size_class: u32
+    first_block: u64
+    lowest_height: f32
+    is_built: bool
+    is_loaded: bool
+    is_live: bool
+    was_live: bool
+    is_removed: bool
+    was_loaded: bool
+    hidden_parts: Vec<u32>
+    changed: Vec<u64>
+}
+
+struct StaticBatches {
+    world_id: u64
+    meshes: Vec<bool>
+    batches: Vec<StaticBatchData>
+    keys: Map<BatchKey, u64>
+    last_id: u32
+    free_slots: u64
+    has_removed: bool
+    has_mixed_sizes: bool
+    batch_bounds: BoundingBoxes
+    buffers: Vec<aion.scene.InstanceBuffer>
+    draws_by_piece: Vec<Vec<(u32, u32)>>
+    visible_groups: [Vec<VisibleGroup>; 5]
+    depths: [Vec<f32>; 5]
+    sorted_groups: Vec<VisibleGroup>
+}
+
+fn BoundingBoxes.new(count: u64) -> BoundingBoxes {
+    let room = count + INSTANCE_GROUP
+    BoundingBoxes { center: [Vec.filled(room, 0.0), Vec.filled(room, 0.0), Vec.filled(room, 0.0)], half_size: [Vec.filled(room, EMPTY_SLOT_SIZE), Vec.filled(room, EMPTY_SLOT_SIZE), Vec.filled(room, EMPTY_SLOT_SIZE)] }
+}
+
+fn BoundingBoxes.put(mut b: BoundingBoxes, at: u64, room: ([f32; 3], [f32; 3])) {
+    if room.0[0] > room.1[0] { return }
+    for k in 0u64..3 {
+        b.center[k][at] = (room.0[k] + room.1[k]) * 0.5
+        b.half_size[k][at] = (room.1[k] - room.0[k]) * 0.5 + (room.0[k].abs().max(room.1[k].abs()) + 1.0) * 0.000001
+    }
+}
+
+@inline(always) fn BoundingBoxes.along(b: BoundingBoxes, i: u64, d: [f32; 3]) -> f32 { b.center[0][i] * d[0] + b.center[1][i] * d[1] + b.center[2][i] * d[2] }
+
+fn BoundingBoxes.over(b: BoundingBoxes, first: u64, count: u64) -> ([f32; 3], [f32; 3]) {
+    let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for i in first..first + count {
+        if b.half_size[0][i] < 0.0 { continue }
+        for k in 0u64..3 {
+            low[k] = low[k].min(b.center[k][i] - b.half_size[k][i])
+            high[k] = high[k].max(b.center[k][i] + b.half_size[k][i])
+        }
+    }
+    (low, high)
+}
+
+struct EightBoxes {
+    centers: Spheres
+    half_size: [simd<f32, 8>; 3]
+}
+
+@inline(always)
+fn BoundingBoxes.from(b: BoundingBoxes, at: u64, eye: [f32; 3]) -> EightBoxes {
+    EightBoxes {
+        centers: Spheres { x: load_f32x8(b.center[0], at) - all(eye[0]), y: load_f32x8(b.center[1], at) - all(eye[1]), z: load_f32x8(b.center[2], at) - all(eye[2]), size: all(0.0) }
+        half_size: [load_f32x8(b.half_size[0], at), load_f32x8(b.half_size[1], at), load_f32x8(b.half_size[2], at)]
+    }
+}
+
+@inline(always) fn EightBoxes.wide(e: EightBoxes, d: [f32; 3]) -> simd<f32, 8> { e.half_size[0] * all(d[0].abs()) + e.half_size[1] * all(d[1].abs()) + e.half_size[2] * all(d[2].abs()) }
+
+@inline(always)
+fn EightBoxes.touches(e: EightBoxes, reach: f32) -> u32 {
+    let (x, y, z) = (simd_max(unsigned(e.centers.x) - e.half_size[0], all(0.0)), simd_max(unsigned(e.centers.y) - e.half_size[1], all(0.0)), simd_max(unsigned(e.centers.z) - e.half_size[2], all(0.0)))
+    e.filled() & std.simd.boolx8.bitmask(x * x + y * y + z * z < all(reach * reach))
+}
+
+@inline(always) fn EightBoxes.filled(e: EightBoxes) -> u32 { std.simd.boolx8.bitmask(e.half_size[0] >= all(0.0)) }
+
+fn CullingView.sides(s: CullingView) -> [[f32; 3]; 5] {
+    let back = add_scaled([0.0; 3], s.forward, -1.0)
+    [
+        add_scaled(s.right, s.forward, -s.tan_half_width)
+        add_scaled(add_scaled([0.0; 3], s.right, -1.0), s.forward, -s.tan_half_width)
+        add_scaled(s.up, s.forward, -s.tan_half_height)
+        add_scaled(add_scaled([0.0; 3], s.up, -1.0), s.forward, -s.tan_half_height)
+        back
+    ]
+}
+
+@inline(always)
+fn EightBoxes.seen(e: EightBoxes, culling_view: CullingView, sides: [[f32; 3]; 5]) -> u32 {
+    let seen = e.filled()
+    for side in sides { seen &= std.simd.boolx8.bitmask(e.centers.off(side) - e.wide(side) <= all(0.0)) }
+    let first: u64 = 0
+    for k in 0..culling_view.occluder_count {
+        if seen == 0 { return 0 }
+        let behind = seen
+        for i in first..culling_view.occluder_planes[k] {
+            let p = culling_view.planes[i]
+            let out = [p[0], p[1], p[2]]
+            behind &= std.simd.boolx8.bitmask(e.centers.off(out) + e.wide(out) <= all(p[3]))
+            if behind == 0 { break }
+        }
+        first = culling_view.occluder_planes[k]
+        seen &= ~behind
+    }
+    seen
+}
+
+@inline(always)
+fn EightBoxes.within(e: EightBoxes, sides: [[f32; 3]; 5]) -> u32 {
+    let whole: u32 = 0xff
+    for side in sides { whole &= std.simd.boolx8.bitmask(e.centers.off(side) + e.wide(side) <= all(0.0)) }
+    whole
+}
+
+@inline(always)
+fn EightBoxes.occluded(e: EightBoxes, culling_view: CullingView) -> u32 {
+    let (shaded, first) = (0u32, 0u64)
+    for k in 0..culling_view.occluder_count {
+        let behind: u32 = 0xff
+        for i in first..culling_view.occluder_planes[k] {
+            let p = culling_view.planes[i]
+            let out = [p[0], p[1], p[2]]
+            behind &= std.simd.boolx8.bitmask(e.centers.off(out) - e.wide(out) <= all(p[3]))
+        }
+        first = culling_view.occluder_planes[k]
+        shaded |= behind
+    }
+    shaded
+}
+
+@inline(always)
+fn EightBoxes.near(e: EightBoxes, cascade: Cascade, light: LightAxes) -> u32 {
+    let m = cascade.center
+    e.filled() & std.simd.boolx8.bitmask((unsigned(e.centers.off(light.right) - all(m[0])) < all(cascade.sides[0]) + e.wide(light.right))
+        & (unsigned(e.centers.off(light.up) - all(m[1])) < all(cascade.sides[1]) + e.wide(light.up))
+        & (e.centers.off(light.toward) - all(m[2]) + all(cascade.half_size * 0.5 * aion.world.light.CASCADE_DEPTH) + e.wide(light.toward) > all(0.0)))
+}
+
+fn StaticBatches.over(meshes: Vec<Mesh>) -> StaticBatches {
+    StaticBatches { world_id: std.sync.next_unique_id(), meshes: [mesh.supports_vertex_path(.StaticBatch) for mesh in meshes], batches: [], keys: Map.new(), last_id: 0, free_slots: 0, has_removed: false, has_mixed_sizes: false, batch_bounds: BoundingBoxes.new(0), buffers: [], draws_by_piece: [], visible_groups: [[], [], [], [], []], depths: [[], [], [], [], []], sorted_groups: [] }
+}
+
+fn World.has_static_mesh(w: World, mesh_index: u32) -> bool { mesh_index.to_u64() < w.static_batches.meshes.len() && w.static_batches.meshes[mesh_index.to_u64()] }
+
+fn World.has_no_batch_of(w: World, models: [(u32, [aion.scene.Transform])]) -> bool {
+    let .Some(at) = w.static_batches.keys.lookup(BatchKey.of(models)) else { return true }
+    !w.static_batches.batches[at].holds(models)
+}
+
+fn World.has_room(w: World) -> bool { w.static_batches.free_slots > 0 || w.static_batches.batches.len() < STATIC_BATCHES }
+
+fn too_many_batches() -> str { "$STATIC_BATCHES static batches exist already, and the world visits each of them in every frame. Add what stands together with one call, and remove what is over" }
+
+fn BatchKey.of(models: [(u32, [aion.scene.Transform])]) -> BatchKey {
+    let key = BatchKey { mesh: 0, batch_meshes: models.len, count: 0, first: [0; 3], last: [0; 3] }
+    for (mesh_index, places) in models {
+        if places.is_empty() { continue }
+        if key.count == 0 {
+            key.mesh = mesh_index
+            key.first = position_bits(places[0])
+        }
+        key.last = position_bits(places[places.len - 1])
+        key.count += places.len
+    }
+    key
+}
+
+fn position_bits(transform: aion.scene.Transform) -> [u32; 3] { [transform.position[0].to_bits(), transform.position[1].to_bits(), transform.position[2].to_bits()] }
+
+fn StaticBatchData.holds(e: StaticBatchData, models: [(u32, [aion.scene.Transform])]) -> bool {
+    if models.len == 0 || models.len != e.batch_meshes.len() { return false }
+    for i in 0..models.len {
+        let (mesh_index, places) = models[i]
+        if e.batch_meshes[i].mesh != mesh_index || e.batch_meshes[i].instances.count != places.len { return false }
+        let first = e.models_before(i)
+        for k in 0..places.len { if !has_same_pose(e.transforms[e.draw_order[first + k].to_u64()], places[k]) { return false } }
+    }
+    true
+}
+
+fn StaticBatchData.models_before(e: StaticBatchData, batch_mesh: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..batch_mesh { count += e.batch_meshes[i].instances.count }
+    count
+}
+
+fn has_same_pose(one: aion.scene.Transform, other: aion.scene.Transform) -> bool {
+    for k in 0u64..3 { if one.position[k] != other.position[k] { return false } }
+    for k in 0u64..4 { if one.rotation_scale[k] != other.rotation_scale[k] { return false } }
+    true
+}
+
+fn World.is_batch_valid(w: World, batch: StaticBatch, models: [u32]) -> bool {
+    if batch.world_id != w.static_batches.world_id || batch.slot.to_u64() >= w.static_batches.batches.len() { return false }
+    let static_batch: view StaticBatchData = w.static_batches.batches[batch.slot.to_u64()]
+    if static_batch.id != batch.id || static_batch.is_removed { return false }
+    for i in models { if i.to_u64() >= static_batch.count() { return false } }
+    true
+}
+
+fn StaticBatchData.count(e: StaticBatchData) -> u64 { e.draw_order.len() / e.parts }
+
+fn StaticBatchData.new(parts: u64) -> StaticBatchData {
+    StaticBatchData {
+        id: NONE
+        key: BatchKey.of([])
+        parts
+        batch_meshes: []
+        transforms: []
+        draw_order: []
+        hidden_bits: []
+        hidden_counts: []
+        batch_draws: []
+        x: []
+        y: []
+        z: []
+        size: []
+        version: []
+        groups: BoundingBoxes.new(0)
+        blocks: BoundingBoxes.new(0)
+        draw_bounds: BoundingBoxes.new(0)
+        sizes: []
+        size_class: 0
+        first_block: 0
+        lowest_height: INFINITE_DISTANCE
+        is_built: false
+        is_loaded: false
+        is_live: false
+        was_live: false
+        is_removed: false
+        was_loaded: false
+        hidden_parts: []
+        changed: []
+    }
+}
+
+pub fn World.add_static(mut w: World, models: [(u32, [aion.scene.Transform])]) -> StaticBatch {
+    if !w.has_no_batch_of(models) { w.set_error(ALREADY_STATIC_ERROR) }
+    if !w.has_room() { w.set_error(too_many_batches()) }
+    let static_batch = StaticBatchData.new(1)
+    for (mesh_index, places) in models {
+        if !w.has_static_mesh(mesh_index) { w.set_error("Mesh $mesh_index cannot go into a static batch. Set `static_batch` on the mesh, and give it no skin, no `instance_shader` and no `dynamic`") } else if !places.is_empty() { static_batch.sort_instances(mesh_index, places) }
+    }
+    w.add_batch(static_batch, BatchKey.of(models))
+}
+
+fn World.has_static_meshes(w: World, forms: [u32]) -> bool { aion.world.shader_features.HAS_STATIC_BATCHES && w.static_batches.batches.any({ static_batch => static_batch.id != NONE && !static_batch.is_removed && static_batch.batch_meshes.any({ batch_mesh => forms.any({ mesh_index => mesh_index == batch_mesh.mesh }) }) }) }
+
+fn World.add_batch(mut w: World, move static_batch: StaticBatchData, key: BatchKey) -> StaticBatch {
+    w.static_batches.last_id += 1
+    static_batch.id = w.static_batches.last_id
+    static_batch.key = key
+    static_batch.is_live = true
+    let count = static_batch.count()
+    let at = w.static_batches.batches.len()
+    if w.static_batches.free_slots > 0 { at = w.static_batches.batches.find_index({ old => old.id == NONE }) ?? at }
+    w.static_batches.keys.insert(key, at)
+    if at < w.static_batches.batches.len() {
+        w.static_batches.free_slots -= 1
+        w.static_batches.batches[at] = static_batch
+    } else { w.static_batches.batches.push(static_batch) }
+    StaticBatch { world_id: w.static_batches.world_id, slot: at.to_u32(), id: w.static_batches.last_id, count }
+}
+
+pub fn World.remove_static(mut w: World, batch: StaticBatch) {
+    if !w.is_batch_valid(batch, []) { return w.set_error(REMOVED_BATCH_ERROR) }
+    let at = batch.slot.to_u64()
+    let key = w.static_batches.batches[at].key
+    w.hide_all_static(batch)
+    w.static_batches.batches[at].is_removed = true
+    if w.static_batches.keys.lookup(key) == .Some(at) { let _ = w.static_batches.keys.remove(key) }
+}
+
+pub fn World.hide_static(mut w: World, batch: StaticBatch, instances: [u32]) {
+    if !w.is_batch_valid(batch, []) { return w.set_error(REMOVED_BATCH_ERROR) }
+    if !w.is_batch_valid(batch, instances) { return w.set_error("A static batch of ${batch.count} instances was to hide an instance that it does not have. The first is instance 0") }
+    w.static_batches.batches[batch.slot.to_u64()].hide_parts(instances)
+}
+
+pub fn World.hide_all_static(mut w: World, batch: StaticBatch) {
+    if !w.is_batch_valid(batch, []) { return w.set_error(REMOVED_BATCH_ERROR) }
+    w.static_batches.batches[batch.slot.to_u64()].is_live = false
+}
+
+fn StaticBatchData.sort_instances(mut e: StaticBatchData, mesh_index: u32, places: [aion.scene.Transform]) {
+    let (start, first) = (e.transforms.len(), e.draw_order.len())
+    let order = morton_order(places, [i.to_u32() for i in 0..places.len()])
+    for _ in places { e.draw_order.push(0) }
+    for i in 0..order.len() {
+        e.transforms.push(places[order[i].to_u64()])
+        e.draw_order[first + order[i].to_u64()] = (start + i).to_u32()
+    }
+    for slot in start / INSTANCE_GROUP..block_count(places.len()) * INSTANCE_BLOCK / INSTANCE_GROUP + start / INSTANCE_GROUP {
+        let filled = std.num.min(e.transforms.len().saturating_sub(slot * INSTANCE_GROUP), INSTANCE_GROUP)
+        e.hidden_bits.push((0xffu32 << filled.to_u32() & 0xff).to_u8())
+    }
+    while e.transforms.len() % INSTANCE_BLOCK != 0 { e.transforms.push(ZERO_TRANSFORM) }
+    while e.hidden_counts.len() < e.transforms.len() / INSTANCE_BLOCK { e.hidden_counts.push(0) }
+    e.hidden_counts[e.hidden_counts.len() - 1] = (e.transforms.len() - start - places.len()).to_u8()
+    e.batch_meshes.push(BatchMesh { mesh: mesh_index, instances: aion.scene.Span { start, count: places.len() } })
+}
+
+@inline fn block_count(count: u64) -> u64 { (count + INSTANCE_BLOCK - 1) / INSTANCE_BLOCK }
+
+fn StaticBatchData.build(mut e: StaticBatchData, pieces: aion.scene.Pieces, bulky: f32) {
+    e.is_built = true
+    e.lowest_height = INFINITE_DISTANCE
+    e.batch_draws.clear()
+    let rooms: u64 = 0
+    for i in 0..e.batch_meshes.len() {
+        let own = pieces.ranges[e.batch_meshes[i].mesh.to_u64()]
+        for piece in own.start..own.start + own.count {
+            e.batch_draws.push(BatchDraw { batch_mesh: i, mesh_piece: piece, first: rooms, max_radius: 0.0 })
+            rooms += block_count(e.batch_meshes[i].instances.count) * INSTANCE_BLOCK
+        }
+    }
+    e.x = Vec.filled(rooms, 0.0)
+    e.y = Vec.filled(rooms, 0.0)
+    e.z = Vec.filled(rooms, 0.0)
+    e.size = Vec.filled(rooms, EMPTY_SLOT_SIZE)
+    e.version = Vec.filled(rooms, 0.0)
+    e.groups = BoundingBoxes.new(rooms / INSTANCE_GROUP)
+    e.blocks = BoundingBoxes.new(rooms / INSTANCE_BLOCK)
+    e.draw_bounds = BoundingBoxes.new(e.batch_draws.len())
+    e.sizes = Vec.filled(rooms / INSTANCE_BLOCK, (std.f32.MAX, 0.0))
+    for i in 0..e.batch_draws.len() { e.compute_bounds(i, pieces.each[e.batch_draws[i].mesh_piece], bulky) }
+}
+
+fn StaticBatchData.compute_bounds(mut e: StaticBatchData, i: u64, piece: aion.scene.Piece, bulky: f32) {
+    let batch_draw = e.batch_draws[i]
+    let instances = e.batch_meshes[batch_draw.batch_mesh].instances
+    for k in 0..instances.count {
+        let transform = e.transforms[instances.start + k]
+        let own = bounds(piece.sphere, transform)
+        e.lowest_height = e.lowest_height.min(own[1] - below(piece, transform, own[3], bulky))
+        let at = batch_draw.first + k
+        e.x[at] = own[0]
+        e.y[at] = own[1]
+        e.z[at] = own[2]
+        e.size[at] = own[3]
+        e.batch_draws[i].max_radius = e.batch_draws[i].max_radius.max(own[3])
+        let (least, most) = e.sizes[at / INSTANCE_BLOCK]
+        e.sizes[at / INSTANCE_BLOCK] = (least.min(own[3]), most.max(own[3]))
+    }
+    let count = block_count(instances.count)
+    for group in batch_draw.first / INSTANCE_GROUP..batch_draw.first / INSTANCE_GROUP + count * INSTANCE_BLOCK / INSTANCE_GROUP {
+        let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+        for at in group * INSTANCE_GROUP..(group + 1) * INSTANCE_GROUP {
+            if e.size[at] < 0.0 { break }
+            let middle = [e.x[at], e.y[at], e.z[at]]
+            for k in 0u64..3 {
+                low[k] = low[k].min(middle[k] - e.size[at])
+                high[k] = high[k].max(middle[k] + e.size[at])
+            }
+        }
+        e.groups.put(group, (low, high))
+    }
+    for block in batch_draw.first / INSTANCE_BLOCK..batch_draw.first / INSTANCE_BLOCK + count { e.blocks.put(block, e.groups.over(block * INSTANCE_BLOCK / INSTANCE_GROUP, INSTANCE_BLOCK / INSTANCE_GROUP)) }
+    e.draw_bounds.put(i, e.blocks.over(batch_draw.first / INSTANCE_BLOCK, count))
+}
+
+@inline(always)
+fn StaticBatchData.spheres(e: StaticBatchData, at: u64, eye: [f32; 3]) -> Spheres {
+    Spheres { x: load_f32x8(e.x, at) - all(eye[0]), y: load_f32x8(e.y, at) - all(eye[1]), z: load_f32x8(e.z, at) - all(eye[2]), size: load_f32x8(e.size, at) }
+}
+
+fn World.upload_static_batches(mut w: World, full: bool, is_new: bool, mut out: aion.scene.Frame) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES || w.static_batches.batches.is_empty() { return }
+    if full {
+        w.static_batches.buffers.clear()
+        for static_batch in mut w.static_batches.batches {
+            static_batch.is_loaded = false
+            static_batch.was_live = false
+            for version in mut static_batch.version { version = 0.0 }
+        }
+    }
+    while w.static_batches.batch_bounds.half_size[0].len() < w.static_batches.batches.len() + INSTANCE_GROUP * 2 {
+        for k in 0u64..3 {
+            w.static_batches.batch_bounds.center[k].push(0.0)
+            w.static_batches.batch_bounds.half_size[k].push(EMPTY_SLOT_SIZE)
+        }
+    }
+    let left = w.static_batches.compact_buffers()
+    let coming: u64 = 0
+    for static_batch in w.static_batches.batches { if static_batch.needs_upload() { coming += static_batch.transforms.len() } }
+    for i in 0..w.static_batches.batches.len() {
+        if w.static_batches.batches[i].is_over() { continue }
+        if !w.static_batches.batches[i].is_built || is_new {
+            w.static_batches.batches[i].build(w.pieces, LARGE_MESH_SIZE * w.units_per_meter)
+            let room = w.static_batches.batches[i].draw_bounds.over(0, w.static_batches.batches[i].batch_draws.len())
+            w.static_batches.batch_bounds.put(i, room)
+        }
+        if !w.static_batches.batches[i].needs_upload() { continue }
+        let (size_class, start) = w.static_batches.allocate(w.static_batches.batches[i].transforms.len(), coming, left, out.begun())
+        w.static_batches.batches[i].size_class = size_class
+        w.static_batches.batches[i].first_block = start
+        w.static_batches.batches[i].is_loaded = true
+        out.load(size_class, start, w.static_batches.batches[i].transforms)
+    }
+    for size_class in left { w.static_batches.buffers[size_class.to_u64()] = EMPTY_BUFFER }
+    if coming > 0 { w.static_batches.has_mixed_sizes = w.static_batches.has_mixed_sizes() }
+    if aion.world.shader_features.HAS_REFLECTIONS && w.reflections && (coming > 0 || !left.is_empty()) { w.motion_state.stale = true }
+    while w.static_batches.draws_by_piece.len() < w.pieces.each.len() { w.static_batches.draws_by_piece.push([]) }
+    out.instance_buffers.append_copy(w.static_batches.buffers)
+}
+
+priv const SHRINK_FACTOR: u64 = 4
+priv const EMPTY_BUFFER: aion.scene.InstanceBuffer = aion.scene.InstanceBuffer { generation: 0, capacity: 0, count: 0 }
+
+fn StaticBatchData.needs_upload(e: StaticBatchData) -> bool { !e.is_loaded && !e.is_over() && !e.transforms.is_empty() }
+
+fn StaticBatchData.is_over(e: StaticBatchData) -> bool { e.is_removed && !e.is_live }
+
+fn StaticBatches.compact_buffers(mut k: StaticBatches) -> Vec<u32> {
+    if !k.has_removed { return [] }
+    k.has_removed = false
+    let lives: Vec<u64> = Vec.filled(k.buffers.len(), 0)
+    for static_batch in k.batches { if static_batch.is_loaded { lives[static_batch.size_class.to_u64()] += static_batch.transforms.len() } }
+    let alive: u64 = 0
+    for count in lives { alive += count }
+    let left = [i.to_u32() for i in 0..lives.len() if lives[i] * 2 < k.buffers[i].count || k.buffers[i].capacity > alive * SHRINK_FACTOR]
+    for static_batch in mut k.batches { if static_batch.is_loaded && left.contains(static_batch.size_class) { static_batch.is_loaded = false } }
+    left
+}
+
+fn StaticBatches.allocate(mut k: StaticBatches, count: u64, coming: u64, left: Vec<u32>, made: u64) -> (u32, u64) {
+    let (found, free, held): (Option<u64>, Option<u64>, u64) = (.None, .None, 0)
+    for i in 0..k.buffers.len() {
+        if left.contains(i.to_u32()) { continue }
+        held += k.buffers[i].count
+        if k.buffers[i].capacity == 0 { free = .Some(i) } else if k.buffers[i].count + count <= k.buffers[i].capacity { found = .Some(i) }
+    }
+    let at = found ?? free ?? k.buffers.len()
+    if at == k.buffers.len() { k.buffers.push(EMPTY_BUFFER) }
+    if found.is_none() { k.buffers[at] = aion.scene.InstanceBuffer { generation: made, capacity: std.num.max(coming, held), count: 0 } }
+    let start = k.buffers[at].count
+    k.buffers[at].count += count
+    (at.to_u32(), start)
+}
+
+fn StaticBatches.has_mixed_sizes(k: StaticBatches) -> bool {
+    let last: u32 = 0
+    for static_batch in k.batches {
+        if !static_batch.is_loaded { continue }
+        if static_batch.size_class < last { return true }
+        last = static_batch.size_class
+    }
+    false
+}
+
+fn World.detect_batch_changes(mut w: World) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES { return }
+    for i in 0..w.static_batches.batches.len() {
+        let (stands, stood) = (w.static_batches.batches[i].is_live, w.static_batches.batches[i].was_live)
+        let turned = std.mem.take(mut w.static_batches.batches[i].changed)
+        if stands == stood && (turned.is_empty() || !stands) { continue }
+        w.history.is_static = false
+        w.invalidate_ray_tracing_scene()
+        if stands && stood { for number in turned { w.reveal_instance(i, number) } } else { w.uncover_static_batches(w.static_batches.batch_bounds.from(i, [0.0; 3]), stood) }
+    }
+}
+
+fn World.uncover_static_batches(mut w: World, batch: EightBoxes, goes: bool) {
+    for shadow in mut w.light_shadows.states { if !shadow.stale && batch.from(shadow.position).touches(shadow.range) & 1 == 1 { shadow.stale = true } }
+    for k in 0..w.cascades.len() {
+        let light = w.cascade_axes[k]
+        if !goes && k != CLOSEST_CASCADE || !w.cascades[k].is_valid() || batch.near(w.cascades[k], light) & 1 == 0 { continue }
+        let (at, half) = ([batch.centers.off(light.right).lane(0), batch.centers.off(light.up).lane(0)], [batch.wide(light.right).lane(0), batch.wide(light.up).lane(0)])
+        w.invalidate_shadow_rect(k, [at[0] - half[0], at[1] - half[1]], [at[0] + half[0], at[1] + half[1]])
+    }
+}
+
+fn StaticBatchData.hide_parts(mut e: StaticBatchData, numbers: [u32]) {
+    e.is_live = true
+    if e.hidden_parts == numbers { return }
+    let now = numbers.to_vec()
+    now.sort()
+    for number in std.mem.replace(mut e.hidden_parts, numbers.to_vec()) { if (try now.view_of().binary_search_by { one => one.cmp(number) }) is .Err(_) { e.set_visible(number, false) } }
+    for number in now { e.set_visible(number, true) }
+}
+
+fn StaticBatchData.is_hidden(e: StaticBatchData, number: u64) -> bool {
+    let slot = e.draw_order[number].to_u64()
+    e.hidden_bits[slot / INSTANCE_GROUP].to_u32() >> (slot % INSTANCE_GROUP).to_u32() & 1 == 1
+}
+
+fn StaticBatchData.set_visible(mut e: StaticBatchData, model: u32, goes: bool) {
+    let count = e.count()
+    for part in 0..e.parts {
+        let number = part * count + model.to_u64()
+        if e.is_hidden(number) == goes { continue }
+        let slot = e.draw_order[number].to_u64()
+        e.hidden_bits[slot / INSTANCE_GROUP] ^= (1u32 << (slot % INSTANCE_GROUP).to_u32()).to_u8()
+        if goes { e.hidden_counts[slot / INSTANCE_BLOCK] += 1 } else { e.hidden_counts[slot / INSTANCE_BLOCK] -= 1 }
+        e.changed.push(number)
+    }
+}
+
+fn World.reveal_instance(mut w: World, i: u64, number: u64) {
+    let slot = w.static_batches.batches[i].draw_order[number].to_u64()
+    for p in 0..w.static_batches.batches[i].batch_draws.len() {
+        let batch_draw = w.static_batches.batches[i].batch_draws[p]
+        let instances = w.static_batches.batches[i].batch_meshes[batch_draw.batch_mesh].instances
+        if slot < instances.start || slot >= instances.start + instances.count { continue }
+        let at = batch_draw.first + slot - instances.start
+        let sphere = [w.static_batches.batches[i].x[at], w.static_batches.batches[i].y[at], w.static_batches.batches[i].z[at], w.static_batches.batches[i].size[at]]
+        w.light_shadows.invalidate_touching(sphere)
+        w.invalidate_shadows(sphere, 0)
+    }
+}
+
+fn World.cull_batches(mut w: World, near: (EightBoxes) -> u32, stood: bool = true, fresh: bool = true) {
+    for list in mut w.static_batches.draws_by_piece { list.clear() }
+    let at: u64 = 0
+    while at < w.static_batches.batches.len() {
+        let batches = within(near(w.static_batches.batch_bounds.from(at, [0.0; 3])), w.static_batches.batches.len() - at)
+        while batches != 0 {
+            let i = at + batches.trailing_zeros().to_u64()
+            batches &= batches - 1
+            if !w.static_batches.batches[i].is_live || !(if w.static_batches.batches[i].was_live { stood } else { fresh }) { continue }
+            let p: u64 = 0
+            while p < w.static_batches.batches[i].batch_draws.len() {
+                let batch_draws = within(near(w.static_batches.batches[i].draw_bounds.from(p, [0.0; 3])), w.static_batches.batches[i].batch_draws.len() - p)
+                while batch_draws != 0 {
+                    let own = p + batch_draws.trailing_zeros().to_u64()
+                    batch_draws &= batch_draws - 1
+                    w.static_batches.draws_by_piece[w.static_batches.batches[i].batch_draws[own].mesh_piece].push((i.to_u32(), own.to_u32()))
+                }
+                p += INSTANCE_GROUP
+            }
+        }
+        at += INSTANCE_GROUP
+    }
+    if w.static_batches.has_mixed_sizes { w.static_batches.sort_by_buffer() }
+}
+
+fn StaticBatches.sort_by_buffer(mut k: StaticBatches) {
+    let lists = std.mem.replace(mut k.draws_by_piece, [])
+    for list in mut lists {
+        let order = [k.batches[list[n].0.to_u64()].size_class.to_u64() << 32 | n for n in 0..list.len()]
+        order.sort()
+        list = [list[one & std.u32.MAX.to_u64()] for one in order]
+    }
+    k.draws_by_piece = lists
+}
+
+fn count_visible(visible_groups: [VisibleGroup]) -> u64 {
+    let count: u64 = 0
+    for group in visible_groups { count += if group.visible == FULL_GROUP { INSTANCE_BLOCK } else { group.visible.popcount().to_u64() } }
+    count
+}
+
+@inline(always)
+fn fill_indices(at: u32, mut room: [u32], first: u64) { std.simd.u32x8.store_slice(splat8(at) + std.simd.u32x8.from_array(LANE_INDICES), mut room, first) }
+
+fn write_visible(visible_groups: [VisibleGroup], mut room: [u32]) -> u64 {
+    let count: u64 = 0
+    for group in visible_groups {
+        if group.visible == FULL_GROUP {
+            for i in 0u32..8 { fill_indices(group.index + i * 8, mut room, count + i.to_u64() * INSTANCE_GROUP) }
+            count += INSTANCE_BLOCK
+            continue
+        }
+        if group.visible == 0xff {
+            fill_indices(group.index, mut room, count)
+            count += INSTANCE_GROUP
+            continue
+        }
+        let seen = group.visible
+        while seen != 0 {
+            room[count] = group.index + seen.trailing_zeros()
+            count += 1
+            seen &= seen - 1
+        }
+    }
+    count
+}
+
+@derive(Copy, Eq)
+struct BatchPass { mesh_index: u64, mesh: u32, size_class: u32 }
+
+trait CasterVolume {
+    fn from(b: Self) -> [f32; 3];
+    fn meets(b: Self, boxes: EightBoxes) -> u32;
+    fn takes(b: Self, static_batch: StaticBatchData, slot: u64, places: [aion.scene.Transform]) -> [u32; 6];
+}
+
+@derive(Copy)
+struct CascadeVolume { camera_position: [f32; 3], cascade: Cascade, light: LightAxes, frustum: Option<CasterFrustum>, drawn_frustum: Option<CasterFrustum> }
+
+fn CascadeVolume.of(on: ShadowView, shadow_casters: CascadeCasters) -> CascadeVolume {
+    let (cascade, light) = (on.cascade, on.light)
+    let .Some(frustum) = shadow_casters.visible_frustum() else { return CascadeVolume { camera_position: [0.0; 3], cascade, light, frustum: .None, drawn_frustum: .None } }
+    CascadeVolume { camera_position: frustum.camera_position, cascade: Cascade { center: add_scaled(cascade.center, light.to_light_space(frustum.camera_position), -1.0), ..cascade }, light, frustum: .Some(frustum), drawn_frustum: shadow_casters.drawn_frustum() }
+}
+
+impl CasterVolume for CascadeVolume {
+    @inline(always) fn from(b: Self) -> [f32; 3] { b.camera_position }
+    @inline(always) fn meets(b: Self, boxes: EightBoxes) -> u32 { boxes.near(b.cascade, b.light) }
+    @inline(always)
+    fn takes(b: Self, static_batch: StaticBatchData, slot: u64, _places: [aion.scene.Transform]) -> [u32; 6] {
+        let sphere = static_batch.spheres(slot, b.camera_position)
+        let near = sphere.near(b.cascade, b.light)
+        if near != 0 && b.frustum is .Some(frustum) { near &= frustum.reaches(sphere) }
+        if near != 0 && b.drawn_frustum is .Some(frustum) { near &= ~frustum.reaches(static_batch.spheres(slot, frustum.camera_position)) }
+        [near, 0, 0, 0, 0, 0]
+    }
+}
+
+@derive(Copy)
+struct LightVolume { light_shadow: LightShadowView, emissive_shell: EmissiveShell, units_per_meter: f32 }
+
+impl CasterVolume for LightVolume {
+    @inline(always) fn from(b: Self) -> [f32; 3] { b.light_shadow.position }
+    @inline(always) fn meets(b: Self, boxes: EightBoxes) -> u32 { boxes.touches(b.light_shadow.range) }
+    @inline(always) fn takes(b: Self, static_batch: StaticBatchData, slot: u64, places: [aion.scene.Transform]) -> [u32; 6] {
+        let sphere = static_batch.spheres(slot, b.light_shadow.position)
+        let (seen, others) = (b.light_shadow.sees(sphere), ~sphere.holders(0xff, CONTACT_TOLERANCE * b.units_per_meter, { k => b.emissive_shell.contains_light(b.light_shadow.position, places[k], b.units_per_meter) }))
+        [seen[0] & others, seen[1] & others, seen[2] & others, seen[3] & others, seen[4] & others, seen[5] & others]
+    }
+}
+
+impl CasterVolume for ColoredShadowView {
+    @inline(always) fn from(b: Self) -> [f32; 3] { b.eye() }
+    @inline(always)
+    fn meets(b: Self, boxes: EightBoxes) -> u32 {
+        match b {
+            .Sun(cascade, light) => boxes.near(cascade, light)
+            .LocalLight(shadow) => boxes.touches(shadow.range)
+            .CubeFace(light_shadow, _) => boxes.touches(light_shadow.range)
+        }
+    }
+    @inline(always) fn takes(b: Self, static_batch: StaticBatchData, slot: u64, _places: [aion.scene.Transform]) -> [u32; 6] { [b.sees(static_batch.spheres(slot, b.eye())), 0, 0, 0, 0, 0] }
+}
+
+fn World.each_transparent(mut w: World, view: ColoredShadowView, see: (StaticBatchData, BatchDraw, u32, [VisibleGroup]) -> ()) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES || w.static_batches.batches.is_empty() { return }
+    w.cull_batches({ boxes => CasterVolume.meets(view, boxes.from(CasterVolume.from(view))) })
+    w.light_shadows.clear_casters()
+    for mesh_index in 0..w.static_batches.meshes.len() {
+        if w.surface_pipelines[mesh_index].visible_sides == 0 { continue }
+        let piece = w.pieces.ranges[mesh_index].start
+        for n in 0..w.static_batches.draws_by_piece[piece].len() {
+            let (i, own) = (w.static_batches.draws_by_piece[piece][n].0.to_u64(), w.static_batches.draws_by_piece[piece][n].1.to_u64())
+            w.static_batches.batches[i].shaded(own, view, mut w.light_shadows.visible_groups)
+            if w.light_shadows.visible_groups[0].is_empty() { continue }
+            see(w.static_batches.batches[i], w.static_batches.batches[i].batch_draws[own], w.pieces.each[piece].meshes[0], w.light_shadows.visible_groups[0])
+            w.light_shadows.visible_groups[0].clear()
+        }
+    }
+}
+
+fn World.draw_static_batch_casters(mut w: World, on: ShadowView, shadow_casters: CascadeCasters, mut out: aion.scene.Frame) -> bool {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES || w.static_batches.batches.is_empty() { return false }
+    w.cull_batches({ boxes => boxes.near(on.cascade, on.light) }, !(shadow_casters is .NewStaticBatches(_)), !(shadow_casters is .Dirty(_)))
+    w.light_shadows.clear_casters()
+    let (cascade_volume, any) = (CascadeVolume.of(on, shadow_casters), false)
+    for mesh_index in 0..w.static_batches.meshes.len() { if w.surface_pipelines[mesh_index].visible_sides == 0 { w.find_batch_draws(mesh_index, cascade_volume, on.cascade.cell(on.map.size) * aion.world.light.SLOPE_BIAS_CELLS) } }
+    for shadow_caster in w.light_shadows.shadow_casters[0] {
+        let .StaticBatch(own) = shadow_caster.caster else { continue }
+        draw_shadow_caster(on, w.surface_pipelines[own.mesh_index].shadow_caster, [on.block], w.static_batch_draw(own, shadow_caster, 0, mut out), mut out)
+        any = true
+    }
+    any
+}
+
+fn World.find_static_batches(mut w: World, light_shadow: LightShadowView) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES || w.static_batches.batches.is_empty() { return }
+    w.cull_batches({ boxes => boxes.from(light_shadow.position).touches(light_shadow.range) })
+    for mesh_index in 0..w.static_batches.meshes.len() {
+        let emissive_shell = w.light_shadows.emissive_shells[mesh_index]
+        if w.surface_pipelines[mesh_index].visible_sides == 0 && !(emissive_shell is .Glowing) { w.find_batch_draws(mesh_index, LightVolume { light_shadow, emissive_shell, units_per_meter: w.units_per_meter }, light_shadow.range / light_shadow.tile_size.to_f32() * MIN_CASTER_TEXELS) }
+    }
+}
+
+fn World.find_batch_draws<B: CasterVolume>(mut w: World, mesh_index: u64, beam: B, finest: f32) {
+    let (own, by) = (w.pieces.ranges[mesh_index], w.static_batch_mesh_index(mesh_index.to_u32()).to_u64())
+    for piece in own.start..own.start + own.count {
+        let next: Option<BatchPass> = .None
+        for n in 0..w.static_batches.draws_by_piece[piece].len() {
+            let (i, batch_draw) = (w.static_batches.draws_by_piece[piece][n].0.to_u64(), w.static_batches.draws_by_piece[piece][n].1.to_u64())
+            let own = BatchPass { mesh_index: by, mesh: shadow_mesh(w.pieces.each[piece], w.static_batches.batches[i].batch_draws[batch_draw].max_radius, finest), size_class: w.static_batches.batches[i].size_class }
+            if next is .Some(last) && last != own { w.light_shadows.add(.StaticBatch(last)) }
+            next = .Some(own)
+            w.static_batches.batches[i].shaded(batch_draw, beam, mut w.light_shadows.visible_groups)
+        }
+        if next is .Some(last) { w.light_shadows.add(.StaticBatch(last)) }
+    }
+}
+
+fn World.static_batch_draw(w: World, own: BatchPass, shadow_caster: ShadowCaster, k: u64, mut out: aion.scene.Frame) -> aion.scene.DrawGeometry {
+    let selected = out.choose(shadow_caster.count) { mut room => write_visible(shadow_caster.visible_groups.of(w.light_shadows.visible_groups[k]), mut room) }
+    .StaticBatch { mesh: own.mesh, buffer: own.size_class, instances: selected }
+}
+
+fn StaticBatchData.shaded<B: CasterVolume>(e: StaticBatchData, own: u64, beam: B, mut visible_groups: [Vec<VisibleGroup>; 6]) {
+    let (batch_draw, eye) = (e.batch_draws[own], CasterVolume.from(beam))
+    let instances = e.batch_meshes[batch_draw.batch_mesh].instances
+    let (at, last) = (batch_draw.first / INSTANCE_BLOCK, batch_draw.first / INSTANCE_BLOCK + block_count(instances.count))
+    while at < last {
+        let near = within(CasterVolume.meets(beam, e.blocks.from(at, eye)), last - at)
+        while near != 0 {
+            let first = (at + near.trailing_zeros().to_u64()) * INSTANCE_BLOCK
+            near &= near - 1
+            let groups = CasterVolume.meets(beam, e.groups.from(first / INSTANCE_GROUP, eye))
+            while groups != 0 {
+                let slot = first + groups.trailing_zeros().to_u64() * INSTANCE_GROUP
+                let place = instances.start + slot - batch_draw.first
+                groups &= groups - 1
+                push_visible_faces(mut visible_groups, e.first_block + place, CasterVolume.takes(beam, e, slot, e.transforms[place..place + INSTANCE_GROUP]), ~e.hidden_bits[place / INSTANCE_GROUP].to_u32())
+            }
+        }
+        at += INSTANCE_GROUP
+    }
+}
+
+fn World.queue_static_batches(mut w: World, mut culling_view: CullingView, materials: u32, mut out: aion.scene.Frame) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES || w.static_batches.batches.is_empty() { return }
+    let sides = culling_view.sides()
+    w.cull_batches({ boxes => boxes.from(culling_view.eye).seen(culling_view, sides) })
+    for mesh_index in 0..w.static_batches.meshes.len() {
+        if w.surface_pipelines[mesh_index].visible_sides > 0 {
+            w.queue_transparents(mesh_index, sides, mut culling_view, materials, mut out)
+            continue
+        }
+        let (own, alpha_masked) = (w.pieces.ranges[mesh_index], w.surface_pipelines[mesh_index].alpha_mask_pipeline is .Some(_))
+        for piece in own.start..own.start + own.count {
+            let widest: f32 = 0.0
+            for n in 0..w.static_batches.draws_by_piece[piece].len() {
+                let (i, batch_draw) = w.static_batches.draws_by_piece[piece][n]
+                w.static_batches.batches[i.to_u64()].cull(i, batch_draw.to_u64(), w.pieces.each[piece], sides, mut culling_view, mut w.static_batches.visible_groups)
+                if alpha_masked {
+                    w.static_batches.batches[i.to_u64()].queue_for_depth_sort(batch_draw.to_u64(), culling_view, mut w.static_batches.visible_groups[0], mut w.depth_sort_queue)
+                } else if culling_view.sorts_front_to_back {
+                    w.static_batches.batches[i.to_u64()].compute_depths(batch_draw.to_u64(), culling_view, w.static_batches.visible_groups, mut w.static_batches.depths)
+                    widest = widest.max(w.static_batches.batches[i.to_u64()].batch_draws[batch_draw.to_u64()].max_radius)
+                }
+                let size_class = w.static_batches.batches[i.to_u64()].size_class
+                if n + 1 < w.static_batches.draws_by_piece[piece].len() && w.static_batches.batches[w.static_batches.draws_by_piece[piece][n + 1].0.to_u64()].size_class == size_class { continue }
+                for k in 0..w.pieces.each[piece].versions.to_u64() {
+                    let far = if culling_view.sorts_front_to_back && !alpha_masked { w.static_batches.estimate_overdraw(k, widest, culling_view, mut w.depth_sort_queue) } else { 0.0 }
+                    let selected = if alpha_masked { w.depth_sort_queue.write_order(mut out) } else { out.choose(count_visible(w.static_batches.visible_groups[k])) { mut room => write_visible(w.static_batches.visible_groups[k], mut room) } }
+                    w.static_batches.visible_groups[k].clear()
+                    if selected.count == 0 { continue }
+                    let geometry = aion.scene.DrawGeometry.StaticBatch { mesh: w.pieces.each[piece].meshes[k], buffer: size_class, instances: selected }
+                    w.add_draw_item(DrawItem { pipelines: w.surface_pipelines[w.static_batch_mesh_index(mesh_index.to_u32()).to_u64()], materials: materials + mesh_index.to_u32() * aion.world.light.MATERIALS_PER_MESH, instance_params: .None, geometry, depth: far })
+                }
+                widest = 0.0
+            }
+        }
+    }
+}
+
+fn World.queue_transparents(mut w: World, mesh_index: u64, sides: [[f32; 3]; 5], mut culling_view: CullingView, materials: u32, mut out: aion.scene.Frame) {
+    let piece = w.pieces.ranges[mesh_index].start
+    let most: u64 = 0
+    for (i, batch_draw) in w.static_batches.draws_by_piece[piece] { most += w.static_batches.batches[i.to_u64()].count_of(batch_draw.to_u64()) }
+    if most == 0 { return }
+    let instances = out.pick(most) { mut room =>
+        let visible = aion.scene.VisibleList {}
+        for n in 0..w.static_batches.draws_by_piece[piece].len() {
+            let (i, batch_draw) = w.static_batches.draws_by_piece[piece][n]
+            w.static_batches.batches[i.to_u64()].cull(i, batch_draw.to_u64(), w.pieces.each[piece], sides, mut culling_view, mut w.static_batches.visible_groups)
+            w.static_batches.batches[i.to_u64()].copy_visible(w.static_batches.visible_groups[0], mut room, mut visible)
+            w.static_batches.visible_groups[0].clear()
+        }
+        visible
+    }
+    if instances.count == 0 { return }
+    let geometry = aion.scene.DrawGeometry.Instances { mesh: w.pieces.each[piece].meshes[0], instances }
+    w.add_draw_item(DrawItem { pipelines: w.surface_pipelines[mesh_index], materials: materials + mesh_index.to_u32() * aion.world.light.MATERIALS_PER_MESH, instance_params: .None, geometry, depth: 0.0 })
+}
+
+fn StaticBatchData.count_of(e: StaticBatchData, own: u64) -> u64 { e.batch_meshes[e.batch_draws[own].batch_mesh].instances.count }
+
+fn StaticBatchData.copy_visible(e: StaticBatchData, visible_groups: [VisibleGroup], mut room: [aion.scene.Transform], mut visible: aion.scene.VisibleList) {
+    for each in visible_groups {
+        visible.stamp(each.index ^ each.visible)
+        let (first, seen) = (each.index.to_u64() - e.first_block, if each.visible == FULL_GROUP { std.u64.MAX } else { each.visible.to_u64() })
+        while seen != 0 {
+            room[visible.count] = e.transforms[first + seen.trailing_zeros()]
+            visible.count += 1
+            seen &= seen - 1
+        }
+    }
+}
+
+fn StaticBatchData.slot(e: StaticBatchData, batch_draw: BatchDraw, group: VisibleGroup) -> u64 { group.index.to_u64() - e.first_block - e.batch_meshes[batch_draw.batch_mesh].instances.start + batch_draw.first }
+
+fn StaticBatchData.queue_for_depth_sort(e: StaticBatchData, own: u64, culling_view: CullingView, mut groups: Vec<VisibleGroup>, mut queue: DepthSortQueue) {
+    for group in groups {
+        let slot = e.slot(e.batch_draws[own], group)
+        let (groups, seen) = if group.visible == FULL_GROUP { (INSTANCE_BLOCK / INSTANCE_GROUP, 0xffu32) } else { (1u64, group.visible) }
+        for i in 0..groups { queue.push_visible(group.index + (i * INSTANCE_GROUP).to_u32(), seen, e.spheres(slot + i * INSTANCE_GROUP, culling_view.eye).off(culling_view.forward)) }
+    }
+    groups.clear()
+}
+
+fn StaticBatchData.compute_depths(e: StaticBatchData, own: u64, culling_view: CullingView, visible_groups: [Vec<VisibleGroup>; 5], mut deeps: [Vec<f32>; 5]) {
+    let from = dot(culling_view.eye, culling_view.forward)
+    for k in 0..visible_groups.len {
+        for n in deeps[k].len()..visible_groups[k].len() {
+            let slot = e.slot(e.batch_draws[own], visible_groups[k][n])
+            deeps[k].push(if visible_groups[k][n].visible == FULL_GROUP { e.blocks.along(slot / INSTANCE_BLOCK, culling_view.forward) } else { e.groups.along(slot / INSTANCE_GROUP, culling_view.forward) } - from)
+        }
+    }
+}
+
+fn StaticBatches.estimate_overdraw(mut k: StaticBatches, version: u64, widest: f32, culling_view: CullingView, mut queue: DepthSortQueue) -> f32 {
+    let (share, far): (f32, f32) = (0.0, 0.0)
+    for n in 0..k.visible_groups[version].len() {
+        let deep = k.depths[version][n]
+        let reach = widest / deep.max(widest).max(std.f32.MIN_POSITIVE)
+        let own = reach * reach * if k.visible_groups[version][n].visible == FULL_GROUP { (INSTANCE_BLOCK / INSTANCE_GROUP).to_f32() } else { 1.0 }
+        share += own
+        far += own * deep
+    }
+    if share > culling_view.max_overdraw && k.visible_groups[version].len() > 1 {
+        for n in 0..k.depths[version].len() { queue.push(n.to_u32(), k.depths[version][n]) }
+        queue.prefix_sum()
+        for n in queue.order { k.sorted_groups.push(k.visible_groups[version][n.to_u64()]) }
+        std.mem.swap(mut k.sorted_groups, mut k.visible_groups[version])
+        k.sorted_groups.clear()
+    }
+    k.depths[version].clear()
+    far / share.max(std.f32.MIN_POSITIVE) + widest
+}
+
+fn DepthSortQueue.write_order(mut q: DepthSortQueue, mut out: aion.scene.Frame) -> aion.scene.Span {
+    q.prefix_sum()
+    out.choose(q.order.len()) { mut room =>
+        room.copy_from(q.order)
+        q.order.len()
+    }
+}
+
+@inline(always)
+fn lod_version(piece: aion.scene.Piece, allowed: f32, size: f32) -> u64 {
+    let version: u64 = 0
+    for k in 1..piece.versions.to_u64() { if allowed * piece.sphere[3] >= size * piece.error_steps[k] { version += 1 } }
+    version
+}
+
+fn StaticBatchData.cull(
+    mut e: StaticBatchData,
+    i: u32,
+    own: u64,
+    piece: aion.scene.Piece,
+    sides: [[f32; 3]; 5],
+    mut culling_view: CullingView,
+    mut visible_groups: [Vec<VisibleGroup>; 5],
+) {
+    let batch_draw = e.batch_draws[own]
+    let instances = e.batch_meshes[batch_draw.batch_mesh].instances
+    let bulk = if piece.sphere[3] > 0.0 { piece.occluder.volume() / piece.sphere[3] } else { 0.0 }
+    let (at, last) = (batch_draw.first / INSTANCE_BLOCK, batch_draw.first / INSTANCE_BLOCK + block_count(instances.count))
+    while at < last {
+        let block = e.blocks.from(at, culling_view.eye)
+        let near = within(block.seen(culling_view, sides), last - at)
+        let clear = if near != 0 { block.within(sides) & ~block.occluded(culling_view) } else { 0 }
+        let (deep, wide) = (block.centers.off(culling_view.forward), block.wide(culling_view.forward))
+        let (close, far) = (deep - wide, deep + wide)
+        while near != 0 {
+            let lane = near.trailing_zeros().to_u64()
+            let first = (at + lane) * INSTANCE_BLOCK
+            let place = instances.start + first - batch_draw.first
+            near &= near - 1
+            if clear >> lane.to_u32() & 1 == 1 && e.hidden_counts[place / INSTANCE_BLOCK] == 0 {
+                let ((least, most), reach) = (e.sizes[at + lane], close.lane(lane).max(0.0))
+                let version = lod_version(piece, reach * culling_view.lod_scale * LOD_HYSTERESIS, most)
+                if version == lod_version(piece, far.lane(lane).max(0.0) * culling_view.lod_scale, least) && most * bulk <= reach.max(most) * culling_view.min_pixels {
+                    for i in 0u64..8 { std.simd.f32x8.store_slice(all(version.to_f32()), mut e.version, first + i * INSTANCE_GROUP) }
+                    visible_groups[version].push(VisibleGroup { index: (e.first_block + place).to_u32(), visible: FULL_GROUP })
+                    continue
+                }
+            }
+            e.classify_instance(i, batch_draw, place, first, piece, bulk, sides, mut culling_view, mut visible_groups)
+        }
+        at += INSTANCE_GROUP
+    }
+}
+
+@inline(always)
+fn StaticBatchData.classify_instance(
+    mut e: StaticBatchData,
+    i: u32,
+    batch_draw: BatchDraw,
+    place: u64,
+    first: u64,
+    piece: aion.scene.Piece,
+    bulk: f32,
+    sides: [[f32; 3]; 5],
+    mut culling_view: CullingView,
+    mut visible_groups: [Vec<VisibleGroup>; 5],
+) {
+    let boxes = e.groups.from(first / INSTANCE_GROUP, culling_view.eye)
+    let groups = boxes.seen(culling_view, sides)
+    if groups == 0 { return }
+    let inside = boxes.within(sides)
+    while groups != 0 {
+        let lane = groups.trailing_zeros().to_u64()
+        groups &= groups - 1
+        let slot = first + lane * INSTANCE_GROUP
+        let sphere = e.spheres(slot, culling_view.eye)
+        let seen = ~e.hidden_bits[place / INSTANCE_GROUP + lane].to_u32() & 0xff
+        if inside >> lane.to_u32() & 1 == 0 { seen &= culling_view.sees(sphere) }
+        if seen != 0 { seen &= ~culling_view.hidden(sphere, seen) }
+        if seen == 0 { continue }
+        let deep = sphere.off(culling_view.forward)
+        if bulk > 0.0 {
+            let broad = sphere.size * all(bulk) / simd_max(deep, sphere.size)
+            let occluders = seen & std.simd.boolx8.bitmask(broad > all(culling_view.min_pixels))
+            while occluders != 0 {
+                let k = occluders.trailing_zeros().to_u64()
+                occluders &= occluders - 1
+                culling_view.occluder(Occluder { batch: .Some(i), mesh: e.batch_meshes[batch_draw.batch_mesh].mesh, piece: batch_draw.mesh_piece, instance: place + lane * INSTANCE_GROUP + k, min_size: broad.lane(k) })
+            }
+        }
+        let version = sphere.lod_versions(piece, (deep - sphere.size) * all(culling_view.lod_scale * piece.sphere[3]), load_f32x8(e.version, slot))
+        std.simd.f32x8.store_slice(version, mut e.version, slot)
+        add_visible_lods((e.first_block + place + lane * INSTANCE_GROUP).to_u32(), seen, version, mut visible_groups)
+    }
+}
+
+@inline(always)
+fn EightBoxes.from(e: EightBoxes, eye: [f32; 3]) -> EightBoxes { EightBoxes { centers: Spheres { x: e.centers.x - all(eye[0]), y: e.centers.y - all(eye[1]), z: e.centers.z - all(eye[2]), size: e.centers.size }, half_size: e.half_size } }
+
+@inline(always)
+fn EightBoxes.reach(e: EightBoxes, light: LightAxes) -> simd<f32, 8> {
+    simd_max(simd_max(unsigned(e.centers.off(light.right)) + e.wide(light.right), unsigned(e.centers.off(light.up)) + e.wide(light.up)), unsigned(e.centers.off(light.toward)) + e.wide(light.toward))
+}
+
+@inline(always) fn EightBoxes.front(e: EightBoxes, culling_view: CullingView) -> simd<f32, 8> { e.centers.off(culling_view.forward) - e.wide(culling_view.forward) }
+
+fn World.cull_static_batches(w: World, culling_view: CullingView, light: LightAxes, mut s: ShadowBounds) {
+    let sides = culling_view.sides()
+    let at: u64 = 0
+    while at < w.static_batches.batches.len() {
+        let batches = w.static_batches.batch_bounds.from(at, culling_view.eye)
+        let (seen, reach) = (within(batches.seen(culling_view, sides), w.static_batches.batches.len() - at), batches.reach(light))
+        while seen != 0 {
+            let lane = seen.trailing_zeros().to_u64()
+            seen &= seen - 1
+            let static_batch: view StaticBatchData = w.static_batches.batches[at + lane]
+            if !static_batch.is_live { continue }
+            s.lowest_height = s.lowest_height.min(static_batch.lowest_height - culling_view.eye[1])
+            if reach.lane(lane) > s.limits[s.last] || s.cascades_for_near(batches.front(culling_view)) >> lane.to_u32() & 1 != 0 { for batch_draw in static_batch.batch_draws { w.cull_batch_draw(static_batch, batch_draw, culling_view, sides, light, mut s) } }
+        }
+        at += INSTANCE_GROUP
+    }
+}
+
+fn World.cull_batch_draw(w: World, static_batch: StaticBatchData, batch_draw: BatchDraw, culling_view: CullingView, sides: [[f32; 3]; 5], light: LightAxes, mut s: ShadowBounds) {
+    let batch_mesh = static_batch.batch_meshes[batch_draw.batch_mesh]
+    let (at, last) = (batch_draw.first / INSTANCE_BLOCK, batch_draw.first / INSTANCE_BLOCK + block_count(batch_mesh.instances.count))
+    while at < last {
+        let block = static_batch.blocks.from(at, culling_view.eye)
+        let asked = within(s.cascades_for_near(block.front(culling_view)) | s.cascades_for_far(block.reach(light)), last - at)
+        if asked != 0 { asked &= block.seen(culling_view, sides) }
+        while asked != 0 {
+            let first = (at + asked.trailing_zeros().to_u64()) * INSTANCE_BLOCK
+            asked &= asked - 1
+            let boxes = static_batch.groups.from(first / INSTANCE_GROUP, culling_view.eye)
+            let groups = s.cascades_for_near(boxes.front(culling_view)) | s.cascades_for_far(boxes.reach(light))
+            if groups != 0 { groups &= boxes.seen(culling_view, sides) }
+            while groups != 0 {
+                let slot = first + groups.trailing_zeros().to_u64() * INSTANCE_GROUP
+                groups &= groups - 1
+                let (place, sphere) = (batch_mesh.instances.start + slot - batch_draw.first, static_batch.spheres(slot, culling_view.eye))
+                let (front, reach) = (sphere.front(culling_view), sphere.reach(light))
+                let seen = culling_view.of_asked(sphere, (s.cascades_for_near(front) | s.cascades_for_far(reach)) & ~static_batch.hidden_bits[place / INSTANCE_GROUP].to_u32())
+                while seen != 0 {
+                    let k = seen.trailing_zeros().to_u64()
+                    seen &= seen - 1
+                    w.measure_caster(batch_mesh.mesh, w.pieces.each[batch_draw.mesh_piece], static_batch.transforms[place + k], sphere.size.lane(k), [front.lane(k), reach.lane(k)], culling_view, light, mut s)
+                }
+            }
+        }
+        at += INSTANCE_GROUP
+    }
+}
+
+@inline(always)
+fn EightBoxes.past(e: EightBoxes, out: [f32; 3], edge: f32) -> u32 { e.filled() & std.simd.boolx8.bitmask(e.centers.off(out) - e.wide(out) < all(edge)) }
+
+fn World.is_past_static_batches(w: World, out: [f32; 3], edge: f32, culling_view: CullingView) -> bool {
+    let sides = culling_view.sides()
+    for i in 0..w.static_batches.batches.len() {
+        let static_batch: view StaticBatchData = w.static_batches.batches[i]
+        if !static_batch.is_live || w.static_batches.batch_bounds.from(i, culling_view.eye).past(out, edge) & 1 == 0 { continue }
+        for batch_draw in static_batch.batch_draws {
+            let count = block_count(static_batch.batch_meshes[batch_draw.batch_mesh].instances.count)
+            for block in 0..count {
+                let boxes = static_batch.blocks.from(batch_draw.first / INSTANCE_BLOCK + block, culling_view.eye)
+                if boxes.past(out, edge) & boxes.seen(culling_view, sides) & 1 == 0 { continue }
+                for group in 0..INSTANCE_BLOCK / INSTANCE_GROUP {
+                    let at = block * INSTANCE_BLOCK + group * INSTANCE_GROUP
+                    let place = static_batch.batch_meshes[batch_draw.batch_mesh].instances.start + at
+                    let sphere = static_batch.spheres(batch_draw.first + at, culling_view.eye)
+                    let past = culling_view.past(sphere, out, edge) & ~static_batch.hidden_bits[place / INSTANCE_GROUP].to_u32()
+                    if sphere.reaches_past(past, w.pieces.each[batch_draw.mesh_piece].half_size, out, edge, { k => static_batch.transforms[place + k] }) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn World.static_batch_mesh_index(w: World, mesh_index: u32) -> u32 { (w.static_batches.meshes.len() * (VERTEX_PATHS.len - 1)).to_u32() + mesh_index }
+
+fn World.static_batch_draws(w: World) -> Vec<aion.scene.StaticBatchDraw> {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES { return [] }
+    [aion.scene.StaticBatchDraw { batch: i.to_u32(), hidden: w.static_batches.batches[i].hidden_parts.clone() } for i in 0..w.static_batches.batches.len() if w.static_batches.batches[i].is_live]
+}
+
+fn World.set_static_batches(mut w: World, static_batches: Vec<aion.scene.StaticBatchDraw>) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES { return }
+    for static_batch in mut w.static_batches.batches { static_batch.is_live = false }
+    for static_batch in static_batches { w.static_batches.batches[static_batch.batch.to_u64()].hide_parts(static_batch.hidden) }
+}
+
+fn World.remove_finished_batches(mut w: World, is_filmed: bool) {
+    if !aion.world.shader_features.HAS_STATIC_BATCHES { return }
+    for i in 0..w.static_batches.batches.len() {
+        let is_over = w.static_batches.batches[i].is_over()
+        let is_done = is_over && (!is_filmed || w.static_batches.batches[i].was_loaded)
+        w.static_batches.batches[i].was_loaded = is_over
+        w.static_batches.batches[i].was_live = w.static_batches.batches[i].is_live
+        if !is_done { continue }
+        w.static_batches.batches[i] = StaticBatchData.new(1)
+        w.static_batches.free_slots += 1
+        w.static_batches.has_removed = true
+        for k in 0u64..3 { w.static_batches.batch_bounds.half_size[k][i] = EMPTY_SLOT_SIZE }
+        w.occluders = [occluder for occluder in w.occluders if occluder.batch != .Some(i.to_u32())]
+    }
+}
+
+fn World.occluder_transform(w: World, occluder: Occluder) -> Option<aion.scene.Transform> {
+    let .Some(i) = occluder.batch else { return .Some(w.current_instances[occluder.mesh.to_u64()][occluder.instance]) }
+    let static_batch: view StaticBatchData = w.static_batches.batches[i.to_u64()]
+    if !static_batch.is_live || static_batch.hidden_bits[occluder.instance / INSTANCE_GROUP].to_u32() >> (occluder.instance % INSTANCE_GROUP).to_u32() & 1 == 1 { return .None }
+    .Some(static_batch.transforms[occluder.instance])
+}
+
+fn is_static_batch(p: aion.scene.Pipeline) -> bool { p.vertex_input is .Some(vertex_input) && vertex_input.source is .Some(.StaticBatch { .. }) }
+
+fn static_batch_pipeline(pipeline: aion.scene.Pipeline) -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        vertex: if pipeline.pass == SCENE_PASS { "aion.world.light.static_batch_lit_vertex" } else { "static_batch_shadow_vertex" }
+        vertex_input: .Some(aion.scene.VertexInput { vertices: BufferSlot.Vertices.slot(), instances: .Some(BufferSlot.VisibleInstances.slot()), source: .Some(.StaticBatch { shelf: BufferSlot.BatchInstances.slot() }) })
+        ..pipeline.clone()
+    }
+}

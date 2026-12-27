@@ -1,0 +1,120 @@
+namespace aion.vulkan
+
+const FXAA_VERTEX: str = "aion.shaders.antialiasing.fxaa_vertex"
+const ANTIALIASING_PARAM_BYTES: u32 = 16
+const MAX_HALF_FLOAT: f32 = 65504.0
+
+linear struct AntialiasingPass {
+    fxaa_prepare: FullscreenPipeline
+    to_hdr: FullscreenPipeline
+    to_display: FullscreenPipeline
+    image: Image
+    format: aion.vk.Format
+    blank: Image
+}
+
+fn fxaa_prepare_pass() -> FullscreenPassDescriptor {
+    FullscreenPassDescriptor { vertex: FXAA_VERTEX, fragment: "aion.shaders.antialiasing.fxaa_color_fragment", textures: [aion.shaders.antialiasing.SOURCE], push: ANTIALIASING_PARAM_BYTES, blend: .Off }
+}
+
+fn fxaa_pass() -> FullscreenPassDescriptor {
+    FullscreenPassDescriptor {
+        vertex: FXAA_VERTEX
+        fragment: "aion.shaders.antialiasing.fxaa_fragment"
+        textures: [aion.shaders.antialiasing.SOURCE, aion.shaders.antialiasing.HUD]
+        push: ANTIALIASING_PARAM_BYTES
+        blend: .Off
+    }
+}
+
+fn fxaa_color_in(deep: bool) -> aion.vk.Format { if deep { COLOR_FORMAT } else { aion.vk.Format.R8G8B8A8_UNORM } }
+
+fn Gpu.antialiasing_pass(mut gpu: Gpu, immediate: ImmediateCommands, deep: bool) -> AntialiasingPass needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let format = fxaa_color_in(deep)
+    let fxaa_prepare = gpu.composite(fxaa_prepare_pass())?
+    errdefer fxaa_prepare.release(gpu)
+    fxaa_prepare.set_format(gpu, format)?
+    let onto_light = gpu.composite(fxaa_pass())?
+    errdefer onto_light.release(gpu)
+    onto_light.set_format(gpu, COLOR_FORMAT)?
+    let onto_display = gpu.composite(fxaa_pass())?
+    errdefer onto_display.release(gpu)
+    let staging = gpu.staging_buffer(4, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    defer staging.release(gpu)
+    let clear: [u8; 4] = [0; 4]
+    let blank = gpu.texture(immediate, staging, clear, aion.vk.Extent2D { width: 1, height: 1 }, RGBA8_TEXTURE)?
+    onto_light.bind(mut gpu, aion.shaders.antialiasing.HUD, blank.view)
+    onto_display.bind(mut gpu, aion.shaders.antialiasing.HUD, blank.view)
+    AntialiasingPass { fxaa_prepare, to_hdr: onto_light, to_display: onto_display, image: Image.empty(), format, blank }
+}
+
+fn AntialiasingPass.release(move antialiasing_pass: AntialiasingPass, gpu: Gpu) needs { Live } {
+    let AntialiasingPass { fxaa_prepare, to_hdr, to_display, image, blank, .. } = antialiasing_pass
+    fxaa_prepare.release(gpu)
+    to_hdr.release(gpu)
+    to_display.release(gpu)
+    image.release(gpu)
+    blank.release(gpu)
+}
+
+fn AntialiasingPass.fxaa_prepare_in(mut antialiasing_pass: AntialiasingPass, gpu: Gpu, deep: bool) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    if antialiasing_pass.format == fxaa_color_in(deep) { return }
+    antialiasing_pass.format = fxaa_color_in(deep)
+    antialiasing_pass.fxaa_prepare.set_format(gpu, antialiasing_pass.format)?
+    std.mem.replace(mut antialiasing_pass.image, Image.empty()).release(gpu)
+}
+
+fn AntialiasingPass.is_empty(antialiasing_pass: AntialiasingPass) -> bool { antialiasing_pass.image.raw.raw == 0 }
+
+fn AntialiasingPass.resize(mut antialiasing_pass: AntialiasingPass, mut gpu: Gpu, target: RenderTargets) needs { Live } fails { aion.vk.Refused, Error } {
+    let usage = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT.with(aion.vk.ImageUsageFlags.SAMPLED)
+    let image = gpu.image(target.extent, ImageOptions { format: antialiasing_pass.format, usage })?
+    std.mem.replace(mut antialiasing_pass.image, image).release(gpu)
+    antialiasing_pass.fxaa_prepare.bind(mut gpu, aion.shaders.antialiasing.SOURCE, target.resolve.view)
+    antialiasing_pass.to_hdr.bind(mut gpu, aion.shaders.antialiasing.SOURCE, antialiasing_pass.image.view)
+    antialiasing_pass.to_display.bind(mut gpu, aion.shaders.antialiasing.SOURCE, antialiasing_pass.image.view)
+}
+
+fn AntialiasingPass.bind_overlay(antialiasing_pass: AntialiasingPass, mut gpu: Gpu, overlay: Option<aion.vk.ImageView>) needs { Live } {
+    antialiasing_pass.to_display.bind(mut gpu, aion.shaders.antialiasing.HUD, overlay ?? antialiasing_pass.blank.view)
+}
+
+fn AntialiasingPass.push_constants(antialiasing_pass: AntialiasingPass) -> [u32; 4] {
+    let (least, most): (f32, f32) = if antialiasing_pass.format == COLOR_FORMAT { (-MAX_HALF_FLOAT, MAX_HALF_FLOAT) } else { (0.0, 1.0) }
+    [aion.shaders.present.FXAA_COLOR, 0, least.to_bits(), most.to_bits()]
+}
+
+fn AntialiasingPass.open(antialiasing_pass: AntialiasingPass, work: CommandRecorder) needs { Live } {
+    work.barrier(antialiasing_pass.image.raw, mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), COLOR_UNDEFINED, COLOR)
+}
+
+fn AntialiasingPass.close(antialiasing_pass: AntialiasingPass, work: CommandRecorder) needs { Live } {
+    work.barrier(antialiasing_pass.image.raw, mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), COLOR, SHADER_READ)
+}
+
+fn AntialiasingPass.draw_fxaa_prepare(antialiasing_pass: AntialiasingPass, mut gpu: Gpu, move work: CommandRecorder, target: RenderTargets) -> CommandRecorder needs { Live } {
+    antialiasing_pass.open(work)
+    work = antialiasing_pass.fxaa_prepare.draw(mut gpu, work, antialiasing_pass.fxaa_prepare.set, antialiasing_pass.image.view, content_rect(target.extent, 0), antialiasing_pass.push_constants())
+    antialiasing_pass.close(work)
+    work
+}
+
+fn AntialiasingPass.draw_fxaa(antialiasing_pass: AntialiasingPass, mut gpu: Gpu, move work: CommandRecorder, target: RenderTargets) -> CommandRecorder needs { Live } {
+    let color = mips(aion.vk.ImageAspectFlags.COLOR, 0, 1)
+    work.barrier(target.resolve.raw, color, COLOR, SHADER_READ)
+    work = antialiasing_pass.draw_fxaa_prepare(mut gpu, work, target)
+    work.barrier(target.resolve.raw, color, SHADER_READ, COLOR)
+    antialiasing_pass.to_hdr.draw(mut gpu, work, antialiasing_pass.to_hdr.set, target.resolve.view, content_rect(target.extent, 0), [aion.shaders.present.LIGHT, 0, 0, 0])
+}
+
+fn AntialiasingPass.show(
+    antialiasing_pass: AntialiasingPass,
+    mut gpu: Gpu,
+    move work: CommandRecorder,
+    view: aion.vk.ImageView,
+    area: aion.vk.Rect2D,
+    light: aion.color.View,
+    over: (mut Pass) -> (),
+) -> CommandRecorder needs { Live } {
+    antialiasing_pass.to_display.draw_under(mut gpu, work, antialiasing_pass.to_display.set, view, area, output_params(light)) { mut pass => over(mut pass) }
+}

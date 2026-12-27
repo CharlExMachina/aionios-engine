@@ -1,0 +1,219 @@
+namespace aion.audio.traced
+
+const WELD_DISTANCE: f32 = 0.0005
+const GRAIN: f32 = 0.004
+const NO_VERTEX: u32 = 0xffffffff
+const STRAIGHT: f32 = 0.99996
+const FLAT: f32 = 0.99985
+const BENT: f32 = 0.9396926
+const TURN: i64 = 62832
+const WIDE: i64 = 34907
+const EVEN: f32 = 0.99999
+
+@derive(Copy, Eq, Show)
+pub struct Edge { pub a: [f32; 3], pub b: [f32; 3], pub left: [f32; 3], pub right: [f32; 3] }
+
+pub struct AcousticBody { pub edges: Vec<Edge>, size: [f32; 3], middle: [f32; 3], wide: f32, is_closed: bool, is_smooth: bool }
+
+struct VertexWelder { cells: Map<u64, u32>, after: Vec<u32>, spots: Vec<[f32; 3]> }
+
+@derive(Copy)
+struct TriangleEdge { key: u64, order: u32, ahead: bool, normal: [f32; 3] }
+
+@derive(Copy)
+struct EdgeFace { turn: i64, ahead: bool, normal: [f32; 3] }
+
+@derive(Copy)
+struct EdgeRun { ends: [u32; 2], direction: [f32; 3], left: [f32; 3], right: [f32; 3], free: bool }
+
+struct EdgeGraph { edge_runs: Vec<EdgeRun>, used: Vec<bool>, heads: Vec<u32>, links: Vec<u32> }
+
+fn grid_cell(x: f32) -> i64 {
+    let whole = (x / GRAIN).to_i64()
+    if whole.to_f32() * GRAIN > x { whole - 1 } else { whole }
+}
+
+fn cell_key(x: i64, y: i64, z: i64) -> u64 { (x & 0x1fffff).to_u64() | (y & 0x1fffff).to_u64() << 21 | (z & 0x1fffff).to_u64() << 42 }
+
+fn VertexWelder.met(c: VertexWelder, p: [f32; 3], key: u64) -> u32 {
+    let at = c.cells.lookup(key) ?? NO_VERTEX
+    while at != NO_VERTEX {
+        if length(add_scaled(c.spots[at.to_u64()], p, -1.0)) <= WELD_DISTANCE { return at }
+        at = c.after[at.to_u64()]
+    }
+    NO_VERTEX
+}
+
+fn VertexWelder.name(mut c: VertexWelder, p: [f32; 3]) -> u32 {
+    for x in grid_cell(p[0] - WELD_DISTANCE)..=grid_cell(p[0] + WELD_DISTANCE) {
+        for y in grid_cell(p[1] - WELD_DISTANCE)..=grid_cell(p[1] + WELD_DISTANCE) {
+            for z in grid_cell(p[2] - WELD_DISTANCE)..=grid_cell(p[2] + WELD_DISTANCE) {
+                let found = c.met(p, cell_key(x, y, z))
+                if found != NO_VERTEX { return found }
+            }
+        }
+    }
+    let key = cell_key(grid_cell(p[0]), grid_cell(p[1]), grid_cell(p[2]))
+    let name = c.spots.len().to_u32()
+    c.after.push(c.cells.lookup(key) ?? NO_VERTEX)
+    c.cells.insert(key, name)
+    c.spots.push(p)
+    name
+}
+
+fn triangle_edges(parts: [MeshPart], mut vertex_welder: VertexWelder) -> Vec<TriangleEdge> {
+    let all: Vec<TriangleEdge> = []
+    for mesh_part in parts {
+        let names: Vec<u32> = []
+        for v in mesh_part.points { names.push(vertex_welder.name(v.position)) }
+        for t in 0..mesh_part.indices.len() / 3 {
+            let who = [names[mesh_part.indices[3 * t].to_u64()], names[mesh_part.indices[3 * t + 1].to_u64()], names[mesh_part.indices[3 * t + 2].to_u64()]]
+            if who[0] == who[1] || who[1] == who[2] || who[2] == who[0] { continue }
+            let first = vertex_welder.spots[who[0].to_u64()]
+            let across = cross(add_scaled(vertex_welder.spots[who[1].to_u64()], first, -1.0), add_scaled(vertex_welder.spots[who[2].to_u64()], first, -1.0))
+            if dot(across, across) == 0.0 { continue }
+            let normal = normalize(across)
+            for k in 0u64..3 {
+                let (a, b) = (who[k], who[(k + 1) % 3])
+                let key = std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64()
+                all.push(TriangleEdge { key, order: all.len().to_u32(), ahead: a < b, normal })
+            }
+        }
+    }
+    all.sort_by { a, b => if a.key == b.key { a.order.cmp(b.order) } else { a.key.cmp(b.key) } }
+    all
+}
+
+fn inward_direction(s: TriangleEdge, direction: [f32; 3]) -> [f32; 3] { if s.ahead { cross(s.normal, direction) } else { cross(direction, s.normal) } }
+
+fn wedge_faces(adjacent: [TriangleEdge], direction: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    if adjacent.len() == 1 { return .Some((adjacent[0].normal, adjacent[0].normal)) }
+    if adjacent.len() == 2 && adjacent[0].ahead != adjacent[1].ahead && dot(adjacent[0].normal, adjacent[1].normal) > BENT { return .None }
+    let x = inward_direction(adjacent[0], direction)
+    let y = cross(direction, x)
+    let leaves: Vec<EdgeFace> = []
+    for s in adjacent {
+        let to = inward_direction(s, direction)
+        let turn = (aion.libm.atan2(dot(to, y).to_f64(), dot(to, x).to_f64()) * 10000.0 + 62832.5).to_i64() % TURN
+        leaves.push(EdgeFace { turn, ahead: s.ahead, normal: s.normal })
+    }
+    leaves.sort_by { a, b => if a.turn != b.turn || a.ahead == b.ahead { a.turn.cmp(b.turn) } else if b.ahead { std.Ordering.Less } else { std.Ordering.Greater } }
+    for i in 0..leaves.len() {
+        let last = i + 1 == leaves.len()
+        let (here, next) = (leaves[i], leaves[if last { 0 } else { i + 1 }])
+        let gap = next.turn - here.turn + if last { TURN } else { 0 }
+        if gap > WIDE && here.ahead && !next.ahead { return .Some((here.normal, next.normal)) }
+    }
+    .None
+}
+
+fn is_closed_edge(adjacent: [TriangleEdge]) -> bool {
+    let ahead: u64 = 0
+    for triangle_edge in adjacent { if triangle_edge.ahead { ahead += 1 } }
+    2 * ahead == adjacent.len()
+}
+
+fn is_curved_edge(adjacent: [TriangleEdge]) -> bool {
+    if adjacent.len() != 2 || adjacent[0].ahead == adjacent[1].ahead { return false }
+    let bend = dot(adjacent[0].normal, adjacent[1].normal)
+    bend > BENT && bend < EVEN
+}
+
+fn edge_runs(sides: [TriangleEdge], spots: [[f32; 3]], mut acoustic_body: AcousticBody) -> Vec<EdgeRun> {
+    let all: Vec<EdgeRun> = []
+    let from: u64 = 0
+    while from < sides.len() {
+        let key = sides[from].key
+        let to = from + 1
+        while to < sides.len() && sides[to].key == key { to += 1 }
+        acoustic_body.is_closed = acoustic_body.is_closed && is_closed_edge(sides[from..to])
+        acoustic_body.is_smooth = acoustic_body.is_smooth || is_curved_edge(sides[from..to])
+        let ends = [(key >> 32).to_u32(), (key & 0xffffffff).to_u32()]
+        let direction = normalize(add_scaled(spots[ends[1].to_u64()], spots[ends[0].to_u64()], -1.0))
+        if wedge_faces(sides[from..to], direction) is .Some(faces) {
+            let (free, turned) = (to - from == 1, to - from == 1 && !sides[from].ahead)
+            all.push(EdgeRun {
+                ends: if turned { [ends[1], ends[0]] } else { ends }
+                direction: if turned { scale(direction, -1.0) } else { direction }
+                left: faces.0
+                right: faces.1
+                free
+            })
+        }
+        from = to
+    }
+    all
+}
+
+fn EdgeGraph.of(move edge_runs: Vec<EdgeRun>, corners: u64) -> EdgeGraph {
+    let heads: Vec<u32> = Vec.filled(corners, NO_VERTEX)
+    let links: Vec<u32> = []
+    for edge_run in edge_runs {
+        for end in edge_run.ends {
+            links.push(heads[end.to_u64()])
+            heads[end.to_u64()] = links.len().to_u32() - 1
+        }
+    }
+    let used: Vec<bool> = Vec.filled(edge_runs.len(), false)
+    EdgeGraph { edge_runs, used, heads, links }
+}
+
+fn EdgeRun.goes_on(edge_run: EdgeRun, other: EdgeRun, same: bool) -> bool {
+    if edge_run.free != other.free || edge_run.free && !same { return false }
+    let (left, right, direction) = if same { (other.left, other.right, other.direction) } else { (other.right, other.left, scale(other.direction, -1.0)) }
+    dot(direction, edge_run.direction) > STRAIGHT && dot(left, edge_run.left) > FLAT && dot(right, edge_run.right) > FLAT
+}
+
+fn EdgeGraph.onward(mut edge_graph: EdgeGraph, edge_run: EdgeRun, at: u32, end: u32) -> u32 {
+    let link = edge_graph.heads[at.to_u64()]
+    while link != NO_VERTEX {
+        let who = (link / 2).to_u64()
+        let other = edge_graph.edge_runs[who]
+        if !edge_graph.used[who] && edge_run.goes_on(other, link % 2 != end) {
+            edge_graph.used[who] = true
+            return other.ends[1 - (link % 2).to_u64()]
+        }
+        link = edge_graph.links[link.to_u64()]
+    }
+    at
+}
+
+fn EdgeGraph.last(mut edge_graph: EdgeGraph, edge_run: EdgeRun, end: u32) -> u32 {
+    let at = edge_run.ends[end.to_u64()]
+    loop {
+        let next = edge_graph.onward(edge_run, at, end)
+        if next == at { return at }
+        at = next
+    }
+}
+
+fn bounds(parts: [MeshPart]) -> ([f32; 3], [f32; 3]) {
+    let (low, high) = ([FAR; 3], [-FAR; 3])
+    for mesh_part in parts {
+        for v in mesh_part.points {
+            for d in 0u64..3 {
+                low[d] = low[d].min(v.position[d])
+                high[d] = high[d].max(v.position[d])
+            }
+        }
+    }
+    (add_scaled(scale(low, 0.5), high, 0.5), add_scaled(high, low, -1.0))
+}
+
+pub fn AcousticBody.of(parts: [MeshPart]) -> AcousticBody {
+    let vertex_welder = VertexWelder { cells: Map.new(), after: [], spots: [] }
+    let triangle_edges = triangle_edges(parts, mut vertex_welder)
+    let (middle, size) = bounds(parts)
+    let wide: f32 = 0.0
+    for mesh_part in parts { for v in mesh_part.points { wide = wide.max(length(add_scaled(v.position, middle, -1.0))) } }
+    let acoustic_body = AcousticBody { edges: [], size, middle, wide, is_closed: !triangle_edges.is_empty(), is_smooth: false }
+    let edge_graph = EdgeGraph.of(edge_runs(triangle_edges, vertex_welder.spots, mut acoustic_body), vertex_welder.spots.len())
+    for i in 0..edge_graph.edge_runs.len() {
+        if edge_graph.used[i] { continue }
+        edge_graph.used[i] = true
+        let edge_run = edge_graph.edge_runs[i]
+        let (a, b) = (edge_graph.last(edge_run, 0), edge_graph.last(edge_run, 1))
+        acoustic_body.edges.push(Edge { a: vertex_welder.spots[a.to_u64()], b: vertex_welder.spots[b.to_u64()], left: edge_run.left, right: edge_run.right })
+    }
+    acoustic_body
+}

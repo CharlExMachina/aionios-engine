@@ -1,0 +1,375 @@
+namespace aion.world.taa
+
+@repr(C) @derive(Copy, shade.UniformRows)
+pub struct TaaParams {
+    pub right: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub forward: simd<f32, 4>
+    pub reprojection_corner: simd<f32, 4>
+    pub reprojection_right: simd<f32, 4>
+    pub reprojection_up: simd<f32, 4>
+    pub reprojection_origin: simd<f32, 4>
+    pub jitter: simd<f32, 4>
+    pub blend_params: simd<f32, 4>
+}
+
+@repr(C) @derive(Copy)
+pub struct PreviousTransforms { pub transforms: [simd<u32, 4>; 1024] }
+
+pub const MOVE_ROTATION_SCALE: u32 = 1
+pub const MOTION_ROWS: u32 = 2
+
+@repr(C) @derive(Copy)
+pub struct AnimationParams { pub animated_instances: simd<f32, 4> }
+
+@derive(shade.BindGroup)
+pub struct EnvironmentBlock {
+    @shade.BindGroup(variant: "HAS_ENVIRONMENT") pub environment: aion.world.environment.Environment
+    @shade.BindGroup(variant: "AUTO_EXPOSURE") pub exposure: shade.Texture
+}
+
+pub const ENVIRONMENT: bool = false
+pub const AUTO_EXPOSURE: bool = false
+pub const HAS_ENVIRONMENT: bool = ENVIRONMENT
+
+@derive(Copy, shade.Varying)
+pub struct MotionVertex { pub position: simd<f32, 4>, pub previous_position: simd<f32, 4>, pub uv: simd<f32, 2>, @shade.Varying(flat: true) pub seed: f32 }
+
+pub const TAA_PARAMS: u64 = 2
+pub const PREVIOUS_TRANSFORM: u64 = 3
+pub const PREVIOUS_TRANSFORMS: u64 = 5
+pub const ANIMATION_PARAMS: u64 = 5
+
+priv const AROUND: [simd<f32, 2>; 4] = [shade.vec2(0.0, -1.0), shade.vec2(-1.0, 0.0), shade.vec2(1.0, 0.0), shade.vec2(0.0, 1.0)]
+priv const CORNERS: [simd<f32, 2>; 4] = [shade.vec2(-1.0, -1.0), shade.vec2(1.0, -1.0), shade.vec2(-1.0, 1.0), shade.vec2(1.0, 1.0)]
+priv const WIDE_HOLD: f32 = 1.25
+priv const SHARP: f32 = 0.65
+priv const EVEN: f32 = 0.02
+priv const ROUGH: f32 = 0.08
+priv const FRESH: f32 = 0.6
+priv const RIPE: f32 = 2.0
+priv const LOCK: f32 = 1.5
+priv const STEEP: f32 = 0.05
+pub const LEAST: f32 = 0.00006103515625
+
+fn motion_vertex_of(p: aion.world.light.Vertex, seed: f32, now: simd<f32, 4>, then: simd<f32, 4>, frame: aion.world.light.FrameUniforms, taa_params: TaaParams) -> MotionVertex {
+    MotionVertex {
+        position: frame.view_projection.apply(shade.with_w(now, 1.0))
+        previous_position: shade.vec4(aion.world.light.plane_distance(taa_params.right, then), aion.world.light.plane_distance(taa_params.up, then), 0.0, aion.world.light.plane_distance(taa_params.forward, then))
+        seed
+        uv: shade.unpack2(p.uv)
+    }
+}
+
+fn instance_position(p: aion.world.light.Vertex, center: simd<f32, 4>, rotation_scale: aion.shaders.transform.RotationScale) -> simd<f32, 4> { center + rotation_scale.apply(shade.unpack3(p.position)) }
+
+pub fn instance_motion(p: aion.world.light.Vertex, now: aion.shaders.scene.Transform, previous_transform: aion.shaders.scene.Transform, frame: aion.world.light.FrameUniforms, taa_params: TaaParams) -> MotionVertex {
+    motion_vertex_of(p, aion.world.light.seed(p), instance_position(p, shade.unpack3(now.position), now.rotation_scale), instance_position(p, shade.unpack3(previous_transform.position), previous_transform.rotation_scale), frame, taa_params)
+}
+
+fn transform_row(tint: [u8; 4]) -> u32 {
+    let bytes = shade.unpack_bytes(tint)
+    (bytes.lane(0) | bytes.lane(1) << 8) * MOTION_ROWS
+}
+
+pub fn motion_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    instances: [aion.shaders.scene.PackedTransform],
+    frame: aion.world.light.FrameUniforms,
+    taa_params: TaaParams,
+    previous_transforms: PreviousTransforms,
+) -> MotionVertex {
+    let transform = instances[instance_index].unpack()
+    let p = vertices[vertex_index]
+    let row = transform_row(transform.color)
+    motion_vertex_of(p, aion.world.light.seed(p), instance_position(p, shade.unpack3(transform.position), transform.rotation_scale), instance_position(p, shade.xyz(shade.from_bits(previous_transforms.transforms[row])), aion.shaders.transform.unpack_rotation_scale(previous_transforms.transforms[row + MOVE_ROTATION_SCALE])), frame, taa_params)
+}
+
+pub fn skinned_motion_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    instances: [aion.world.skinning.SkinnedInstance],
+    influences: [aion.world.skinning.Influence],
+    bones: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    taa_params: TaaParams,
+    previous_transforms: PreviousTransforms,
+) -> MotionVertex {
+    let skinned_instance = instances[instance_index]
+    let row = transform_row(skinned_instance.tint)
+    let was = aion.world.skinning.SkinnedInstance { position: skinned_instance.position, tint: skinned_instance.tint, rotation_scale: skinned_instance.rotation_scale, bones: previous_transforms.transforms[row].lane(3) }
+    let now = aion.world.skinning.skin(vertices[vertex_index], influences[vertex_index], skinned_instance, bones)
+    let then = aion.world.skinning.skin(vertices[vertex_index], influences[vertex_index], was, bones)
+    motion_vertex_of(now, aion.world.light.seed(vertices[vertex_index]), instance_position(now, shade.unpack3(skinned_instance.position), skinned_instance.rotation()), instance_position(then, shade.xyz(shade.from_bits(previous_transforms.transforms[row])), aion.shaders.transform.unpack_rotation_scale(previous_transforms.transforms[row + MOVE_ROTATION_SCALE])), frame, taa_params)
+}
+
+pub fn animated_motion_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    visible_instances: [u32],
+    influences: [aion.world.skinning.Influence],
+    animated_instances: [simd<u32, 4>],
+    clips: [simd<f32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    taa_params: TaaParams,
+    animation_params: AnimationParams,
+) -> MotionVertex {
+    let row = visible_instances[instance_index] * 3
+    let was = row + animation_params.animated_instances.lane(0).to_u32() * 3
+    let now = aion.world.animation.animate(vertices[vertex_index], influences[vertex_index], animated_instances[row + 2], clips)
+    let then = aion.world.animation.animate(vertices[vertex_index], influences[vertex_index], animated_instances[was + 2], clips)
+    motion_vertex_of(now, aion.world.light.seed(vertices[vertex_index]), instance_position(now, shade.xyz(shade.from_bits(animated_instances[row])), aion.shaders.transform.unpack_rotation_scale(animated_instances[row + 1])), instance_position(then, shade.xyz(shade.from_bits(animated_instances[was])), aion.shaders.transform.unpack_rotation_scale(animated_instances[was + 1])), frame, taa_params)
+}
+
+pub fn blend_shape_motion_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    visible_instances: [u32],
+    influences: [aion.world.skinning.Influence],
+    animated_instances: [simd<u32, 4>],
+    clips: [simd<f32, 4>],
+    weights: [simd<u32, 4>],
+    deformed_vertices: [simd<u32, 4>],
+    frame: aion.world.light.FrameUniforms,
+    taa_params: TaaParams,
+    animation_params: AnimationParams,
+) -> MotionVertex {
+    let row = visible_instances[instance_index] * 3
+    let was = row + animation_params.animated_instances.lane(0).to_u32() * 3
+    let now = aion.world.animation.animate(aion.world.blend_shapes.apply_blend_shapes(vertices[vertex_index], vertex_index, weights[visible_instances[instance_index]].lane(0), deformed_vertices), influences[vertex_index], animated_instances[row + 2], clips)
+    let then = aion.world.animation.animate(aion.world.blend_shapes.apply_blend_shapes(vertices[vertex_index], vertex_index, weights[visible_instances[instance_index]].lane(1), deformed_vertices), influences[vertex_index], animated_instances[was + 2], clips)
+    motion_vertex_of(now, aion.world.light.seed(vertices[vertex_index]), instance_position(now, shade.xyz(shade.from_bits(animated_instances[row])), aion.shaders.transform.unpack_rotation_scale(animated_instances[row + 1])), instance_position(then, shade.xyz(shade.from_bits(animated_instances[was])), aion.shaders.transform.unpack_rotation_scale(animated_instances[was + 1])), frame, taa_params)
+}
+
+fn to_pixels(x: f32, y: f32, z: f32, size: simd<f32, 2>) -> simd<f32, 2> { shade.vec2(0.5 + 0.5 * x / z, 0.5 - 0.5 * y / z) * size }
+
+pub fn reproject(spot: simd<f32, 2>, near: f32, taa_params: TaaParams) -> simd<f32, 2> {
+    let then = shade.xyz(taa_params.reprojection_corner) + shade.xyz(taa_params.reprojection_right) * spot.lane(0) + shade.xyz(taa_params.reprojection_up) * spot.lane(1) + shade.xyz(taa_params.reprojection_origin) * near
+    shade.xy(then) / then.lane(2)
+}
+
+fn motion_vector(v: MotionVertex, taa_params: TaaParams) -> simd<f32, 4> {
+    let then = to_pixels(v.previous_position.lane(0), v.previous_position.lane(1), v.previous_position.lane(3), shade.vec2(taa_params.jitter.lane(2), taa_params.jitter.lane(3)))
+    let go = then - shade.xy(v.position) - shade.xy(taa_params.jitter)
+    shade.vec4(go.lane(0), go.lane(1), v.position.lane(2), 1.0)
+}
+
+pub fn motion_fragment(v: MotionVertex, taa_params: TaaParams) -> simd<f32, 4> { motion_vector(v, taa_params) }
+
+fn round_to_half(c: simd<f32, 4>) -> simd<f32, 4> { shade.from_bits((shade.to_bits(c) + 0x1000) & 0xffffe000) }
+
+fn rgb_to_ycocg(c: simd<f32, 4>) -> simd<f32, 4> {
+    let sides = 0.25 * (c.lane(0) + c.lane(2))
+    shade.vec3(sides + 0.5 * c.lane(1), 0.5 * (c.lane(0) - c.lane(2)), 0.5 * c.lane(1) - sides)
+}
+
+fn ycocg_to_rgb(c: simd<f32, 4>) -> simd<f32, 4> {
+    let sides = c.lane(0) - c.lane(2)
+    shade.vec3(sides + c.lane(1), c.lane(0) + c.lane(2), sides - c.lane(1))
+}
+
+fn sqrt3(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(v.lane(0).max(0.0).sqrt(), v.lane(1).max(0.0).sqrt(), v.lane(2).max(0.0).sqrt()) }
+
+fn clip_distance(off: simd<f32, 4>, reach: simd<f32, 4>) -> f32 {
+    aion.world.light.highest(shade.vec3(off.lane(0).abs(), off.lane(1).abs(), off.lane(2).abs()) / (reach + 0.0002))
+}
+
+fn choose_side(o: f32, low: f32, middle: f32, high: f32) -> f32 { if o < 0.0 { low } else if o > 0.0 { high } else { middle } }
+
+@derive(Copy)
+struct HistorySample { color: simd<f32, 4>, contrast: simd<f32, 4> }
+
+fn neighborhood_distance(own: simd<f32, 4>, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    let c = rgb_to_ycocg(shade.xyz(own))
+    let d = rgb_to_ycocg(shade.xyz(a))
+    let e = rgb_to_ycocg(shade.xyz(b))
+    (c - d.max(e)).max(d.min(e) - c)
+}
+
+fn sample_history(history: shade.Texture, bilinear: shade.Sampler, at: simd<f32, 2>, size: simd<f32, 2>) -> HistorySample {
+    let center = shade.vec2((at.lane(0) - 0.5).floor(), (at.lane(1) - 0.5).floor()) + 0.5
+    let f = at - center
+    let first = f * (f * (2.0 * SHARP - SHARP * f) - SHARP)
+    let last = f * f * (SHARP * f - SHARP)
+    let third = f * (f * (3.0 - 2.0 * SHARP - (2.0 - SHARP) * f) + SHARP)
+    let both = 1.0 - first - last
+    let texel = 1.0 / size
+    let low = (center - 1.0) * texel
+    let own = (center + third / both) * texel
+    let high = (center + 2.0) * texel
+    let a = shade.half1(both.lane(0) * first.lane(1))
+    let b = shade.half1(first.lane(0) * both.lane(1))
+    let c = shade.half1(both.lane(0) * both.lane(1))
+    let d = shade.half1(last.lane(0) * both.lane(1))
+    let e = shade.half1(both.lane(0) * last.lane(1))
+    let above = shade.half(history.sample_level(bilinear, shade.vec2(own.lane(0), low.lane(1)), 0.0))
+    let left = shade.half(history.sample_level(bilinear, shade.vec2(low.lane(0), own.lane(1)), 0.0))
+    let here = shade.half(history.sample_level(bilinear, own, 0.0))
+    let right = shade.half(history.sample_level(bilinear, shade.vec2(high.lane(0), own.lane(1)), 0.0))
+    let below = shade.half(history.sample_level(bilinear, shade.vec2(own.lane(0), high.lane(1)), 0.0))
+    let all = (above * a + left * b + here * c + right * d + below * e) / (a + b + c + d + e)
+    HistorySample {
+        color: all
+        contrast: shade.with_w(neighborhood_distance(here, left, right).max(neighborhood_distance(here, above, below)).max(shade.splat3(0.0)), 0.0)
+    }
+}
+
+pub fn show_fragment(v: aion.world.light.FullscreenVertex, source: shade.Texture, output_params: aion.shaders.present.OutputParams) -> simd<f32, 4> {
+    aion.shaders.present.output_color(shade.with_w(shade.xyz(source.read(shade.to_uvec2(v.uv * source.size()))), 1.0), shade.vec4(0.0, 0.0, 0.0, 0.0), output_params)
+}
+
+pub fn exposure_params(environment_block: EnvironmentBlock) -> simd<f32, 4> { if AUTO_EXPOSURE { environment_block.exposure.read(shade.uvec2(0, 0)) } else { shade.vec4(1.0, aion.world.light.TONE_MAP_KNEE, 0.0, 0.0) } }
+
+pub fn tone_map(c: simd<f32, 4>, rim: f32, seen: simd<f32, 4>, frame: aion.world.light.FrameUniforms, environment_block: EnvironmentBlock) -> simd<f32, 4> {
+    if AUTO_EXPOSURE && HAS_ENVIRONMENT { return aion.world.exposure.environment_tone_map(c * seen.lane(0), rim, frame, environment_block.environment, seen) }
+    if AUTO_EXPOSURE { return aion.world.exposure.tone_map(c * seen.lane(0), rim, frame, seen) }
+    if HAS_ENVIRONMENT { return aion.world.environment.tone_map(c, rim, frame, environment_block.environment) }
+    aion.world.light.finish_color(c, rim, frame)
+}
+
+pub fn reset_fragment(
+    v: aion.world.light.FullscreenVertex,
+    source: shade.Texture,
+    bloom: shade.Texture,
+    ao: shade.Texture,
+    depth: shade.Texture,
+    defocus: shade.Texture,
+    motion_vectors: shade.Texture,
+    motion_blur: shade.Texture,
+    velocity_tiles: shade.Texture,
+    bilinear: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+    taa_params: TaaParams,
+    environment_block: EnvironmentBlock,
+) -> simd<f32, 4> {
+    let at = v.uv * source.size()
+    let texel = shade.to_uvec2(at)
+    let own = depth.read(texel).lane(0)
+    let c = source.read(texel)
+    let open: f32 = 1.0
+    if shade.has_feature(aion.world.PostProcessFeature.Ao.bit()) && aion.world.light.apply_vignette(c, frame) { open = aion.world.light.upsample_shadow(at, own, shade.xy(taa_params.jitter), ao, depth, bilinear, frame) }
+    let sharp = aion.world.light.vignette(c, open, frame)
+    let wide = shade.with_w(sharp, 0.0)
+    if shade.has_feature(aion.world.PostProcessFeature.DepthOfField.bit()) { wide = aion.world.light.apply_depth_of_field(sharp, at, own, defocus, bilinear, frame) }
+    let all = shade.xyz(wide)
+    if shade.has_feature(aion.world.PostProcessFeature.MotionBlur.bit()) && frame.scatter.lane(3) > 0.0 { all = aion.world.motion_blur.apply_motion_blur(wide, at, own, motion_blur, velocity_tiles, bilinear, frame) }
+    let ring = shade.splat3(0.0)
+    if shade.has_feature(aion.world.PostProcessFeature.Bloom.bit()) { ring = aion.world.light.bloom_ring(v.uv, bloom, bilinear, frame) }
+    let seen = exposure_params(environment_block)
+    let look = false
+    if aion.world.light.highest(shade.dfdx(ring).abs() + shade.dfdy(ring).abs()) * (frame.post_process.lane(1) * seen.lane(0)) > STEEP { look = true }
+    if taa_params.blend_params.lane(1) > 0.0 { if shade.half(motion_vectors.read(texel)).lane(3) > 0.0 { look = true } }
+    let tone = tone_map(aion.world.light.add_bloom(all, ring, frame), aion.world.light.vignette_amount(v.uv, frame), seen, frame, environment_block)
+    shade.with_w(tone, if look { 0.0 - own.max(LEAST) } else { own })
+}
+
+pub fn resolve_fragment(
+    position: simd<f32, 4>,
+    source: shade.Texture,
+    bloom: shade.Texture,
+    motion_vectors: shade.Texture,
+    history: shade.Texture,
+    bilinear: shade.Sampler,
+    taa_params: TaaParams,
+    environment_block: EnvironmentBlock,
+) -> simd<f32, 4> {
+    let size = source.size()
+    let at = shade.vec2(position.lane(0).floor(), position.lane(1).floor())
+    let most = taa_params.blend_params.lane(0)
+    let own = shade.half(source.read(shade.to_uvec2(at)))
+    if taa_params.blend_params.lane(2) > 0.0 {
+        let was = shade.half(history.read(shade.to_uvec2(at)))
+        if was.lane(3) + 1.0 > most { return was }
+        let count = (was.lane(3) + 1.0).min(most)
+        return shade.half(shade.with_w(round_to_half(shade.mix(shade.xyz(was), shade.xyz(own), 1.0 / count)), count))
+    }
+    let back_to = 0.0 - shade.xy(taa_params.jitter)
+    let low = shade.half2(back_to * (back_to - 1.0) * 0.5)
+    let high = shade.half2(back_to * (back_to + 1.0) * 0.5)
+    let mark = own.lane(3)
+    let lock = LOCK
+    let near = mark.abs()
+    let toward = shade.vec2(0.0, 0.0)
+    let here = rgb_to_ycocg(shade.xyz(own))
+    let none = shade.half1(0.0)
+    let centered = shade.half(shade.splat3(0.0))
+    let sum = shade.half(shade.splat3(0.0))
+    let square = shade.half(shade.splat3(0.0))
+    for k in 0u32..4 {
+        let o = AROUND[k]
+        let c = shade.half(source.read(aion.world.light.texel(at + o, size)))
+        if c.lane(3).abs() > near {
+            mark = c.lane(3)
+            near = mark.abs()
+            toward = o
+        }
+        let off = rgb_to_ycocg(shade.xyz(c)) - here
+        centered = centered + off * (choose_side(o.lane(0), low.lane(0), none, high.lane(0)) + choose_side(o.lane(1), low.lane(1), none, high.lane(1)))
+        sum = sum + off
+        square = square + off * off
+    }
+    if own.lane(3) < 0.0 && taa_params.reprojection_right.lane(3) > 0.0 {
+        sum = shade.half(shade.splat3(0.0))
+        square = shade.half(shade.splat3(0.0))
+        let ring = shade.half(bloom.sample_level(bilinear, (at + 0.5) / size, 0.0))
+        let seen = exposure_params(environment_block)
+        let part = shade.half1(taa_params.reprojection_right.lane(3) * seen.lane(0))
+        for k in 0u32..4 {
+            let beside = at + AROUND[k]
+            let c = shade.xyz(shade.half(source.read(aion.world.light.texel(beside, size))))
+            let open = aion.world.light.inverse_tone_map(c, shade.half1(seen.lane(1)), shade.half1(taa_params.reprojection_up.lane(3)))
+            let more = (ring - shade.half(bloom.sample_level(bilinear, (beside + 0.5) / size, 0.0))) * (open * open * part)
+            let apart = rgb_to_ycocg(c + shade.xyz(more)) - here
+            sum = sum + apart
+            square = square + apart * apart
+        }
+    }
+    if mark == 0.0 - LEAST { near = 0.0 }
+    let mean = sum / 5.0
+    let spread = sqrt3(square / 5.0 - mean * mean)
+    let center = here + mean
+    let spot = at + toward
+    let back = reproject(spot, near, taa_params) - toward
+    if mark < 0.0 && taa_params.blend_params.lane(1) > 0.0 {
+        let m = shade.half(motion_vectors.read(aion.world.light.texel(spot, size)))
+        if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < 0.003 * near {
+            back = at + 0.5 + shade.xy(m)
+            lock = 0.0
+        }
+    }
+    if most == 0.0 || back.lane(0) < 0.0 || back.lane(1) < 0.0 || back.lane(0) > size.lane(0) || back.lane(1) > size.lane(1) { return shade.with_w(shade.xyz(own), 1.0) }
+    let held = sample_history(history, bilinear, back, size)
+    let was = shade.half(held.color)
+    let line = shade.xyz(shade.half(held.contrast)) * shade.half1(lock * ((was.lane(3) - RIPE) / RIPE).clamp(0.0, 1.0))
+    let off = rgb_to_ycocg(shade.xyz(was)) - center
+    let count = was.lane(3) + 1.0
+    let far = clip_distance(off, spread * shade.half1(taa_params.reprojection_corner.lane(3)) + line)
+    if far > 1.0 && taa_params.blend_params.lane(3) > 0.0 {
+        for k in 0u32..4 {
+            let corner = rgb_to_ycocg(shade.xyz(shade.half(source.read(aion.world.light.texel(at + CORNERS[k], size))))) - here
+            sum = sum + corner
+            square = square + corner * corner
+        }
+        mean = sum / 9.0
+        spread = sqrt3(square / 9.0 - mean * mean)
+        center = here + mean
+        off = rgb_to_ycocg(shade.xyz(was)) - center
+        far = clip_distance(off, spread * shade.half1(WIDE_HOLD) + line)
+    }
+    let pull = shade.half1(0.0)
+    if far > 1.0 {
+        pull = 1.0 / far - 1.0
+        count = 1.0 + (count - 1.0) / (far * far)
+    }
+    let pictures = count.min(most).max(1.0)
+    let edge = (aion.world.light.highest(spread) / (center.lane(0).max(0.0) + 0.0005).sqrt() - EVEN) / (ROUGH - EVEN)
+    let even = 1.0 - edge.clamp(0.0, 1.0)
+    let share = (1.0 / pictures).max(FRESH * even)
+    let shift = ycocg_to_rgb(shade.mix(off * pull, centered * even, shade.half1(share)))
+    shade.half(shade.with_w(round_to_half((shade.mix(shade.xyz(was), shade.xyz(own), share) + shift).max(shade.splat3(0.0))), pictures))
+}

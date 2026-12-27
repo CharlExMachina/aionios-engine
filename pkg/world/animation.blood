@@ -1,0 +1,236 @@
+namespace aion.world
+
+const ANIMATED_PIPELINE: u32 = SKINNED_PIPELINE + LOCAL_LIT_PIPELINE + 1
+priv const ANIMATION_SAMPLE_RATE: f32 = 30.0
+
+pub struct Clip {
+    priv seconds: f32
+    priv loops: bool
+    priv joints: u32
+    priv bones: Vec<aion.scene.Bone>
+    priv times: Vec<f32> = []
+    priv like: Option<u32> = .None
+    priv still: Option<u32> = .None
+}
+
+pub fn Clip.looping(seconds: f32, pose: (f32) -> Vec<aion.scene.Matrix>) -> Clip requires seconds > 0.0 { Clip.record(seconds, true, pose) }
+
+pub fn Clip.one_shot(seconds: f32, pose: (f32) -> Vec<aion.scene.Matrix>) -> Clip requires seconds > 0.0 { Clip.record(seconds, false, pose) }
+
+fn Clip.record(seconds: f32, loops: bool, pose: (f32) -> Vec<aion.scene.Matrix>) -> Clip {
+    let steps = (seconds * ANIMATION_SAMPLE_RATE).round().max(1.0).to_u64()
+    let moments: Vec<Vec<aion.scene.Matrix>> = []
+    for i in 0..steps + 1 { moments.push(pose(if loops && i == steps { 0.0 } else { seconds * i.to_f32() / steps.to_f32() })) }
+    let bones: Vec<aion.scene.Bone> = []
+    for joint in 0..moments[0].len() {
+        for moment in moments {
+            let c = moment[joint].cells
+            bones.push(aion.scene.Bone { rows: [across(c, 0).to_array(), across(c, 1).to_array(), across(c, 2).to_array()] })
+        }
+    }
+    Clip { seconds, loops, joints: moments[0].len().to_u32(), bones }
+}
+
+fn Clip.sphere(c: Clip, reach: Vec<[f32; 4]>) -> [f32; 4] {
+    let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for i in 0..c.bones.len() {
+        let (rows, sphere) = (c.bones[i].rows, reach[i / (c.bones.len() / c.joints.to_u64())])
+        if sphere[3] < 0.0 { continue }
+        for k in 0u64..3 {
+            let at = rows[k][0] * sphere[0] + rows[k][1] * sphere[1] + rows[k][2] * sphere[2] + rows[k][3]
+            let wide = (rows[k][0] * rows[k][0] + rows[k][1] * rows[k][1] + rows[k][2] * rows[k][2]).sqrt() * sphere[3]
+            low[k] = low[k].min(at - wide)
+            high[k] = high[k].max(at + wide)
+        }
+    }
+    let off = add_scaled(high, low, -1.0)
+    with_w(add_scaled(add_scaled([0.0; 3], low, 0.5), high, 0.5), dot(off, off).sqrt() * 0.5)
+}
+
+fn Clip.as_scene_clip(c: Clip) -> aion.scene.Clip from { c } { aion.scene.Clip { joints: c.joints, bones: c.bones.view_of(), still: c.still } }
+
+fn animated_pipeline(pipeline: aion.scene.Pipeline) -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        vertex: if pipeline.pass == SCENE_PASS { "aion.world.light.animated_lit_vertex" } else { "animated_shadow_vertex" }
+        vertex_input: .Some(aion.scene.VertexInput {
+            vertices: BufferSlot.Vertices.slot()
+            instances: .Some(BufferSlot.VisibleInstances.slot())
+            source: .Some(.Animated { influences: BufferSlot.Influences.slot(), animated_instances: BufferSlot.AnimatedInstances.slot(), clips: BufferSlot.Clips.slot() })
+        })
+        ..pipeline.clone()
+    }
+}
+
+fn World.prepare_animations(mut w: World, meshes: Vec<Mesh>) {
+    let clip: u16 = 0
+    for mesh in meshes {
+        let instances = aion.scene.AnimatedMeshInstances { full: mesh.full, playbacks: [], x: [], y: [], z: [], size: [], instances: [] }
+        if mesh.skin is .Some(skin) {
+            let reach = mesh.joint_bounds()
+            if aion.world.shader_features.BLEND_SHAPES {
+                for instance in w.features.blend_shapes[0].instances {
+                    if instance.mesh.to_u64() != w.instances.len() { continue }
+                    for sphere in mut reach { if sphere[3] >= 0.0 { sphere[3] += instance.max_offset } }
+                }
+            }
+            for k in 0..skin.clips.len() {
+                let each = skin.clips[k]
+                if each.like is .Some(lead) && meshes[lead.to_u64()].skin is .Some(other) {
+                    instances.playbacks.push(aion.scene.ClipPlayback { sphere: other.clips[k].sphere(reach), ..w.instances[lead.to_u64()].playbacks[k] })
+                    continue
+                }
+                instances.playbacks.push(aion.scene.ClipPlayback { clip, sphere: each.sphere(reach), inverse_duration: 1.0 / each.seconds, loops: each.loops })
+                w.clip_phases.add_clip(each.times)
+                clip += 1
+            }
+        }
+        w.instances.push(instances)
+    }
+}
+
+fn World.clips(w: World, mesh_index: u32) -> u64 { if mesh_index.to_u64() < w.instances.len() { w.instances[mesh_index.to_u64()].playbacks.len() } else { 0 } }
+
+fn World.clip_error(w: World, mesh_index: u32, clip: u32, seconds: f32) -> str {
+    if clip.to_u64() < w.clips(mesh_index) { return "Clip $clip of mesh $mesh_index was played at a time that is no number: $seconds" }
+    "Mesh $mesh_index has ${w.clips(mesh_index)} clips, and clip $clip was played. The first is clip 0"
+}
+
+pub fn World.draw_animated(
+    mut w: World,
+    mesh: u32,
+    transform: aion.scene.Transform,
+    clip: u32,
+    seconds: f32,
+    receiver: u8 = 0,
+) requires receiver == 0 || !w.decals.is_empty() {
+    if clip.to_u64() >= w.clips(mesh) || !seconds.is_finite() { return w.set_error(w.clip_error(mesh, clip, seconds)) }
+    let (sphere, animated_instance) = w.animated_instance(transform, w.instances[mesh.to_u64()].playbacks[clip.to_u64()], seconds)
+    if aion.world.shader_features.ADD_DECAL && receiver != 0 { w.attach_decals_on(mesh, w.animated_mesh_index(mesh.to_u64()), receiver, transform) }
+    w.add_animated_instance(mesh, sphere, animated_instance, receiver)
+}
+
+@inline(always) fn World.animated_instance(w: World, transform: aion.scene.Transform, playback: aion.scene.ClipPlayback, seconds: f32) -> ([f32; 4], aion.scene.AnimatedInstance) {
+    (bounds(playback.sphere, transform), aion.scene.AnimatedInstance { transform, clips: [playback.clip, playback.clip], phases: [w.clip_phase(playback, seconds), 0.0], blend_weight: 0.0 })
+}
+
+pub fn World.draw_blended(
+    mut w: World,
+    mesh: u32,
+    transform: aion.scene.Transform,
+    from: (u32, f32),
+    to: (u32, f32),
+    weight: f32,
+    receiver: u8 = 0,
+) requires receiver == 0 || !w.decals.is_empty() {
+    for (clip, seconds) in [from, to] { if clip.to_u64() >= w.clips(mesh) || !seconds.is_finite() { return w.set_error(w.clip_error(mesh, clip, seconds)) } }
+    if !weight.is_finite() { return w.set_error("Mesh $mesh was blended with a weight that is no number") }
+    let instances: view aion.scene.AnimatedMeshInstances = w.instances[mesh.to_u64()]
+    let (sphere, animated_instance) = w.blend_clips(transform, instances.playbacks[from.0.to_u64()], from.1, instances.playbacks[to.0.to_u64()], to.1, weight)
+    if aion.world.shader_features.ADD_DECAL && receiver != 0 { w.attach_decals_on(mesh, w.animated_mesh_index(mesh.to_u64()), receiver, transform) }
+    w.add_animated_instance(mesh, sphere, animated_instance, receiver)
+}
+
+@inline(always)
+fn World.blend_clips(w: World, transform: aion.scene.Transform, one: aion.scene.ClipPlayback, here: f32, two: aion.scene.ClipPlayback, there: f32, share: f32) -> ([f32; 4], aion.scene.AnimatedInstance) {
+    let (part, sphere) = (share.clamp(0.0, 1.0), one.sphere)
+    for k in 0u64..4 { sphere[k] += (two.sphere[k] - sphere[k]) * part }
+    (bounds(sphere, transform), aion.scene.AnimatedInstance { transform, clips: [one.clip, two.clip], phases: [w.clip_phase(one, here), w.clip_phase(two, there)], blend_weight: part })
+}
+
+@inline(always) fn World.clip_phase(w: World, playback: aion.scene.ClipPlayback, seconds: f32) -> f32 {
+    let t = seconds * playback.inverse_duration
+    let share = if playback.loops { t - t.floor() } else { t.clamp(0.0, 1.0) }
+    w.clip_phases.phase(playback.clip, share)
+}
+
+@inline(always) fn World.add_animated_instance(mut w: World, mesh_index: u32, sphere: [f32; 4], move animated_instance: aion.scene.AnimatedInstance, receiver: u8) {
+    if aion.world.shader_features.ADD_DECAL { animated_instance.transform = w.receive_decals(w.animated_mesh_index(mesh_index.to_u64()), sphere, animated_instance.transform, receiver) }
+    w.instances[mesh_index.to_u64()].instances.push(w.animated_instances.len().to_u32())
+    push_bounds(mut w.instances[mesh_index.to_u64()], sphere)
+    w.animated_instances.push(animated_instance)
+}
+
+@inline fn push_bounds(mut c: aion.scene.AnimatedMeshInstances, sphere: [f32; 4]) {
+    c.x.push(sphere[0])
+    c.y.push(sphere[1])
+    c.z.push(sphere[2])
+    c.size.push(sphere[3])
+}
+
+fn sphere_at(c: aion.scene.AnimatedMeshInstances, i: u64) -> [f32; 4] { [c.x[i], c.y[i], c.z[i], c.size[i]] }
+
+fn World.submit_animated_instances(mut w: World, mut out: aion.scene.Frame) {
+    std.mem.swap(mut w.animated_instances, mut out.animated_instances)
+    for instances in mut w.instances { while instances.x.len() % SIMD_WIDTH != 0 { push_bounds(mut instances, [0.0; 4]) } }
+}
+
+fn World.clear_animated_instances(mut w: World) {
+    for instances in mut w.instances {
+        instances.x.clear()
+        instances.y.clear()
+        instances.z.clear()
+        instances.size.clear()
+        instances.instances.clear()
+    }
+}
+
+@inline(always)
+fn bounds_at(c: aion.scene.AnimatedMeshInstances, at: u64, eye: [f32; 3]) -> Spheres {
+    Spheres { x: load_f32x8(c.x, at) - all(eye[0]), y: load_f32x8(c.y, at) - all(eye[1]), z: load_f32x8(c.z, at) - all(eye[2]), size: load_f32x8(c.size, at) }
+}
+
+fn cull_animated_cascade(c: aion.scene.AnimatedMeshInstances, cascade: Cascade, light: LightAxes, frustum: CasterFrustum, mut room: [u32]) -> u64 {
+    let (count, at) = (0u64, 0u64)
+    while at < c.instances.len() {
+        let near = within(bounds_at(c, at, [0.0; 3]).near(cascade, light), c.instances.len() - at)
+        if near != 0 { near &= frustum.reaches(bounds_at(c, at, frustum.camera_position)) }
+        while near != 0 {
+            room[count] = c.instances[at + near.trailing_zeros().to_u64()]
+            count += 1
+            near &= near - 1
+        }
+        at += SIMD_WIDTH
+    }
+    count
+}
+
+fn cull_animated_view(c: aion.scene.AnimatedMeshInstances, culling_view: CullingView, mut queue: DepthSortQueue, mut room: [u32]) -> u64 {
+    let at: u64 = 0
+    while at < c.instances.len() {
+        let sphere = bounds_at(c, at, culling_view.eye)
+        let seen = within(culling_view.sees(sphere), c.instances.len() - at)
+        if seen != 0 { seen &= ~culling_view.hidden(sphere, seen) }
+        queue.push_visible(at.to_u32(), seen, sphere.off(culling_view.forward))
+        at += SIMD_WIDTH
+    }
+    queue.prefix_sum()
+    for i in 0..queue.order.len() { room[i] = c.instances[queue.order[i].to_u64()] }
+    queue.order.len()
+}
+
+fn World.draw_animated_casters(w: World, on: ShadowView, frustum: CasterFrustum, mut out: aion.scene.Frame) -> bool {
+    let any = false
+    for mesh_index in 0..w.instances.len() {
+        let instances: view aion.scene.AnimatedMeshInstances = w.instances[mesh_index]
+        if instances.instances.is_empty() || w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].visible_sides > 0 { continue }
+        let selected = out.choose(instances.instances.len()) { mut room => cull_animated_cascade(instances, on.cascade, on.light, frustum, mut room) }
+        if selected.count == 0 { continue }
+        draw_shadow_caster(on, w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].shadow_caster, [on.block], .Animated { mesh: mesh_index.to_u32(), instances: selected }, mut out)
+        any = true
+    }
+    any
+}
+
+fn World.animated_mesh_index(w: World, mesh_index: u64) -> u32 { (w.skinned_meshes.len() * 2 + mesh_index).to_u32() }
+
+fn World.queue_animated_instances(mut w: World, culling_view: CullingView, materials: u32, tracks: bool, mut out: aion.scene.Frame) {
+    for mesh_index in 0..w.instances.len() {
+        if w.instances[mesh_index].instances.is_empty() { continue }
+        let selected = out.choose(w.instances[mesh_index].instances.len()) { mut room => cull_animated_view(w.instances[mesh_index], culling_view, mut w.depth_sort_queue, mut room) }
+        let pipelines = w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()]
+        if aion.world.shader_features.ADD_DECAL && w.has_reflective_decals(pipelines) && w.instances[mesh_index].instances.any({ i => out.animated_instances[i.to_u64()].transform.tint[3] != 0 }) { pipelines.reflective_roughness = .Some(0.0) }
+        if tracks && selected.count > 0 && pipelines.visible_sides == 0 { w.history.animated_draws.push((mesh_index.to_u32(), selected)) }
+        let geometry = aion.scene.DrawGeometry.Animated { mesh: mesh_index.to_u32(), instances: selected }
+        w.add_draw_item(DrawItem { pipelines, materials: materials + mesh_index.to_u32() * aion.world.light.MATERIALS_PER_MESH, instance_params: .None, geometry, depth: if selected.count > 0 { culling_view.far(sphere_at(w.instances[mesh_index], w.depth_sort_queue.order[0].to_u64())) } else { 0.0 } })
+    }
+}

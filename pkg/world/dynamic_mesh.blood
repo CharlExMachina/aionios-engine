@@ -1,0 +1,138 @@
+namespace aion.world
+
+fn Mesh.is_cloth(f: Mesh) -> bool {
+    aion.world.shader_features.HAS_CLOTH && f.dynamic && f.shows_back_faces() && !f.transparent && f.skin.is_none() && f.instance_shader.is_none() && f.shader == "" && !f.is_anisotropic()
+}
+
+fn World.prepare_dynamic_meshes(mut w: World, meshes: Vec<Mesh>) {
+    for i in 0..meshes.len() {
+        if !meshes[i].dynamic { continue }
+        if meshes[i].is_cloth() {
+            if w.instance_movements.is_empty() { w.instance_movements = [.Still for _ in meshes] }
+            w.instance_movements[i] = .Cloth(meshes[i].indices.clone())
+        }
+        let influences: Vec<aion.scene.Influence> = if aion.world.shader_features.HAS_SKINNING && meshes[i].skin is .Some(skin) { skin.influences.clone() } else { [] }
+        w.updates.push(aion.scene.UpdatedVertices { mesh: i.to_u32(), vertices: meshes[i].vertices.clone(), influences, spans: [], moved: false })
+    }
+}
+
+fn World.dynamic_vertex_count(w: World, mesh_index: u32) -> u64 {
+    if mesh_index.to_u64() < w.skinned_meshes.len() && !w.skinned_meshes[mesh_index.to_u64()].instances.is_empty() { return 0 }
+    let corners: u64 = 0
+    for update in w.updates { if update.mesh == mesh_index { corners = update.vertices.len() } }
+    corners
+}
+
+pub fn World.update_vertices(
+    mut w: World,
+    mesh: u32,
+    start: u64,
+    count: u64,
+    fill: (mut [aion.scene.Vertex]) -> (),
+) {
+    let all = w.dynamic_vertex_count(mesh)
+    if count == 0 || start >= all || count > all - start { return w.set_error("Mesh $mesh has $all vertices that can change, and $count from vertex $start on were asked for. Only a mesh with `dynamic` has any") }
+    let own = mesh.to_u64()
+    for update in mut w.updates {
+        if update.mesh != mesh { continue }
+        fill(mut update.vertices.slice_mut(start, start + count))
+        update.spans.push(aion.scene.Span { start, count })
+        update.moved = true
+        let (fresh, is_whole) = (update.vertices[start..start + count], count == update.vertices.len())
+        w.full_detail_pieces.each[own].sphere = if is_whole { aion.scene.sphere(fresh) } else { grow_sphere(w.full_detail_pieces.each[own].sphere, fresh) }
+        if !aion.world.shader_features.HAS_SKINNING || update.influences.is_empty() { continue }
+        if is_whole { for sphere in mut w.skinned_meshes[own].bone_spheres { sphere[3] = sphere[3].min(0.0) } }
+        grow_bone_spheres(mut w.skinned_meshes[own].bone_spheres, fresh, update.influences[start..start + count])
+    }
+}
+
+fn grow_sphere(sphere: [f32; 4], vertices: [aion.scene.Vertex]) -> [f32; 4] {
+    let (middle, wide) = ([sphere[0], sphere[1], sphere[2]], sphere[3] * sphere[3])
+    for vertex in vertices {
+        let off = add_scaled(vertex.position, middle, -1.0)
+        wide = wide.max(dot(off, off))
+    }
+    with_w(middle, wide.sqrt())
+}
+
+fn grow_bone_spheres(mut reach: [[f32; 4]], vertices: [aion.scene.Vertex], influences: [aion.scene.Influence]) {
+    for i in 0..vertices.len() {
+        for k in 0u64..4 {
+            if influences[i].weights[k] == 0.0 { continue }
+            let joint = influences[i].joints[k].to_u64()
+            let off = add_scaled(vertices[i].position, [reach[joint][0], reach[joint][1], reach[joint][2]], -1.0)
+            reach[joint][3] = reach[joint][3].max(dot(off, off).sqrt())
+        }
+    }
+}
+
+fn squared_curvature(a: aion.scene.Vertex, b: aion.scene.Vertex) -> f32 {
+    let edge = add_scaled(b.position, a.position, -1.0)
+    let turn = add_scaled(b.normal, a.normal, -1.0)
+    let run = dot(edge, edge)
+    if run > 0.0 { dot(turn, turn) / run } else { 0.0 }
+}
+
+@derive(Copy)
+struct CreaseCurvature { peak: f32 = 0.0, sum: f32 = 0.0, count: f32 = 0.0 }
+
+fn add_cloth_curvature(update: aion.scene.UpdatedVertices, triangles: [u32], mut out: aion.scene.Frame) {
+    let start = out.vertices.len()
+    let crease_curvatures = Vec.with_capacity<CreaseCurvature>(update.vertices.len())
+    for vertex in update.vertices {
+        crease_curvatures.push(CreaseCurvature {})
+        out.vertices.push(aion.scene.Vertex { normal: normalize(vertex.normal), ..vertex })
+    }
+    for i in 0..triangles.len() / 3 {
+        let corners = triangles[i * 3..i * 3 + 3]
+        let a = out.vertices[start + corners[0].to_u64()]
+        let b = out.vertices[start + corners[1].to_u64()]
+        let c = out.vertices[start + corners[2].to_u64()]
+        let bend = squared_curvature(a, b).max(squared_curvature(b, c)).max(squared_curvature(c, a))
+        for k in corners { crease_curvatures[k.to_u64()].peak = crease_curvatures[k.to_u64()].peak.max(bend) }
+    }
+    for i in 0..triangles.len() / 3 {
+        let corners = triangles[i * 3..i * 3 + 3]
+        let total = 0.0f32
+        for k in corners { total += crease_curvatures[k.to_u64()].peak }
+        for k in corners {
+            crease_curvatures[k.to_u64()].sum += total
+            crease_curvatures[k.to_u64()].count += 3.0
+        }
+    }
+    for i in 0..crease_curvatures.len() {
+        let crease_curvature = crease_curvatures[i]
+        let curvature = (crease_curvature.sum / crease_curvature.count.max(1.0)).sqrt()
+        out.vertices[start + i].normal = add_scaled([0.0; 3], out.vertices[start + i].normal, 1.0 + curvature)
+    }
+    out.update_vertices(update.mesh, 0)
+}
+
+fn upload_dynamic_mesh(mut update: aion.scene.UpdatedVertices, full: bool, wrap: f32, movements: [InstanceMovement], mut out: aion.scene.Frame) {
+    if full { update.moved = false }
+    if aion.world.shader_features.HAS_CLOTH && wrap > 0.0 && !movements.is_empty() && movements[update.mesh.to_u64()] is .Cloth(triangles) {
+        if full || !update.wrapped || !update.spans.is_empty() { add_cloth_curvature(update, triangles.view_of(), mut out) }
+        update.wrapped = true
+    } else if full || aion.world.shader_features.HAS_CLOTH && update.wrapped {
+        update.wrapped = false
+        for vertex in update.vertices { out.vertices.push(vertex) }
+        out.update_vertices(update.mesh, 0)
+    } else {
+        for span in update.spans {
+            for vertex in span.of(update.vertices.view_of()) { out.vertices.push(vertex) }
+            out.update_vertices(update.mesh, span.start)
+        }
+    }
+    update.spans.clear()
+}
+
+fn World.upload_dynamic_meshes(mut w: World, full: bool, mut out: aion.scene.Frame) {
+    for update in mut w.updates {
+        upload_dynamic_mesh(mut update, full, w.environment.light_wrap, w.instance_movements.view_of(), mut out)
+        let (at, sphere) = (w.pieces.ranges[update.mesh.to_u64()].start, w.full_detail_pieces.each[update.mesh.to_u64()].sphere)
+        w.pieces.each[at].sphere = sphere
+        w.pieces.each[at].half_size = [sphere[3]; 3]
+    }
+}
+
+fn World.has_moved_vertices(w: World, mesh_index: u32) -> bool { w.updates.any({ update => update.moved && (mesh_index == update.mesh || w.is_skinned(mesh_index) && mesh_index == update.mesh + w.skinned_meshes.len().to_u32()) }) }

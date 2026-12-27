@@ -1,0 +1,305 @@
+namespace aion.shade
+
+pub const VARIANT_SEPARATOR: str = ":"
+
+@derive(Copy)
+struct FeatureMask { yes: u32, no: u32 }
+
+struct Features { names: Vec<str>, conditions: DecisionDiagram, valid: u32, priv groups: Vec<Vec<u32>>, priv known: Map<u64, FeatureMask> }
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Backend { Metal, Wgsl, Spirv }
+
+pub const SHADER_LANGUAGES: [Backend; 3] = [.Metal, .Wgsl, .Spirv]
+
+priv struct VariantListing { features: Features, combinations: Vec<Vec<str>>, turned: Map<u64, Vec<str>> }
+
+fn SyntaxTree.switches(t: SyntaxTree) -> Features fails { CompileError } {
+    let names: Vec<str> = []
+    for k in t.consts { if t.nodes[k.value] is .Truth(false) && !names.contains(k.name) { names.push(k.name.clone()) } }
+    names.sort()
+    let s = Features { names, conditions: DecisionDiagram.new(), valid: ALWAYS, groups: [], known: Map.new() }
+    for i in t.groups {
+        let options = s.options(t, i)
+        for k in 0..options.len() { for j in 0..k { s.forbid(options[j].yes, options[k].yes) } }
+        for option in options {
+            if s.conditions.either(option.yes, option.no) != ALWAYS { refuse<()>(t.consts[i].source_location, "a variant group takes boolean shader constants")? }
+        }
+        s.groups.push([option.yes for option in options])
+    }
+    let loose: Vec<u32> = []
+    for i in 0..s.names.len() {
+        let switch = s.conditions.switch(i)
+        if t.omitted.contains(s.names[i]) { s.valid = s.conditions.without(s.valid, switch) }
+        if t.members.contains(s.names[i]) || t.in_bind_group(s.names[i]) { continue }
+        for other in loose { s.forbid(other, switch) }
+        loose.push(switch)
+    }
+    for r in t.records {
+        for f in r.fields { if f.variant != "" && t.find_const(r.space, f.variant).is_none() { refuse<()>(f.source_location, "no shader constant `${f.variant}` is true or false")? } }
+    }
+    s
+}
+
+priv fn Features.forbid(mut s: Features, one: u32, other: u32) {
+    let twice = s.conditions.both(one, other)
+    s.valid = s.conditions.without(s.valid, twice)
+}
+
+priv fn Features.options(mut s: Features, t: SyntaxTree, group: u64) -> Vec<FeatureMask> {
+    let .List(options) = t.nodes[t.consts[group].value] else { return [] }
+    [s.side(t, t.consts[group].space, option) for option in options]
+}
+
+fn Features.side(mut s: Features, t: SyntaxTree, space: str, e: u64) -> FeatureMask {
+    match t.nodes[e] {
+        .Truth(holds) => if holds { FeatureMask { yes: ALWAYS, no: NEVER } } else { FeatureMask { yes: NEVER, no: ALWAYS } }
+        .Not(inner) => {
+            let feature_mask = s.side(t, space, inner)
+            FeatureMask { yes: feature_mask.no, no: feature_mask.yes }
+        }
+        .Binary { op, left, right } if op is .And | .Or => {
+            let (one, two) = (s.side(t, space, left), s.side(t, space, right))
+            if op == .And { FeatureMask { yes: s.conditions.both(one.yes, two.yes), no: s.conditions.either(one.no, two.no) } } else { FeatureMask { yes: s.conditions.either(one.yes, two.yes), no: s.conditions.both(one.no, two.no) } }
+        }
+        .Name(_) | .Field { .. } => {
+            let .Some(path) = path_of(t.nodes, e) else { return FeatureMask { yes: NEVER, no: NEVER } }
+            if t.find_const(space, path) is .Some(k) { s.constant(t, k) } else { FeatureMask { yes: NEVER, no: NEVER } }
+        }
+        _ => FeatureMask { yes: NEVER, no: NEVER }
+    }
+}
+
+fn Features.constant(mut s: Features, t: SyntaxTree, k: u64) -> FeatureMask {
+    if s.known.lookup(k) is .Some(feature_mask) { return feature_mask }
+    let yes = NEVER
+    let no = NEVER
+    if t.nodes[t.consts[k].value] is .Truth(false) && s.names.find_index({ name => name == t.consts[k].name }) is .Some(i) {
+        yes = s.conditions.switch(i)
+        no = s.conditions.not(yes)
+    } else if t.groups.contains(k) {
+        let twice = NEVER
+        for option in s.options(t, k) {
+            let again = s.conditions.both(yes, option.yes)
+            twice = s.conditions.either(twice, again)
+            yes = s.conditions.either(yes, option.yes)
+        }
+        yes = s.conditions.without(yes, twice)
+        no = s.conditions.not(yes)
+    } else {
+        let feature_mask = s.side(t, t.consts[k].space, t.consts[k].value)
+        yes = feature_mask.yes
+        no = feature_mask.no
+    }
+    s.known.insert(k, FeatureMask { yes, no })
+    FeatureMask { yes, no }
+}
+
+fn Features.set(s: Features, t: SyntaxTree, way: str) -> Vec<bool> fails { CompileError } {
+    let on = Vec.filled(s.names.len(), false)
+    for choice in choices(way) {
+        if s.names.find_index({ name => name == choice }) is .Some(i) { on[i] = true } else if !t.consts.any({ k => k.name == choice && t.nodes[k.value] is .Truth(_) }) {
+            refuse<()>(NOWHERE, "no shader constant `$choice` is true or false")?
+        }
+    }
+    for g in 0..s.groups.len() {
+        if s.groups[g].count({ option => s.conditions.holds(option, on) }) > 1 {
+            let group = t.consts[t.groups[g]]
+            refuse<()>(group.source_location, "choose only one alternative from `${group.name}` in `$way`")?
+        }
+    }
+    on
+}
+
+fn Features.exactly(mut s: Features, on: Vec<bool>) -> u32 {
+    let when = ALWAYS
+    for i in 0..on.len() {
+        let switch = s.conditions.switch(i)
+        when = if on[i] { s.conditions.both(when, switch) } else { s.conditions.without(when, switch) }
+    }
+    when
+}
+
+fn Features.told(s: Features, on: Vec<bool>) -> str {
+    let names = [s.names[i].clone() for i in 0..on.len() if on[i]]
+    if names.is_empty() { "" } else { " with ${std.text.join(names, "+")}" }
+}
+
+priv fn SyntaxTree.listing(t: SyntaxTree, spaces: [str]) -> VariantListing fails { CompileError } {
+    let features = t.switches()?
+    let combinations: Vec<Vec<str>> = [[name.clone()] for name in t.variants() if !t.members.contains(name)]
+    let found: Vec<Vec<u64>> = []
+    features.conditions.each(features.valid, [i for i in 0..features.names.len() if t.members.contains(features.names[i])], [], 0, mut found)
+    for each in found { if !each.is_empty() { combinations.push(Vec.from_fn(each.len(), { k => features.names[each[k]].clone() })) } }
+    let entries: Vec<(u64, u32)> = []
+    for space in spaces { for entry in t.entries(space) { entries.push((entry, ALWAYS)) } }
+    let u = t.unit(entries, features, .Whole)
+    let l = VariantListing { features: u.features.clone(), combinations, turned: Map.new() }
+    for entry in u.all {
+        if !entry.conditional_error.is_empty() { fail entry.conditional_error[0].compile_error.clone() }
+        let f = t.fns[entry.decl]
+        let names = u.constants(t, entry.body)
+        for p in f.params {
+            let .Named(name) = t.type_expr[p.spelled] else { continue }
+            let .Some(r) = t.find_record(f.space, name) else { continue }
+            if !t.records[r].bind_group || t.records[r].space == f.space { continue }
+            for field in t.records[r].fields {
+                if t.type_expr[field.spelled] is .Fixed { .. } && t.find_const(t.records[r].space, field.variant) is .Some(k) { t.feed(k, mut names) }
+            }
+        }
+        l.turned.insert(entry.decl.to_u64(), names)
+    }
+    l
+}
+
+priv fn SyntaxTree.names(t: SyntaxTree, mut l: VariantListing, space: str) -> Vec<str> fails { CompileError } {
+    let names: Vec<str> = []
+    for (side, entries) in t.sided(l, space) {
+        let on = l.features.set(t, parted(side).0)?
+        for entry in entries {
+            let name = t.fns[entry].name
+            let chip = l.features.chip(t, entry)
+            if l.features.conditions.holds(chip, on) { continue }
+            names.push("$side.$name")
+        }
+    }
+    names
+}
+
+pub fn SyntaxTree.wants(t: SyntaxTree, spaces: [str], backend: Backend) -> Vec<CompileRequest> fails { Error } {
+    try {
+        let compile_requests: Vec<CompileRequest> = []
+        let listed = spaces.to_vec()
+        if backend is .Metal { for space in spaces { if culled(space) != space { listed.push(culled(space)) } } }
+        let l = t.listing(listed)?
+        for space in spaces {
+            match backend {
+                .Metal => {
+                    let sifted = culled(space)
+                    compile_requests.append_move([.Text(.Metal, side.clone()) for (side, _) in t.sided(l, space)])
+                    if sifted != space { compile_requests.append_move([.Text(.Metal, side.clone()) for (side, _) in t.sided(l, sifted)]) }
+                    if ray_traced(space) != space && t.has(RAYS) { compile_requests.push(.Text(.Metal, ray_traced(space))) }
+                }
+                .Wgsl => compile_requests.append_move([.Text(.Wgsl, name.clone()) for name in t.names(mut l, space)?])
+                .Spirv => compile_requests.append_move([.Words(name.clone()) for name in t.names(mut l, space)?])
+            }
+        }
+        if backend is .Metal && t.has(RAYS) { compile_requests.append_move([.Text(.Metal, space.clone()) for space in RAY_SPACES]) }
+        compile_requests
+    } catch { CompileError { source_location, message } => fail locate(t.files, CompileError { source_location, message }) }
+}
+
+pub fn SyntaxTree.spaces(t: SyntaxTree, folders: [str]) -> Vec<str> {
+    let spaces: Vec<str> = []
+    for f in t.fns {
+        let folder = std.path.parent(t.files[f.source_location.file.to_u64()].path) ?? ""
+        if spaces.contains(f.space) || is_culled(f.space) || is_ray_traced(f.space) || t.entries(f.space).is_empty() { continue }
+        if folders.any({ each => folder == each }) { spaces.push(f.space.clone()) }
+    }
+    spaces.sort()
+    spaces
+}
+
+fn SyntaxTree.sides(t: SyntaxTree, spaces: [str]) -> Map<str, Vec<u64>> fails { CompileError } {
+    let sides: Map<str, Vec<u64>> = Map.new()
+    if spaces.is_empty() { return sides }
+    let l = t.listing(spaces)?
+    for space in spaces { for (side, entries) in t.sided(l, space) { sides.insert(side.clone(), entries.clone()) } }
+    sides
+}
+
+fn SyntaxTree.entered(t: SyntaxTree, spaces: [str]) -> Vec<(str, u64)> fails { CompileError } {
+    let l = t.listing(spaces)?
+    let out: Vec<(str, u64)> = []
+    for space in spaces { for (side, entries) in t.sided(l, space) { for entry in entries { out.push((side.clone(), entry)) } } }
+    out
+}
+
+pub fn SyntaxTree.traces(t: SyntaxTree, spaces: [str]) -> bool fails { Error } {
+    let s = t.switches() catch { CompileError { source_location, message } => fail locate(t.files, CompileError { source_location, message }) }
+    spaces.any({ space => t.entries(space).any({ entry => s.chip(t, entry) != NEVER }) })
+}
+
+priv fn SyntaxTree.sided(t: SyntaxTree, l: VariantListing, space: str) -> Vec<(str, Vec<u64>)> {
+    let entries = t.entries(space)
+    let sided: Vec<(str, Vec<u64>)> = [(space.clone(), entries.clone())]
+    for names in l.combinations {
+        let way = std.text.join(names, "+")
+        let taken = t.followers(l, space, way)
+        if !taken.is_empty() { sided.push(("$space$VARIANT_SEPARATOR$way", taken)) }
+    }
+    for key in t.extensions {
+        let count = sided.len()
+        if t.omitted.contains(key) { continue }
+        let both = [e for e in entries if l.turned.get_view(e) is .Some(names) && names.contains(key)]
+        if both.is_empty() { continue }
+        for i in 1..count {
+            let (name, taken) = sided[i]
+            if name == "$space$VARIANT_SEPARATOR$key" { continue }
+            let shared = [e for e in taken if both.contains(e)]
+            if shared.is_empty() { continue }
+            let switches = ordered("${parted(name).0}+$key")
+            let side = "$space$VARIANT_SEPARATOR$switches"
+            if sided.find_index({ pair => pair.0 == side }) is .Some(at) {
+                sided[at].1 = [e for e in entries if shared.contains(e) || sided[at].1.contains(e)]
+            } else { sided.push((side, shared)) }
+        }
+    }
+    sided
+}
+
+fn parted(path: str) -> (str, str) {
+    let at = path.find(VARIANT_SEPARATOR) ?? return ("", path.clone())
+    let end = path[at..].find(".") ?? path.len() - at
+    (ordered("${path[at + 1..at + end]}"), "${path[..at]}${path[at + end..]}")
+}
+
+priv fn choices(way: str) -> Vec<str> { if way == "" { [] } else { way.split("+") } }
+
+priv fn ordered(way: str) -> str {
+    if !way.contains("+") { return "$way" }
+    let names = choices(way)
+    names.sort()
+    names.dedup()
+    std.text.join(names, "+")
+}
+
+priv fn SyntaxTree.in_bind_group(t: SyntaxTree, key: str) -> bool { t.records.any({ r => r.bind_group && r.fields.any({ f => f.variant == key }) }) }
+
+fn SyntaxTree.grouped(mut t: SyntaxTree) fails { CompileError } {
+    let fed: Vec<str> = []
+    for i in 0..t.consts.len() {
+        if !t.consts[i].name.starts_with("GROUP_") { continue }
+        if !(t.nodes[t.consts[i].value] is .List(_)) { refuse<()>(t.consts[i].source_location, "a variant group is an array of boolean alternatives")? }
+        t.groups.push(i)
+        t.feed(i, mut fed)
+    }
+    for k in t.consts {
+        if !(t.nodes[k.value] is .Truth(false)) || t.members.contains(k.name) { continue }
+        if fed.contains(k.name) { t.members.push(k.name.clone()) }
+        else if !t.groups.is_empty() && !t.in_bind_group(k.name) {
+            refuse<()>(k.source_location, "add shader variant `${k.name}` to a GROUP_ array beside the variants in `${t.consts[t.groups[0]].space}`")?
+        }
+    }
+    for name in t.variants() { if !t.members.contains(name) && t.in_bind_group(name) { t.extensions.push(name.clone()) } }
+}
+
+priv fn SyntaxTree.variants(t: SyntaxTree) -> Vec<str> {
+    let variants: Vec<str> = []
+    for k in t.consts { if t.nodes[k.value] is .Truth(false) && !t.omitted.contains(k.name) && !variants.contains(k.name) { variants.push(k.name.clone()) } }
+    variants
+}
+
+priv fn SyntaxTree.followers(t: SyntaxTree, l: VariantListing, space: str, way: str) -> Vec<u64> {
+    let names = choices(way)
+    let home = names.all({ name => t.extensions.contains(name) || t.consts.any({ k => k.space == space && k.name == name }) })
+    [e for e in t.entries(space) if !home && stage_of(t.fns[e].name) == .Some(.Fragment) || l.turned.get_view(e) is .Some(turned) && names.any({ name => turned.contains(name) })]
+}
+
+priv fn SyntaxTree.feed(t: SyntaxTree, k: u64, mut names: Vec<str>) {
+    let fed = t.consts[k]
+    names.push(fed.name.clone())
+    for e in fed.first..fed.end {
+        if path_of(t.nodes, e) is .Some(path) && t.find_const(fed.space, path) is .Some(inner) { t.feed(inner, mut names) }
+    }
+}

@@ -1,0 +1,102 @@
+namespace aion.metal
+
+const PASS_BITS: u64 = 20
+priv const ASYNC_BIT: u64 = 1 << 63
+const VERTEX_STAGE: u64 = 1
+const FRAGMENT_STAGE: u64 = 2
+const DISPATCH_STAGE: u64 = 1 << 27
+const DEVICE: u64 = 1
+
+struct ResourceUsage {
+    wrote: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    used: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    async: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+}
+
+@derive(Copy)
+struct LastWrite { frame: u64 = 0, async: u64 = 0 }
+
+@derive(Copy)
+struct BarrierTracker {
+    now: u64
+    done: u64
+    waited: bool = false
+}
+
+fn BarrierTracker.starts(serial: u64, oldest: u64, is_async: bool) -> BarrierTracker {
+    let now = serial << PASS_BITS
+    BarrierTracker { now: if is_async { now | ASYNC_BIT } else { now }, done: oldest << PASS_BITS }
+}
+
+fn ResourceUsage.last(usage: ResourceUsage) -> LastWrite { LastWrite { frame: (usage.used.load(.Relaxed) & (ASYNC_BIT - 1)) >> PASS_BITS, async: usage.async.load(.Relaxed) } }
+
+fn ResourceUsage.clear(usage: ResourceUsage) {
+    usage.used.store(0, .Relaxed)
+    usage.async.store(0, .Relaxed)
+}
+
+fn ResourceUsage.use(usage: ResourceUsage, now: u64) -> u64 {
+    if now >= ASYNC_BIT { usage.async.store((now & (ASYNC_BIT - 1)) >> PASS_BITS, .Relaxed) }
+    usage.used.swap(now, .Relaxed)
+}
+
+fn BarrierTracker.advance(mut barriers: BarrierTracker) {
+    barriers.now += 1
+    barriers.waited = false
+}
+
+fn BarrierTracker.must_wait(mut barriers: BarrierTracker, since: u64) -> bool {
+    if barriers.waited || since < barriers.done { return false }
+    barriers.waited = true
+    true
+}
+
+fn ResourceUsage.reads(usage: ResourceUsage, now: u64) -> u64 {
+    let _ = usage.use(now)
+    let last = usage.wrote.load(.Relaxed)
+    if last == now { 0 } else { last }
+}
+
+fn ResourceUsage.writes(usage: ResourceUsage, now: u64) -> u64 {
+    usage.wrote.store(now, .Relaxed)
+    let last = usage.use(now)
+    if last == now { 0 } else { last }
+}
+
+fn BarrierTracker.reads(barriers: BarrierTracker, texture: Texture) -> u64 {
+    if texture.is_transient { 0 } else { texture.usage.with() { usage => usage.reads(barriers.now) } }
+}
+
+fn BarrierTracker.writes(barriers: BarrierTracker, texture: Texture) {
+    if !texture.is_transient { texture.usage.with() { usage => let _ = usage.writes(barriers.now) } }
+}
+
+fn BarrierTracker.vertices_wait(mut barriers: BarrierTracker, since: u64, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    if barriers.must_wait(since) { Mtl.render_after(encoder, DISPATCH_STAGE, VERTEX_STAGE, DEVICE) }
+}
+
+fn end_draws(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.render_before(encoder, FRAGMENT_STAGE, FRAGMENT_STAGE, DEVICE)
+    Mtl.end_render(encoder)
+}
+
+fn begin_writes(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } { Mtl.render_after(encoder, VERTEX_STAGE, VERTEX_STAGE, DEVICE) }
+
+fn end_writes(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.render_before(encoder, VERTEX_STAGE, VERTEX_STAGE, DEVICE)
+    Mtl.end_render(encoder)
+}
+
+fn end_dispatches(encoder: aion.objc.Ref<MTL4ComputeCommandEncoder>) needs { Live } {
+    Mtl.compute_before(encoder, DISPATCH_STAGE, FRAGMENT_STAGE, DEVICE)
+    Mtl.end_compute(encoder)
+}
+
+fn end_clear(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.render_before(encoder, FRAGMENT_STAGE, VERTEX_STAGE, DEVICE)
+    Mtl.end_render(encoder)
+}
+
+fn BarrierTracker.dispatches_wait(mut barriers: BarrierTracker, since: u64, encoder: aion.objc.Ref<MTL4ComputeCommandEncoder>) needs { Live } {
+    if barriers.must_wait(since) { Mtl.compute_after(encoder, VERTEX_STAGE + FRAGMENT_STAGE + DISPATCH_STAGE, DISPATCH_STAGE, DEVICE) }
+}

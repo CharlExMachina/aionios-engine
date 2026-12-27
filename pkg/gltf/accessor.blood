@@ -1,0 +1,134 @@
+namespace aion.gltf
+
+const MAX_ACCESSOR_COUNT: u64 = 1 << 31
+const MAX_STRIDE: u64 = 252
+
+fn fault(reason: str) -> aion.scene.Error { aion.scene.Error { reason: reason.clone() } }
+
+@derive(Copy, Eq)
+enum ComponentType { I8, U8, I16, U16, U32, F32 }
+
+fn ComponentType.of(code: u64) -> ComponentType fails { aion.scene.Error } {
+    match code {
+        5120 => .I8
+        5121 => .U8
+        5122 => .I16
+        5123 => .U16
+        5125 => .U32
+        5126 => .F32
+        _ => fail fault("the number format $code does not exist")
+    }
+}
+
+fn ComponentType.bytes(c: ComponentType) -> u64 { match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4 } }
+
+fn lanes_of(kind: str) -> u64 fails { aion.scene.Error } {
+    match kind {
+        "SCALAR" => 1
+        "VEC2" => 2
+        "VEC3" => 3
+        "VEC4" => 4
+        "MAT4" => 16
+        _ => fail fault("numbers of the kind $kind are not read")
+    }
+}
+
+struct Accessor {
+    bin: view [u8]
+    at: Option<u64>
+    component_type: ComponentType
+    lanes: u64
+    stride: u64
+    count: u64
+    share: bool
+    patches: Map<u64, u64>
+    values: view [u8]
+    patch: u64
+}
+
+struct Source { file: File, homes: view Vec<[u8]>, bin: Option<aion.scene.Span>, stores: Vec<Option<u64>>, sheets: Vec<Option<u64>> }
+
+@derive(Copy)
+struct ByteRun { home: u64, at: u64, count: u64, stride: u64 }
+
+fn ByteRun.part(r: ByteRun, start: u64, count: u64, what: str) -> u64 fails { aion.scene.Error } {
+    if start > r.count || count > r.count - start { fail fault("$what runs past the end of its data") }
+    r.at + start
+}
+
+fn Source.store(s: Source, i: u64) -> ByteRun fails { aion.scene.Error } {
+    if i >= s.stores.len() { fail fault("buffer $i is missing") }
+    if s.stores[i] is .Some(home) { return ByteRun { home, at: 0, count: s.homes[home].len, stride: 0 } }
+    if i > 0 || s.bin.is_none() { fail fault("buffer $i has no data") }
+    let bin = s.bin ?? aion.scene.Span { start: 0, count: 0 }
+    ByteRun { home: 0, at: bin.start, count: bin.count, stride: 0 }
+}
+
+fn Source.range(s: Source, i: u64) -> ByteRun fails { aion.scene.Error } {
+    let .Some(range) = s.file.buffer_views.get_view(i) else { fail fault("buffer view $i is missing") }
+    let whole = s.store(range.buffer)?
+    ByteRun { at: whole.part(range.byte_offset ?? 0, range.byte_length, "buffer view $i")?, count: range.byte_length, stride: range.byte_stride ?? 0, ..whole }
+}
+
+fn Source.held(s: Source) -> u64 fails { aion.scene.Error } {
+    let all: u64 = 0
+    for i in 0..s.stores.len() { all += s.store(i)?.count }
+    all
+}
+
+fn Source.numbers(s: Source, i: u64) -> Accessor from { s } fails { aion.scene.Error } {
+    let .Some(accessor_json) = s.file.accessors.get_view(i) else { fail fault("accessor $i is missing") }
+    let (component_type, lanes) = (ComponentType.of(accessor_json.component_type)?, lanes_of(accessor_json.kind)?)
+    let size = component_type.bytes() * lanes
+    if accessor_json.count == 0 || accessor_json.count > MAX_ACCESSOR_COUNT { fail fault("accessor $i holds ${accessor_json.count} rows") }
+    if accessor_json.buffer_view.is_none() && accessor_json.count > s.held()? { fail fault("accessor $i claims ${accessor_json.count} rows, and all data of the file takes ${s.held()?} bytes") }
+    let accessor = Accessor { bin: s.homes[0], values: s.homes[0], at: .None, component_type, lanes, stride: size, count: accessor_json.count, share: accessor_json.normalized ?? false, patches: Map.new(), patch: 0 }
+    if accessor_json.buffer_view is .Some(home) {
+        let byte_run = s.range(home)?
+        accessor.bin = s.homes[byte_run.home]
+        if byte_run.stride != 0 {
+            if byte_run.stride < size || byte_run.stride > MAX_STRIDE || byte_run.stride % component_type.bytes() != 0 { fail fault("accessor $i has rows of ${byte_run.stride} bytes") }
+            accessor.stride = byte_run.stride
+        }
+        accessor.at = .Some(byte_run.part(accessor_json.byte_offset ?? 0, accessor.stride * (accessor_json.count - 1) + size, "accessor $i")?)
+    }
+    if accessor_json.sparse is .Some(sparse) {
+        if sparse.count > accessor_json.count { fail fault("accessor $i changes more rows than it holds") }
+        let code = ComponentType.of(sparse.indices.component_type ?? 0)?
+        let (keys, values) = (s.range(sparse.indices.buffer_view)?, s.range(sparse.values.buffer_view)?)
+        let places = keys.part(sparse.indices.byte_offset ?? 0, code.bytes() * sparse.count, "accessor $i")?
+        accessor.values = s.homes[values.home]
+        accessor.patch = values.part(sparse.values.byte_offset ?? 0, size * sparse.count, "accessor $i")?
+        for k in 0..sparse.count { accessor.patches.insert(code.load(s.homes[keys.home], places + k * code.bytes()).to_u64(), k) }
+    }
+    accessor
+}
+
+fn ComponentType.load(c: ComponentType, bytes: [u8], at: u64) -> u32 {
+    match c {
+        .I8 | .U8 => bytes[at].to_u32()
+        .I16 | .U16 => std.bytes.load_u16_le(bytes, at).to_u32()
+        .U32 | .F32 => std.bytes.load_u32_le(bytes, at)
+    }
+}
+
+fn Accessor.whole(n: Accessor, row: u64, lane: u64) -> u32 {
+    let size = n.component_type.bytes()
+    if n.patches.len() > 0 && n.patches.get_view(row) is .Some(k) { return n.component_type.load(n.values, n.patch + (k.clone() * n.lanes + lane) * size) }
+    match n.at { .Some(at) => n.component_type.load(n.bin, at + row * n.stride + lane * size), .None => 0 }
+}
+
+fn Accessor.real(n: Accessor, row: u64, lane: u64) -> f32 {
+    let raw = n.whole(row, lane)
+    let value: f32 = match n.component_type {
+        .F32 => std.f32.from_bits(raw)
+        .U8 | .U16 | .U32 => raw.to_f32()
+        .I8 => (if raw > 127 { raw.to_i32() - 256 } else { raw.to_i32() }).to_f32()
+        .I16 => (if raw > 32767 { raw.to_i32() - 65536 } else { raw.to_i32() }).to_f32()
+    }
+    if !n.share { return value }
+    let most: f32 = match n.component_type { .I8 => 127.0, .U8 => 255.0, .I16 => 32767.0, .U16 => 65535.0, .U32 | .F32 => 1.0 }
+    (value / most).max(-1.0)
+}
+
+fn Accessor.wide(n: Accessor, lanes: u64, what: str) fails { aion.scene.Error } { if n.lanes < lanes { fail fault("$what holds ${n.lanes} numbers a row, and $lanes are needed") } }

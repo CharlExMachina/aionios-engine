@@ -1,0 +1,102 @@
+namespace aion.vulkan
+
+const ANIMATED_INSTANCE_BYTES: u64 = 48
+const EVEN: u64 = 256
+
+linear struct AnimationBuffers { animated_instances: MappedBuffer }
+
+linear struct StaticBatchBuffer { version: u64, capacity: u64, instances: MappedBuffer }
+
+linear struct StaticBatchBuffers {
+    selected_instances: MappedBuffer
+    each: Vec<StaticBatchBuffer>
+}
+
+fn Gpu.animation_buffers(gpu: Gpu) -> AnimationBuffers needs { Live } fails { aion.vk.Refused, Error } { AnimationBuffers { animated_instances: gpu.upload_buffer(PAGE, aion.vk.BufferUsageFlags.STORAGE_BUFFER)? } }
+
+fn AnimationBuffers.release(move animation_buffers: AnimationBuffers, gpu: Gpu) needs { Live } {
+    let AnimationBuffers { animated_instances } = animation_buffers
+    animated_instances.release(gpu)
+}
+
+fn AnimationBuffers.play(mut animation_buffers: AnimationBuffers, gpu: Gpu, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    let animated_instances = frame.animated_instances.len() * ANIMATED_INSTANCE_BYTES
+    let grown = animation_buffers.animated_instances.grow_device_local(gpu, animated_instances, aion.vk.BufferUsageFlags.STORAGE_BUFFER)?
+    let _ = Upload.animated_instances(animation_buffers.animated_instances.address_at(0, animated_instances), frame.animated_instances.view_of(), size(animated_instances))
+    grown
+}
+
+fn Gpu.static_batches(gpu: Gpu) -> StaticBatchBuffers needs { Live } fails { aion.vk.Refused, Error } { StaticBatchBuffers { selected_instances: gpu.upload_buffer(PAGE, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?, each: Vec.new_linear() } }
+
+fn StaticBatchBuffer.release(move batch: StaticBatchBuffer, gpu: Gpu) needs { Live } {
+    let StaticBatchBuffer { instances, .. } = batch
+    instances.release(gpu)
+}
+
+fn StaticBatchBuffers.release(move static_batches: StaticBatchBuffers, gpu: Gpu) needs { Live } {
+    let StaticBatchBuffers { selected_instances, each } = static_batches
+    selected_instances.release(gpu)
+    each.drain_with() { move batch => batch.release(gpu) }
+}
+
+fn StaticBatchBuffers.fill(mut static_batches: StaticBatchBuffers, gpu: Gpu, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    let selected_instances = frame.chosen().len() * 4
+    let moved = static_batches.selected_instances.grow_device_local(gpu, selected_instances, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    let _ = aion.vk.Memory.put_words(static_batches.selected_instances.address_at(0, selected_instances), frame.chosen(), size(selected_instances))
+    if frame.full_redraw { std.mem.replace(mut static_batches.each, Vec.new_linear()).drain_with() { move batch => batch.release(gpu) } }
+    while static_batches.each.len_linear() > frame.instance_buffers.len() {
+        let last = static_batches.each.pop_linear() catch { std.NotFound => break }
+        last.release(gpu)
+    }
+    for i in 0..frame.instance_buffers.len() {
+        let aion.scene.InstanceBuffer { generation, capacity, .. } = frame.instance_buffers[i]
+        if i < static_batches.each.len_linear() && static_batches.each.view_linear()[i].version == generation && static_batches.each.view_linear()[i].capacity == capacity { continue }
+        let batch = StaticBatchBuffer { version: generation, capacity, instances: gpu.upload_buffer(std.num.max(capacity, 1) * TRANSFORM_BYTES, aion.vk.BufferUsageFlags.STORAGE_BUFFER)? }
+        if i < static_batches.each.len_linear() { std.mem.replace(mut static_batches.each[i], batch).release(gpu) } else { static_batches.each.push_linear(batch) }
+        moved = true
+    }
+    for upload in frame.instance_uploads {
+        let bytes = upload.transforms.count * TRANSFORM_BYTES
+        let _ = Upload.instances(static_batches.each[upload.buffer.to_u64()].instances.address_at(upload.start * TRANSFORM_BYTES, bytes), upload.transforms.of(frame.uploaded_transforms), size(bytes))
+    }
+    moved
+}
+
+fn Plan.reserve_clips(mut plan: Plan, graph: aion.scene.RenderGraph) -> u64 {
+    if graph.clips.is_empty() { return 0 }
+    plan.geometry = align_up(plan.geometry)
+    let at = plan.reserve(graph.clips.len() * ROW_BYTES)
+    for clip in graph.clips { let _ = plan.reserve(clip.bones.len() * BONE_BYTES) }
+    at
+}
+
+fn Uploader.upload_clips(mut uploader: Uploader, mut gpu: Gpu, buffer: GpuBuffer, start: u64, graph: aion.scene.RenderGraph) needs { Live } fails { aion.vk.Refused, Error } {
+    let heads = graph.pass_header_rows()
+    uploader.copy_data(mut gpu, buffer, start, .F32x4(heads.view_of()))?
+    let at = start + heads.len() * ROW_BYTES
+    for clip in graph.clips {
+        uploader.copy_buffer(mut gpu, buffer, at, BONE_BYTES, clip.bones.len()) { to, a, b => { let _ = Upload.bones(to, clip.bones[a..b], size((b - a) * BONE_BYTES)) } }?
+        at += clip.bones.len() * BONE_BYTES
+    }
+}
+
+fn animated_vertex_bindings() -> [aion.vk.VertexInputBindingDescription; 3] {
+    [
+        stream(0, VERTEX_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX),
+        stream(1, 4, aion.vk.VertexInputRate.INSTANCE),
+        stream(2, INFLUENCE_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX),
+    ]
+}
+
+fn numbered_vertex_attributes() -> Vec<aion.vk.VertexInputAttributeDescription> {
+    let attributes = vertex_attributes().to_vec()
+    attributes.push(attribute(4, 1, aion.vk.Format.R32_UINT, 0))
+    attributes
+}
+
+fn animated_vertex_attributes() -> Vec<aion.vk.VertexInputAttributeDescription> {
+    let attributes = numbered_vertex_attributes()
+    attributes.push(attribute(5, 2, aion.vk.Format.R8G8B8A8_UINT, 0))
+    attributes.push(attribute(6, 2, aion.vk.Format.R32G32B32A32_SFLOAT, 4))
+    attributes
+}

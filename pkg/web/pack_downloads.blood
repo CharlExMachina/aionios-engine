@@ -1,0 +1,340 @@
+namespace aion.web
+
+priv const MAX_BUFFERED_BYTES: u64 = 8 << 20
+priv const UPLOAD_BYTES_PER_FRAME: u64 = 2 << 20
+priv const FILE_BITS: u32 = 10
+priv const REQUEST_BITS: u32 = 24
+priv const REQUEST_MASK: u64 = (1u64 << REQUEST_BITS) - 1
+const TEXTURE_COMPRESSION_BC: str = "texture-compression-bc"
+priv const NO_TEXTURE_COMPRESSION: str = "The browser reads no compressed textures. Textures take four times the memory."
+
+@derive(Copy)
+pub enum UploadResult {
+    Nothing
+    Bytes
+    Shapes
+}
+
+pub enum WorkerReply {
+    Nothing
+    More
+    ScreenPass(Vec<u8>)
+}
+
+pub service Packs {
+    fn is_supported(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown }
+    fn is_pack(file: str) -> bool
+    fn is_packed_texture(texture: aion.scene.Texture) -> bool
+    fn open() -> u64 fails { aion.wasm.Thrown }
+    fn begin(packs: u64, file: u32, name: str, answer: aion.wasm.Ref) fails { aion.wasm.Thrown }
+    fn handle_event(packs: u64, detail: u32, value: aion.wasm.Ref) -> WorkerReply fails { aion.wasm.Thrown }
+    fn bind(packs: u64, mut renderer: Renderer, assets: aion.scene.RenderAssets) fails { aion.wasm.Thrown }
+    fn add_bounds(packs: u64, mut pieces: aion.scene.Pieces)
+    fn upload(packs: u64, mut renderer: Renderer, open: bool, helper: aion.wasm.Ref) -> UploadResult fails { aion.wasm.Thrown }
+    fn error_message(packs: u64, detail: u32, error: aion.wasm.Ref) -> Option<str>
+    fn status(gpu: Gpu) -> aion.present.FeatureStatus
+}
+
+pub layer Packs.Absent: Packs needs { Skies } {
+    fn is_supported(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown } { Skies.supports_bc6h(from)? }
+    fn is_pack(_file: str) -> bool { false }
+    fn is_packed_texture(texture: aion.scene.Texture) -> bool { Skies.is_sky_texture(texture) }
+    fn open() -> u64 { 0 }
+    fn begin(_packs: u64, _file: u32, _name: str, _answer: aion.wasm.Ref) {}
+    fn handle_event(_packs: u64, _detail: u32, _value: aion.wasm.Ref) -> WorkerReply { .Nothing }
+    fn bind(_packs: u64, mut renderer: Renderer, assets: aion.scene.RenderAssets) fails { aion.wasm.Thrown } { Skies.bind(mut renderer, assets)? }
+    fn add_bounds(_packs: u64, mut _pieces: aion.scene.Pieces) {}
+    fn upload(_packs: u64, mut _renderer: Renderer, _open: bool, _helper: aion.wasm.Ref) -> UploadResult { .Nothing }
+    fn error_message(_packs: u64, _detail: u32, _error: aion.wasm.Ref) -> Option<str> { .None }
+    fn status(gpu: Gpu) -> aion.present.FeatureStatus { Skies.status(gpu) }
+}
+
+struct UploadRequest { range: aion.scene.PackedRange, piece: u64, uploads: Vec<TextureUpload>, index_uploads: Vec<IndexUpload> }
+
+struct PackDownload {
+    file: u32
+    name: str
+    turn: u32
+    reader: aion.wasm.Ref
+    asks: bool
+    ended: bool
+    chunks: Vec<aion.wasm.Ref>
+    buffered_bytes: u64
+    from: u64
+    held: Vec<u8>
+    header_bytes: u64
+    is_open: bool
+    requests: Vec<UploadRequest>
+}
+
+@derive(Copy)
+struct Box { mesh: u32, sphere: [f32; 4], half: [f32; 3] }
+
+struct FinishedUpload { mesh: u64, count: u32, targets: Vec<u32>, rooms: u32 }
+
+struct PackDownloads { downloads: Vec<PackDownload>, unpacker: aion.pack.Unpacker, boxes: Vec<Box>, finished_upload: Vec<FinishedUpload>, is_fresh: bool }
+
+fn PackDownload.new(file: u32, name: str) -> PackDownload {
+    PackDownload { file, name: name.clone(), turn: 0, reader: aion.wasm.NOTHING, asks: false, ended: false, chunks: [], buffered_bytes: 0, from: 0, held: [], header_bytes: 0, is_open: false, requests: [] }
+}
+
+fn PackDownload.ticket(c: PackDownload) -> u32 { c.turn << FILE_BITS | c.file }
+
+fn PackDownload.error(c: PackDownload, problem: aion.scene.Error) -> aion.wasm.Thrown needs { aion.wasm.Browser } { aion.wasm.thrown("${c.name}: ${problem.reason}") }
+
+fn PackDownload.begin(mut c: PackDownload, answer: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.reader = retain(call_by_name(answer.get(.body)?, "getReader", [])?)
+    c.request_chunk()?
+}
+
+fn PackDownload.request_chunk(mut c: PackDownload) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if c.asks || c.ended || c.buffered_bytes >= MAX_BUFFERED_BYTES { return }
+    c.asks = true
+    listen_promise(call_by_name(c.reader, "read", [])?, .Poured, .Spilt, c.ticket())?
+}
+
+fn PackDownload.on_chunk(mut c: PackDownload, read: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.asks = false
+    let chunk = read.get(.value)?
+    if chunk.is_none() { c.ended = true } else {
+        c.buffered_bytes += chunk.number(.length)?.to_u64()
+        c.chunks.push(retain(chunk))
+    }
+    c.request_chunk()?
+}
+
+fn PackDownload.append_chunk(mut c: PackDownload) -> bool needs { aion.wasm.Browser } {
+    let chunk = c.chunks.remove(0) catch { std.NotFound => return false }
+    let none: [u8; 0] = []
+    let (at, size) = (c.held.len(), aion.wasm.Browser.read(chunk, mut none))
+    c.held.resize_u8(at + size, 0)
+    let _ = aion.wasm.Browser.read(chunk, mut c.held[at..])
+    aion.wasm.Browser.free(chunk)
+    c.buffered_bytes -= size
+    true
+}
+
+fn PackDownload.has_bytes(mut c: PackDownload, at: u64, count: u64) -> bool needs { aion.wasm.Browser } {
+    let before = std.num.min(at - c.from, c.held.len())
+    c.held = c.held[before..].to_vec()
+    c.from += before
+    while c.from < at || c.held.len() < count {
+        if !c.append_chunk() { return false }
+        let past = std.num.min(at - c.from, c.held.len())
+        if past > 0 { c.held = c.held[past..].to_vec() }
+        c.from += past
+    }
+    true
+}
+
+fn PackDownload.open(mut c: PackDownload) -> Option<Vec<u8>> needs { aion.wasm.Browser } fails { aion.scene.Error } {
+    while c.append_chunk() {}
+    if c.header_bytes == 0 && c.held.len() >= aion.pack.HEADER_BYTES {
+        let long = aion.pack.head_bytes(c.held)?
+        if c.held.len() >= long { c.header_bytes = long + aion.pack.read(c.held[..long])?.opening() }
+    }
+    if c.header_bytes == 0 || c.held.len() < c.header_bytes {
+        if c.ended { fail aion.pack.damaged("it ends early") }
+        return .None
+    }
+    c.is_open = true
+    .Some(c.held[..c.header_bytes].to_vec())
+}
+
+@overflow(wrap)
+fn PackDownload.cancel(mut c: PackDownload) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.turn += 1
+    for chunk in c.chunks { aion.wasm.Browser.free(chunk) }
+    c.chunks.clear()
+    c.held = []
+    c.buffered_bytes = 0
+    if c.reader.is_none() { return }
+    if !c.ended { let _ = call_by_name(c.reader, "cancel", [])? }
+    aion.wasm.Browser.free(c.reader)
+    c.reader = aion.wasm.NOTHING
+}
+
+fn PackDownload.fetch(mut c: PackDownload) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.cancel()?
+    c.from = 0
+    c.asks = false
+    c.ended = false
+    listen_promise(aion.wasm.GLOBAL.call(.fetch, [text("./${c.name}")])?, .Poured, .Spilt, c.ticket())?
+}
+
+fn UploadRequest.merge(mut w: UploadRequest, move other: UploadRequest) {
+    w.uploads.append_move(other.uploads)
+    w.index_uploads.append_move(other.index_uploads)
+}
+
+fn PackDownload.sort_requests(mut c: PackDownload) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let all = std.mem.take(mut c.requests)
+    let order = [all[i].range.at << REQUEST_BITS | i for i in 0..all.len()]
+    order.sort()
+    let joined: Vec<UploadRequest> = []
+    for one in order {
+        let request = all[one & REQUEST_MASK].clone()
+        if !joined.is_empty() && joined[joined.len() - 1].range.at == request.range.at { joined[joined.len() - 1].merge(request) } else { joined.push(request) }
+    }
+    joined.reverse()
+    c.requests = joined
+    if c.requests.is_empty() { return c.cancel()? }
+    if c.reader.is_none() || c.requests[c.requests.len() - 1].range.at < c.from { c.fetch()? }
+}
+
+fn PackDownload.next(mut c: PackDownload, mut unpacker: aion.pack.Unpacker, gpu: Gpu, helper: aion.wasm.Ref, mut request: UploadRequest) -> u64 needs { aion.wasm.Browser, RayTracedAudio } fails { aion.scene.Error, aion.wasm.Thrown } {
+    let ((from, to), room) = (request.range.piece(request.piece), request.range.room(request.piece))
+    if !c.has_bytes(request.range.at + from, to - from) {
+        if c.ended { fail aion.pack.damaged("it ends early") }
+        return 0
+    }
+    let (raw, is_last) = (unpacker.open(c.held[..to - from], room)?, request.piece + 1 == request.range.ends.len())
+    for upload in mut request.uploads { upload.upload(gpu, raw)? }
+    for index_upload in mut request.index_uploads {
+        if RayTracedAudio.traces() && index_upload.walls { index_upload.post_indices(helper, raw, is_last)? }
+        index_upload.upload(gpu, raw, is_last)?
+    }
+    request.piece += 1
+    room
+}
+
+fn PackDownloads.find(h: PackDownloads, name: str) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    h.downloads.find_index({ download => download.name == name }) ?? fail aion.wasm.thrown("The game's file $name is missing")
+}
+
+fn PackDownloads.handle_event(mut h: PackDownloads, detail: u32, value: aion.wasm.Ref) -> WorkerReply needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Some(own) = h.downloads.find_index({ download => download.ticket() == detail }) else { return .Nothing }
+    if h.downloads[own].reader.is_none() {
+        if !value.flag(.ok)? { fail aion.wasm.thrown("Could not load ${h.downloads[own].name} (HTTP ${value.number(.status)?.to_u64()}).") }
+        h.downloads[own].begin(value)?
+        return .More
+    }
+    h.downloads[own].on_chunk(value)?
+    if h.downloads[own].is_open { return .More }
+    let front = h.downloads[own].open() catch { problem => fail h.downloads[own].error(problem) }
+    if move front is .Some(bytes) { .ScreenPass(bytes) } else { .More }
+}
+
+fn FinishedUpload.wait_for_texture(mut finished: FinishedUpload, texture: Option<u32>, assets: aion.scene.RenderAssets) {
+    if texture is .Some(own) && assets.textures[own.to_u64()] is .Stored(_) && !finished.targets.contains(own) { finished.targets.push(own) }
+}
+
+fn PackDownloads.bind(mut h: PackDownloads, mut r: Renderer, assets: aion.scene.RenderAssets) needs { aion.wasm.Browser, RayTracedAudio } fails { aion.wasm.Thrown } {
+    h.finished_upload.clear()
+    h.boxes.clear()
+    h.is_fresh = false
+    for download in mut h.downloads { download.requests.clear() }
+    for i in 0..assets.textures.len() {
+        let .Stored(kept) = assets.textures[i] else { continue }
+        let (own, canvas) = (h.find(kept.path)?, r.canvas(i, kept.texture)?)
+        for part in 0..kept.parts.len { if canvas.fill(part) is .Some(upload) { h.downloads[own].requests.push(UploadRequest { range: kept.parts[part].clone(), piece: 0, uploads: [upload], index_uploads: [] }) } }
+    }
+    r.allocate_meshes(assets.meshes)?
+    for i in 0..assets.meshes.len() {
+        let mesh: view aion.scene.Mesh = assets.meshes[i]
+        let range = r.gpu.meshes.ranges[i]
+        let finished = FinishedUpload { mesh: i, count: range.count, targets: [], rooms: 0 }
+        finished.wait_for_texture(mesh.texture, assets)
+        for texture in mesh.material_textures { finished.wait_for_texture(texture, assets) }
+        if mesh.packed_mesh is .Some(packed_mesh) {
+            let (own, mesh_buffers) = (h.find(packed_mesh.path)?, r.gpu.meshes.mesh_buffers[range.vertex_buffer])
+            h.boxes.push(Box { mesh: i.to_u32(), sphere: packed_mesh.sphere, half: packed_mesh.half_size })
+            let walls = RayTracedAudio.traces() && mesh.is_static_opaque()
+            let decoder = aion.pack.IndexDecoder.of(packed_mesh.streams[aion.scene.VERTEX_STREAM].size / VERTEX_BYTES)
+            let points = IndexUpload { mesh: i, buffer: mesh_buffers.points, at: range.base.to_u64() * VERTEX_BYTES, kind: .Points, vertices: decoder.clone(), left: [], count: 0, walls }
+            let vertices = IndexUpload { mesh: i, buffer: mesh_buffers.indices, at: range.first.to_u64() * if range.is_u16 { 2 } else { 4 }, kind: if range.is_u16 { .Shorts } else { .Longs }, vertices: decoder, left: [], count: 0, walls }
+            h.downloads[own].requests.push(UploadRequest { range: packed_mesh.streams[aion.scene.VERTEX_STREAM].clone(), piece: 0, uploads: [], index_uploads: [points] })
+            h.downloads[own].requests.push(UploadRequest { range: packed_mesh.streams[aion.scene.INDEX_STREAM].clone(), piece: 0, uploads: [], index_uploads: [vertices] })
+            finished.rooms = 2
+        }
+        if finished.rooms == 0 && finished.targets.is_empty() { continue }
+        r.gpu.meshes.ranges[i].count = 0
+        h.finished_upload.push(finished)
+    }
+    for download in mut h.downloads { download.sort_requests()? }
+}
+
+fn PackDownloads.show_meshes(mut h: PackDownloads, mut r: Renderer) {
+    for finished in h.finished_upload {
+        if finished.rooms > 0 || !finished.targets.is_empty() { continue }
+        r.gpu.meshes.ranges[finished.mesh].count = finished.count
+        h.is_fresh = true
+    }
+    h.finished_upload.retain { finished => finished.rooms > 0 || !finished.targets.is_empty() }
+}
+
+fn PackDownloads.finish(mut h: PackDownloads, mut r: Renderer, request: UploadRequest) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for index_upload in request.index_uploads { for finished in mut h.finished_upload { if finished.mesh == index_upload.mesh {
+        finished.rooms -= 1
+        if !(index_upload.kind is .Points) { finished.count = index_upload.count }
+    } } }
+    for upload in request.uploads {
+        r.show_texture(upload)?
+        if upload.part == 0 { for finished in mut h.finished_upload { finished.targets.retain { own => own.to_u64() != upload.canvas.texture } } }
+    }
+}
+
+fn PackDownloads.upload(mut h: PackDownloads, mut r: Renderer, open: bool, helper: aion.wasm.Ref) -> UploadResult needs { aion.wasm.Browser, RayTracedAudio } fails { aion.wasm.Thrown } {
+    let (left, gpu, done): (u64, Gpu, Vec<UploadRequest>) = (UPLOAD_BYTES_PER_FRAME, r.gpu.gpu, [])
+    for i in 0..h.downloads.len() {
+        if h.downloads[i].requests.is_empty() || h.downloads[i].reader.is_none() { continue }
+        while left > 0 {
+            let request = h.downloads[i].requests.pop() catch { std.NotFound => break }
+            let opened = h.downloads[i].next(mut h.unpacker, gpu, helper, mut request) catch {
+                aion.scene.Error { reason } => fail h.downloads[i].error(aion.scene.Error { reason })
+                aion.wasm.Thrown { error } => fail aion.wasm.Thrown { error }
+            }
+            left -= std.num.min(left, opened)
+            if request.piece == request.range.ends.len() { done.push(request) } else { h.downloads[i].requests.push(request) }
+            if opened == 0 { break }
+        }
+        if h.downloads[i].requests.is_empty() { h.downloads[i].cancel()? } else { h.downloads[i].request_chunk()? }
+    }
+    if done.any({ request => !request.uploads.is_empty() }) { r.gpu.drop_textures() }
+    for request in done { h.finish(mut r, request)? }
+    if !done.is_empty() { h.show_meshes(mut r) }
+    if open && std.mem.take(mut h.is_fresh) { return .Shapes }
+    if left < UPLOAD_BYTES_PER_FRAME { .Bytes } else { .Nothing }
+}
+
+fn with_downloads<T>(packs: u64, work: (mut PackDownloads) -> Result<T, aion.wasm.Thrown>) -> T fails { aion.wasm.Thrown } {
+    let downloads = std.hot.box_take<PackDownloads>(packs)
+    let made = work(mut downloads)
+    std.hot.box_put(packs, move downloads)
+    made?
+}
+
+pub layer Packs.Streamed: Packs needs { aion.wasm.Browser, RayTracedAudio, Skies } {
+    fn is_supported(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown } { has_feature(from, TEXTURE_COMPRESSION_BC)? }
+    fn is_pack(file: str) -> bool { file.ends_with(".pack") }
+    fn is_packed_texture(texture: aion.scene.Texture) -> bool { texture is .Stored(_) || Skies.is_sky_texture(texture) }
+    fn open() -> u64 fails { aion.wasm.Thrown } {
+        let downloads = PackDownloads { downloads: [], unpacker: aion.pack.Unpacker.new(), boxes: [], finished_upload: [], is_fresh: false }
+        match move std.hot.try_box_new(downloads) { .Ok(packs) => packs, .Err(_) => fail aion.wasm.thrown("The browser has no room for the models.") }
+    }
+    fn begin(packs: u64, file: u32, name: str, answer: aion.wasm.Ref) fails { aion.wasm.Thrown } {
+        with_downloads(packs) { mut downloads =>
+            downloads.downloads.push(PackDownload.new(file, name))
+            try downloads.downloads[downloads.downloads.len() - 1].begin(answer)
+        }?
+    }
+    fn handle_event(packs: u64, detail: u32, value: aion.wasm.Ref) -> WorkerReply fails { aion.wasm.Thrown } { with_downloads(packs) { mut downloads => try downloads.handle_event(detail, value) }? }
+    fn bind(packs: u64, mut renderer: Renderer, assets: aion.scene.RenderAssets) fails { aion.wasm.Thrown } {
+        Skies.bind(mut renderer, assets)?
+        with_downloads(packs) { mut downloads => try downloads.bind(mut renderer, assets) }?
+    }
+    fn add_bounds(packs: u64, mut pieces: aion.scene.Pieces) {
+        let downloads = std.hot.box_take<PackDownloads>(packs)
+        for own in downloads.boxes { pieces.each[pieces.ranges[own.mesh.to_u64()].start] = aion.scene.Piece.boxed(own.mesh, own.sphere, own.half) }
+        std.hot.box_put(packs, move downloads)
+    }
+    fn upload(packs: u64, mut renderer: Renderer, open: bool, helper: aion.wasm.Ref) -> UploadResult fails { aion.wasm.Thrown } { with_downloads(packs) { mut downloads => try downloads.upload(mut renderer, open, helper) }? }
+    fn error_message(packs: u64, detail: u32, error: aion.wasm.Ref) -> Option<str> {
+        let downloads = std.hot.box_take<PackDownloads>(packs)
+        let own = downloads.downloads.find({ download => download.ticket() == detail && !download.requests.is_empty() })
+        let note: Option<str> = if own is .Some(download) { .Some("${download.name} did not arrive whole: ${aion.wasm.Thrown { error }.reason()}. Reload the page") } else { .None }
+        std.hot.box_put(packs, move downloads)
+        note
+    }
+    fn status(gpu: Gpu) -> aion.present.FeatureStatus { if gpu.supports_block_compression { .On(TEXTURE_COMPRESSION_BC.clone()) } else { .Fallback("texels", NO_TEXTURE_COMPRESSION.clone()) } }
+}

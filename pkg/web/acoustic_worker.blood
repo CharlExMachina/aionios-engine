@@ -1,0 +1,283 @@
+namespace aion.web
+
+const NO_ACOUSTICS: str = "Walls do not shape the sound, because the browser started no helper for them."
+
+pub enum AudioWorkerMessage {
+    Walls(Vec<AcousticMesh>)
+    Asks(aion.scene.AcousticQuery)
+    Shape { mesh: u32, vertices: bool, last: bool, bytes: Vec<u8> }
+}
+
+pub struct AcousticMesh {
+    pub vertices: Vec<aion.scene.Vertex>
+    pub indices: Vec<u32>
+    pub material: aion.scene.AcousticMaterial
+}
+
+struct AcousticWorker {
+    helper: Option<aion.wasm.Ref>
+    traced_voice_queue: aion.player.audio.TracedVoiceQueue
+    asked: Option<aion.scene.AcousticQuery>
+    answer: Option<Vec<aion.scene.TracedPaths>>
+    lengths: Vec<u32>
+}
+
+fn AcousticWorker.new() -> AcousticWorker { AcousticWorker { helper: .None, traced_voice_queue: aion.player.audio.TracedVoiceQueue.new(), asked: .None, answer: .None, lengths: [] } }
+
+fn open_air_paths(acoustic_query: aion.scene.AcousticQuery) -> Vec<aion.scene.TracedPaths> {
+    let out: Vec<aion.scene.TracedPaths> = [.Rings { seconds: [0.0; 6], level: [0.0; 6] }]
+    let (listener, meter) = (acoustic_query.listener, acoustic_query.listener.scale())
+    for (voice, at) in acoustic_query.sounds {
+        let (x, y, z) = ((at.x - listener.position.x) / meter, (at.y - listener.position.y) / meter, (at.z - listener.position.z) / meter)
+        let meters = (x * x + y * y + z * z).sqrt()
+        out.push(.Ways { voice, ways: [aion.scene.Path { direction: if meters > 0.0 { [x / meters, y / meters, z / meters] } else { [1.0, 0.0, 0.0] }, distance: meters, band_gains: [1.0; 6] }], feeds: 0.0 })
+    }
+    out
+}
+
+fn push_floats(mut out: Vec<u32>, all: [f32]) { for one in all { out.push(one.to_bits()) } }
+
+fn push_point(mut out: Vec<u32>, at: aion.scene.Point) { push_floats(mut out, [at.x, at.y, at.z]) }
+
+fn acoustic_mesh_words(assets: aion.scene.RenderAssets) -> Vec<u32> {
+    let out: Vec<u32> = [0, assets.meshes.len().to_u32()]
+    for mesh in assets.meshes {
+        out.push(mesh.acoustic_material.tag().to_u32())
+        if !mesh.is_static_opaque() {
+            out.append_move([0, 0])
+            continue
+        }
+        out.append_move([mesh.vertices.len().to_u32(), mesh.indices.len().to_u32()])
+        for vertex in mesh.vertices { push_floats(mut out, vertex.position) }
+        for index in mesh.indices { out.push(index) }
+    }
+    out
+}
+
+fn encode_question(acoustic_query: aion.scene.AcousticQuery) -> Vec<u32> {
+    let out: Vec<u32> = [1, if acoustic_query.is_restart { 1 } else { 0 }]
+    let listener = acoustic_query.listener
+    for at in [listener.position, listener.forward, listener.up] { push_point(mut out, at) }
+    push_floats(mut out, [listener.units_per_meter])
+    out.push(acoustic_query.sounds.len().to_u32())
+    for (voice, at) in acoustic_query.sounds {
+        out.push(voice)
+        push_point(mut out, at)
+    }
+    for acoustic_instance in acoustic_query.instances {
+        out.push(acoustic_instance.mesh)
+        push_floats(mut out, acoustic_instance.transform.position)
+        for word in acoustic_instance.transform.rotation_scale { out.push(word) }
+    }
+    out
+}
+
+pub fn encode_paths(all: [aion.scene.TracedPaths]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for one in all {
+        match one {
+            .Rings { seconds, level } => {
+                out.push(0)
+                push_floats(mut out, seconds)
+                push_floats(mut out, level)
+            }
+            .Ways { voice, ways, line, feeds } => {
+                out.append_move([ways.len().to_u32(), voice, line.to_u32()])
+                push_floats(mut out, [feeds])
+                for way in ways {
+                    push_floats(mut out, way.direction)
+                    push_floats(mut out, [way.distance])
+                    push_floats(mut out, way.band_gains)
+                }
+            }
+        }
+    }
+    out
+}
+
+struct MessageReader { words: Vec<u8>, at: u64 }
+
+fn MessageReader.is_at_end(l: MessageReader) -> bool { l.at >= l.words.len() }
+
+fn MessageReader.read_u32(mut l: MessageReader) -> u32 {
+    l.at += 4
+    std.bytes.load_u32_le(l.words, l.at - 4)
+}
+
+fn MessageReader.read_f32(mut l: MessageReader) -> f32 { std.f32.from_bits(l.read_u32()) }
+
+fn MessageReader.read_vec3(mut l: MessageReader) -> [f32; 3] { [l.read_f32(), l.read_f32(), l.read_f32()] }
+
+fn MessageReader.six(mut l: MessageReader) -> [f32; 6] { [l.read_f32(), l.read_f32(), l.read_f32(), l.read_f32(), l.read_f32(), l.read_f32()] }
+
+fn MessageReader.read_mesh(mut l: MessageReader) -> AcousticMesh {
+    let material = aion.scene.AcousticMaterial.at(l.read_u32().to_u64()) ?? .Plain
+    let (points, indices) = (l.read_u32(), l.read_u32())
+    AcousticMesh {
+        material
+        vertices: [aion.scene.Vertex { position: l.read_vec3(), normal: [0.0; 3], uv: [0.0; 2], color: [255; 4] } for _ in 0..points]
+        indices: [l.read_u32() for _ in 0..indices]
+    }
+}
+
+fn MessageReader.read_question(mut l: MessageReader) -> aion.scene.AcousticQuery {
+    let anew = l.read_u32() == 1
+    let listener = aion.scene.AudioListener { position: .of(l.read_vec3()), forward: .of(l.read_vec3()), up: .of(l.read_vec3()), units_per_meter: l.read_f32() }
+    let count = l.read_u32()
+    let sounds: Vec<(u32, aion.scene.Point)> = [(l.read_u32(), .of(l.read_vec3())) for _ in 0..count]
+    let acoustic_instances: Vec<aion.scene.AcousticInstance> = []
+    while !l.is_at_end() { acoustic_instances.push(aion.scene.AcousticInstance { mesh: l.read_u32(), transform: aion.scene.Transform { position: l.read_vec3(), tint: [255; 4], rotation_scale: [l.read_u32(), l.read_u32(), l.read_u32(), l.read_u32()] } }) }
+    aion.scene.AcousticQuery { listener, instances: acoustic_instances, sounds, is_restart: anew }
+}
+
+pub fn decode_message(move words: Vec<u8>) -> AudioWorkerMessage {
+    let l = MessageReader { words, at: 0 }
+    match l.read_u32() {
+        1 => .Asks(l.read_question())
+        2 => .Shape { mesh: l.read_u32(), vertices: l.read_u32() == 1, last: l.read_u32() == 1, bytes: l.words[l.at..].to_vec() }
+        _ => {
+            let count = l.read_u32();
+            .Walls([l.read_mesh() for _ in 0..count])
+        }
+    }
+}
+
+pub fn decode_paths(move words: Vec<u8>) -> Vec<aion.scene.TracedPaths> {
+    let (l, out): (MessageReader, Vec<aion.scene.TracedPaths>) = (MessageReader { words, at: 0 }, [])
+    while !l.is_at_end() {
+        let count = l.read_u32()
+        if count == 0 {
+            out.push(.Rings { seconds: l.six(), level: l.six() })
+            continue
+        }
+        let (voice, line, feeds) = (l.read_u32(), l.read_u32().to_u64(), l.read_f32())
+        out.push(.Ways { voice, line, feeds, ways: [aion.scene.Path { direction: l.read_vec3(), distance: l.read_f32(), band_gains: l.six() } for _ in 0..count] })
+    }
+    out
+}
+
+pub fn copied(words: [u32]) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { aion.wasm.Browser.copy(.Words(words))? }
+
+fn AcousticWorker.post(w: AcousticWorker, words: [u32]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Some(helper) = w.helper else { return }
+    let _ = helper.call(.postMessage, [.Of(copied(words)?)])?
+}
+
+fn AcousticWorker.close_worker(mut w: AcousticWorker) needs { aion.wasm.Browser } {
+    if w.helper.take() is .Some(helper) { aion.wasm.Browser.free(helper) }
+    if w.asked.take() is .Some(acoustic_query) { w.answer = .Some(open_air_paths(acoustic_query)) }
+}
+
+fn length(names: [str], lengths: [u32], name: str) -> u64 {
+    let .Some(i) = names.find_index({ one => one == name }) else { return std.u64.MAX }
+    if i < lengths.len { lengths[i].to_u64() } else { std.u64.MAX }
+}
+
+fn AcousticWorker.read_lengths(mut w: AcousticWorker, names: [str], value: aion.wasm.Ref) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if !w.lengths.is_empty() || names.is_empty() { return false }
+    let l = MessageReader { words: value.at(0)?.bytes(), at: 0 }
+    while !l.is_at_end() { w.lengths.push(l.read_u32()) }
+    true
+}
+
+fn AcousticWorker.update(mut w: AcousticWorker, mut pending: aion.player.audio.Pending, mut frame: aion.scene.Frame, names: [str]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let lengths = std.mem.take(mut w.lengths)
+    let acoustic_query = w.traced_voice_queue.ask(mut pending, mut frame, { name => length(names, lengths, name) })
+    w.lengths = lengths
+    if w.helper.is_none() {
+        w.answer = .Some(open_air_paths(acoustic_query))
+        return
+    }
+    w.post(encode_question(acoustic_query))?
+    w.asked = .Some(acoustic_query)
+}
+
+fn AcousticWorker.start(mut w: AcousticWorker) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    w.helper = .Some(retain(aion.wasm.ASIDE.call(.observe, [.Num(WorkerEvent.Hear.tag().to_f64()), .Of(listen(.Hear, 0)), .Of(listen(.Hear, 1))])?))
+}
+
+fn Sound.stop_tracing(s: Sound) {
+    let w = std.hot.box_take<AcousticWorker>(s.walls)
+    w.traced_voice_queue.leave()
+    std.hot.box_put(s.walls, w)
+}
+
+fn Sound.split_score(s: Sound, move command_schedule: aion.player.audio.CommandSchedule) -> (Vec<aion.player.audio.ScheduledCommand>, Vec<u32>) {
+    let w = std.hot.box_take<AcousticWorker>(s.walls)
+    let (orders, traced_paths) = w.traced_voice_queue.pass(move command_schedule, w.answer.take(), s.pending.now())
+    std.hot.box_put(s.walls, w);
+    (orders, encode_paths(traced_paths))
+}
+
+fn Sound.read_lengths(s: Sound, value: aion.wasm.Ref) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let w = std.hot.box_take<AcousticWorker>(s.walls)
+    let known = try { w.read_lengths(s.names, value)? }
+    std.hot.box_put(s.walls, w)
+    known?
+}
+
+fn Sound.listens(s: Sound) -> bool {
+    if s.audio_port.is_none() { return false }
+    let w = std.hot.box_take<AcousticWorker>(s.walls)
+    let due = w.traced_voice_queue.due(s.pending)
+    std.hot.box_put(s.walls, w)
+    due
+}
+
+fn Sound.update_tracing(mut s: Sound, mut frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let w = std.hot.box_take<AcousticWorker>(s.walls)
+    let seen = try { w.update(mut s.pending, mut frame, s.names)? }
+    std.hot.box_put(s.walls, w)
+    seen?
+}
+
+fn Sound.worker(s: Sound) -> aion.wasm.Ref {
+    let w = std.hot.box_take<AcousticWorker>(s.walls)
+    let helper = w.helper ?? aion.wasm.NOTHING
+    std.hot.box_put(s.walls, w)
+    helper
+}
+
+fn IndexUpload.post_indices(r: IndexUpload, helper: aion.wasm.Ref, bytes: [u8], is_last: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if helper.is_none() { return }
+    let told: Vec<u8> = Vec.with_capacity(bytes.len + 16)
+    for word in [2u32, r.mesh.to_u32(), if r.kind is .Points { 0 } else { 1 }, if is_last { 1 } else { 0 }] { told.push_u32_le(word) }
+    told.push_bytes(bytes)
+    post(helper, told)?
+}
+
+fn GamePage.observe<P>(mut p: GamePage<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let w = std.hot.box_take<AcousticWorker>(p.sound.walls)
+    let started = try { w.start()? }
+    std.hot.box_put(p.sound.walls, w)
+    if move started is .Err(problem) { p.disable_ray_traced_audio(problem)? }
+}
+
+fn GamePage.send_acoustic_meshes<P: aion.scene.Player>(mut p: GamePage<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let w = std.hot.box_take<AcousticWorker>(p.sound.walls)
+    let taught = try {
+        if w.helper.is_some() {
+            let words: Vec<u32> = []
+            aion.scene.Player.assets(p.player) { assets => words = acoustic_mesh_words(assets) }
+            w.post(words)?
+        }
+    }
+    std.hot.box_put(p.sound.walls, w)
+    taught?
+}
+
+fn GamePage.disable_ray_traced_audio<P>(mut p: GamePage<P>, problem: aion.wasm.Thrown) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let w = std.hot.box_take<AcousticWorker>(p.sound.walls)
+    w.close_worker()
+    std.hot.box_put(p.sound.walls, w)
+    p.add_notes(["$NO_ACOUSTICS ${problem.reason()}"])?
+}
+
+fn GamePage.on_acoustic_event<P>(mut p: GamePage<P>, detail: u32, value: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if detail != 0 { return p.disable_ray_traced_audio(aion.wasm.Thrown { error: value })? }
+    let answer = decode_paths(value.bytes())
+    let w = std.hot.box_take<AcousticWorker>(p.sound.walls)
+    w.asked = .None
+    w.answer = .Some(answer)
+    std.hot.box_put(p.sound.walls, w)
+}

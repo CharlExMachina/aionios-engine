@@ -1,0 +1,260 @@
+namespace aion.world.transparent
+
+priv const BARE: f32 = 0.04
+priv const BENDING: f32 = 2.25
+priv const FAINT: f32 = 0.02
+priv const BRIGHTEST: f32 = 30000.0
+priv const SUN_RADIUS_SQUARED: f32 = 0.0000215
+priv const SUN_EDGE_SOFTNESS: f32 = 1.5
+priv const SUN_DISC_RANGE: f32 = 32.0
+priv const SUN_DISC_MARGIN: f32 = 0.0001
+priv const EPSILON: f32 = 0.000000000001
+priv const MIN_FACING_WIDTH: f32 = 0.0005
+priv const VERTICAL_BLUR_SCALE: f32 = 0.3
+priv const HORIZONTAL_BLUR_SCALE: f32 = 0.2
+
+@derive(Copy)
+pub struct Transparent { pub light: simd<f32, 4>, pub transmittance: simd<f32, 4> }
+
+@derive(Copy)
+pub struct TransparentVarying {
+    pub view_ray: simd<f32, 4>
+    pub normal: simd<f32, 4>
+    pub reflection: simd<f32, 4>
+    pub color: simd<f32, 4>
+    pub facing: f32
+    pub distance: f32
+    @shade.VariantFields(variant: "aion.world.light.IRIDESCENCE") pub iridescence: simd<f32, 4>
+    @shade.VariantFields(variant: "aion.world.light.IRIDESCENCE") pub response: aion.world.iridescence.ThinFilmResponse
+    @shade.VariantFields(variant: "aion.world.light.IRIDESCENCE") pub substrate: simd<f32, 4>
+    pub base_reflectance: f32
+    pub alpha_squared: f32
+    pub normal_dx: simd<f32, 4>
+    pub normal_dy: simd<f32, 4>
+    pub vertical_blur: f32
+    pub facing_spread: f32
+}
+
+fn reflectance(grazing: f32, rough: f32) -> f32 { BARE + ((1.0 - rough).max(BARE) - BARE) * grazing }
+
+@derive(Copy)
+struct FacingRange { pub low: f32, pub high: f32, pub mean: f32, pub width: f32 }
+
+fn facing_range(across: f32) -> FacingRange {
+    let turned = across * across.abs()
+    let wide = shade.dfdx(shade.vec3(turned, 0.0, 0.0)).lane(0)
+    let high = shade.dfdy(shade.vec3(turned, 0.0, 0.0)).lane(0)
+    let level = turned.abs().min(1.0)
+    let half = (0.5 * (wide * wide + high * high).sqrt()).max(MIN_FACING_WIDTH).min(1.0 - level)
+    let from = (level - half).max(0.0)
+    let low = from.sqrt()
+    let top = (level + half).sqrt()
+    FacingRange { low, high: top, mean: (from + low * top + level + half) / (1.5 * (low + top)), width: (level + half - from).max(0.00001) }
+}
+
+fn average_fresnel(t: FacingRange) -> f32 { ((fresnel_integral(1.0 - t.low) - fresnel_integral(1.0 - t.high)) / t.width).max(0.0) }
+
+fn fresnel_integral(past: f32) -> f32 {
+    let square = past * past
+    square * square * past * (0.868 - past * (2.1083333 - past * (2.04 - past * 0.74625)))
+}
+
+fn specular_alpha(wide: simd<f32, 4>, high: simd<f32, 4>, rough: f32) -> f32 {
+    (rough * rough * (rough * rough) + (0.5 * (shade.dot(wide, wide) + shade.dot(high, high))).min(0.18)).clamp(SUN_RADIUS_SQUARED * 0.125, 1.0)
+}
+
+pub fn surface_color(v: aion.world.light.VertexOutput, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let texel = bindings.base_color_map.sample(bindings.trilinear, v.uv)
+    shade.with_w(shade.unpack3(v.color) * shade.xyz(texel), texel.lane(3))
+}
+
+pub fn transparent_varying(v: aion.world.light.VertexOutput, colored_shadow: simd<f32, 4>, bindings: aion.world.light.Bindings) -> TransparentVarying {
+    let rough = bindings.materials.rows[v.material].lane(0)
+    let ray = aion.world.light.ray(v.position, bindings.frame)
+    let square = shade.dot(ray, ray)
+    let short = 1.0 / square.sqrt()
+    let ahead = ray * short
+    let normal = shade.normalize(shade.unpack3(v.normal))
+    let wide = shade.dfdx(normal)
+    let high = shade.dfdy(normal)
+    let across = shade.dot(normal, ahead)
+    let facing_range = facing_range(across)
+    let facing = facing_range.mean
+    let aside = (1.0 - facing * facing).max(0.0).sqrt()
+    let outward = ((if across > 0.0 { -normal } else { normal }) + ahead * across.abs()) / (1.0 - across * across).max(0.000001).sqrt()
+    let toward = outward * aside - ahead * facing
+    let film = if aion.world.light.MATERIAL_LAYERS { aion.world.iridescence.film_params(v, aion.world.material_layers.surface_factors(v, bindings), bindings) } else { shade.vec4(0.0, 1.0, 0.0, 0.0) }
+    let substrate = if aion.world.light.MATERIAL_LAYERS { bindings.light_shapes_or_material_layers.each[aion.world.iridescence.FIRST_ROW + aion.world.iridescence.ROWS_PER_MATERIAL * v.material + aion.world.iridescence.BASE_ROW] } else { shade.vec4(BARE, BARE, BARE, 0.0) }
+    TransparentVarying {
+        iridescence: film
+        response: if aion.world.light.IRIDESCENCE { aion.world.iridescence.thin_film_response(film, shade.xyz(substrate), facing, aion.world.iridescence.average_fresnel(facing_range.low, facing_range.high, facing_range.width)) } else { aion.world.iridescence.no_film() }
+        substrate
+        view_ray: shade.with_w(ahead, 0.0)
+        normal: shade.with_w(toward, 0.0)
+        reflection: shade.with_w(ahead + toward * (2.0 * facing), 0.0)
+        color: colored_shadow
+        facing
+        distance: square * short / v.position.lane(3).abs()
+        base_reflectance: reflectance(average_fresnel(facing_range), rough)
+        alpha_squared: specular_alpha(wide, high, rough)
+        normal_dx: shade.with_w(wide, 0.0)
+        normal_dy: shade.with_w(high, 0.0)
+        vertical_blur: ((facing_range.high - facing_range.low) * (outward.lane(1) * (1.0 - 2.0 * facing * facing) / aside.max(0.001) - 2.0 * facing * ahead.lane(1))).abs()
+        facing_spread: facing_range.high - facing_range.low
+    }
+}
+
+fn transparent_shading_point(v: aion.world.light.VertexOutput, g: TransparentVarying, bindings: aion.world.light.Bindings) -> aion.world.light.ShadingPoint {
+    aion.world.light.ShadingPoint {
+        pixel: v.position
+        world_position: shade.with_w(shade.xyz(bindings.frame.camera_position) + shade.xyz(g.view_ray) * g.distance, 1.0)
+        normal: g.normal
+        view: -g.view_ray
+        color: g.color
+        distance: g.distance
+        face_normal: g.normal
+        curvature_radius: 1000000.0
+        terminator_offset: 0.0
+        normal_variance: 0.0
+        ramp: shade.vec2(1.0, 0.0)
+        shading: 0.0
+        mapped_normal: g.normal
+        metallic_roughness: shade.vec4(0.0, 0.0, 0.0, 0.0)
+        layers: aion.world.material_layers.no_layers()
+    }
+}
+
+fn reflection_surface(g: TransparentVarying) -> aion.world.light.SurfaceData {
+    aion.world.light.SurfaceData {
+        normal: shade.with_w(shade.xyz(g.normal), g.alpha_squared.max(0.0001))
+        view: -g.view_ray
+        diffuse: shade.vec4(0.0, 0.0, 0.0, 0.0)
+        iridescence: g.iridescence
+        iridescence_shell: g.response
+        f0: if aion.world.light.IRIDESCENCE { g.substrate } else { shade.vec4(BARE, BARE, BARE, 0.0) }
+        single_scatter: shade.vec4(g.base_reflectance, g.base_reflectance, g.base_reflectance, 0.0)
+        multi_scatter: shade.vec4(0.0, 0.0, 0.0, 0.0)
+        alpha_squared: g.alpha_squared.max(0.0001)
+        n_dot_v: g.facing.max(0.001)
+        environment_scale: 1.0
+        non_metallic: 0.0
+        layer_data: aion.world.material_layers.bare_layer()
+    }
+}
+
+fn sun_specular(v: aion.world.light.VertexOutput, g: TransparentVarying, bindings: aion.world.light.Bindings) -> f32 {
+    let rough = bindings.materials.rows[v.material].lane(0)
+    let off = 0.5 - 0.5 * shade.dot(shade.xyz(g.reflection), shade.xyz(bindings.frame.sun_direction))
+    let clear = if off < SUN_DISC_RANGE * g.alpha_squared + SUN_DISC_MARGIN { sun_disc(v, g, bindings.frame) } else { 0.0 }
+    if rough == 0.0 { return clear }
+    let low = off + g.alpha_squared * (1.0 - off)
+    let frosted = 0.25 * g.alpha_squared / (low * low * shade.mix1(g.facing, 1.0, g.alpha_squared.sqrt()))
+    shade.mix1(clear, frosted, (rough * rough * (rough * rough) / g.alpha_squared).min(1.0))
+}
+
+fn sun_disc(v: aion.world.light.VertexOutput, g: TransparentVarying, frame: aion.world.light.FrameUniforms) -> f32 {
+    let sun = shade.xyz(frame.sun_direction)
+    let off = sun - shade.xyz(g.reflection)
+    let ray = aion.world.light.ray(v.position, frame)
+    let short = 1.0 / shade.dot(ray, ray).sqrt()
+    let side: f32 = if shade.dot(shade.unpack3(v.normal), ray) > 0.0 { -1.0 } else { 1.0 }
+    let wide = reflection_footprint(g, shade.xyz(frame.camera_ray_right) * short, shade.xyz(g.normal_dx) * side, off)
+    let high = reflection_footprint(g, shade.xyz(frame.camera_ray_down) * short, shade.xyz(g.normal_dy) * side, off)
+    let far = shade.dot(off, off).max(EPSILON)
+    let steep = (0.5 - 0.5 * shade.dot(shade.xyz(g.view_ray), sun)).max(0.0001)
+    let turn = ((wide * wide + high * high) * g.facing * g.facing / (far * steep)).max(EPSILON)
+    let size = (SUN_RADIUS_SQUARED / turn).sqrt()
+    let last = (size + SUN_EDGE_SOFTNESS) * (size + SUN_EDGE_SOFTNESS)
+    let first = (size - SUN_EDGE_SOFTNESS).max(0.0) * (size - SUN_EDGE_SOFTNESS).max(0.0)
+    let within = shade.saturate1((last - far / turn) / (last - first))
+    2.0 * within * within * (3.0 - 2.0 * within) / (turn * (last + first))
+}
+
+fn reflection_footprint(g: TransparentVarying, step: simd<f32, 4>, bent: simd<f32, 4>, off: simd<f32, 4>) -> f32 {
+    let ahead = shade.xyz(g.view_ray)
+    let normal = shade.xyz(g.normal)
+    let moved = step - ahead * shade.dot(ahead, step)
+    shade.dot(moved, off) + 2.0 * (g.facing * shade.dot(bent, off) - (shade.dot(moved, normal) + shade.dot(ahead, bent)) * shade.dot(normal, off))
+}
+
+fn film_specular(g: TransparentVarying) -> simd<f32, 4> {
+    aion.world.iridescence.film_color(g.iridescence, g.response, g.facing, shade.splat3(g.base_reflectance))
+}
+
+fn daylight(v: aion.world.light.VertexOutput, g: TransparentVarying, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let rough = bindings.materials.rows[v.material].lane(0)
+    let blur = (rough * rough + g.vertical_blur * VERTICAL_BLUR_SCALE).min(1.0).sqrt()
+    let around = (rough * rough + g.facing_spread * g.facing_spread * HORIZONTAL_BLUR_SCALE).min(1.0).sqrt()
+    let open = shade.splat3(0.0)
+    let light = shade.xyz(bindings.frame.sun_color)
+    let faces = true
+    if aion.world.light.HAS_ENVIRONMENT {
+        open = aion.world.environment.reflected_environment(shade.xyz(g.reflection), shade.xyz(g.normal), blur, around, bindings)
+        light = shade.xyz(bindings.environment.sunlight)
+        faces = shade.dot(shade.xyz(g.normal), shade.xyz(bindings.frame.sun_direction)) > 0.0
+    } else {
+        if aion.world.light.PANORAMA_SKY {
+            if bindings.frame.aureole.lane(3) < 0.0 { open = aion.world.light.panorama(bindings, shade.xyz(g.reflection), around) }
+            else { open = aion.world.light.reflected_sky(bindings.frame, shade.xyz(g.reflection), shade.xyz(g.normal), blur) }
+        } else if rough > 0.0 { open = aion.world.light.reflected_sky(bindings.frame, shade.xyz(g.reflection), shade.xyz(g.normal), blur) } else { open = aion.world.light.sky(bindings.frame, shade.xyz(g.reflection), blur) }
+    }
+    let sun = light * sun_specular(v, g, bindings) - open * FAINT
+    let sun_shadow = aion.world.light.no_sun_shadow()
+    if faces && aion.world.light.highest(sun) > 0.0 { sun_shadow = aion.world.light.read_sun_shadow(transparent_shading_point(v, g, bindings), bindings) }
+    let beam = sun.max(shade.splat3(0.0)) * aion.world.light.quad_average_shadow(v.position, sun_shadow)
+    if aion.world.light.IRIDESCENCE {
+        let half = shade.normalize(shade.xyz(bindings.frame.sun_direction) - shade.xyz(g.view_ray))
+        let near = shade.saturate1(shade.dot(half, -shade.xyz(g.view_ray)))
+        return open * film_specular(g) + beam * aion.world.iridescence.film_color(g.iridescence, g.response, near, shade.splat3(g.base_reflectance))
+    }
+    (open + beam) * g.base_reflectance
+}
+
+fn absorption(colored_shadow: simd<f32, 4>, facing: f32) -> simd<f32, 4> {
+    let white = shade.half(shade.splat3(1.0))
+    let color = shade.half(colored_shadow)
+    let longer = shade.half1(1.0 / (1.0 - (1.0 - facing * facing) / BENDING).sqrt() - 1.0)
+    color * (white + (color - white) * longer)
+}
+
+fn transmittance(inside: simd<f32, 4>, reflected: f32) -> simd<f32, 4> {
+    let back = shade.half1(reflected)
+    let again = inside * inside * (back * back)
+    inside * ((1.0 - back) * (1.0 - back)) * (shade.half(shade.splat3(1.0)) + again + again * again)
+}
+
+fn transparent(v: aion.world.light.VertexOutput, g: TransparentVarying, light: simd<f32, 4>, bindings: aion.world.light.Bindings) -> Transparent {
+    let white = shade.half(shade.splat3(1.0))
+    let color = shade.half(shade.xyz(g.color))
+    let inside = absorption(shade.xyz(g.color), g.facing)
+    let back = if aion.world.light.IRIDESCENCE { shade.saturate1(aion.world.light.highest(film_specular(g))) } else { g.base_reflectance }
+    let kept = transmittance(inside, back)
+    let p = transparent_shading_point(v, g, bindings)
+    let mist = aion.world.light.apply_scene_fog(p, shade.splat3(0.0), bindings)
+    let own = light * (white + inside * kept) + color * bindings.materials.rows[v.material].lane(2)
+    let all = own * (1.0 - mist.lane(3)) + shade.xyz(mist) * (white - kept)
+    let clear = shade.mix(white, kept, shade.half1(g.color.lane(3)))
+    Transparent {
+        light: shade.with_w((all * (bindings.frame.camera_position.lane(3) * g.color.lane(3))).min(shade.splat3(BRIGHTEST)), 1.0 - aion.world.light.bright(clear))
+        transmittance: shade.with_w(clear, 1.0)
+    }
+}
+
+pub fn shade_transparent(v: aion.world.light.VertexOutput, g: TransparentVarying, bindings: aion.world.light.Bindings) -> Transparent {
+    if shade.is_tint_only() { return transparent(v, g, shade.splat3(0.0), bindings) }
+    transparent(v, g, daylight(v, g, bindings) + aion.world.light.local_light_sum(transparent_shading_point(v, g, bindings), reflection_surface(g), bindings), bindings)
+}
+
+pub fn lit_fragment(v: aion.world.light.VertexOutput, bindings: aion.world.light.Bindings) -> Transparent {
+    let g = transparent_varying(v, surface_color(v, bindings), bindings)
+    if shade.is_tint_only() { return transparent(v, g, shade.splat3(0.0), bindings) }
+    transparent(v, g, daylight(v, g, bindings), bindings)
+}
+
+pub fn local_lit_fragment(v: aion.world.light.VertexOutput, bindings: aion.world.light.Bindings) -> Transparent { shade_transparent(v, transparent_varying(v, surface_color(v, bindings), bindings), bindings) }
+
+pub fn transmission_fragment(v: aion.world.light.VertexOutput, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let g = transparent_varying(v, surface_color(v, bindings), bindings)
+    let through = transmittance(absorption(shade.xyz(g.color), g.facing), g.base_reflectance)
+    shade.with_w(shade.mix(shade.splat3(1.0), through, g.color.lane(3)), v.position.lane(2))
+}

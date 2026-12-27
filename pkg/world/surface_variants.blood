@@ -1,0 +1,237 @@
+namespace aion.world
+
+@derive(Copy, Eq)
+enum VertexPath {
+    Rigid
+    Skinned
+    Animated
+    StaticBatch
+}
+
+@derive(Copy, Eq)
+enum MaterialMaps { None, MetallicRoughness, Normal, Emission, NormalAndEmission, MaterialLayers }
+
+@derive(Copy)
+struct SurfacePipelines {
+    pipeline: u32
+    has_custom_shader: bool
+    shadow_caster: u32
+    alpha_mask_pipeline: Option<u32>
+    visible_sides: u8
+    texture_maps: MaterialMaps
+    features: u32
+    reflective_roughness: Option<f32>
+    material_layers: u32
+}
+
+@derive(Eq)
+struct SurfaceVariant {
+    shader: str
+    vertex_path: VertexPath
+    alpha_mask: bool
+    iridescence: bool
+    uv_tiles: aion.world.shader_features.Samplers
+    wrap: aion.scene.Wrap
+    cloth: bool
+    visible_sides: u8
+    texture_maps: MaterialMaps
+    is_open: bool
+}
+
+fn SurfacePipelines.is_smooth(c: SurfacePipelines) -> bool { c.reflective_roughness is .Some(rough) && rough < aion.world.light.MAX_REFLECTION_ROUGHNESS }
+
+fn SurfacePipelines.needs_own_pipeline(c: SurfacePipelines) -> bool { c.texture_maps != .None || c.features >> Feature.CameraLight.bit() & 1 != 0 }
+
+const VERTEX_PATHS: [VertexPath; 4] = [.Rigid, .Skinned, .Animated, .StaticBatch]
+
+fn VertexPath.apply_to(m: VertexPath, pipeline: aion.scene.Pipeline) -> aion.scene.Pipeline {
+    match m {
+        .Rigid => pipeline.clone()
+        .Skinned => skinned_pipeline(pipeline)
+        .Animated => animated_pipeline(pipeline)
+        .StaticBatch => static_batch_pipeline(pipeline)
+    }
+}
+
+fn VertexPath.shadow_passes(m: VertexPath) -> (u32, u32) {
+    match m {
+        .Rigid | .Skinned => (STATIC_SHADOW_PASS, STATIC_LIGHT_SHADOW_PASS)
+        .Animated => (CLOSEST_SHADOW_PASS, STATIC_LIGHT_SHADOW_PASS)
+        .StaticBatch => (STATIC_SHADOW_PASS, DYNAMIC_SHADOW_PASS)
+    }
+}
+
+fn Mesh.visible_sides(f: Mesh) -> u8 { if !aion.world.shader_features.TRANSPARENT || !f.transparent { 0 } else if f.double_sided { 2 } else { 1 } }
+
+fn Mesh.is_alpha_masked(f: Mesh) -> bool { aion.world.shader_features.ALPHA_MASK && f.alpha_mask && !f.transparent }
+
+@inline(never)
+fn Mesh.surface_variant(f: Mesh, vertex_path: VertexPath) -> SurfaceVariant { SurfaceVariant { shader: f.shader.clone(), vertex_path, iridescence: f.has_iridescence(), uv_tiles: f.tiles(), wrap: f.wrap, cloth: f.is_cloth(), alpha_mask: f.is_alpha_masked(), visible_sides: f.visible_sides(), texture_maps: f.material_maps(), is_open: f.shows_back_faces() && !f.transparent } }
+
+fn Mesh.supports_vertex_path(f: Mesh, vertex_path: VertexPath) -> bool {
+    match vertex_path {
+        .Rigid => true
+        .Skinned => aion.world.shader_features.HAS_SKINNING && f.skin is .Some(_)
+        .Animated => aion.world.shader_features.HAS_SKINNING && f.skin is .Some(skin) && !skin.clips.is_empty()
+        .StaticBatch => aion.world.shader_features.HAS_STATIC_BATCHES && f.static_batch && f.skin is .None && f.instance_shader is .None && !f.dynamic
+    }
+}
+
+@inline(never)
+fn set_culling(mut pipelines: Vec<aion.scene.Pipeline>, first: u64, open: bool) {
+    for i in first..pipelines.len() {
+        if pipelines[i].surface.is_transparent() { continue }
+        pipelines[i].cull_back = !open
+        pipelines[i].is_closed = !open
+    }
+}
+
+fn close(meshes: Vec<Mesh>, vertex_path: VertexPath, mut pipelines: Vec<aion.scene.Pipeline>, first: u64) {
+    let closed = !meshes.any({ mesh => mesh.double_sided && !mesh.alpha_mask && !mesh.transparent && mesh.supports_vertex_path(vertex_path) })
+    for i in first..pipelines.len() { pipelines[i].is_closed = closed }
+}
+
+fn take_any(meshes: Vec<Mesh>, vertex_path: VertexPath) -> bool { meshes.any({ mesh => mesh.supports_vertex_path(vertex_path) }) }
+
+fn surface_variants(meshes: Vec<Mesh>) -> Vec<SurfaceVariant> {
+    let all: Vec<SurfaceVariant> = []
+    for mesh in meshes {
+        for vertex_path in VERTEX_PATHS {
+            let own = mesh.surface_variant(vertex_path)
+            if (mesh.shader != "" || mesh.alpha_mask || mesh.transparent || own.texture_maps != .None || own.cloth || aion.world.shader_features.WRAP && own.wrap != .Repeat) && mesh.supports_vertex_path(vertex_path) && !(vertex_path == .StaticBatch && mesh.transparent) && !all.contains(own) { all.push(own) }
+        }
+    }
+    all
+}
+
+struct CompiledPipelines {
+    graph: aion.scene.RenderGraph
+    instance_movements: Vec<InstanceMovement>
+    lit_pipelines: Vec<u32>
+    environment_pipelines: Vec<u32>
+    normal_roughness_pipelines: Vec<u32>
+    motion_vector_pipelines: MotionVectorPipelines
+    colored_shadows: ColoredShadows
+}
+
+fn compile_pipelines(meshes: Vec<Mesh>, casting: ShadowSettings, sky: bool) -> CompiledPipelines {
+    let (whole, colored) = (render_graph(), aion.world.shader_features.HAS_COLORED_SHADOWS && casting.colored_shadows && meshes.any({ mesh => mesh.transparent }))
+    if aion.world.shader_features.HAS_REFLECTIONS && aion.world.shader_features.IRIDESCENCE && meshes.any({ f => f.has_iridescence() }) {
+        for compute_shader in mut whole.compute_shaders { if compute_shader.ray_tracing { compute_shader.shaders = aion.scene.switched(compute_shader.shaders, "IRIDESCENCE") } }
+    }
+    close(meshes, .Rigid, mut whole.pipelines, 0)
+    for vertex_path in [VertexPath.Skinned, .Animated, .StaticBatch] {
+        if !take_any(meshes, vertex_path) { continue }
+        let first = whole.pipelines.len()
+        for (from, end) in [vertex_path.shadow_passes(), (LIT_PIPELINE, LOCAL_LIT_PIPELINE + 1)] { for i in from..end { whole.pipelines.push(vertex_path.apply_to(whole.pipelines[i.to_u64()])) } }
+        close(meshes, vertex_path, mut whole.pipelines, first)
+    }
+    for each in surface_variants(meshes) {
+        let first = whole.pipelines.len()
+        whole.pipelines.append_move(each.pipelines())
+        set_culling(mut whole.pipelines, first, each.is_open)
+        if aion.world.shader_features.WRAP && each.wrap != .Repeat {
+            for i in first..whole.pipelines.len() {
+                for texture_binding in mut whole.pipelines[i].textures {
+                    if texture_binding.from is .Mesh | .Material(_) && texture_binding.sampler is .Some(s) { texture_binding.sampler = .Some(aion.scene.Sampler { wrap: each.wrap, ..s }) }
+                }
+            }
+        }
+        if aion.world.shader_features.MAPPING && each.uv_tiles.mapping[0].transforms is .Some(tiles) {
+            for i in first..whole.pipelines.len() { split_uv_layouts(mut whole.pipelines[i], tiles, each.uv_tiles.mapping[0]) }
+        }
+        if aion.world.shader_features.HAS_MATERIAL_LAYERS && each.texture_maps == .MaterialLayers {
+            let kinds = each.kinds(meshes)
+            for i in first..whole.pipelines.len() { whole.pipelines[i].variant_limit = std.num.max(whole.pipelines[i].variant_limit, kinds) }
+        }
+    }
+    let instance_movements = instance_shader_pipelines(meshes, mut whole.pipelines)
+    let sized = aion.world.shader_features.HAS_AREA_SHADOWS && casting.area_shadows
+    let casts = aion.world.shader_features.HAS_LIGHT_SHADOWS && casting.light_shadows || sized
+    let surfaces = whole.pipelines.len()
+    let shaded: Vec<u32> = if casts || colored { add_light_shadow_pipelines(mut whole.pipelines, LightShadowOptions { shadows: casts, colored, area: sized }) } else { [] }
+    let colored_shadows = if colored { add_colored_shadow_pipelines(meshes, mut whole.pipelines) } else { ColoredShadows.new() }
+    let environment_pipelines = add_environment_pipelines(mut whole.pipelines)
+    let normal_roughness_pipelines = if aion.world.shader_features.HAS_REFLECTIONS { normal_roughness_passes(mut whole.pipelines, surfaces, sky) } else { [] }
+    let motion_vector_pipelines = motion_vector_pipelines(meshes, mut whole.pipelines)
+    let parts = taa_graph(whole, environment_pipelines)
+    if colored {
+        colored_shadows.expand_passes(mut whole.passes, mut whole.pipelines, mut whole.compute_shaders)
+        colored_shadows.expand_passes(mut parts.passes, mut parts.pipelines, mut parts.compute_shaders)
+    }
+    whole.parts = .Some(parts)
+    CompiledPipelines { graph: whole, instance_movements, lit_pipelines: shaded, environment_pipelines, normal_roughness_pipelines, motion_vector_pipelines, colored_shadows }
+}
+
+fn SurfaceVariant.pipelines(own: SurfaceVariant) -> Vec<aion.scene.Pipeline> {
+    let fills = [own.vertex_path.apply_to(fill) for fill in surface_pipelines(own.shader, own.alpha_mask, own.visible_sides)]
+    if own.cloth {
+        for fill in mut fills {
+            fill.shaders = CLOTH_SHADERS
+            fill.features |= 1 << Feature.LightWrap.bit()
+            fill.vertex = "$CLOTH_SHADERS.lit_vertex"
+        }
+    }
+    if own.texture_maps != .None { for fill in mut fills { add_material_maps(mut fill, own.texture_maps, own.iridescence) } }
+    if !own.alpha_mask { return fills }
+    let (first, end) = own.vertex_path.shadow_passes()
+    let all = [own.vertex_path.apply_to(alpha_masked_caster(shadow_caster(pass))) for pass in first..end]
+    all.push(own.vertex_path.apply_to(alpha_mask_pipeline()))
+    all.append_move(fills)
+    all
+}
+
+fn SurfaceVariant.kinds(own: SurfaceVariant, meshes: Vec<Mesh>) -> u32 {
+    let all: Vec<u32> = []
+    for mesh in meshes { if mesh.supports_vertex_path(own.vertex_path) && mesh.surface_variant(own.vertex_path) == own && !all.contains(mesh.uses()) { all.push(mesh.uses()) } }
+    all.len().to_u32()
+}
+
+fn surface_pipelines_for(meshes: Vec<Mesh>) -> Vec<SurfacePipelines> {
+    let (variants, firsts): (Vec<SurfaceVariant>, Vec<u32>) = (surface_variants(meshes), [])
+    let static_batches = if take_any(meshes, .Animated) { ANIMATED_PIPELINE + LOCAL_LIT_PIPELINE + 1 - CLOSEST_SHADOW_PASS } else if take_any(meshes, .Skinned) { ANIMATED_PIPELINE } else { SKINNED_PIPELINE }
+    let next = if take_any(meshes, .StaticBatch) { static_batches + DYNAMIC_SHADOW_PASS + LOCAL_LIT_PIPELINE + 1 - LIT_PIPELINE } else { static_batches }
+    for each in variants {
+        firsts.push(next)
+        next += each.pipelines().len().to_u32()
+    }
+    let pipelines: Vec<SurfacePipelines> = []
+    let material_layers = meshes_with_material_layers(meshes)
+    for vertex_path in VERTEX_PATHS {
+        for i in 0..meshes.len() {
+            let mesh = meshes[i]
+            let own = mesh.surface_variant(vertex_path)
+            let found = variants.find_index({ each => each == own })
+            pipelines.push(SurfacePipelines { material_layers: material_layers[i], ..if found is .Some(at) { vertex_path.surface_pipelines(mesh, firsts[at], vertex_path.default_pipelines(mesh, static_batches)) } else { vertex_path.default_pipelines(mesh, static_batches) } })
+        }
+    }
+    pipelines
+}
+
+fn VertexPath.default_pipelines(m: VertexPath, mesh: Mesh, static_batches: u32) -> SurfacePipelines {
+    let from = match m {
+        .Rigid => 0
+        .Skinned => SKINNED_PIPELINE
+        .Animated => ANIMATED_PIPELINE
+        .StaticBatch => static_batches
+    }
+    let (first, end) = m.shadow_passes()
+    SurfacePipelines { pipeline: from + end - first, has_custom_shader: false, shadow_caster: from - first, alpha_mask_pipeline: .None, visible_sides: 0, texture_maps: mesh.material_maps(), features: mesh.uses(), reflective_roughness: mesh.reflective_roughness(), material_layers: 0 }
+}
+
+fn meshes_with_material_layers(meshes: Vec<Mesh>) -> Vec<u32> {
+    let (next, all): (u32, Vec<u32>) = (meshes.len().to_u32() * aion.world.light.MATERIALS_PER_MESH, [])
+    for i in 0..meshes.len() {
+        all.push(if meshes[i].has_material_layers() { next - i.to_u32() * aion.world.light.MATERIALS_PER_MESH } else { 0 })
+        if meshes[i].has_material_layers() { next += shade.row_count<aion.world.light.LightShapes>().to_u32() }
+    }
+    all
+}
+
+fn VertexPath.surface_pipelines(m: VertexPath, mesh: Mesh, from: u32, usual: SurfacePipelines) -> SurfacePipelines {
+    let own = mesh.shader != ""
+    if !mesh.is_alpha_masked() { return SurfacePipelines { pipeline: from, has_custom_shader: own, visible_sides: mesh.visible_sides(), ..usual } }
+    let (first, end) = m.shadow_passes()
+    let cut = from + end - first
+    SurfacePipelines { pipeline: cut + 1, has_custom_shader: own, shadow_caster: from - first, alpha_mask_pipeline: .Some(cut), ..usual }
+}

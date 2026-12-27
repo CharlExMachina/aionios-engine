@@ -1,0 +1,227 @@
+namespace aion.audio.spatial
+
+const AIR: f64 = 343.3
+const FASTEST: f64 = 0.875
+const STILL: u32 = 12
+const PAUSE: u64 = 12_000
+const SETTLES: f64 = 0.03
+const EVENS: f32 = 0.0625
+
+@derive(Copy)
+@repr(C)
+struct SmoothedPosition {
+    at: [f32; 3]
+    goal: [f32; 3]
+    speed: [f32; 3]
+    stamp: u64
+    left: u32
+    calm: u32
+    span: u32
+    beat: f32
+}
+
+@derive(Copy)
+@repr(C)
+struct SpatialVoice {
+    position: SmoothedPosition
+    pace: f64
+    toward: [f32; 3]
+    min_distance: f32
+    max_distance: f32
+    rolloff: f32
+    size: f32
+    inner: f32
+    outer: f32
+    outside: f32
+    direction: [f32; 3]
+    spread: f32
+    attenuation: u32
+    hrtf_voice: u32
+    placed: bool
+    has_cone: bool
+}
+
+@derive(Copy)
+@repr(C)
+struct SmoothedListener {
+    position: SmoothedPosition
+    ahead: [f32; 3]
+    up: [f32; 3]
+    to_ahead: [f32; 3]
+    to_up: [f32; 3]
+    units_per_meter: f32
+    doppler: f32
+    waited: u64
+    own: bool
+    known: bool
+}
+
+fn times(a: [f32; 3], by: f32) -> [f32; 3] { [a[0] * by, a[1] * by, a[2] * by] }
+
+fn plus(a: [f32; 3], b: [f32; 3], by: f32) -> [f32; 3] { [a[0] + b[0] * by, a[1] + b[1] * by, a[2] + b[2] * by] }
+
+fn length(a: [f32; 3]) -> f32 { dot3(a, a).sqrt() }
+
+fn normalize_or(a: [f32; 3], other: [f32; 3]) -> [f32; 3] {
+    let max_distance = length(a)
+    if max_distance > 1.0e-12 { times(a, 1.0 / max_distance) } else { other }
+}
+
+fn SmoothedPosition.new(at: [f32; 3], stamp: u64) -> SmoothedPosition { SmoothedPosition { at, goal: at, speed: [0.0; 3], stamp, left: 0, calm: 0, span: 0, beat: 0.0 } }
+
+fn SmoothedPosition.go(mut c: SmoothedPosition, to: [f32; 3], stamp: u64, units_per_meter: f32) {
+    let time = stamp.saturating_sub(c.stamp)
+    if time == 0 {
+        c.goal = to
+        c.left = std.num.max(c.left, 1)
+        return
+    }
+    let off = time.to_f32() - c.beat
+    c.beat += if off.abs() <= 1.0 { off * EVENS } else { off }
+    let speed = times(plus(to, c.goal, -1.0), aion.audio.SAMPLE_RATE.to_f32() / c.beat)
+    if time > PAUSE || length(speed).to_f64() > AIR * units_per_meter.to_f64() {
+        c = SmoothedPosition.new(to, stamp)
+        return
+    }
+    c.speed = speed
+    c.goal = to
+    c.stamp = stamp
+    c.span = ((time + aion.audio.BLOCK_FRAMES - 1) / aion.audio.BLOCK_FRAMES).to_u32()
+    c.left = c.span
+}
+
+fn SmoothedPosition.step(mut c: SmoothedPosition) {
+    if c.left > 0 {
+        c.at = plus(c.at, plus(c.goal, c.at, -1.0), 1.0 / c.left.to_f32())
+        c.left -= 1
+        c.calm = 0
+        return
+    }
+    c.calm = c.calm.saturating_add(1)
+    if c.calm > STILL + c.span / 2 { c.speed = [0.0; 3] }
+}
+
+fn SpatialVoice.none() -> SpatialVoice {
+    SpatialVoice {
+        position: SmoothedPosition.new([0.0; 3], 0)
+        pace: 1.0
+        toward: [0.0, 0.0, -1.0]
+        min_distance: 1.0
+        max_distance: 0.0
+        rolloff: 1.0
+        size: 0.0
+        inner: 360.0
+        outer: 360.0
+        outside: 1.0
+        direction: [1.0, 0.0, 0.0]
+        spread: 0.0
+        attenuation: 0
+        hrtf_voice: 0
+        placed: false
+        has_cone: false
+    }
+}
+
+fn SmoothedListener.new() -> SmoothedListener {
+    SmoothedListener {
+        position: SmoothedPosition.new([0.0; 3], 0)
+        ahead: [0.0, 0.0, -1.0]
+        up: [0.0, 1.0, 0.0]
+        to_ahead: [0.0, 0.0, -1.0]
+        to_up: [0.0, 1.0, 0.0]
+        units_per_meter: 1.0
+        doppler: 1.0
+        waited: 0
+        own: false
+        known: false
+    }
+}
+
+pub fn distance_gain(attenuation: u32, min_distance: f64, max_distance: f64, rolloff: f64, meters: f64) -> f64 {
+    let least = min_distance.max(0.0)
+    match attenuation {
+        0 => {
+            let past = meters.max(least)
+            if least == 0.0 { return 0.0 }
+            least / (least + rolloff.max(0.0) * (past - least))
+        }
+        1 => {
+            let (first, last) = (least.min(max_distance), least.max(max_distance))
+            if first == last { return 1.0 - rolloff.clamp(0.0, 1.0) }
+            1.0 - rolloff.clamp(0.0, 1.0) * (meters.clamp(first, last) - first) / (last - first)
+        }
+        _ => if least == 0.0 { 0.0 } else { aion.libm.pow(meters.max(least) / least, 0.0 - rolloff.max(0.0)) },
+    }
+}
+
+pub fn has_cone(inner: f64, outer: f64, outside: f64, angle: f64) -> f64 {
+    let (first, last) = (inner.abs() / 2.0, outer.abs() / 2.0)
+    if angle <= first { return 1.0 }
+    if angle >= last { return outside }
+    let part = (angle - first) / (last - first);
+    1.0 - part + outside * part
+}
+
+pub fn doppler_ratio(listener: f64, source: f64, air: f64, doppler: f64) -> f64 {
+    let most = FASTEST * air;
+    (air - (doppler * listener).min(most)) / (air - (doppler * source).min(most))
+}
+
+fn SmoothedListener.look(mut e: SmoothedListener, ahead: [f32; 3], up: [f32; 3]) {
+    e.to_ahead = normalize_or(ahead, e.to_ahead)
+    e.to_up = normalize_or(plus(up, e.to_ahead, 0.0 - dot3(up, e.to_ahead)), e.to_up)
+}
+
+fn SmoothedListener.step(mut e: SmoothedListener) {
+    let part = 1.0 / std.num.max(e.position.left, 1).to_f32()
+    e.ahead = normalize_or(plus(e.ahead, plus(e.to_ahead, e.ahead, -1.0), part), e.to_ahead)
+    e.up = normalize_or(plus(e.up, plus(e.to_up, e.up, -1.0), part), e.to_up)
+    e.position.step()
+    e.waited += aion.audio.BLOCK_FRAMES
+}
+
+fn SpatialVoice.hear(mut s: SpatialVoice, listener: SmoothedListener) -> f32 {
+    s.position.step()
+    let off = plus(s.position.at, listener.position.at, -1.0)
+    let max_distance = length(off)
+    let line = normalize_or(off, listener.ahead)
+    let aside = normalize_or(cross(listener.up, listener.ahead), [1.0, 0.0, 0.0])
+    s.direction = normalize_or([dot3(line, listener.ahead), dot3(line, aside), dot3(line, cross(listener.ahead, aside))], [1.0, 0.0, 0.0])
+    let meters = max_distance / listener.units_per_meter
+    s.spread = s.size.max(HEAD) / meters.max(1.0e-6)
+    let gain = distance_gain(s.attenuation, s.min_distance.to_f64(), s.max_distance.to_f64(), s.rolloff.to_f64(), meters.to_f64())
+    if s.has_cone { gain *= has_cone(s.inner.to_f64(), s.outer.to_f64(), s.outside.to_f64(), aion.libm.acos((0.0 - dot3(line, s.toward)).to_f64().clamp(-1.0, 1.0)) * 180.0 / std.f64.PI) }
+    let (own, theirs) = (0.0 - dot3(listener.position.speed, line), 0.0 - dot3(s.position.speed, line))
+    s.pace = if own == 0.0 && theirs == 0.0 { 1.0 } else { doppler_ratio(own.to_f64(), theirs.to_f64(), AIR * listener.units_per_meter.to_f64(), listener.doppler.to_f64()) }
+    gain.to_f32()
+}
+
+fn SmoothedListener.obey(mut e: SmoothedListener, c: aion.audio.Command) {
+    let automatic = c.flag == 1 || c.flag == 3
+    if automatic && e.own { return }
+    match c.kind {
+        .ListenerOrientation => {
+            let ahead = if c.flag >= 2 { command_point(c) } else { e.to_ahead }
+            let up = if c.flag >= 2 { e.to_up } else { command_point(c) }
+            e.look(ahead, up)
+        }
+        _ => e.voice(command_point(c), c.pitch.to_f32(), c.from, automatic),
+    }
+}
+
+fn SmoothedListener.voice(mut e: SmoothedListener, at: [f32; 3], units_per_meter: f32, stamp: u64, automatic: bool) {
+    e.units_per_meter = units_per_meter
+    e.own = !automatic
+    if !std.mem.replace(mut e.known, true) {
+        e.position = SmoothedPosition.new(at, stamp)
+        e.ahead = e.to_ahead
+        e.up = e.to_up
+        return
+    }
+    if !automatic { return e.position.go(at, stamp, units_per_meter) }
+    let was = e.position.speed
+    let waited = std.mem.replace(mut e.waited, 0)
+    e.position.go(at, e.position.stamp + waited, units_per_meter)
+    let share = 1.0 - aion.libm.exp(0.0 - waited.to_f64() / aion.audio.SAMPLE_RATE.to_f64() / SETTLES).to_f32()
+    e.position.speed = plus(was, plus(e.position.speed, was, -1.0), share)
+}

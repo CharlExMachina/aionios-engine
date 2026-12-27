@@ -1,0 +1,231 @@
+namespace aion.world
+
+priv const BLUR_MIP_LEVELS: u32 = 6
+const BLURRED_SCENE_TEXTURE: u32 = TRANSPARENT_PASS + 1
+priv const FIRST_LIGHT_TEXTURE: u32 = TRANSPARENT_PASS + 2
+priv const FIRST_GUIDE_TEXTURE: u32 = FIRST_LIGHT_TEXTURE + BLUR_MIP_LEVELS
+priv const FIRST_GROUND_TEXTURE: u32 = FIRST_GUIDE_TEXTURE + BLUR_MIP_LEVELS
+const REFLECTION: u32 = TRANSPARENT_PASS + if aion.world.shader_features.HAS_REFLECTIONS { 4 + 2 * BLUR_MIP_LEVELS } else { 0 }
+priv const GROUND_COMPUTE: u32 = 0
+priv const TRACE_COMPUTE: u32 = 1
+priv const DOWNSAMPLE_REFLECTION: u32 = 2
+priv const BLUR_REFLECTION: u32 = 1 + BLUR_MIP_LEVELS
+priv const JOIN_REFLECTION: u32 = 2 + BLUR_MIP_LEVELS
+priv const SHARP_TRACE_COMPUTE: u32 = 3 + BLUR_MIP_LEVELS
+const REFLECTION_COMPUTE_SHADERS: u32 = if aion.world.shader_features.HAS_REFLECTIONS { SHARP_TRACE_COMPUTE + 1 } else { 0 }
+const REFLECTION_MATERIALS: u32 = 0
+priv const OWN_REFLECTION_MATERIALS: u64 = aion.world.reflections.ROWS.to_u64()
+priv const SHARP_REFLECTION_ROUGHNESS: f32 = 0.1
+priv const LIGHT_TEXTURE_NAMES: [str; 6] = ["light_1", "light_2", "light_3", "light_4", "light_5", "light_6"]
+priv const GUIDE_TEXTURE_NAMES: [str; 6] = ["guide_1", "guide_2", "guide_3", "guide_4", "guide_5", "guide_6"]
+
+struct ReflectionMaterials { is_uploaded: bool = false, changed_meshes: Vec<u32> = [], iridescences: bool = false }
+
+fn reflection_material_rows(iridescences: bool) -> u32 { aion.world.reflections.ROWS + if aion.world.shader_features.IRIDESCENCE && iridescences { aion.world.iridescence.ROWS } else { 0 } }
+
+fn add_reflection_targets(mut targets: Vec<aion.scene.RenderTarget>) {
+    targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Downscaled(2) })
+    for _ in 0u32..2 { for step in 1..BLUR_MIP_LEVELS + 1 { targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Downscaled(1 << step) }) } }
+    for _ in 0u32..2 { targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Fixed { width: aion.world.reflections.GROUND_CELLS, height: aion.world.reflections.GROUND_CELLS } }) }
+    targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Screen })
+}
+
+fn storage_texture(name: str, slot: u64, target_index: u32) -> aion.scene.StorageTexture { aion.scene.StorageTexture { name: name.clone(), slot, target: target_index } }
+
+fn reflection_kernel(name: str, move blocks: Vec<aion.scene.UniformBlock>, move textures: Vec<aion.scene.TextureBinding>, move storage_textures: Vec<aion.scene.StorageTexture>) -> aion.scene.ComputeShader {
+    aion.scene.ComputeShader { before_pass: SCENE_PASS, shaders: "aion.world.reflections", name: name.clone(), uniforms: blocks, textures, storage_textures }
+}
+
+fn ray_query_shader(name: str, move textures: Vec<aion.scene.TextureBinding>, move to: Vec<aion.scene.StorageTexture>) -> aion.scene.ComputeShader {
+    textures.append_move([shadow_texture("overhead_shadow", PostProcessSlot.OverheadShadow.slot(), OVERHEAD_DEPTH_PASS), bilinear_texture("ground_near", aion.world.reflections.GROUND_NEAR, FIRST_GROUND_TEXTURE), bilinear_texture("ground_wide", aion.world.reflections.GROUND_WIDE, FIRST_GROUND_TEXTURE + 1)])
+    aion.scene.ComputeShader {
+        ray_tracing: true
+        reads: [aion.scene.StorageBinding { name: "material_rows", slot: aion.world.reflections.MATERIAL_ROWS, buffer: REFLECTION_MATERIALS }]
+        ..reflection_kernel(name, [frame(), environment(), table<aion.world.reflections.LocalLights>("local_lights", aion.world.reflections.LOCAL_LIGHTS)], move textures, move to)
+    }
+}
+
+fn half_res_outputs(step: u32) -> Vec<aion.scene.StorageTexture> { [storage_texture("half_light", aion.world.reflections.HALF_LIGHT, FIRST_LIGHT_TEXTURE + step), storage_texture("half_guide", aion.world.reflections.HALF_GUIDE, FIRST_GUIDE_TEXTURE + step)] }
+
+fn reflection_kernels() -> Vec<aion.scene.ComputeShader> {
+    let normal_roughness = read("normal_roughness", aion.world.reflections.NORMAL_ROUGHNESS, NORMAL_ROUGHNESS_PASS)
+    let compute_shaders: Vec<aion.scene.ComputeShader> = [
+        reflection_kernel("ground_clipmap_compute", [frame()], [
+            read("overhead_depth", PostProcessSlot.OverheadDepth.slot(), OVERHEAD_DEPTH_PASS)
+            shadow_texture("static_shadow_near", TextureSlot.StaticShadowNear.slot(), STATIC_SHADOW_PASS)
+            shadow_texture("static_shadow_mid", TextureSlot.StaticShadowMid.slot(), STATIC_SHADOW_PASS + 1)
+            shadow_texture("static_shadow_far", TextureSlot.StaticShadowFar.slot(), STATIC_SHADOW_PASS + 2)
+        ], [storage_texture("near", aion.world.reflections.NEAR, FIRST_GROUND_TEXTURE), storage_texture("wide", aion.world.reflections.WIDE, FIRST_GROUND_TEXTURE + 1)])
+        aion.scene.ComputeShader { workgroup_size: [aion.world.reflections.WORKGROUP_SIZE; 2], ..ray_query_shader("trace_compute", [normal_roughness.clone()], half_res_outputs(0)) }
+    ]
+    for step in 1..BLUR_MIP_LEVELS { compute_shaders.push(reflection_kernel("downsample_compute", [], [bilinear_texture("light", aion.world.reflections.LIGHT, FIRST_LIGHT_TEXTURE + step - 1), bilinear_texture("guide", aion.world.reflections.GUIDE, FIRST_GUIDE_TEXTURE + step - 1)], half_res_outputs(step))) }
+    let textures: Vec<aion.scene.TextureBinding> = [normal_roughness.clone()]
+    for step in 0..BLUR_MIP_LEVELS {
+        textures.push(bilinear_texture(LIGHT_TEXTURE_NAMES[step.to_u64()], aion.world.reflections.LIGHT_1 + step.to_u64(), FIRST_LIGHT_TEXTURE + step))
+        textures.push(bilinear_texture(GUIDE_TEXTURE_NAMES[step.to_u64()], aion.world.reflections.GUIDE_1 + step.to_u64(), FIRST_GUIDE_TEXTURE + step))
+    }
+    compute_shaders.push(reflection_kernel("denoise_compute", [frame()], textures, [storage_texture("blurred", aion.world.reflections.BLURRED, BLURRED_SCENE_TEXTURE)]))
+    let texture_bindings: Vec<aion.scene.TextureBinding> = [
+        normal_roughness
+        bilinear_texture("blurred", aion.world.reflections.BLURRED, BLURRED_SCENE_TEXTURE)
+        read("first_light", aion.world.reflections.FIRST_LIGHT, FIRST_LIGHT_TEXTURE)
+        read("first_guide", aion.world.reflections.FIRST_GUIDE, FIRST_GUIDE_TEXTURE)
+    ]
+    compute_shaders.push(reflection_kernel("upsample_compute", [], [half.clone() for half in texture_bindings], [storage_texture("reflection", aion.world.reflections.REFLECTION, REFLECTION)]))
+    compute_shaders.push(ray_query_shader("mirror_compute", texture_bindings, [storage_texture("reflection", aion.world.reflections.REFLECTION, REFLECTION)]))
+    compute_shaders
+}
+
+fn add_light_profiles(mut compute_shaders: Vec<aion.scene.ComputeShader>, buffer_index: u32) {
+    for i in 0..compute_shaders.len() {
+        if !compute_shaders[i].ray_tracing { continue }
+        compute_shaders[i].shaders = aion.scene.switched(compute_shaders[i].shaders, "LIGHT_PROFILES")
+        compute_shaders[i].reads.push(aion.scene.StorageBinding { name: "profiles", slot: BufferSlot.Profiles.slot(), buffer: buffer_index })
+    }
+}
+
+fn is_opaque_lit(pipeline: aion.scene.Pipeline) -> bool {
+    if pipeline.pass != SCENE_PASS || pipeline.vertex_input.is_none() || pipeline.surface != .Opaque || pipeline.fragment != "lit_fragment" { return false }
+    pipeline.shaders[..pipeline.shaders.find(":") ?? pipeline.shaders.len()] == "aion.world.light"
+}
+
+fn normal_roughness_pipeline(pipeline: aion.scene.Pipeline) -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        pass: NORMAL_ROUGHNESS_PASS
+        vertex: pipeline.vertex_path()
+        fragment: "normal_roughness_fragment"
+        textures: [texture.clone() for texture in pipeline.textures if texture.from is .Mesh || texture.from is .Material(at) && at != 2]
+        features: 1 << Feature.Specular.bit() | pipeline.features & (1 << Feature.SurfaceMaps.bit() | material_layer_features() | ramp_features())
+        ..pipeline.clone()
+    }
+}
+
+fn normal_roughness_passes(mut all: Vec<aion.scene.Pipeline>, surfaces: u64, sky: bool) -> Vec<u32> {
+    let normal_roughness_pipelines: Vec<u32> = []
+    let limit = aion.scene.MAX_TEXTURES - if sky { 1 } else { 0 }
+    for i in 0..all.len() {
+        normal_roughness_pipelines.push(all.len().to_u32())
+        if i < surfaces && is_opaque_lit(all[i]) { all.push(normal_roughness_pipeline(all[i])) }
+        if all[i].pass != SCENE_PASS || all[i].vertex_input.is_none() || !all[i].uniforms.any({ b => b.slot == BufferSlot.Environment.slot() }) { continue }
+        if all[i].textures.len() == limit {
+            all[i].features = all[i].features & ~(1 << Feature.Reflections.bit())
+            continue
+        }
+        all[i].shaders = aion.scene.switched(all[i].shaders, "REFLECTIONS")
+        all[i].textures.push(read("reflection_map", TextureSlot.ReflectionMap.slot(), REFLECTION))
+    }
+    normal_roughness_pipelines
+}
+
+fn Mesh.reflective_roughness(f: Mesh) -> Option<f32> {
+    if !aion.world.shader_features.HAS_REFLECTIONS || f.shader != "" || f.transparent || f.is_alpha_masked() || f.is_cloth() { return .None }
+    if f.metallic_roughness_map.is_some() { return .Some(0.0) }
+    let least: f32 = 1.0
+    for material in f.materials {
+        least = least.min(material.roughness)
+        if material.clearcoat is .Some(clearcoat) { least = least.min(clearcoat.roughness) }
+    }
+    .Some(least)
+}
+
+fn World.draw_normal_roughness(w: World, d: DrawItem, frame: u32, mut out: aion.scene.Frame) {
+    if !d.pipelines.is_smooth() { return }
+    let (blocks, count) = ([d.materials, frame, 0, 0, 0], 2u64)
+    if d.instance_params is .Some(numbers) {
+        blocks[count] = numbers
+        count += 1
+    }
+    if d.pipelines.texture_maps != .None && w.environment_block is .Some(environment_block) {
+        blocks[count] = environment_block
+        count += 1
+    }
+    if d.pipelines.texture_maps == .MaterialLayers {
+        blocks[count] = d.materials + d.pipelines.material_layers
+        count += 1
+    }
+    let words = out.features
+    out.features = words | d.pipelines.features
+    out.draw(w.normal_roughness_pipelines[d.pipelines.pipeline.to_u64()], blocks[..count], d.geometry)
+    out.features = words
+}
+
+fn World.update_reflection_material(mut w: World, mesh_index: u32) {
+    if !aion.world.shader_features.HAS_REFLECTIONS { return }
+    w.reflection_materials.changed_meshes.push(mesh_index)
+    let (all, own) = (w.surface_pipelines.len() / VERTEX_PATHS.len, w.edit_material[mesh_index.to_u64() * aion.world.light.MATERIALS_PER_MESH.to_u64()][0])
+    for manner in 0..VERTEX_PATHS.len {
+        let at = manner * all + mesh_index.to_u64()
+        if w.surface_pipelines[at].reflective_roughness is .Some(least) { w.surface_pipelines[at].reflective_roughness = .Some(if w.surface_pipelines[at].texture_maps == .None { own } else { least.min(own) }) }
+    }
+}
+
+fn World.reflection_material(w: World, mesh_index: u32) -> [[f32; 4]; 17] {
+    let rows: [[f32; 4]; 17] = [[0.0; 4]; 17]
+    let (first, material_maps, material_layers) = (mesh_index.to_u64() * aion.world.light.MATERIALS_PER_MESH.to_u64(), w.surface_pipelines[mesh_index.to_u64()].texture_maps, w.surface_pipelines[mesh_index.to_u64()].material_layers.to_u64())
+    for kind in 0..aion.world.light.MATERIALS_PER_MESH.to_u64() { rows[kind] = w.edit_material[first + if material_maps == .None || material_maps == .MaterialLayers { kind } else { 0 }] }
+    let shines = material_maps == .Emission || material_maps == .NormalAndEmission || material_maps == .MaterialLayers && w.edit_material[first + material_layers + aion.world.material_layers.PARAMS_ROW.to_u64()][2] > 0.0
+    let glow = first + aion.world.material_maps.EMISSION_ROW.to_u64()
+    if material_maps != .None { rows[OWN_REFLECTION_MATERIALS - 1] = [w.edit_material[glow][0], w.edit_material[glow][1], w.edit_material[glow][2], if shines { aion.world.reflections.EMISSION_MAP_KIND } else { aion.world.reflections.BASE_COLOR_MAP_KIND }] }
+    rows
+}
+
+fn World.update_reflection_materials(mut w: World, full: bool, mut out: aion.scene.Frame) {
+    if full { w.reflection_materials.is_uploaded = false }
+    let all = (w.surface_pipelines.len() / VERTEX_PATHS.len).to_u32()
+    let changed = std.mem.take(mut w.reflection_materials.changed_meshes)
+    if w.reflection_materials.is_uploaded { for mesh_index in changed { w.layer_color(mesh_index, mesh_index + 1, mut out) } } else { w.layer_color(0, all, mut out) }
+    w.reflection_materials.is_uploaded = true
+}
+
+fn World.layer_color(w: World, from: u32, to: u32, mut out: aion.scene.Frame) {
+    for mesh_index in from..to {
+        for row in w.reflection_material(mesh_index) { for number in row { out.buffer_words.push(number.to_bits()) } }
+        if aion.world.shader_features.IRIDESCENCE && w.reflection_materials.iridescences {
+            let pipelines = w.surface_pipelines[mesh_index.to_u64()]
+            let start = (mesh_index * aion.world.light.MATERIALS_PER_MESH + pipelines.material_layers + aion.world.iridescence.FIRST_ROW).to_u64()
+            for i in 0..aion.world.iridescence.ROWS.to_u64() {
+                let row: [f32; 4] = if pipelines.texture_maps == .MaterialLayers { w.edit_material[start + i] } else { [0.0; 4] }
+                for number in row { out.buffer_words.push(number.to_bits()) }
+            }
+        }
+    }
+    out.update_buffer(REFLECTION_MATERIALS, from * reflection_material_rows(w.reflection_materials.iridescences))
+}
+
+fn World.local_lights(w: World, mut out: aion.scene.Frame) -> u32 {
+    let near: Vec<(u32, u64)> = []
+    if aion.world.shader_features.HAS_LIGHT_GRID {
+        for i in 0..w.local_lights.lights.len() {
+            let light = w.local_lights.lights[i]
+            let off = add_scaled(light.position, w.eye, -1.0)
+            near.push(((dot(off, off) / (light.range * light.range)).to_bits(), i))
+        }
+    }
+    let most = aion.world.reflections.MOST_LOCAL_LIGHTS.to_u64()
+    if near.len() > most { near.sort() }
+    let count = std.num.min(near.len(), most)
+    let at = aion.world.reflections.LocalLights_ROW
+    let block = out.rows.len().to_u32()
+    let rows = out.blank(shade.row_count<aion.world.reflections.LocalLights>().to_u32())
+    for k in 0..count {
+        let light = w.local_lights.lights[near[k].1]
+        let own = at.each + k * aion.world.reflections.LIGHT_SHADOW_ROWS.to_u64()
+        rows[own + aion.world.reflections.LOCAL_LIGHT_PLACE.to_u64()] = with_w(light.position, 1.0 / (light.range * light.range))
+        rows[own + aion.world.reflections.LOCAL_LIGHT_COLOR.to_u64()] = packed_color(light)
+        rows[own + aion.world.reflections.LOCAL_LIGHT_SIZE.to_u64()] = [light.radius, 0.0, 0.0, 0.0]
+    }
+    rows[at.count] = [count.to_f32(), if w.light_shadows.enabled { 1.0 } else { 0.0 }, 0.0, 0.0]
+    block
+}
+
+fn World.trace_reflections(mut w: World, full: bool, frame: u32, environment_block: u32, local_lights: u32, mut out: aion.scene.Frame) {
+    w.update_reflection_materials(full, mut out)
+    if w.smoothest_roughness >= aion.world.light.MAX_REFLECTION_ROUGHNESS { return }
+    let first = WATER_SIMULATIONS + if aion.world.shader_features.BLEND_SHAPES { w.features.blend_shapes[0].instances.len().to_u32() } else { 0 }
+    out.run(first + GROUND_COMPUTE, [frame], .Texture(FIRST_GROUND_TEXTURE))
+    out.run(first + TRACE_COMPUTE, [frame, environment_block, local_lights], .Texture(BLURRED_SCENE_TEXTURE))
+    for step in 1..BLUR_MIP_LEVELS { out.run(first + DOWNSAMPLE_REFLECTION + step - 1, [], .Texture(FIRST_LIGHT_TEXTURE + step)) }
+    out.run(first + BLUR_REFLECTION, [frame], .Texture(BLURRED_SCENE_TEXTURE))
+    out.run(first + JOIN_REFLECTION, [], .Texture(BLURRED_SCENE_TEXTURE))
+    if w.smoothest_roughness < SHARP_REFLECTION_ROUGHNESS { out.run(first + SHARP_TRACE_COMPUTE, [frame, environment_block, local_lights], .Texture(BLURRED_SCENE_TEXTURE)) }
+}

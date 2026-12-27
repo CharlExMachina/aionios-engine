@@ -1,0 +1,308 @@
+namespace aion.web
+
+@derive(Copy, Eq)
+struct PassLayout { into: Option<TextureKind>, deep: Option<TextureKind> = .None, samples: u32 = 1 }
+
+@derive(Copy)
+struct PipelineRun { key: u64, pass_descriptor: aion.wasm.Ref, pass_layout: PassLayout, first: u64, end: u64, shrinks: Option<u64> = .None, loads_region: bool = false }
+
+@derive(Copy)
+struct TimestampPass { descriptor_key: aion.wasm.Ref, opens: aion.wasm.Ref, closes: aion.wasm.Ref }
+
+struct RenderBundle { pass_layout: PassLayout, draw_commands: Vec<DrawCommand>, bundles: aion.wasm.Ref }
+
+@derive(Copy)
+struct RenderTargetImage { image: aion.wasm.Ref, view: aion.wasm.Ref, light: aion.wasm.Ref, size: (u32, u32), shrinks: bool }
+
+struct GpuContext {
+    gpu: Gpu
+    resources: GpuResources
+    pipelines: PipelineCache
+    bind_groups: BindGroups
+    targets: RenderTargets
+    meshes: MeshStore
+    storage_buffers: StorageBuffers
+    commands: CommandList
+    scales: Vec<u32>
+    uploader: StagingUploader
+    mips: MipGenerator
+    frame_bind_groups: Vec<RenderTargetImage>
+    blank: aion.wasm.Ref
+    shown: OutputMode
+    bundles: Vec<RenderBundle>
+    pipeline_runs: Vec<PipelineRun>
+    dispatches: Vec<DispatchPlan>
+}
+
+fn GpuContext.new(gpu: Gpu, samples: u32, bare: bool, overlaid: bool, shown: OutputMode) -> GpuContext {
+    GpuContext {
+        gpu,
+        resources: GpuResources.new(gpu),
+        pipelines: PipelineCache.new(bare),
+        bind_groups: BindGroups.new(),
+        targets: RenderTargets.empty(gpu, samples),
+        meshes: MeshStore.new(),
+        storage_buffers: StorageBuffers.new(),
+        commands: CommandList.new(overlaid),
+        scales: [],
+        uploader: StagingUploader.new(gpu),
+        mips: MipGenerator.new(),
+        frame_bind_groups: [],
+        blank: aion.wasm.NOTHING,
+        shown,
+        bundles: [],
+        pipeline_runs: [],
+        dispatches: [],
+    }
+}
+
+fn GpuContext.close(mut d: GpuContext) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    d.drop_render_bundles()
+    d.bind_groups.close()
+    d.targets.clear()?
+    d.uploader.close()?
+    d.pipelines.drop_modules()
+    d.resources.release()?
+    d.uploader = StagingUploader.new(d.gpu)
+}
+
+fn GpuContext.drop_render_bundles(mut d: GpuContext) needs { aion.wasm.Browser } {
+    for bundle in d.bundles { if !bundle.bundles.is_none() { aion.wasm.Browser.free(bundle.bundles) } }
+    d.bundles.clear()
+}
+
+fn GpuContext.graph_pipeline(mut d: GpuContext, move descriptor: PipelineDescriptor, move binding_entries: Vec<BindingEntry>, move slots: Vec<UniformSlot>, move gives: Vec<(u32, BufferSource)>) -> (PipelineDescriptor, GraphPipeline) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let hanging = d.bind_groups.bind(mut d.resources, mut d.pipelines, move binding_entries)?
+    let sheet = d.bind_groups.add_frame_group(mut d.resources, mut d.pipelines, move slots)?
+    let buffer_bind_group = d.bind_groups.buffer_bind_group(mut d.resources, mut d.pipelines, move gives)?
+    descriptor.groups = [d.bind_groups.texture_bind_groups[hanging].layout, d.bind_groups.frame_bind_groups[sheet].layout, d.bind_groups.buffer_bind_groups[buffer_bind_group].layout, 0]
+    (descriptor, GraphPipeline { pipelines: [0; 4], hanging, sheet, buffer_bind_group })
+}
+
+fn GpuContext.fullscreen_pipeline(mut d: GpuContext, move descriptor: PipelineDescriptor, move binding_entries: Vec<BindingEntry>, move slots: Vec<UniformSlot>) -> GraphPipeline needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (descriptor, graph_pipeline) = d.graph_pipeline(move descriptor, move binding_entries, move slots, [])?
+    graph_pipeline.pipelines = d.output_pipelines(descriptor)
+    graph_pipeline
+}
+
+fn GpuContext.output_pipelines(mut d: GpuContext, descriptor: PipelineDescriptor) -> [u64; 4] {
+    let pipelines: [u64; 4] = [0; 4]
+    for (at, kind) in [(0u64, d.shown.canvas_kind()), (1u64, TextureKind.Light), (2u64, TextureKind.Color), (3u64, TextureKind.Bright)] { pipelines[at] = d.pipelines.request(PipelineDescriptor { into: .Some(kind), ..descriptor.clone() }) }
+    pipelines
+}
+
+fn format_index(kind: TextureKind) -> u64 { match kind { .Shown | .CanvasSrgb => 0, .Color => 2, .Bright => 3, _ => 1 } }
+
+fn GpuContext.texture_view(d: GpuContext, binding_entry: BindingEntry, texture: u64, skin: u64) -> aion.wasm.Ref {
+    match binding_entry.from {
+        .Texture(i) => d.meshes.texture_view(i.to_u64() + 1, binding_entry.light)
+        .FrameBindGroup(i) => if binding_entry.light { d.frame_bind_groups[i.to_u64()].light } else { d.frame_bind_groups[i.to_u64()].view }
+        .Picture(i) => d.targets.target_textures[i.to_u64()].view
+        .Now(i) => d.targets.target_textures[d.targets.current(i)].view
+        .Before(i) => d.targets.target_textures[d.targets.previous(i)].view
+        .Mesh => d.meshes.texture_view(texture, binding_entry.light)
+        .Worn(i) => d.meshes.texture_view(d.meshes.mesh_textures[skin].material_textures[i.to_u64()], binding_entry.light)
+        .Light => d.targets.light.view
+        .Codes => d.targets.codes.view
+        .Overlay => if d.targets.overlay.is_none() { d.blank } else { d.targets.overlay }
+    }
+}
+
+fn GpuContext.texture(mut d: GpuContext, at: u64, texture: u64, skin: u64) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let texture_binding: view TextureBinding = d.bind_groups.texture_bind_groups[at]
+    if texture_binding.layout == 0 { return aion.wasm.NOTHING }
+    let which = if texture_binding.per_material { skin } else if texture_binding.per_mesh { texture } else { 0 }
+    if texture_binding.turns { which = which * 2 + d.targets.history_index }
+    if which < texture_binding.groups.len() && !texture_binding.groups[which].is_none() { return texture_binding.groups[which] }
+    let parts: Vec<(u32, aion.wasm.Arg)> = []
+    for binding_entry in texture_binding.binding_entries {
+        parts.push((binding_entry.slot, .Of(d.texture_view(binding_entry, texture, skin))))
+        let .Some(sampler_binding) = binding_entry.sampler_binding else { continue }
+        let slot = aion.shade.FIRST_SAMPLER + sampler_binding.slot
+        if !parts.any({ part => part.0 == slot }) { parts.push((slot, .Of(sampler_binding.sampler))) }
+    }
+    let made = create_bind_group(d.gpu, d.pipelines.layouts.made[texture_binding.layout], parts)?
+    file(mut d.bind_groups.texture_bind_groups[at].groups, which, made)
+    made
+}
+
+fn GpuContext.uniform_group(mut d: GpuContext, at: u64) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let frame_bind_group: view FrameBindGroup = d.bind_groups.frame_bind_groups[at]
+    if frame_bind_group.layout == 0 || !frame_bind_group.group.is_none() { return frame_bind_group.group }
+    let parts: Vec<(u32, aion.wasm.Arg)> = []
+    for each in frame_bind_group.slots { parts.push((each.slot, object_of([(.buffer, .Of(d.commands.pool.buffer)), (.size, .Num(each.rows.to_f64() * 16.0))])?)) }
+    let made = create_bind_group(d.gpu, d.pipelines.layouts.made[frame_bind_group.layout], parts)?
+    d.bind_groups.frame_bind_groups[at].group = made
+    made
+}
+
+fn GpuContext.storage_group(mut d: GpuContext, at: u64, store: u64, shelf: u64) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let buffer_bind_group: view BufferBindGroup = d.bind_groups.buffer_bind_groups[at]
+    if buffer_bind_group.layout == 0 { return aion.wasm.NOTHING }
+    let which = if buffer_bind_group.stored { store } else { 0 }
+    if buffer_bind_group.shelved { which = which * aion.scene.MAX_INSTANCE_BUFFERS + shelf }
+    if which < buffer_bind_group.groups.len() && !buffer_bind_group.groups[which].is_none() { return buffer_bind_group.groups[which] }
+    let parts: Vec<(u32, aion.wasm.Arg)> = []
+    for (slot, source) in buffer_bind_group.gives {
+        let buffer = match source {
+            .Vertices => d.meshes.mesh_buffers[store].points
+            .SkinWeights => d.meshes.mesh_buffers[store].skin_weights
+            .StaticBatch => d.storage_buffers.static_batches[shelf].buffer
+            _ => d.storage_buffers.find(source)
+        }
+        parts.push((slot, object_of([(.buffer, .Of(buffer))])?))
+    }
+    let made = create_bind_group(d.gpu, d.pipelines.layouts.made[buffer_bind_group.layout], parts)?
+    file(mut d.bind_groups.buffer_bind_groups[at].groups, which, made)
+    made
+}
+
+@derive(Copy)
+struct BoundState { texture: u64 = 0, skin: u64 = 0, store: u64 = 0, shelf: u64 = 0, offsets: [u32; 8] = [0; 8], encoding: OutputEncoding = .Coded, tile: [u16; 4] = [0; 4] }
+
+fn GpuContext.draw_command(mut d: GpuContext, graph_pipeline: GraphPipeline, work: u64, bound_state: BoundState, draw_command: DrawCommand) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let next = draw_command
+    next.pipeline = d.pipelines.pipeline(work)
+    next.tile = bound_state.tile
+    next.masks = d.pipelines.descriptors[work].mask
+    next.texture = d.texture(graph_pipeline.hanging, bound_state.texture, bound_state.skin)?
+    next.blocks = d.uniform_group(graph_pipeline.sheet)?
+    next.lists = d.storage_group(graph_pipeline.buffer_bind_group, bound_state.store, bound_state.shelf)?
+    let slots = d.bind_groups.frame_bind_groups[graph_pipeline.sheet].slots.view_of()
+    next.dynamic_offset_count = slots.len.to_u32()
+    for k in 0..slots.len { next.dynamic_offsets[k] = if slots[k].at is .Some(from) { bound_state.offsets[from] } else { bound_state.encoding.at() } }
+    d.commands.draw_commands.push(next)
+    if graph_pipeline.then is .Some(then) {
+        next.pipeline = d.pipelines.pipeline(then)
+        d.commands.draw_commands.push(next)
+    }
+}
+
+fn GpuContext.draw_instances(mut d: GpuContext, graph_pipeline: GraphPipeline, work: u64, bound_state: BoundState, mesh: u64, copy: Option<u64>, from: u64, times: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let range = d.meshes.ranges[mesh]
+    if times == 0 || range.count == 0 { return }
+    let store = copy ?? range.vertex_buffer
+    d.draw_command(graph_pipeline, work, BoundState { texture: d.meshes.mesh_textures[range.texture_set].texture, skin: range.texture_set, store, ..bound_state }, DrawCommand {
+        pipeline: aion.wasm.NOTHING
+        indices: d.meshes.mesh_buffers[store].indices
+        short: range.is_u16
+        count: range.count
+        instance_count: times.to_u32()
+        first: range.first
+        base: if copy.is_some() { 0 } else { range.base }
+        from: from.to_u32()
+    })?
+}
+
+fn GpuContext.draw_fullscreen(mut d: GpuContext, graph_pipeline: GraphPipeline, into: TextureKind, encoding: OutputEncoding) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    d.draw_command(graph_pipeline, graph_pipeline.pipelines[format_index(into)], BoundState { encoding }, DrawCommand { pipeline: aion.wasm.NOTHING, count: 3 })?
+}
+
+fn GpuContext.draw_batches(mut d: GpuContext, graph_pipeline: GraphPipeline, work: u64, batches: [aion.scene.Batch], first: u64, tile: Option<aion.scene.Tile>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for i in 0..batches.len {
+        let batch = batches[i]
+        if batch.sprites.count == 0 { continue }
+        let bound_state = BoundState { texture: batch.texture.to_u64() + 1, tile: if tile is .Some(t) { tile_rect(t) } else { [0; 4] } }
+        bound_state.offsets[0] = d.scales[first + i]
+        d.draw_command(graph_pipeline, work, bound_state, DrawCommand { pipeline: aion.wasm.NOTHING, count: 4, instance_count: batch.sprites.count.to_u32(), from: batch.sprites.start.to_u32() })?
+    }
+}
+
+fn GpuContext.run(mut d: GpuContext, key: u64, pass_descriptor: aion.wasm.Ref, pass_layout: PassLayout, first: u64) { d.pipeline_runs.push(PipelineRun { key, pass_descriptor, pass_layout, first, end: d.commands.draw_commands.len() }) }
+
+fn GpuContext.begin(mut d: GpuContext) {
+    d.pipeline_runs.clear()
+    d.commands.begin()
+}
+
+fn GpuContext.upload_frame(mut d: GpuContext, frame: aion.scene.Frame, inks: u64) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let all = changing(frame)
+    let bytes = d.commands.rows.len() * 16 + inks
+    for (_, size) in all { bytes += size }
+    for update in frame.buffer_updates { bytes += update.words.count * 4 }
+    for reshape in frame.mesh_updates { bytes += reshape.vertices.count * VERTEX_BYTES }
+    for vertex_patch in frame.vertex_patches { bytes += vertex_patch.vertices.count * VERTEX_BYTES }
+    for upload in frame.instance_uploads { bytes += upload.transforms.count * TRANSFORM_BYTES }
+    d.uploader.begin(mut d.resources, bytes, all.len + 1 + UI_COPIES + frame.buffer_updates.len() + frame.mesh_updates.len() + frame.vertex_patches.len() + frame.instance_uploads.len())?
+}
+
+fn GpuContext.write(mut d: GpuContext, frame: aion.scene.Frame, streams: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if d.storage_buffers.write(mut d.resources, mut d.uploader, frame, streams)? { d.drop_buffers() }
+    if d.commands.write(mut d.resources, mut d.uploader)? {
+        d.bind_groups.drop_uniforms()
+        d.uploader.drop_groups()
+        d.drop_render_bundles()
+    }
+}
+
+fn GpuContext.drop_buffers(mut d: GpuContext) needs { aion.wasm.Browser } {
+    d.bind_groups.drop_buffers()
+    d.uploader.drop_groups()
+    d.drop_render_bundles()
+}
+
+fn GpuContext.drop_textures(mut d: GpuContext) needs { aion.wasm.Browser } {
+    d.bind_groups.drop_textures()
+    d.drop_render_bundles()
+}
+
+fn PassLayout.bundle_encoder(s: PassLayout, gpu: Gpu) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let colors: Vec<aion.wasm.Arg> = if s.into is .Some(kind) { [gpu.texture_format(kind)] } else { [] }
+    let options = aion.wasm.record([(.colorFormats, array_of(colors)?), (.sampleCount, .Num(s.samples.to_f64()))])?
+    if s.deep is .Some(kind) { options.set(.depthStencilFormat, gpu.texture_format(kind))? }
+    gpu.device.call(.createRenderBundleEncoder, [.Of(options)])?
+}
+
+fn GpuContext.encode_pass(mut d: GpuContext, pass: aion.wasm.Ref, pipeline_run: PipelineRun) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let draw_commands = d.commands.draw_commands.view_of()[pipeline_run.first..pipeline_run.end]
+    if draw_commands.is_empty() { return }
+    if draw_commands[0].has_viewport() { return play(pass, draw_commands, pipeline_run.first, d.commands.numbers, d.targets.size, false, pipeline_run.loads_region)? }
+    while d.bundles.len() <= pipeline_run.key { d.bundles.push(RenderBundle { pass_layout: pipeline_run.pass_layout, draw_commands: [], bundles: aion.wasm.NOTHING }) }
+    if d.bundles[pipeline_run.key].pass_layout != pipeline_run.pass_layout || d.bundles[pipeline_run.key].draw_commands.view_of() != draw_commands {
+        if !d.bundles[pipeline_run.key].bundles.is_none() { aion.wasm.Browser.free(d.bundles[pipeline_run.key].bundles) }
+        d.bundles[pipeline_run.key] = RenderBundle { pass_layout: pipeline_run.pass_layout, draw_commands: draw_commands.to_vec(), bundles: aion.wasm.NOTHING }
+        return play(pass, draw_commands, pipeline_run.first, d.commands.numbers, d.targets.size, false, pipeline_run.loads_region)?
+    }
+    if d.bundles[pipeline_run.key].bundles.is_none() {
+        let (bundles, first): (Vec<aion.wasm.Arg>, u64) = ([], 0)
+        for end in 1..draw_commands.len + 1 {
+            if end < draw_commands.len && !draw_commands[end].masks { continue }
+            let tape = pipeline_run.pass_layout.bundle_encoder(d.gpu)?
+            play(tape, draw_commands[first..end], pipeline_run.first + first, d.commands.numbers, d.targets.size, true, false)?
+            bundles.push(.Of(tape.call(.finish, [])?))
+            first = end
+        }
+        d.bundles[pipeline_run.key].bundles = retain(aion.wasm.list(bundles)?)
+    }
+    call_method(pass, .executeBundles, [.Of(d.bundles[pipeline_run.key].bundles)])?
+}
+
+fn TimestampPass.assign_to(s: TimestampPass, pass_descriptor: aion.wasm.Ref, writes: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    pass_descriptor.assign(.Of(s.descriptor_key), .Of(writes))?
+}
+
+fn GpuContext.play(mut d: GpuContext, timestamp_pass: Option<TimestampPass>) needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    d.commands.upload_offsets(mut d.resources)?
+    let encoder = d.gpu.device.call(.createCommandEncoder, [])?
+    d.uploader.flush(d.gpu, d.pipelines, encoder, timestamp_pass)?
+    let spent: Vec<aion.wasm.Ref> = []
+    for each in std.mem.take(mut d.mips.new_texture) { spent.push(d.generate_mips(encoder, each)?) }
+    for i in 0..d.pipeline_runs.len() {
+        let pipeline_run = d.pipeline_runs[i]
+        if aion.scene.ComputeSupport.are_kept() { d.compute(encoder, i)? }
+        let last: Option<TimestampPass> = if i + 1 == d.pipeline_runs.len() { timestamp_pass } else { .None }
+        if last is .Some(s) { s.assign_to(pipeline_run.pass_descriptor, s.closes)? }
+        let pass = encoder.call(.beginRenderPass, [.Of(pipeline_run.pass_descriptor)])?
+        if last is .Some(s) { s.assign_to(pipeline_run.pass_descriptor, aion.wasm.NOTHING)? }
+        d.encode_pass(pass, pipeline_run)?
+        call_method(pass, .end, [])?
+        let (.Some(at), .Some(kind)) = (pipeline_run.shrinks, pipeline_run.pass_layout.into) else { continue }
+        if d.targets.target_textures[at].mips == 1 { continue }
+        if d.targets.target_textures[at].steps.is_empty() {
+            d.targets.target_textures[at].steps = steps(d.gpu, d.pipelines.layouts.made[d.mips.softening], d.targets.target_textures[at].image, d.targets.target_textures[at].mips, d.mips.soft)?
+        }
+        draw_mips(encoder, d.pipelines.pipeline(d.mips.downsample_pipeline(kind)), d.targets.target_textures[at].steps)?
+    }
+    d.gpu.submit([encoder.call(.finish, [])?])?
+    for sheet in spent { d.resources.drop(sheet)? }
+}

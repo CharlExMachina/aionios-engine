@@ -1,0 +1,361 @@
+namespace aion.audio.traced
+
+const DELAY_LINE_FRAMES: u64 = 16_384
+const ROW: u64 = DELAY_LINE_FRAMES + aion.audio.BLOCK_FRAMES
+const TAIL: u64 = aion.audio.spatial.ROOM + aion.audio.spatial.EXTRA_VOICES * ROW
+const MAX_TRACED_VOICES: u64 = 40
+pub const MAX_PATHS: u64 = 16
+const UNOWNED: u8 = std.u8.MAX
+const DRY: u8 = 254
+const FADES: f32 = 38.0
+
+@derive(Copy)
+@repr(C)
+struct PanTap {
+    late: u64
+    bus: [u64; 3]
+    mix: [[f32; 6]; 3]
+}
+
+@derive(Copy)
+@repr(C)
+struct PathBlend {
+    straight: [f32; 6]
+    taps: [PanTap; 16]
+    count: u64
+    meters: f32
+    feeds: f32
+    reflections: f32
+    tail: f32
+}
+
+@derive(Copy)
+@repr(C)
+struct TracedVoice {
+    voice: u64
+    heir: u64
+    lead: u64
+    is_smooth: u64
+    slot: u64
+    idle: u64
+    fed: bool
+    begun: bool
+    ready: bool
+    volume_ramp: f32
+    now: PathBlend
+    next: PathBlend
+    wait: PathBlend
+    first: [f32; 8]
+    second: [f32; 8]
+    sum: [f32; 128]
+}
+
+@repr(C)
+pub struct RayTracedMixer {
+    mixer: aion.audio.spatial.PositionalMixer
+    late_reverb: LateReverb
+    virtual_speakers: VirtualSpeakers
+    owners: [u8; 1024]
+    lanes: [TracedVoice; 40]
+    is_smooth: u64
+    split: [f32; 8]
+    bands: [[f32; 128]; 6]
+    feed: [f32; 128]
+    at: u64
+    until: [u64; 12]
+    seconds: [f32; 6]
+    level: f32
+    stale: bool
+}
+
+fn PathBlend.none() -> PathBlend { PathBlend { straight: [0.0, 0.0, 0.0, 0.0, 0.0, 1.0], taps: [PanTap { late: 0, bus: [0; 3], mix: [[0.0; 6]; 3] }; 16], count: 0, meters: 0.0, feeds: 0.0, reflections: 0.0, tail: 0.0 } }
+
+fn PathBlend.normalization(b: PathBlend, whole: f32, near: f32) -> f32 { 1.0 / (1.0 + (b.reflections + b.tail * near * near) * whole * whole).sqrt() }
+
+fn TracedVoice.none() -> TracedVoice { TracedVoice { voice: 0, heir: 0, lead: 0, is_smooth: 0, slot: 0, idle: 0, fed: false, begun: false, ready: false, volume_ramp: 0.0, now: PathBlend.none(), next: PathBlend.none(), wait: PathBlend.none(), first: [0.0; 8], second: [0.0; 8], sum: [0.0; 128] } }
+
+fn band_differences(gains: [f32; 6]) -> [f32; 6] {
+    let out = gains
+    for k in 0u64..5 { out[k] = gains[k] - gains[k + 1] }
+    out
+}
+
+fn sqrt_bands(band_gains: [f32; 6]) -> [f32; 6] {
+    let out = band_gains
+    for k in 0u64..6 { out[k] = band_gains[k].sqrt() }
+    out
+}
+
+fn band_split_filters() -> [f32; 8] {
+    let out: [f32; 8] = [0.0; 8]
+    for k in 0u64..5 {
+        let edge = BAND_FREQUENCIES[k].to_f64() * 1.4142135623730951
+        let (s, c) = aion.libm.sin_cos(std.f64.PI * edge / aion.audio.SAMPLE_RATE.to_f64())
+        out[k] = (s / (s + c)).to_f32()
+    }
+    out
+}
+
+@overflow(wrap)
+fn RayTracedMixer.part(mut h: RayTracedMixer, l: u64, fresh: [f32; 128]) {
+    let share = std.simd.f32x8.from_array(h.split)
+    let (first, second) = (std.simd.f32x8.from_array(h.lanes[l].first), std.simd.f32x8.from_array(h.lanes[l].second))
+    for n in 0..aion.audio.BLOCK_FRAMES {
+        let rise = (aion.audio.splat8(fresh[n]) - first) * share
+        let once = rise + first
+        first = once + rise
+        let more = (once - second) * share
+        let twice = more + second
+        second = twice + more
+        let all = std.simd.f32x8.to_array(twice)
+        for k in 0u64..5 { h.bands[k][n] = all[k] }
+        h.bands[5][n] = fresh[n]
+    }
+    h.lanes[l].first = std.simd.f32x8.to_array(first)
+    h.lanes[l].second = std.simd.f32x8.to_array(second)
+}
+
+@inline(always)
+@overflow(wrap)
+fn mix_bands(bands: [[f32; 128]; 6], mix: [f32; 6], from: f32, to: f32, mut out: [f32]) requires out.len == 128 {
+    let slope = aion.audio.splat8((to - from) / 128.0)
+    let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    for v in 0u64..16 {
+        let at = 8 * v
+        let sum = aion.audio.splat8(0.0)
+        for k in 0u64..6 { sum = sum + aion.audio.load8(bands[k], at) * aion.audio.splat8(mix[k]) }
+        let gain = aion.audio.splat8(from) + (ramp + aion.audio.splat8(at.to_f32())) * slope
+        std.simd.f32x8.store_slice(aion.audio.load8(out, at) + sum * gain, mut out, at)
+    }
+}
+
+fn RayTracedMixer.lane(mut h: RayTracedMixer, i: u64, c: aion.audio.Command) -> u64 {
+    if h.owners[i] < DRY { return h.owners[i].to_u64() }
+    let at = MAX_TRACED_VOICES
+    for l in 0..MAX_TRACED_VOICES { if h.lanes[l].voice == c.id { at = l } }
+    if at == MAX_TRACED_VOICES {
+        at = h.vacant(c.id)
+        if at == MAX_TRACED_VOICES { return MAX_TRACED_VOICES }
+        h.leave(at)
+        h.lanes[at] = TracedVoice { voice: c.id, begun: h.owners[i] == DRY, now: PathBlend { meters: c.pitch.to_f32(), ..PathBlend.none() }, ..TracedVoice.none() }
+    }
+    h.owners[i] = at.to_u8()
+    at
+}
+
+fn RayTracedMixer.vacant(mut h: RayTracedMixer, heir: u64) -> u64 {
+    let (most, at, old, waits) = (0u64, MAX_TRACED_VOICES, MAX_TRACED_VOICES, false)
+    for l in 0..MAX_TRACED_VOICES {
+        if h.lanes[l].idle > most {
+            most = h.lanes[l].idle
+            at = l
+        }
+        waits = waits || h.lanes[l].heir == heir
+        if h.lanes[l].heir == 0 && h.lanes[l].is_smooth + 1 < h.is_smooth && (old == MAX_TRACED_VOICES || h.lanes[l].is_smooth < h.lanes[old].is_smooth) { old = l }
+    }
+    if at == MAX_TRACED_VOICES && !waits && old < MAX_TRACED_VOICES {
+        h.lanes[old].heir = heir
+        h.lanes[old].wait = PathBlend { meters: h.lanes[old].now.meters, ..PathBlend.none() }
+        h.lanes[old].ready = true
+    }
+    at
+}
+
+fn RayTracedMixer.leave(mut h: RayTracedMixer, l: u64) {
+    for i in 0..h.owners.len { if h.owners[i].to_u64() == l { h.owners[i] = DRY } }
+    h.lanes[l] = TracedVoice { idle: 1, ..TracedVoice.none() }
+}
+
+fn RayTracedMixer.follow(mut h: RayTracedMixer, i: u64, c: aion.audio.Command) {
+    let l = h.lane(i, c)
+    let (slot, count) = ((c.flag & 255).to_u64(), (c.flag >> 8 & 255).to_u64())
+    if l == MAX_TRACED_VOICES || slot != 0 && slot != h.lanes[l].slot { return }
+    h.lanes[l].slot = slot + 1
+    let band_gains = aion.audio.unpack_gains(c.from)
+    let gains = sqrt_bands(band_gains)
+    let meters = c.pitch.to_f32()
+    if slot == 0 {
+        h.lanes[l].ready = false
+        h.lanes[l].heir = 0
+        h.lanes[l].is_smooth = h.is_smooth
+        h.lanes[l].wait.straight = band_differences(gains)
+        h.lanes[l].wait.count = 0
+        h.lanes[l].wait.meters = meters
+        h.lanes[l].wait.feeds = std.f32.from_bits(c.frames.to_u32())
+        h.lanes[l].wait.reflections = 0.0
+        h.lanes[l].wait.tail = h.lanes[l].wait.feeds * h.lanes[l].wait.feeds * h.level
+    } else {
+        let late = ((meters - h.lanes[l].wait.meters).max(0.0) * aion.audio.SAMPLE_RATE.to_f32() / SPEED_OF_SOUND).round().to_u64()
+        let place = h.lanes[l].wait.count
+        if late < DELAY_LINE_FRAMES - aion.audio.BLOCK_FRAMES && place < MAX_PATHS {
+            let toward = normalize([c.begin.to_f32(), c.pitch_slope.to_f32(), c.to.to_f32()])
+            let loud = h.mixer.loud(i, meters.to_f64()).to_f32()
+            h.lanes[l].wait.taps[place] = h.virtual_speakers.tap(toward, late, gains, loud)
+            if slot >= (c.flag >> 16).to_u64() { h.lanes[l].wait.reflections += middle(band_gains) * loud * loud }
+            h.lanes[l].wait.count += 1
+        }
+    }
+    if slot + 1 == count { h.lanes[l].ready = true }
+}
+
+fn TracedVoice.go(mut l: TracedVoice) -> (f32, f32) {
+    if l.volume_ramp == 0.0 && std.mem.replace(mut l.ready, false) {
+        if std.mem.replace(mut l.begun, true) {
+            l.next = l.wait
+            l.volume_ramp = 1.0
+        } else { l.now = l.wait }
+    }
+    if l.volume_ramp == 0.0 { return (0.0, 0.0) }
+    let from = 1.0 - l.volume_ramp
+    l.volume_ramp = (l.volume_ramp - 1.0 / FADES).max(0.0);
+    (from, 1.0 - l.volume_ramp)
+}
+
+fn RayTracedMixer.scatter(mut h: RayTracedMixer, mut room: [f32], turn: PathBlend, from: f32, to: f32) {
+    for t in 0..turn.count {
+        let PanTap { late, bus, mix } = turn.taps[t]
+        for j in 0u64..3 {
+            let row = aion.audio.spatial.ROOM + bus[j] * ROW + (h.at + late) % DELAY_LINE_FRAMES
+            mix_bands(h.bands, mix[j], from, to, mut room[row..row + aion.audio.BLOCK_FRAMES])
+            h.until[bus[j]] = std.num.max(h.until[bus[j]], h.at + late + aion.audio.BLOCK_FRAMES)
+        }
+    }
+}
+
+fn RayTracedMixer.sound(mut h: RayTracedMixer, mut room: [f32], l: u64) {
+    let (i, heard) = (h.lanes[l].lead, h.lanes[l].sum)
+    h.lanes[l].idle = 0
+    h.part(l, heard)
+    let (was, is) = h.lanes[l].go()
+    let (now, next) = (h.lanes[l].now, h.lanes[l].next)
+    let whole = 1.0 / h.mixer.loud(i, now.meters.to_f64()).to_f32().max(1.0e-6)
+    let near = h.mixer.min_distance(i)
+    let (old, new) = (now.normalization(whole, near), next.normalization(whole, near))
+    let straight: [f32; 128] = [0.0; 128]
+    mix_bands(h.bands, now.straight, old * (1.0 - was), old * (1.0 - is), mut straight)
+    h.scatter(mut room, now, whole * old * (1.0 - was), whole * old * (1.0 - is))
+    if is > 0.0 {
+        mix_bands(h.bands, next.straight, new * was, new * is, mut straight)
+        h.scatter(mut room, next, whole * new * was, whole * new * is)
+        if is == 1.0 { h.lanes[l].now = next }
+    }
+    let feeds = (now.feeds * old * (1.0 - is) + next.feeds * new * is) * whole * near
+    for k in 0..aion.audio.BLOCK_FRAMES { h.feed[k] += heard[k] * feeds }
+    let _ = aion.audio.Spatializer.mix_voice(mut h.mixer, mut room, i, straight, 1.0, 1.0)
+    if h.lanes[l].heir != 0 && h.lanes[l].volume_ramp == 0.0 && !h.lanes[l].ready { h.leave(l) }
+}
+
+fn RayTracedMixer.ring_out(mut h: RayTracedMixer, mut room: [f32], bus: u64) {
+    if h.until[bus] <= h.at { return }
+    let row = aion.audio.spatial.ROOM + bus * ROW
+    let at = h.at % DELAY_LINE_FRAMES
+    let block: [f32; 128] = [0.0; 128]
+    for k in 0..aion.audio.BLOCK_FRAMES {
+        block[k] = room[row + at + k]
+        room[row + at + k] = 0.0
+        if at == 0 {
+            block[k] += room[row + DELAY_LINE_FRAMES + k]
+            room[row + DELAY_LINE_FRAMES + k] = 0.0
+        }
+    }
+    let place = aion.audio.spatial.VOICES + bus
+    h.mixer.fix(place, h.virtual_speakers.corners[bus])
+    let _ = aion.audio.Spatializer.mix_voice(mut h.mixer, mut room, place, block, 1.0, 1.0)
+}
+
+@inline(never)
+fn new_mixers(move mixers: Vec<aion.audio.spatial.PositionalMixer>) -> Vec<RayTracedMixer> {
+    let ray_traced_mixers: Vec<RayTracedMixer> = []
+    for mixer in move mixers {
+        ray_traced_mixers.push(RayTracedMixer {
+            mixer: move mixer
+            late_reverb: LateReverb.new()
+            virtual_speakers: VirtualSpeakers.new()
+            owners: [UNOWNED; 1024]
+            lanes: [TracedVoice { idle: 1, ..TracedVoice.none() }; 40]
+            is_smooth: 0
+            split: band_split_filters()
+            bands: [[0.0; 128]; 6]
+            feed: [0.0; 128]
+            at: 0
+            until: [0; 12]
+            seconds: [0.0; 6]
+            level: 0.0
+            stale: false
+        })
+    }
+    ray_traced_mixers
+}
+
+impl aion.audio.Spatializer for RayTracedMixer {
+    fn new_state() -> (Vec<Self>, Vec<f32>) {
+        let opened: (Vec<aion.audio.spatial.PositionalMixer>, Vec<f32>) = aion.audio.Spatializer.new_state()
+        let (mixers, room) = opened
+        room.append_move(Vec.filled(aion.audio.spatial.EXTRA_VOICES * ROW + LINES, 0.0f32))
+        (new_mixers(move mixers), room)
+    }
+    fn follows_listener(_a: Self) -> bool { true }
+    fn output_channels(a: Self) -> aion.audio.OutputChannels { aion.audio.Spatializer.output_channels(a.mixer) }
+    @inline(always)
+    fn is_spatial(a: Self, i: u64) -> bool { aion.audio.Spatializer.is_spatial(a.mixer, i) }
+    fn start_voice(mut a: Self, i: u64, c: aion.audio.Command) {
+        a.owners[i] = UNOWNED
+        aion.audio.Spatializer.start_voice(mut a.mixer, i, c)
+    }
+    fn voice_command(mut a: Self, i: u64, c: aion.audio.Command) { if c.kind is .PropagationPath { a.follow(i, c) } else { aion.audio.Spatializer.voice_command(mut a.mixer, i, c) } }
+    fn command(mut a: Self, c: aion.audio.Command) {
+        if !(c.kind is .Reverb) { return aion.audio.Spatializer.command(mut a.mixer, c) }
+        if c.flag == 0 {
+            a.seconds = aion.audio.unpack_gains(c.from)
+            a.is_smooth += 1
+        } else {
+            let level = aion.audio.unpack_gains(c.from)
+            a.level = middle(level)
+            a.late_reverb.tune(a.seconds, level)
+        }
+    }
+    fn clear(mut a: Self) {
+        for l in 0..MAX_TRACED_VOICES { a.lanes[l] = TracedVoice { idle: 1, ..TracedVoice.none() } }
+        a.owners = [UNOWNED; 1024]
+        a.late_reverb.tune([0.0; 6], [0.0; 6])
+        a.level = 0.0
+        a.stale = true
+        aion.audio.Spatializer.clear(mut a.mixer)
+    }
+    fn begin_block(mut a: Self, mut room: [f32]) {
+        if std.mem.replace(mut a.stale, false) {
+            for i in aion.audio.spatial.ROOM..TAIL { room[i] = 0.0 }
+            a.until = [0; 12]
+        }
+        for l in 0..MAX_TRACED_VOICES { a.lanes[l].idle = a.lanes[l].idle.saturating_add(1) }
+        a.feed.fill(0.0)
+        aion.audio.Spatializer.begin_block(mut a.mixer, mut room)
+    }
+    fn voice_gain(mut a: Self, i: u64) -> f32 { aion.audio.Spatializer.voice_gain(mut a.mixer, i) }
+    @inline(always)
+    fn doppler_pitch(a: Self, i: u64) -> f64 { aion.audio.Spatializer.doppler_pitch(a.mixer, i) }
+    fn mix_voice(mut a: Self, mut room: [f32], i: u64, fresh: [f32; 128], from: f32, to: f32) -> bool {
+        if a.owners[i] >= DRY {
+            a.owners[i] = DRY
+            return aion.audio.Spatializer.mix_voice(mut a.mixer, mut room, i, fresh, from, to)
+        }
+        let l = a.owners[i].to_u64()
+        if !a.lanes[l].fed {
+            if !a.mixer.sit(mut room, i) { return false }
+            a.lanes[l].fed = true
+            a.lanes[l].lead = i
+            a.lanes[l].sum = [0.0; 128]
+        }
+        aion.audio.add(mut a.lanes[l].sum, fresh, from, to)
+        true
+    }
+    fn finish_block(mut a: Self, mut room: [f32], mut left: [f32; 128], mut right: [f32; 128], from: f32, to: f32) {
+        for l in 0..MAX_TRACED_VOICES { if std.mem.replace(mut a.lanes[l].fed, false) { a.sound(mut room, l) } }
+        for bus in 0..aion.audio.spatial.EXTRA_VOICES { a.ring_out(mut room, bus) }
+        a.at += aion.audio.BLOCK_FRAMES
+        a.late_reverb.mix(mut room[TAIL..TAIL + LINES], a.feed, mut left, mut right)
+        aion.audio.Spatializer.finish_block(mut a.mixer, mut room, mut left, mut right, from, to)
+    }
+    fn extra_peaks(a: Self, room: [f32], first: u64) -> (f32, f32) { aion.audio.Spatializer.extra_peaks(a.mixer, room, first) }
+    fn write_extra_channels(a: Self, room: [f32], first: u64, from: f32, to: f32, mut out: [f32]) { aion.audio.Spatializer.write_extra_channels(a.mixer, room, first, from, to, mut out) }
+}

@@ -1,0 +1,242 @@
+namespace aion.world.colored_shadows
+
+pub const PARAMS: u64 = 2
+
+pub const STEPS: u32 = 8
+pub const RESTING: u32 = 4
+pub const DYNAMIC_SHADOWS: u32 = 5
+pub const OPEN: u32 = 6
+priv const EMPTY: f32 = -0.9
+priv const SHIFT: f32 = 0.5
+priv const ASIDE: f32 = 0.25
+priv const FAR: f32 = 0.001
+priv const BESIDE: u32 = 0x739c0
+
+@repr(C) @derive(Copy, shade.UniformRows)
+pub struct ColoredShadowParams { pub light_right: simd<f32, 4>, pub light_up: simd<f32, 4>, pub light_direction: simd<f32, 4>, pub distance_row: simd<f32, 4>, pub light_position: simd<f32, 4>, pub center: simd<f32, 4>, pub map_size: simd<f32, 4>, pub face_params: simd<f32, 4>, pub clip_rect: simd<f32, 4>, pub scroll: simd<f32, 4> }
+
+@derive(Copy, shade.Varying)
+pub struct ColoredShadow {
+    pub position: simd<f32, 4>
+    pub normal: [f32; 3]
+    pub toward: [f32; 3]
+    pub color: [f32; 3]
+    pub uv: simd<f32, 2>
+}
+
+fn project_caster(p: aion.world.light.Vertex, center: simd<f32, 4>, rotation_scale: aion.shaders.transform.RotationScale, tint: simd<f32, 4>, params: ColoredShadowParams) -> ColoredShadow {
+    let at = center + rotation_scale.apply(shade.unpack3(p.position))
+    let away = aion.world.light.plane_distance(params.distance_row, at)
+    ColoredShadow {
+        position: shade.vec4(aion.world.light.plane_distance(params.light_right, at), aion.world.light.plane_distance(params.light_up, at), aion.world.light.plane_distance(params.light_direction, at).min(1.0), away)
+        normal: shade.pack3(rotation_scale.transform_normal(shade.unpack3(p.normal)))
+        toward: shade.pack3(shade.xyz(params.light_position) - at * params.light_position.lane(3))
+        color: shade.pack3(aion.world.light.srgb_to_linear(p.color) * tint)
+        uv: shade.unpack2(p.uv)
+    }
+}
+
+fn project_instance(p: aion.world.light.Vertex, transform: aion.shaders.scene.Transform, params: ColoredShadowParams) -> ColoredShadow {
+    project_caster(p, shade.unpack3(transform.position), transform.rotation_scale, aion.world.light.srgb_to_linear(transform.color), params)
+}
+
+pub fn shadow_vertex(vertex_index: u32, instance_index: u32, vertices: [aion.world.light.Vertex], instances: [aion.shaders.scene.PackedTransform], params: ColoredShadowParams) -> ColoredShadow {
+    project_instance(vertices[vertex_index], instances[instance_index].unpack(), params)
+}
+
+pub fn skinned_shadow_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    instances: [aion.world.skinning.SkinnedInstance],
+    influences: [aion.world.skinning.Influence],
+    bones: [simd<f32, 4>],
+    params: ColoredShadowParams,
+) -> ColoredShadow {
+    let skinned_instance = instances[instance_index]
+    let p = aion.world.skinning.skin(vertices[vertex_index], influences[vertex_index], skinned_instance, bones)
+    project_caster(p, shade.unpack3(skinned_instance.position), skinned_instance.rotation(), aion.world.light.srgb_to_linear(skinned_instance.tint), params)
+}
+
+pub fn animated_shadow_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    visible_instances: [u32],
+    influences: [aion.world.skinning.Influence],
+    animated_instances: [simd<u32, 4>],
+    clips: [simd<f32, 4>],
+    params: ColoredShadowParams,
+) -> ColoredShadow {
+    let row = visible_instances[instance_index] * 3
+    let p = aion.world.animation.animate(vertices[vertex_index], influences[vertex_index], animated_instances[row + 2], clips)
+    let tint = aion.shaders.present.to_linear(aion.world.animation.unpack_bytes3(animated_instances[row].lane(3)) / 255.0)
+    project_caster(p, shade.xyz(shade.from_bits(animated_instances[row])), aion.shaders.transform.unpack_rotation_scale(animated_instances[row + 1]), tint, params)
+}
+
+pub fn blend_shape_shadow_vertex(
+    vertex_index: u32,
+    instance_index: u32,
+    vertices: [aion.world.light.Vertex],
+    visible_instances: [u32],
+    influences: [aion.world.skinning.Influence],
+    animated_instances: [simd<u32, 4>],
+    clips: [simd<f32, 4>],
+    weights: [simd<u32, 4>],
+    deformed_vertices: [simd<u32, 4>],
+    params: ColoredShadowParams,
+) -> ColoredShadow {
+    let row = visible_instances[instance_index] * 3
+    let p = aion.world.animation.animate(aion.world.blend_shapes.apply_blend_shapes(vertices[vertex_index], vertex_index, weights[visible_instances[instance_index]].lane(0), deformed_vertices), influences[vertex_index], animated_instances[row + 2], clips)
+    let tint = aion.shaders.present.to_linear(aion.world.animation.unpack_bytes3(animated_instances[row].lane(3)) / 255.0)
+    project_caster(p, shade.xyz(shade.from_bits(animated_instances[row])), aion.shaders.transform.unpack_rotation_scale(animated_instances[row + 1]), tint, params)
+}
+
+fn is_occluded(map: shade.DepthTexture, shadow_compare: shade.Sampler, uv: simd<f32, 2>, depth: f32) -> bool { map.sample_compare(shadow_compare, uv, depth) == 0.0 }
+
+fn is_hidden(
+    at: simd<f32, 2>,
+    front: f32,
+    params: ColoredShadowParams,
+    static_shadow_near: shade.DepthTexture,
+    static_shadow_mid: shade.DepthTexture,
+    static_shadow_far: shade.DepthTexture,
+    static_shadow_farthest: shade.DepthTexture,
+    static_light_shadows: shade.DepthTexture,
+    dynamic_light_shadows: shade.DepthTexture,
+    shadow_compare: shade.Sampler,
+) -> bool {
+    let from = params.center.lane(0).to_u32()
+    let off = at - shade.xy(params.map_size)
+    let side = params.face_params.lane(0)
+    let center = shade.vec2((off.lane(0) / side).floor() + 0.5, (off.lane(1) / side).floor() + 0.5) * side
+    let most = params.face_params.lane(2)
+    let uv = (center + ((off - center) * params.face_params.lane(1)).clamp(-most, most)) / params.map_size.lane(2)
+    let kept = aion.world.light.scrolled_uv(uv, shade.xy(params.scroll), params.scroll.lane(2))
+    let hidden = false
+    if from == 0 { hidden = is_occluded(static_shadow_near, shadow_compare, kept, front) }
+    if from == 1 { hidden = is_occluded(static_shadow_mid, shadow_compare, kept, front) }
+    if from == 2 { hidden = is_occluded(static_shadow_far, shadow_compare, kept, front) }
+    if from == 3 { hidden = is_occluded(static_shadow_farthest, shadow_compare, kept, front) }
+    if from == RESTING { hidden = is_occluded(static_light_shadows, shadow_compare, uv, front) }
+    if from == DYNAMIC_SHADOWS { hidden = is_occluded(dynamic_light_shadows, shadow_compare, uv, front) }
+    hidden
+}
+
+pub fn shadow_fragment(
+    v: ColoredShadow,
+    params: ColoredShadowParams,
+    base_color_map: shade.Texture,
+    static_shadow_near: shade.DepthTexture,
+    static_shadow_mid: shade.DepthTexture,
+    static_shadow_far: shade.DepthTexture,
+    static_shadow_farthest: shade.DepthTexture,
+    static_light_shadows: shade.DepthTexture,
+    dynamic_light_shadows: shade.DepthTexture,
+    trilinear: shade.Sampler,
+    shadow_compare: shade.Sampler,
+) -> simd<f32, 4> {
+    let texel = base_color_map.sample(trilinear, v.uv)
+    let depth = v.position.lane(2)
+    let at = shade.xy(v.position) - shade.vec2(params.center.lane(3), params.map_size.lane(3))
+    let is_sun = params.center.lane(0).to_u32() < RESTING
+    let front = if is_sun { depth + params.center.lane(1) } else { 1.0 / (1.0 / depth - params.center.lane(1)).max(1.0) }
+    if is_hidden(at, front, params, static_shadow_near, static_shadow_mid, static_shadow_far, static_shadow_farthest, static_light_shadows, dynamic_light_shadows, shadow_compare) { return shade.vec4(1.0, 1.0, 1.0, -1.0) }
+    let color = shade.unpack3(v.color) * shade.xyz(texel)
+    let facing = shade.saturate1(shade.dot(shade.normalize(shade.unpack3(v.normal)), shade.normalize(shade.unpack3(v.toward))).abs())
+    let kept = aion.world.transparent.transmittance(aion.world.transparent.absorption(color, facing), aion.world.transparent.reflectance(aion.world.light.schlick_weight(1.0 - facing), 0.0))
+    shade.with_w(shade.mix(shade.splat3(1.0), kept, texel.lane(3)), if is_sun { depth - SHIFT } else { depth })
+}
+
+fn edge_weight(off: f32) -> f32 { (0.75 - off.abs() * 0.5).min(0.5).max(FAR) }
+
+fn is_transparent(at: simd<f32, 2>, transparents: shade.Texture, params: ColoredShadowParams) -> bool {
+    if at.lane(0) < params.clip_rect.lane(0) || at.lane(1) < params.clip_rect.lane(1) || at.lane(0) > params.clip_rect.lane(2) || at.lane(1) > params.clip_rect.lane(3) { return false }
+    transparents.read(shade.to_uvec2(at)).lane(3) >= EMPTY
+}
+
+fn walk_edge(at: simd<f32, 2>, over: simd<f32, 2>, along: simd<f32, 2>, transparents: shade.Texture, params: ColoredShadowParams) -> simd<f32, 2> {
+    let own = is_transparent(at, transparents, params)
+    let next = at + along
+    let cells: f32 = 0.5
+    for _ in 1..STEPS {
+        if is_transparent(next, transparents, params) != own || is_transparent(next + over, transparents, params) == own { break }
+        next = next + along
+        cells += 1.0
+    }
+    let turn: f32 = 0.0
+    let more = is_transparent(next, transparents, params)
+    if is_transparent(next + over, transparents, params) == more {
+        if more == own { if is_transparent(next + over * 2.0, transparents, params) != own { turn = 1.0 } } else { if is_transparent(next - over, transparents, params) == own { turn = -1.0 } }
+    }
+    shade.vec2(cells, turn)
+}
+
+fn edge_extent(at: simd<f32, 2>, over: simd<f32, 2>, transparents: shade.Texture, params: ColoredShadowParams) -> simd<f32, 2> {
+    let along = shade.vec2(over.lane(1), over.lane(0))
+    let one = walk_edge(at, over, along, transparents, params)
+    let two = walk_edge(at, over, along * -1.0, transparents, params)
+    let near = one.lane(0).min(two.lane(0))
+    let turn = if one.lane(0) == two.lane(0) { (one.lane(1) + two.lane(1)) * 0.5 } else { if one.lane(0) < two.lane(0) { one.lane(1) } else { two.lane(1) } }
+    over * (turn * (0.5 - near / (one.lane(0) + two.lane(0)) - (if near == 0.5 { ASIDE } else { 0.0 })))
+}
+
+pub fn blur_fragment(
+    position: simd<f32, 4>,
+    params: ColoredShadowParams,
+    transparents: shade.Texture,
+    static_shadow_near: shade.DepthTexture,
+    static_shadow_mid: shade.DepthTexture,
+    static_shadow_far: shade.DepthTexture,
+    static_shadow_farthest: shade.DepthTexture,
+    static_light_shadows: shade.DepthTexture,
+    dynamic_light_shadows: shade.DepthTexture,
+    shadow_compare: shade.Sampler,
+) -> simd<f32, 4> {
+    let at = shade.xy(position)
+    let white = shade.splat3(1.0)
+    let deep: f32 = 0.0
+    let weight: f32 = 0.0
+    let nearest = EMPTY
+    let empty = 0u32
+    let center = at + shade.vec2(params.center.lane(3), params.map_size.lane(3))
+    for k in 0u32..25 {
+        let step = shade.vec2((k % 5).to_f32(), (k / 5).to_f32()) - 2.0
+        let own = transparents.read(shade.to_uvec2(center + step))
+        if own.lane(3) < EMPTY { empty = empty | 1 << k } else {
+            let far = shade.dot2(step, step)
+            let near = 1.0 / (0.05 + far * far)
+            deep += own.lane(3) * near
+            weight += near
+            nearest = nearest.max(own.lane(3))
+        }
+    }
+    if weight == 0.0 { return shade.with_w(white, -1.0) }
+    deep = deep / weight
+    if (empty & BESIDE) == BESIDE { return shade.with_w(white, deep) }
+    let most = params.center.lane(1) * 0.5
+    let front = if params.center.lane(0).to_u32() < RESTING { nearest + SHIFT - params.center.lane(2).min(most) } else { nearest / (1.0 + params.center.lane(2).min(most * nearest)) }
+    let line = shade.vec2(0.0, 0.0)
+    let own = empty >> 12 & 1
+    for k in 0u32..2 {
+        let over = shade.vec2((1 - k).to_f32(), k.to_f32())
+        let next = 1 + 4 * k
+        if (empty >> (12 + next) & 1) != own { line = line + edge_extent(center, over, transparents, params) } else { if (empty >> (12 - next) & 1) != own { line = line + edge_extent(center, over * -1.0, transparents, params) } }
+    }
+    let all = shade.splat3(0.0)
+    let glass: f32 = 0.0
+    let open: f32 = 0.0
+    for k in 0u32..25 {
+        let step = shade.vec2((k % 5).to_f32(), (k / 5).to_f32()) - 2.0
+        let part = edge_weight(step.lane(0) + line.lane(0)) * edge_weight(step.lane(1) + line.lane(1))
+        if (empty >> k & 1) == 0 {
+            all = all + shade.xyz(transparents.read(shade.to_uvec2(center + step))) * part
+            glass += part
+        } else {
+            if !is_hidden(at + step, front, params, static_shadow_near, static_shadow_mid, static_shadow_far, static_shadow_farthest, static_light_shadows, dynamic_light_shadows, shadow_compare) {
+                open += part
+            }
+        }
+    }
+    shade.with_w(shade.mix(white, all / glass, (glass / (glass + open) * 1.2 - 0.2).max(0.0)), deep)
+}

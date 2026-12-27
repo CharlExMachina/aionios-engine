@@ -1,0 +1,161 @@
+namespace aion.metal
+
+const MAX_RESIDENCY_SETS: u64 = 16
+
+linear struct ResidencyManager {
+    device: aion.objc.Ref<MTLDevice>
+    queues: Vec<aion.objc.Ref<MTL4CommandQueue>>
+    set: aion.objc.Retained<MTLResidencySet>
+    pending_set: std.cell.Cell<Option<aion.objc.Ref<MTLResidencySet>>>
+    residencies: Vec<TransientResidency>
+    layer_sets: Vec<aion.objc.Ref<MTLResidencySet>>
+    resident_releases: ReleaseQueue
+    other_releases: ReleaseQueue
+    pending_releases: Vec<PendingRelease>
+}
+
+@derive(Copy)
+struct TransientResidency {
+    set: aion.objc.Ref<MTLResidencySet>
+    serial: u64
+}
+
+linear struct ReleaseQueue { list: aion.objc.Retained<NSMutableArray> }
+
+@derive(Copy)
+struct PendingRelease {
+    object: aion.objc.Ref<aion.objc.Object>
+    serial: u64
+    is_resident: bool
+}
+
+fn residency(device: aion.objc.Ref<MTLDevice>) -> aion.objc.Retained<MTLResidencySet> needs { Live } fails { Error } {
+    let descriptor = Mtl.new_descriptor(Mtl.residency_set_class())
+    defer descriptor.release()
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(set) = Mtl.new_residency_set(device, descriptor.borrow(), mut error) else {
+            fail Error { text: "Metal refused a residency set: ${reason(error)}" }
+        }
+        set
+    }
+}
+
+fn ResidencyManager.new(
+    device: aion.objc.Ref<MTLDevice>,
+    queue: aion.objc.Ref<MTL4CommandQueue>,
+    move set: aion.objc.Retained<MTLResidencySet>,
+) -> ResidencyManager needs { Live } {
+    Mtl.add_residency_set(queue, set.borrow())
+    ResidencyManager { device, queues: [queue], set, pending_set: std.cell.Cell.new(.None), residencies: [], layer_sets: [], resident_releases: ReleaseQueue.new(), other_releases: ReleaseQueue.new(), pending_releases: [] }
+}
+
+fn ResidencyManager.release(move residency_manager: ResidencyManager) needs { Live } {
+    let ResidencyManager { queues, set, pending_set, residencies, layer_sets, resident_releases, other_releases, pending_releases, .. } = residency_manager
+    for object in pending_releases { Mtl.release(object.object) }
+    resident_releases.close()
+    other_releases.close()
+    if pending_set.get() is .Some(last) { Mtl.release(last.any()) }
+    for residency in residencies { layer_sets.push(residency.set) }
+    layer_sets.push(set.keep())
+    for lodger in layer_sets {
+        for queue in queues { Mtl.remove_residency_set(queue, lodger) }
+        Mtl.release(lodger.any())
+    }
+}
+
+fn ResidencyManager.open(mut residency_manager: ResidencyManager, queue: aion.objc.Ref<MTL4CommandQueue>) needs { Live } {
+    Mtl.add_residency_set(queue, residency_manager.set.borrow())
+    for residency in residency_manager.residencies { Mtl.add_residency_set(queue, residency.set) }
+    for lodger in residency_manager.layer_sets { Mtl.add_residency_set(queue, lodger) }
+    residency_manager.queues.push(queue)
+}
+
+fn ResidencyManager.add_layer_set(mut residency_manager: ResidencyManager, move set: aion.objc.Retained<MTLResidencySet>) needs { Live } {
+    let lodger = set.keep()
+    for queue in residency_manager.queues { Mtl.add_residency_set(queue, lodger) }
+    residency_manager.layer_sets.push(lodger)
+}
+
+fn ResidencyManager.take<T>(residency_manager: ResidencyManager, allocation: aion.objc.Ref<T>) needs { Live } fails { Error } {
+    let set = match residency_manager.pending_set.get() { .Some(set) => set, .None => residency(residency_manager.device)?.keep() }
+    Mtl.add_allocation(set, allocation.any())
+    residency_manager.pending_set.set(.Some(set))
+}
+
+fn ResidencyManager.settle(mut residency_manager: ResidencyManager, serial: u64) needs { Live } {
+    let .Some(set) = residency_manager.pending_set.get() else { return }
+    residency_manager.pending_set.set(.None)
+    if residency_manager.residencies.len() == MAX_RESIDENCY_SETS { residency_manager.host(INFINITE_TIMEOUT) }
+    Mtl.commit_residency_set(set)
+    for queue in residency_manager.queues { Mtl.add_residency_set(queue, set) }
+    residency_manager.residencies.push(TransientResidency { set, serial })
+}
+
+fn ResidencyManager.host(mut residency_manager: ResidencyManager, before: u64) needs { Live } {
+    for residency in residency_manager.residencies {
+        if residency.serial >= before { continue }
+        aion.objc.pooled() {
+            let all = Mtl.allocations(residency.set)
+            for i in 0..Mtl.count(all) { Mtl.add_allocation(residency_manager.set.borrow(), Mtl.allocation_at(all, i)) }
+        }
+    }
+    Mtl.commit_residency_set(residency_manager.set.borrow())
+    for residency in residency_manager.residencies {
+        if residency.serial >= before { continue }
+        for queue in residency_manager.queues { Mtl.remove_residency_set(queue, residency.set) }
+        Mtl.release(residency.set.any())
+    }
+    residency_manager.residencies.retain() { residency => residency.serial >= before }
+}
+
+fn ResidencyManager.evict(residency_manager: ResidencyManager, object: aion.objc.Ref<aion.objc.Object>) needs { Live } {
+    Mtl.remove_allocation(residency_manager.set.borrow(), object)
+    if residency_manager.pending_set.get() is .Some(set) { Mtl.remove_allocation(set, object) }
+    for residency in residency_manager.residencies { Mtl.remove_allocation(residency.set, object) }
+}
+
+fn ResidencyManager.clear(mut residency_manager: ResidencyManager, issued: u64, oldest: u64) needs { Live } {
+    residency_manager.resident_releases.empty(mut residency_manager.pending_releases, issued, true)
+    residency_manager.other_releases.empty(mut residency_manager.pending_releases, issued, false)
+    let (kept, changed): (u64, bool) = (0, residency_manager.residencies.any({ residency => residency.serial < oldest }))
+    for i in 0..residency_manager.pending_releases.len() {
+        let gone = residency_manager.pending_releases[i]
+        if gone.serial < oldest {
+            if gone.is_resident {
+                residency_manager.evict(gone.object)
+                changed = true
+            }
+            Mtl.release(gone.object)
+        } else {
+            residency_manager.pending_releases[kept] = gone
+            kept += 1
+        }
+    }
+    residency_manager.pending_releases.truncate(kept)
+    if changed { residency_manager.host(oldest) }
+}
+
+fn ReleaseQueue.new() -> ReleaseQueue needs { Live } { ReleaseQueue { list: Mtl.new_array(Mtl.array_class()) } }
+
+fn ReleaseQueue.another(release_queue: ReleaseQueue) -> ReleaseQueue needs { Live } { ReleaseQueue { list: release_queue.list.borrow().retain() } }
+
+fn ReleaseQueue.close(move release_queue: ReleaseQueue) needs { Live } {
+    let ReleaseQueue { list } = release_queue
+    list.release()
+}
+
+fn ReleaseQueue.leave<T>(release_queue: ReleaseQueue, object: aion.objc.Ref<T>) needs { Live } { release_later(release_queue.list.borrow(), object) }
+
+fn release_later<T>(list: aion.objc.Ref<NSMutableArray>, object: aion.objc.Ref<T>) needs { Live } {
+    Mtl.add_object(list, object.any())
+    Mtl.release(object.any())
+}
+
+fn ReleaseQueue.empty(release_queue: ReleaseQueue, mut pending_releases: Vec<PendingRelease>, serial: u64, is_resident: bool) needs { Live } {
+    let list = release_queue.list.borrow()
+    let count = Mtl.objects(list)
+    if count == 0 { return }
+    for i in 0..count { pending_releases.push(PendingRelease { object: Mtl.retain(Mtl.object_at(list, i)), serial, is_resident }) }
+    Mtl.remove_objects(list)
+}

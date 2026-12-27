@@ -1,0 +1,108 @@
+namespace aion.web
+
+const MAX_DYNAMIC_OFFSETS: u64 = 8
+const UNIFORM_ALIGNMENT_ROWS: u64 = 16
+
+@derive(Copy, Eq)
+struct DrawCommand {
+    pipeline: aion.wasm.Ref
+    texture: aion.wasm.Ref = aion.wasm.NOTHING
+    blocks: aion.wasm.Ref = aion.wasm.NOTHING
+    lists: aion.wasm.Ref = aion.wasm.NOTHING
+    indices: aion.wasm.Ref = aion.wasm.NOTHING
+    short: bool = false
+    count: u32
+    instance_count: u32 = 1
+    first: u32 = 0
+    base: u32 = 0
+    from: u32 = 0
+    dynamic_offset_count: u32 = 0
+    dynamic_offsets: [u32; 8] = [0; 8]
+    tile: [u16; 4] = [0; 4]
+    masks: bool = false
+}
+
+fn tile_rect(tile: aion.scene.Tile) -> [u16; 4] { [tile.x.to_u16(), tile.y.to_u16(), tile.width.to_u16(), tile.height.to_u16()] }
+
+fn DrawCommand.has_viewport(s: DrawCommand) -> bool { s.tile[2] > 0 }
+
+fn play(on: aion.wasm.Ref, draw_commands: [DrawCommand], start: u64, turns: aion.wasm.Ref, size: (u32, u32), taped: bool, mends: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let last = DrawCommand { pipeline: aion.wasm.NOTHING, count: 0 }
+    for i in 0..draw_commands.len {
+        let next = draw_commands[i]
+        if next.tile != last.tile {
+            let area: [u16; 4] = if next.has_viewport() { next.tile } else { [0, 0, size.0.to_u16(), size.1.to_u16()] }
+            let room: [aion.wasm.Arg; 6] = [.Num(area[0].to_f64()), .Num(area[1].to_f64()), .Num(area[2].to_f64()), .Num(area[3].to_f64()), .Num(0.0), .Num(1.0)]
+            if mends { call_method(on, .setScissorRect, room[..4])? } else { call_method(on, .setViewport, room)? }
+        }
+        if next.pipeline != last.pipeline { call_method(on, .setPipeline, [.Of(next.pipeline)])? }
+        if next.texture.is_none() { next.texture = last.texture } else if next.texture != last.texture { call_method(on, .setBindGroup, [.Num(aion.shade.TEXTURE_GROUP.to_f64()), .Of(next.texture)])? }
+        if next.blocks.is_none() {
+            next.blocks = last.blocks
+            next.dynamic_offsets = last.dynamic_offsets
+        } else if taped || next.blocks != last.blocks || next.dynamic_offsets != last.dynamic_offsets {
+            call_method(on, .setBindGroup, [
+                .Num(aion.shade.UNIFORM_GROUP.to_f64()), .Of(next.blocks), .Of(turns), .Num(((start + i) * MAX_DYNAMIC_OFFSETS).to_f64()), .Num(next.dynamic_offset_count.to_f64()),
+            ])?
+        }
+        if next.lists.is_none() { next.lists = last.lists } else if next.lists != last.lists { call_method(on, .setBindGroup, [.Num(aion.shade.STORAGE_GROUP.to_f64()), .Of(next.lists)])? }
+        if next.indices.is_none() {
+            next.indices = last.indices
+            next.short = last.short
+            call_method(on, .draw, [.Num(next.count.to_f64()), .Num(next.instance_count.to_f64()), .Num(next.first.to_f64()), .Num(next.from.to_f64())])?
+        } else {
+            if next.indices != last.indices || next.short != last.short { call_method(on, .setIndexBuffer, [.Of(next.indices), .Word(if next.short { .uint16 } else { .uint32 })])? }
+            call_method(on, .drawIndexed, [.Num(next.count.to_f64()), .Num(next.instance_count.to_f64()), .Num(next.first.to_f64()), .Num(next.base.to_f64()), .Num(next.from.to_f64())])?
+        }
+        last = next
+    }
+}
+
+struct CommandList {
+    output_rows: Vec<[f32; 4]>
+    rows: Vec<[f32; 4]>
+    instances: Vec<(u32, u32)>
+    pool: GrowingBuffer
+    draw_commands: Vec<DrawCommand>
+    dynamic_offsets: Vec<u32>
+    numbers: aion.wasm.Ref
+    bytes: aion.wasm.Ref
+    room: u64
+}
+
+fn CommandList.new(overlaid: bool) -> CommandList {
+    CommandList { output_rows: output_rows(overlaid), rows: [], instances: [], pool: GrowingBuffer.new(UNIFORM_USAGE + STORAGE_USAGE), draw_commands: [], dynamic_offsets: [], numbers: aion.wasm.NOTHING, bytes: aion.wasm.NOTHING, room: 0 }
+}
+
+fn CommandList.begin(mut l: CommandList) {
+    l.rows.clear()
+    l.rows.append_copy(l.output_rows)
+    l.instances.clear()
+    l.draw_commands.clear()
+}
+
+fn CommandList.add_rows(mut l: CommandList, rows: [[f32; 4]], whole: u64) -> u32 {
+    let at = l.rows.len()
+    for row in rows { l.rows.push(row) }
+    while l.rows.len() < at + whole || l.rows.len() % UNIFORM_ALIGNMENT_ROWS != 0 { l.rows.push([0.0; 4]) }
+    (at * 16).to_u32()
+}
+
+fn CommandList.add_instances(mut l: CommandList, frame: aion.scene.Frame, first: u64, rows: u32) {
+    while l.instances.len() < frame.rows.len() { l.instances.push((0, 0)) }
+    if l.instances[first].1 < rows { l.instances[first] = (l.add_rows(frame.rows.view_of()[first..first + rows.to_u64()], 0), rows) }
+}
+
+fn CommandList.write(mut l: CommandList, mut resources: GpuResources, mut uploader: StagingUploader) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { l.pool.fill(mut resources, mut uploader, .Rows(l.rows), l.rows.len() * 16)? }
+
+fn CommandList.upload_offsets(mut l: CommandList, mut resources: GpuResources) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    l.dynamic_offsets.clear()
+    for draw_command in l.draw_commands { for turn in draw_command.dynamic_offsets { l.dynamic_offsets.push(turn) } }
+    if l.dynamic_offsets.is_empty() { return }
+    if l.dynamic_offsets.len() > l.room {
+        l.room = l.dynamic_offsets.len() * 2
+        l.numbers = resources.retain(aion.wasm.create(.Uint32Array, [.Num(l.room.to_f64())])?)
+        l.bytes = resources.retain(aion.wasm.create(.Uint8Array, [.Of(l.numbers.get(.buffer)?)])?)
+    }
+    aion.wasm.Browser.upload(l.bytes, 0, .Words(l.dynamic_offsets))?
+}

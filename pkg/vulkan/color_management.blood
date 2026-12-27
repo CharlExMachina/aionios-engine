@@ -1,0 +1,233 @@
+namespace aion.vulkan
+
+const PQ_WHITE: f64 = 203.0
+const PQ_PEAK: u64 = 10_000
+const REQUIRED_COLOR_FEATURES: [Color; 4] = [.Intent(PERCEPTUAL), .Skill(PARAMETRIC), .Curve(PQ), .Primaries(BT2020)]
+
+@derive(Eq, Show)
+enum Color {
+    Intent(u32)
+    Skill(u32)
+    Curve(u32)
+    Primaries(u32)
+    Complete
+    Preferred
+    Ready { round: u64, own: bool }
+    Failed { round: u64, reason: str }
+    White { round: u64, nits: u32 }
+    Peak { round: u64, nits: u32 }
+    Told { round: u64 }
+}
+
+@derive(Copy, Eq, Show)
+enum HdrSupport {
+    Standard
+    Ready
+    Bright
+}
+
+@derive(Eq, Show)
+enum HdrOutcome {
+    Off
+    Unmanaged
+    Unspoken
+    Untold
+    Declined(aion.present.Decline)
+    Refused(str)
+    Granted
+}
+
+@derive(Copy)
+struct ImageDescription {
+    proxy: Proxy
+    view: aion.color.View
+}
+
+struct ColorManagement {
+    preferences: aion.present.Preferences
+    manager: Option<Proxy>
+    surface_feedback: Option<Proxy>
+    surface: Option<Proxy>
+    supported: Vec<Color>
+    generation: u64
+    preferred_description: Option<Proxy>
+    information_requests: Vec<Proxy>
+    reference_white: u32
+    peak: u32
+    pending_description: Option<ImageDescription>
+    hdr_description: Option<ImageDescription>
+    applied: Option<ImageDescription>
+    previous: Option<ImageDescription>
+    retired: Vec<Proxy>
+    outcome: HdrOutcome
+    deep_color: bool
+    changed: bool
+}
+
+fn ColorManagement.new(preferences: aion.present.Preferences, manager: Option<Proxy>) -> ColorManagement {
+    ColorManagement {
+        preferences
+        outcome: if !preferences.hdr { .Off } else if manager.is_some() { .Untold } else { .Unmanaged }
+        manager
+        surface_feedback: .None
+        surface: .None
+        supported: []
+        generation: 0
+        preferred_description: .None
+        information_requests: []
+        reference_white: 0
+        peak: 0
+        pending_description: .None
+        hdr_description: .None
+        applied: .None
+        previous: .None
+        retired: []
+        deep_color: false
+        changed: false
+    }
+}
+
+fn ColorManagement.close(move color_management: ColorManagement) needs { Client } {
+    let ColorManagement { manager, surface_feedback, surface, preferred_description, information_requests, pending_description, hdr_description, retired, .. } = color_management
+    for optional in [surface, surface_feedback, preferred_description, manager] { if optional is .Some(proxy) { proxy.destroy(0, 1) } }
+    for optional in [pending_description, hdr_description] { if optional is .Some(description) { description.proxy.destroy(0, 1) } }
+    for proxy in retired { proxy.destroy(0, 1) }
+    for proxy in information_requests { Client.destroy(proxy.at) }
+}
+
+fn ColorManagement.supports(color_management: ColorManagement, wanted: Color) -> bool { color_management.supported.view_of().any({ s => s == wanted }) }
+
+fn ColorManagement.hdr_support(color_management: ColorManagement) -> HdrSupport {
+    if color_management.manager.is_none() || color_management.outcome is .Unspoken { return .Standard }
+    if color_management.hdr_description.is_some() { .Bright } else { .Ready }
+}
+
+fn ColorManagement.update(mut color_management: ColorManagement, connection: Connection, surface: Proxy, move color: Color) -> bool needs { Client, Raw } {
+    let bright = color_management.hdr_description.is_some()
+    let round = color_management.generation
+    match color {
+        .Complete => color_management.begin(connection, surface),
+        .Preferred => color_management.request_feedback(connection),
+        .Ready { round: r, own: false } => { if r == round { color_management.request_preferred(connection) } }
+        .Ready { round: r, own: true } => { if r == round { color_management.accept() } }
+        .Failed { round: r, reason } => { if r == round { color_management.finish(.Refused(reason.clone())) } }
+        .White { round: r, nits } => { if r == round { color_management.reference_white = nits } }
+        .Peak { round: r, nits } => { if r == round { color_management.peak = nits } }
+        .Told { round: r } => { if r == round { color_management.negotiate(connection) } }
+        .Intent(_) | .Skill(_) | .Curve(_) | .Primaries(_) => color_management.supported.push(color),
+    }
+    color_management.hdr_description.is_some() != bright
+}
+
+fn ColorManagement.begin(mut color_management: ColorManagement, connection: Connection, surface: Proxy) needs { Client, Raw } {
+    let .Some(manager) = color_management.manager else { return }
+    if !REQUIRED_COLOR_FEATURES.all({ need => color_management.supports(need) }) { return color_management.finish(.Unspoken) }
+    color_management.surface_feedback = .Some(
+        manager.create(GET_COLOR_FEEDBACK, connection.interfaces.color_feedback, [0, surface.at.raw]).with_listener(connection.ring, COLOR_FEEDBACK) catch { problem => return color_management.finish(.Refused(problem.format())) },
+    )
+    color_management.request_feedback(connection)
+}
+
+fn ColorManagement.request_feedback(mut color_management: ColorManagement, connection: Connection) needs { Client, Raw } {
+    let .Some(watcher) = color_management.surface_feedback else { return }
+    if color_management.preferred_description.take() is .Some(proxy) { proxy.destroy(0, 1) }
+    if color_management.pending_description.take() is .Some(description) { description.proxy.destroy(0, 1) }
+    color_management.generation += 1
+    color_management.preferred_description = .Some(
+        watcher.create(GET_PREFERRED, connection.interfaces.description, [0]).with_listener(connection.ring, PREFERRED | color_management.generation << KIND_BITS) catch { problem => return color_management.finish(.Refused(problem.format())) },
+    )
+}
+
+fn ColorManagement.request_preferred(mut color_management: ColorManagement, connection: Connection) needs { Client, Raw } {
+    let .Some(proxy) = color_management.preferred_description.take() else { return }
+    defer proxy.destroy(0, 1)
+    color_management.information_requests.push(
+        proxy.create(GET_INFORMATION, connection.interfaces.information, [0]).with_listener(connection.ring, INFORMATION | color_management.generation << KIND_BITS) catch { problem => return color_management.finish(.Refused(problem.format())) },
+    )
+}
+
+fn ColorManagement.disable_hdr(mut color_management: ColorManagement, connection: Connection) needs { Client, Raw } {
+    color_management.preferences.hdr = false
+    color_management.request_feedback(connection)
+}
+
+fn ColorManagement.toggle(mut color_management: ColorManagement, connection: Connection) needs { Client, Raw } {
+    if color_management.surface_feedback.is_none() { return }
+    color_management.preferences.hdr = !color_management.preferences.hdr
+    color_management.request_feedback(connection)
+}
+
+fn ColorManagement.enable_hdr(mut color_management: ColorManagement, connection: Connection) -> Option<str> needs { Client, Raw } {
+    if color_management.manager.is_none() { return .Some(NO_COLOR_MANAGEMENT.clone()) }
+    if color_management.surface_feedback.is_none() { return .Some(color_management.unavailable_reason()) }
+    if !color_management.preferences.hdr || color_management.hdr_description.is_some() { color_management.toggle(connection) }
+    if !color_management.preferences.hdr || color_management.reference_white == 0 { return .None }
+    let _ = color_management.select_format() catch { why => return .Some(why.message()) }
+    .None
+}
+
+fn ColorManagement.supports_hdr(color_management: ColorManagement) -> bool {
+    if color_management.hdr_description.is_some() { return true }
+    if color_management.surface_feedback.is_none() || color_management.reference_white == 0 { return false }
+    let headroom = aion.present.headroom(color_management.reference_white.to_f64(), color_management.peak.to_f64());
+    (try aion.present.Preferences { hdr: true, ..color_management.preferences }.select(headroom, .Pq2020, PQ_WHITE)).is_ok()
+}
+
+fn ColorManagement.select_format(color_management: ColorManagement) -> aion.present.Selection fails { aion.present.Decline } {
+    let paper_white = if color_management.supports(.Skill(LUMINANCES)) { color_management.reference_white.to_f64() } else { PQ_WHITE }
+    color_management.preferences.select(aion.present.headroom(color_management.reference_white.to_f64(), color_management.peak.to_f64()), .Pq2020, paper_white)?
+}
+
+fn ColorManagement.negotiate(mut color_management: ColorManagement, connection: Connection) needs { Client, Raw } {
+    let .Some(manager) = color_management.manager else { return }
+    if !color_management.preferences.hdr { return color_management.finish(.Off) }
+    let selection = color_management.select_format() catch { why => return color_management.finish(.Declined(why)) }
+    color_management.pending_description = .Some(ImageDescription { proxy: color_management.describe(manager, connection, selection) catch { problem => return color_management.finish(.Refused(problem.format())) }, view: selection.view })
+}
+
+fn ColorManagement.describe(color_management: ColorManagement, manager: Proxy, connection: Connection, selection: aion.present.Selection) -> Proxy needs { Client, Raw } fails { Error } {
+    let peak = selection.peak_nits.round().to_u64()
+    let sheet = manager.create(CREATE_PARAMETRIC, connection.interfaces.creator, [0])
+    sheet.request(SET_CURVE, [PQ.to_u64()])
+    sheet.request(SET_PRIMARIES, [BT2020.to_u64()])
+    if color_management.supports(.Skill(LUMINANCES)) { sheet.request(SET_LUMINANCES, [0, PQ_PEAK, color_management.reference_white.to_u64()]) }
+    if color_management.supports(.Skill(MASTERING)) { sheet.request(SET_MASTERING_LUMINANCE, [0, peak]) }
+    sheet.request(SET_MAX_LUMINANCE, [peak])
+    sheet.replace_with(CREATE_DESCRIPTION, connection.interfaces.description, [0]).with_listener(connection.ring, DESCRIPTION | color_management.generation << KIND_BITS)?
+}
+
+fn ColorManagement.accept(mut color_management: ColorManagement) {
+    let made = color_management.pending_description.take()
+    color_management.finish(.Granted)
+    color_management.hdr_description = made
+}
+
+fn ColorManagement.finish(mut color_management: ColorManagement, move outcome: HdrOutcome) {
+    for old in [color_management.pending_description.take(), color_management.hdr_description.take()] { if old is .Some(description) { color_management.retired.push(description.proxy) } }
+    color_management.outcome = outcome
+    color_management.changed = true
+}
+
+fn ColorManagement.apply_description(mut color_management: ColorManagement, connection: Connection, surface: Proxy, description: Option<ImageDescription>) needs { Client } {
+    let applied = color_management.applied_address()
+    color_management.retired.retain({ proxy => {
+        if proxy.at != applied { proxy.destroy(0, 1) }
+        proxy.at == applied
+    } })
+    color_management.previous = color_management.applied
+    color_management.set_description(connection, surface, description)
+}
+
+fn ColorManagement.restore_description(mut color_management: ColorManagement, connection: Connection, surface: Proxy) needs { Client } { color_management.set_description(connection, surface, color_management.previous) }
+
+fn ColorManagement.applied_address(color_management: ColorManagement) -> aion.vk.Address { if color_management.applied is .Some(description) { description.proxy.at } else { aion.vk.Address {} } }
+
+fn ColorManagement.set_description(mut color_management: ColorManagement, connection: Connection, surface: Proxy, description: Option<ImageDescription>) needs { Client } {
+    let .Some(manager) = color_management.manager else { return }
+    let applied = color_management.applied_address()
+    color_management.applied = description
+    if color_management.applied_address() == applied { return }
+    let label = color_management.surface ?? manager.create(GET_COLOR_SURFACE, connection.interfaces.color_surface, [0, surface.at.raw])
+    color_management.surface = .Some(label)
+    if description is .Some(t) { label.request(SET_DESCRIPTION, [t.proxy.at.raw, PERCEPTUAL.to_u64()]) } else { label.request(UNSET_DESCRIPTION, []) }
+}

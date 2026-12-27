@@ -1,0 +1,166 @@
+namespace aion.audio.spatial
+
+const TAPS: u64 = 256
+const RUN: u64 = 16
+const PIECE: u64 = 1_024
+const TABLE: u64 = (HRTF_DIRECTIONS + 1) * PIECE
+const START: f32 = 26.0
+const SCALE: f32 = 0.00048828125
+const NONE: u16 = std.u16.MAX
+
+@derive(Copy)
+@repr(C)
+struct Triangle {
+    corners: [u16; 3]
+    beside: [u16; 3]
+    rows: [f32; 9]
+}
+
+@repr(C)
+struct Hrtf {
+    late: [f32; 442]
+    power: [f32; 442]
+    triangles: [Triangle; 878]
+}
+
+@derive(Copy)
+struct HrtfWeight { corner: u64, part: f32 }
+
+struct Reader { at: u64 }
+
+@overflow(wrap)
+fn Reader.bits(mut r: Reader, count: u64) -> u64 {
+    let (word, off) = (r.at >> 6, r.at & 63)
+    let low = HRTF_DATA[word] >> off
+    let whole = if off + count > 64 { low | HRTF_DATA[word + 1] << 64 - off } else { low }
+    r.at += count
+    whole & (1 << count) - 1
+}
+
+@overflow(wrap)
+fn Reader.zeros(mut r: Reader) -> u64 {
+    let count: u64 = 0
+    while r.bits(1) == 0 { count += 1 }
+    count
+}
+
+fn Reader.signed(mut r: Reader) -> f64 {
+    let word = r.bits(16).to_f64()
+    if word < 32768.0 { word } else { word - 65536.0 }
+}
+
+fn Reader.float(mut r: Reader) -> f32 { std.f32.from_bits(r.bits(32).to_u32()) }
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+fn inverse_matrix(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 9] {
+    let (p, q, s) = (cross(b, c), cross(c, a), cross(a, b))
+    let whole = dot3(p, a)
+    let out: [f32; 9] = [0.0; 9]
+    for k in 0..3 {
+        out[k] = p[k] / whole
+        out[3 + k] = q[k] / whole
+        out[6 + k] = s[k] / whole
+    }
+    out
+}
+
+fn degrees(angle: f64) -> f64 { angle * std.f64.PI / 180.0 }
+
+@overflow(wrap)
+fn read_impulse_response(mut r: Reader, step: f32) -> [f32; 512] {
+    let x: [f32; 512] = [0.0; 512]
+    for run in 0..TAPS / RUN {
+        let low = r.bits(5)
+        for i in 0..RUN {
+            let high = r.zeros()
+            let code = high << low | r.bits(low)
+            let size = (code + 1 >> 1).to_f32() * step * SCALE
+            x[run * RUN + i] = if code & 1 == 0 { size } else { 0.0 - size }
+        }
+    }
+    x
+}
+
+fn link_neighbors(mut triangles: [Triangle; 878]) {
+    let edges: Vec<u16> = Vec.filled(HRTF_DIRECTIONS * HRTF_DIRECTIONS, NONE)
+    for f in 0..HRTF_TRIANGLES {
+        let c = triangles[f].corners
+        for k in 0..3 { edges[c[(k + 1) % 3].to_u64() * HRTF_DIRECTIONS + c[(k + 2) % 3].to_u64()] = f.to_u16() }
+    }
+    for f in 0..HRTF_TRIANGLES {
+        let c = triangles[f].corners
+        for k in 0..3 { triangles[f].beside[k] = edges[c[(k + 2) % 3].to_u64() * HRTF_DIRECTIONS + c[(k + 1) % 3].to_u64()] }
+    }
+}
+
+fn power(piece: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for x in piece { sum += x.to_f64() * x.to_f64() }
+    sum.to_f32()
+}
+
+fn Hrtf.new() -> Hrtf { Hrtf { late: [0.0; 442], power: [0.0; 442], triangles: [Triangle { corners: [0; 3], beside: [0; 3], rows: [0.0; 9] }; 878] } }
+
+fn Hrtf.open(mut hrtf: Hrtf, twiddles: Twiddles, mut table: [f32]) requires table.len == TABLE {
+    let r = Reader { at: 64 }
+    let directions: Vec<[f32; 3]> = []
+    for _ in 0..HRTF_DIRECTIONS {
+        let (aside, high) = (degrees(r.bits(16).to_f64() / 100.0), degrees(r.signed() / 100.0))
+        let (s, c) = aion.libm.sin_cos(aside)
+        let (up, flat) = aion.libm.sin_cos(high)
+        directions.push([(flat * c).to_f32(), (flat * s).to_f32(), up.to_f32()])
+    }
+    for i in 0..HRTF_DIRECTIONS { hrtf.late[i] = r.float() }
+    let steps: Vec<f32> = [r.float() for _ in 0..2 * HRTF_DIRECTIONS]
+    let areas: Vec<f64> = Vec.filled(HRTF_DIRECTIONS, 0.0)
+    for f in 0..HRTF_TRIANGLES {
+        let c = [r.bits(16), r.bits(16), r.bits(16)]
+        let (p, q, s) = (directions[c[0]], directions[c[1]], directions[c[2]])
+        hrtf.triangles[f].corners = [c[0].to_u16(), c[1].to_u16(), c[2].to_u16()]
+        hrtf.triangles[f].rows = inverse_matrix(p, q, s)
+        let area = dot3(cross(p, q), s) / (1.0 + dot3(p, q) + dot3(q, s) + dot3(s, p))
+        for k in c { areas[k] += area.to_f64() }
+    }
+    link_neighbors(mut hrtf.triangles)
+    let (seen, spare, whole) = (Spectrum.zero(), Spectrum.zero(), 0.0f64)
+    for area in areas { whole += area }
+    for i in 0..HRTF_DIRECTIONS {
+        for side in 0..2 {
+            twiddles.forward(read_impulse_response(mut r, steps[2 * i + side]), mut seen, mut spare)
+            let at = i * PIECE + side * 512
+            for k in 0..256 {
+                table[at + k] = seen.re[k]
+                table[at + 256 + k] = seen.im[k]
+            }
+        }
+        hrtf.power[i] = power(table[i * PIECE..(i + 1) * PIECE])
+        hrtf.power[HRTF_DIRECTIONS] += hrtf.power[i] * (areas[i] / whole).to_f32()
+        for k in 0..PIECE { table[HRTF_DIRECTIONS * PIECE + k] += table[i * PIECE + k] * (areas[i] / whole).to_f32() }
+    }
+}
+
+@overflow(wrap)
+fn Hrtf.seek(h: Hrtf, mut at: u32, direction: [f32; 3], mut out: [HrtfWeight], part: f32) requires out.len == 3 {
+    for _ in 0..HRTF_TRIANGLES {
+        let triangle = h.triangles[at.to_u64()]
+        let share: [f32; 3] = [0.0; 3]
+        let (least, side) = (-1.0e-6f32, 3u64)
+        for k in 0..3 {
+            share[k] = triangle.rows[3 * k] * direction[0] + triangle.rows[3 * k + 1] * direction[1] + triangle.rows[3 * k + 2] * direction[2]
+            if share[k] < least {
+                least = share[k]
+                side = k
+            }
+        }
+        if side < 3 {
+            at = triangle.beside[side].to_u32()
+            continue
+        }
+        let sum = share[0] + share[1] + share[2]
+        for k in 0..3 { out[k] = HrtfWeight { corner: triangle.corners[k].to_u64(), part: share[k] / sum * part } }
+        return
+    }
+}

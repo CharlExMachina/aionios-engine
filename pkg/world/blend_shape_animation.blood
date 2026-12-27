@@ -1,0 +1,137 @@
+namespace aion.world
+
+@derive(Copy)
+pub struct BlendShape { priv owner: aion.scene.Span, priv name: u64 }
+
+pub struct BlendShapeWeights { pub weights: Vec<(BlendShape, f32)> = [] }
+
+struct Keyframes { times: Vec<(u64, aion.pack.AnimationStream)> = [] }
+
+struct BlendShapeSources { changes: Vec<Vec<u8>> = [], names: Vec<str> = [] }
+
+struct BlendShapeRuntime { used_rows: u64 = 1, reserved_rows: u64 = 0, instances: Vec<BlendShapeInstance> = [] }
+
+struct BlendShapeInstance {
+    mesh: u32
+    names: Vec<u64>
+    rest_weights: Vec<f32>
+    clip_weights: Vec<Option<aion.scene.Weights>>
+    max_offset: f32
+    count: u32
+    weights: Vec<f32> = []
+    second_weights: Vec<f32> = []
+    scales: Vec<[f32; 2]>
+    slots: Vec<BlendShapeSlot> = []
+}
+
+fn rest_pose_clip(joints: u32, rest: Vec<aion.scene.Bone>, like: Option<u32>) -> Clip {
+    let bones: Vec<aion.scene.Bone> = []
+    if aion.world.shader_features.ADD_DECAL && like.is_some() { return Clip { seconds: 1.0, loops: false, joints, bones, like } }
+    for j in 0..joints.to_u64() {
+        let bone = if rest.is_empty() { aion.scene.Bone { rows: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] } } else { rest[j] }
+        bones.push(bone)
+        bones.push(bone)
+    }
+    Clip { seconds: 1.0, loops: false, joints, bones, still: if aion.world.shader_features.ADD_DECAL { .Some(0) } else { .None } }
+}
+
+fn BlendShapeSources.add_mesh(mut sources: BlendShapeSources, mesh_index: u32, keys: aion.pack.AnimationStream, vertices: [aion.scene.Vertex]) -> BlendShapeInstance {
+    let names: Vec<u64> = []
+    let data: Vec<u8> = []
+    for shape in keys.shapes {
+        let known = sources.names.find_index({ name => name == shape.name })
+        names.push(known ?? sources.names.len())
+        if known.is_none() { sources.names.push(shape.name.clone()) }
+    }
+    for v in 0..vertices.len {
+        data.push_u32_le(keys.starts[v] + keys.starts.len().to_u32())
+        for x in vertices[v].normalized().normal { data.push_u32_le(x.to_bits()) }
+    }
+    data.push_u32_le(keys.starts[vertices.len] + keys.starts.len().to_u32())
+    for _ in 0u64..3 { data.push_u32_le(0) }
+    for i in 0..keys.changes.len() / aion.pack.BLEND_SHAPE_DELTA_BYTES {
+        data.push_bytes(keys.changes[i * aion.pack.BLEND_SHAPE_DELTA_BYTES..(i + 1) * aion.pack.BLEND_SHAPE_DELTA_BYTES])
+        data.push_u16_le(0)
+    }
+    sources.changes.push(data)
+    BlendShapeInstance {
+        mesh: mesh_index
+        names
+        rest_weights: [shape.weight for shape in keys.shapes]
+        scales: [[shape.position, shape.normal] for shape in keys.shapes]
+        clip_weights: keys.clips.clone()
+        max_offset: keys.reach
+        count: (keys.starts.len() - 1).to_u32()
+    }
+}
+
+pub fn Assets.blend_shape(s: Assets, model: Model, name: str) -> BlendShape fails { aion.scene.Error } {
+    if !aion.world.shader_features.BLEND_SHAPES { fail aion.scene.Error { reason: "The model has no blend shapes. Export $name with the model" } }
+    let names: Vec<str> = []
+    for instance in s.features.blend_shapes[0].instances {
+        if !model.skinned_nodes.of(s.skinned_nodes.nodes).any({ node => node.mesh == instance.mesh }) { continue }
+        for i in instance.names {
+            if s.blend_shapes.blend_shapes[0].names[i] == name { return BlendShape { owner: model.skinned_nodes, name: i } }
+            if !names.contains(s.blend_shapes.blend_shapes[0].names[i]) { names.push(s.blend_shapes.blend_shapes[0].names[i].clone()) }
+        }
+    }
+    fail aion.scene.Error { reason: if names.is_empty() { "The model has no blend shapes. Export $name with the model" } else { "The model has no blend shape $name. It has ${std.text.join(names, ", ")}" } }
+}
+
+fn Model.accepts(m: Model, shapes: [(BlendShape, f32)]) -> bool {
+    for pair in shapes {
+        if pair.0.owner.start != m.skinned_nodes.start || pair.0.owner.count != m.skinned_nodes.count || !(pair.1 >= -std.f32.MAX && pair.1 <= std.f32.MAX) { return false }
+    }
+    true
+}
+
+fn BlendShapeInstance.sample(f: BlendShapeInstance, motion: (ModelClip, f32), mut out: [f32]) {
+    let (clip, time) = motion
+    if f.clip_weights[clip.clip.to_u64()] is .Some(w) {
+        let t = time / clip.seconds
+        w.sample((if clip.loops { t - t.floor() } else { t.clamp(0.0, 1.0) }) * clip.seconds, mut out)
+    } else { for i in 0..out.len { out[i] = f.rest_weights[i] } }
+}
+
+fn BlendShapeInstance.set_weights(mut f: BlendShapeInstance, clips: [(ModelClip, f32)], share: f32, shapes: [(BlendShape, f32)]) -> f32 {
+    let (weights, other) = (std.mem.take(mut f.weights), std.mem.take(mut f.second_weights))
+    weights.clear()
+    weights.append_copy(f.rest_weights)
+    if !clips.is_empty() {
+        f.sample(clips[clips.len - 1], mut weights.slice_mut(0, f.rest_weights.len()))
+        if share < 1.0 {
+            other.clear()
+            other.append_copy(f.rest_weights)
+            f.sample(clips[clips.len - 2], mut other.slice_mut(0, f.rest_weights.len()))
+            let part = share.max(0.0)
+            for i in 0..weights.len() { weights[i] = other[i] * (1.0 - part) + weights[i] * part }
+        }
+    }
+    for (shape, weight) in shapes { for i in 0..f.names.len() { if f.names[i] == shape.name { weights[i] = weight } } }
+    let far: f32 = 1.0
+    for weight in weights { far = far.max(weight.abs()) }
+    f.weights = weights
+    f.second_weights = other
+    far
+}
+
+fn World.draw_blend_shapes(mut w: World, node: SkinnedNode, transform: aion.scene.Transform, clips: [(ModelClip, f32)], share: f32, shapes: [(BlendShape, f32)], receiver: u8) -> bool {
+    let .Some(i) = w.features.blend_shapes[0].instances.find_index({ instance => instance.mesh == node.mesh }) else { return false }
+    let scale = w.features.blend_shapes[0].instances[i].set_weights(clips, share, shapes)
+    let own = w.tinted_transform(node, transform)
+    let mesh_index = node.mesh
+    let (sphere, animated_instance) = if clips.is_empty() {
+        w.animated_instance(own, w.instances[mesh_index.to_u64()].playbacks[node.has_moved.count], 0.0)
+    } else if share >= 1.0 {
+        let to = clips[clips.len - 1]
+        w.animated_instance(own, w.clip_playback(mesh_index, to.0), to.1)
+    } else {
+        let (from, to) = (clips[clips.len - 2], clips[clips.len - 1])
+        w.blend_clips(own, w.clip_playback(mesh_index, from.0), from.1, w.clip_playback(mesh_index, to.0), to.1, share)
+    }
+    sphere[3] *= scale
+    let seat = w.instances[mesh_index.to_u64()].instances.len()
+    w.features.blend_shapes[0].update_slot(i, seat)
+    w.add_animated_instance(mesh_index, sphere, animated_instance, receiver)
+    true
+}

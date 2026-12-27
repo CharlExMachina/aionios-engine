@@ -1,0 +1,125 @@
+namespace aion.web
+
+priv const ROWS_PER_LOAD: u64 = 3
+priv const MIN_ROWS: u32 = 8
+priv const UPLOAD_WIDTH: u64 = aion.shaders.buffer_upload.WIDE.to_u64()
+priv const UPLOAD_WORDS: u64 = aion.shaders.buffer_upload.WORDS.to_u64()
+
+@derive(Copy)
+struct BufferCopy { into: aion.wasm.Ref, at: u64, from: u64, words: u64 }
+
+fn BufferCopy.pixels(l: BufferCopy) -> u64 { (l.words + UPLOAD_WORDS - 1) / UPLOAD_WORDS }
+
+fn BufferCopy.rows(l: BufferCopy) -> u64 { (l.pixels() + UPLOAD_WIDTH - 1) / UPLOAD_WIDTH }
+
+struct StagingUploader {
+    pipeline: u64
+    staging_layout: u64
+    destination_layout: u64
+    destination_groups: Vec<(aion.wasm.Ref, aion.wasm.Ref)>
+    load_buffer: aion.wasm.Ref
+    resources: GpuResources
+    pass_descriptor: aion.wasm.Ref
+    rows: u32
+    staging_buffer: aion.wasm.Ref
+    mapped_range: aion.wasm.Ref
+    copies: Vec<BufferCopy>
+    written_bytes: u64
+    in_flight: Vec<aion.wasm.Ref>
+}
+
+fn StagingUploader.new(gpu: Gpu) -> StagingUploader {
+    let none = aion.wasm.NOTHING
+    StagingUploader { pipeline: 0, staging_layout: 0, destination_layout: 0, destination_groups: [], load_buffer: none, resources: GpuResources.new(gpu), pass_descriptor: none, rows: 0, staging_buffer: none, mapped_range: none, copies: [], written_bytes: 0, in_flight: [] }
+}
+
+fn StagingUploader.open(mut f: StagingUploader, mut resources: GpuResources, mut pipelines: PipelineCache) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    f.staging_layout = pipelines.layouts.find(mut resources, [.StorageBuffer { slot: aion.shaders.buffer_upload.STAGING.to_u32(), visibility: .Pixels }])?
+    f.destination_layout = pipelines.layouts.find(mut resources, [.WritableStorageBuffer { slot: aion.shaders.buffer_upload.DESTINATION.to_u32() }])?
+    f.pipeline = pipelines.request(PipelineDescriptor { vertex: "aion.shaders.buffer_upload.upload_vertex", fragment: "aion.shaders.buffer_upload.upload_fragment", into: .Some(.Cover), cuts: true, groups: [0, 0, f.staging_layout, f.destination_layout] })
+    f.load_buffer = resources.mapped(UPLOAD_WORDS, STORAGE_USAGE)?
+}
+
+fn StagingUploader.is_mapped(f: StagingUploader) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { f.load_buffer.get(.mapState)?.equals(.Word(.mapped))? }
+
+fn StagingUploader.close(mut f: StagingUploader) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    f.drop_groups()
+    f.resources.release()?
+}
+
+fn StagingUploader.drop_groups(mut f: StagingUploader) needs { aion.wasm.Browser } {
+    for (_, group) in f.destination_groups { aion.wasm.Browser.free(group) }
+    f.destination_groups.clear()
+}
+
+fn StagingUploader.begin(mut f: StagingUploader, mut resources: GpuResources, bytes: u64, loads: u64) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    f.copies.clear()
+    f.written_bytes = 0
+    f.staging_buffer = resources.mapped(bytes + loads * ROWS_PER_LOAD * 4, STORAGE_USAGE)?
+    f.mapped_range = window(f.staging_buffer)?
+    f.mapped_range.number(.length)? > 0.0
+}
+
+fn StagingUploader.write(mut f: StagingUploader, into: aion.wasm.Ref, at: u64, data: aion.wasm.Block, bytes: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if bytes == 0 { return }
+    aion.wasm.Browser.upload(f.mapped_range, f.written_bytes, data)?
+    f.copies.push(BufferCopy { into, at: at / 4, from: f.written_bytes / 4, words: bytes / 4 })
+    f.written_bytes += bytes
+}
+
+fn StagingUploader.grow_target(mut f: StagingUploader) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let rows = f.copies.fold(0u64) { most, copy => std.num.max(most, copy.rows()) }.to_u32()
+    if rows <= f.rows { return }
+    f.resources.release()?
+    f.rows = std.num.max(rows, std.num.max(f.rows * 2, MIN_ROWS))
+    let sheet = aion.wasm.record([(.loadOp, .Word(.clear)), (.storeOp, .Word(.discard)), (.view, .Of(f.resources.render_target(.Cover, (aion.shaders.buffer_upload.WIDE, f.rows), 1)?))])?
+    f.pass_descriptor = f.resources.retain(aion.wasm.record([(.colorAttachments, array_of([.Of(sheet)])?)])?)
+}
+
+fn StagingUploader.bind_group(mut f: StagingUploader, gpu: Gpu, pipelines: PipelineCache, into: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if f.destination_groups.find_index({ each => each.0 == into }) is .Some(i) { return f.destination_groups[i].1 }
+    let group = create_bind_group(gpu, pipelines.layouts.made[f.destination_layout], [(aion.shaders.buffer_upload.DESTINATION.to_u32(), object_of([(.buffer, .Of(into))])?)])?
+    f.destination_groups.push((into, group))
+    group
+}
+
+fn StagingUploader.begin_pass(f: StagingUploader, pipelines: PipelineCache, hold: aion.wasm.Ref, encoder: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let pass = encoder.call(.beginRenderPass, [.Of(f.pass_descriptor)])?
+    call_method(pass, .setPipeline, [.Of(pipelines.pipeline(f.pipeline))])?
+    call_method(pass, .setBindGroup, [.Num(aion.shade.STORAGE_GROUP.to_f64()), .Of(hold)])?
+    pass
+}
+
+fn StagingUploader.flush(mut f: StagingUploader, gpu: Gpu, pipelines: PipelineCache, encoder: aion.wasm.Ref, timestamp_pass: Option<TimestampPass>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let rows: Vec<u32> = []
+    for copy in f.copies { for word in [copy.at, copy.words, copy.from] { rows.push(word.to_u32()) } }
+    aion.wasm.Browser.upload(f.mapped_range, f.written_bytes, .Words(rows))?
+    call_method(f.staging_buffer, .unmap, [])?
+    f.in_flight.push(f.staging_buffer)
+    f.grow_target()?
+    let hold = create_bind_group(gpu, pipelines.layouts.made[f.staging_layout], [(aion.shaders.buffer_upload.STAGING.to_u32(), object_of([(.buffer, .Of(f.staging_buffer))])?)])?
+    if timestamp_pass is .Some(s) { s.assign_to(f.pass_descriptor, s.opens)? }
+    let pass = f.begin_pass(pipelines, hold, encoder)?
+    if timestamp_pass is .Some(s) { s.assign_to(f.pass_descriptor, aion.wasm.NOTHING)? }
+    let tides: Vec<(aion.wasm.Ref, u64)> = []
+    for i in 0..f.copies.len() {
+        let copy = f.copies[i]
+        let tide = tides.find_index({ each => each.0 == copy.into })
+        if tide is .Some(t) && copy.at < tides[t].1 {
+            call_method(pass, .end, [])?
+            pass = f.begin_pass(pipelines, hold, encoder)?
+            tides.clear()
+            tide = .None
+        }
+        if tide is .Some(t) { tides[t].1 = copy.at + copy.words } else { tides.push((copy.into, copy.at + copy.words)) }
+        call_method(pass, .setBindGroup, [.Num(aion.shade.WRITABLE_STORAGE_GROUP.to_f64()), .Of(f.bind_group(gpu, pipelines, copy.into)?)])?
+        call_method(pass, .setScissorRect, [.Num(0.0), .Num(0.0), .Num(std.num.min(copy.pixels(), UPLOAD_WIDTH).to_f64()), .Num(copy.rows().to_f64())])?
+        call_method(pass, .draw, [.Num(3.0), .Num(1.0), .Num(0.0), .Num((f.written_bytes / 4 + i * ROWS_PER_LOAD).to_f64())])?
+    }
+    call_method(pass, .end, [])?
+    aion.wasm.Browser.free(hold)
+}
+
+fn await_submit(gpu: Gpu, era: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { listen_promise(gpu.queue.call(.onSubmittedWorkDone, [])?, .Landed, .Unheard, era)? }
+
+fn StagingUploader.on_mapped(mut f: StagingUploader, mut resources: GpuResources) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } { resources.drop(f.in_flight.remove(0) catch { std.NotFound => return })? }

@@ -1,0 +1,303 @@
+namespace aion.world.area_shadows
+
+pub const TILE_COPY: u64 = 2
+pub const MIP_ATLAS_WIDTH: u32 = 1024
+pub const MIP_ATLAS_HEIGHT: u32 = 512
+pub const MIP_SCALE: u32 = 4
+priv const BORDER: f32 = 2.0
+priv const MAP_BORDER: f32 = 3.0
+priv const DEPTH_EPSILON: f32 = 1.002
+priv const DEPTH_TOLERANCE: f32 = 1.02
+priv const SLOPE_BIAS: f32 = 0.5
+priv const MIN_SLOPE_BIAS: f32 = 10.0
+priv const MAX_SLOPE_BIAS: f32 = 40.0
+priv const MIN_PENUMBRA_TEXELS: f32 = 0.3
+priv const SEARCH_SCALE: f32 = 0.5
+priv const MAX_SEARCH_TEXELS: f32 = 4.0
+priv const STEP_SHARPNESS: f32 = 1000000000000.0
+
+@repr(C) @derive(Copy, shade.UniformRows)
+pub struct TileCopyParams { pub tile: simd<f32, 4>, pub map: simd<f32, 4> }
+
+pub fn mip_origin(rung: u32) -> simd<f32, 2> {
+    if rung == 0 { return shade.vec2(0.0, 0.0) }
+    shade.vec2((MIP_ATLAS_WIDTH - (MIP_ATLAS_WIDTH * 2 >> rung)).to_f32(), 0.0)
+}
+
+fn splat4(v: f32) -> simd<f32, 4> { shade.vec4(v, v, v, v) }
+
+fn max_component(v: simd<f32, 4>) -> f32 { v.lane(0).max(v.lane(1)).max(v.lane(2)).max(v.lane(3)) }
+
+fn component_sum(v: simd<f32, 4>) -> f32 { v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3) }
+
+fn min_component(v: simd<f32, 4>) -> f32 { -max_component(-v) }
+
+fn nearer_weight(v: simd<f32, 4>, middle: f32) -> simd<f32, 4> { ((v - middle) * STEP_SHARPNESS).clamp(0.0, 1.0) }
+
+@derive(Copy)
+struct ShadowTexel { face_uv: simd<f32, 2>, cell: simd<f32, 2>, depth: f32 }
+
+fn wrap_cube_face(at: simd<f32, 2>, part: simd<f32, 2>) -> ShadowTexel {
+    if at.lane(0).abs().max(at.lane(1).abs()) <= 1.0 { return ShadowTexel { face_uv: at, cell: part, depth: 1.0 } }
+    let sign: f32 = if part.lane(0) > 0.0 { -1.0 } else { 1.0 }
+    let right = at.lane(0) * sign
+    let up = -at.lane(1)
+    let toward = shade.vec3(up, right, sign)
+    if part.lane(1) < 0.5 { toward = shade.vec3(sign, up, right) } else { if part.lane(1) < 1.5 { toward = shade.vec3(right, sign, up) } }
+    let turned = aion.world.light.cube_face(toward, toward).ray
+    let deep = turned.lane(2).abs()
+    let away: f32 = if turned.lane(2) < 0.0 { -1.0 } else { 1.0 }
+    ShadowTexel { face_uv: shade.vec2(turned.lane(0) * away, -turned.lane(1)) / deep, cell: shade.vec2(if away < 0.0 { 1.0 } else { 0.0 }, turned.lane(3)), depth: deep }
+}
+
+fn atlas_position(s: ShadowTexel, tile: simd<f32, 2>, side: f32, rim: f32) -> simd<f32, 2> { tile + (s.cell + 0.5) * side + s.face_uv * (side * 0.5 - rim) }
+
+fn gather_depths(at: simd<f32, 2>, part: simd<f32, 2>, static: shade.Texture, moving: shade.Texture, point: shade.Sampler, map: simd<f32, 4>) -> simd<f32, 4> {
+    let texel = wrap_cube_face(at, part)
+    let casts = map.lane(3).to_u32()
+    let near = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if (casts & 1) != 0 { near = static.gather(point, atlas_position(texel, shade.xy(map), map.lane(2), MAP_BORDER) / static.size()) }
+    if (casts & 2) != 0 { near = near.max(splat4(moving.read(shade.to_uvec2(atlas_position(texel, shade.xy(map) * 0.5, map.lane(2) * 0.5, MAP_BORDER))).lane(0))) }
+    near * texel.depth
+}
+
+fn face_index(position: simd<f32, 4>, tile: simd<f32, 4>) -> simd<f32, 2> {
+    let faces = (shade.xy(position) - shade.xy(tile)) / tile.lane(2)
+    shade.vec2(faces.lane(0).floor(), faces.lane(1).floor())
+}
+
+fn face_offset(position: simd<f32, 4>, tile: simd<f32, 4>, part: simd<f32, 2>) -> simd<f32, 2> { shade.xy(position) - shade.xy(tile) - (part + 0.5) * tile.lane(2) }
+
+pub fn downsample_shadow_fragment(position: simd<f32, 4>, static_light_shadows: shade.Texture, dynamic_light_shadows: shade.Texture, point: shade.Sampler, tile_copy: TileCopyParams) -> simd<f32, 4> {
+    let part = face_index(position, tile_copy.tile)
+    let at = face_offset(position, tile_copy.tile, part)
+    let half = tile_copy.tile.lane(2) * 0.5 - BORDER
+    let a = gather_depths((at + shade.vec2(-0.25, -0.25)) / half, part, static_light_shadows, dynamic_light_shadows, point, tile_copy.map)
+    let b = gather_depths((at + shade.vec2(0.25, -0.25)) / half, part, static_light_shadows, dynamic_light_shadows, point, tile_copy.map)
+    let c = gather_depths((at + shade.vec2(-0.25, 0.25)) / half, part, static_light_shadows, dynamic_light_shadows, point, tile_copy.map)
+    let d = gather_depths((at + shade.vec2(0.25, 0.25)) / half, part, static_light_shadows, dynamic_light_shadows, point, tile_copy.map)
+    let near = max_component(a.max(b).max(c.max(d)))
+    let far = min_component(a.min(b).min(c.min(d)))
+    let middle = (near + far) * 0.5
+    let e = nearer_weight(a, middle)
+    let f = nearer_weight(b, middle)
+    let g = nearer_weight(c, middle)
+    let h = nearer_weight(d, middle)
+    let count = component_sum(e + f + g + h)
+    if near <= far || count >= 16.0 { return shade.vec4(near, near, near, 1.0) }
+    let closer = component_sum(a * e + b * f + c * g + d * h)
+    shade.vec4(near, closer / count, (component_sum(a + b + c + d) - closer) / (16.0 - count), count / 16.0)
+}
+
+fn read_mip(at: simd<f32, 2>, part: simd<f32, 2>, copies: shade.Texture, map: simd<f32, 4>) -> simd<f32, 4> {
+    let texel = wrap_cube_face(at, part)
+    copies.read(shade.to_uvec2(atlas_position(texel, shade.xy(map), map.lane(2), BORDER))) * shade.vec4(texel.depth, texel.depth, texel.depth, 1.0)
+}
+
+@derive(Copy)
+struct PenumbraSearch { first: simd<f32, 2>, texel_size: f32, last: f32, cell: simd<f32, 2>, crosses_edges: u32, tile_map: simd<f32, 4> }
+
+@derive(Copy)
+struct TexelRow { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4> }
+
+@derive(Copy)
+struct Texels3x3 { a: TexelRow, b: TexelRow, c: TexelRow }
+
+fn penumbra_search(position: simd<f32, 4>, tile_copy: TileCopyParams) -> PenumbraSearch {
+    let part = face_index(position, tile_copy.tile)
+    let half = tile_copy.tile.lane(2) * 0.5 - BORDER
+    let center = face_offset(position, tile_copy.tile, part)
+    let first = (center - 0.5) / half
+    let pace = 1.0 / (tile_copy.tile.lane(3) * half)
+    let last = tile_copy.tile.lane(3) - 0.5
+    if center.lane(0).abs().max(center.lane(1).abs()) + 0.5 > half { return PenumbraSearch { first, texel_size: pace, last, cell: part, crosses_edges: 1, tile_map: tile_copy.map } }
+    let start = atlas_position(ShadowTexel { face_uv: first, cell: part, depth: 1.0 }, shade.xy(tile_copy.map), tile_copy.map.lane(2), BORDER)
+    PenumbraSearch { first: start, texel_size: pace * (tile_copy.map.lane(2) * 0.5 - BORDER), last, cell: part, crosses_edges: 0, tile_map: tile_copy.map }
+}
+
+fn read_texel(x: f32, y: f32, a: PenumbraSearch, copies: shade.Texture) -> simd<f32, 4> { copies.read(shade.to_uvec2(a.first + shade.vec2(x, y) * a.texel_size)) }
+
+fn read_wrapped_texel(x: f32, y: f32, a: PenumbraSearch, copies: shade.Texture) -> simd<f32, 4> { read_mip(a.first + shade.vec2(x, y) * a.texel_size, a.cell, copies, a.tile_map) }
+
+fn texel_offsets(k: u32, a: PenumbraSearch) -> simd<f32, 4> { (shade.vec3(0.5, 1.5, 2.5) + (k * 3).to_f32()).min(shade.splat3(a.last)) }
+
+fn read_3x3(across: u32, down: u32, a: PenumbraSearch, copies: shade.Texture) -> Texels3x3 {
+    let x = texel_offsets(across, a)
+    let y = texel_offsets(down, a)
+    if a.crosses_edges == 0 {
+        return Texels3x3 {
+            a: TexelRow { a: read_texel(x.lane(0), y.lane(0), a, copies), b: read_texel(x.lane(1), y.lane(0), a, copies), c: read_texel(x.lane(2), y.lane(0), a, copies) }
+            b: TexelRow { a: read_texel(x.lane(0), y.lane(1), a, copies), b: read_texel(x.lane(1), y.lane(1), a, copies), c: read_texel(x.lane(2), y.lane(1), a, copies) }
+            c: TexelRow { a: read_texel(x.lane(0), y.lane(2), a, copies), b: read_texel(x.lane(1), y.lane(2), a, copies), c: read_texel(x.lane(2), y.lane(2), a, copies) }
+        }
+    }
+    Texels3x3 {
+        a: TexelRow { a: read_wrapped_texel(x.lane(0), y.lane(0), a, copies), b: read_wrapped_texel(x.lane(1), y.lane(0), a, copies), c: read_wrapped_texel(x.lane(2), y.lane(0), a, copies) }
+        b: TexelRow { a: read_wrapped_texel(x.lane(0), y.lane(1), a, copies), b: read_wrapped_texel(x.lane(1), y.lane(1), a, copies), c: read_wrapped_texel(x.lane(2), y.lane(1), a, copies) }
+        c: TexelRow { a: read_wrapped_texel(x.lane(0), y.lane(2), a, copies), b: read_wrapped_texel(x.lane(1), y.lane(2), a, copies), c: read_wrapped_texel(x.lane(2), y.lane(2), a, copies) }
+    }
+}
+
+fn row_nearest(r: TexelRow) -> f32 { r.a.lane(0).max(r.b.lane(0)).max(r.c.lane(0)) }
+
+fn row_farthest(r: TexelRow) -> f32 { r.a.lane(2).min(r.b.lane(2)).min(r.c.lane(2)) }
+
+fn split_depths(own: simd<f32, 4>, middle: f32) -> simd<f32, 4> {
+    let share = shade.vec4(own.lane(3), 1.0 - own.lane(3), 0.0, 0.0)
+    let deep = shade.vec4(own.lane(1), own.lane(2), 0.0, 0.0)
+    let closer = share * nearer_weight(deep, middle)
+    let other = share - closer
+    shade.vec4(component_sum(closer * deep), component_sum(other * deep), component_sum(closer), component_sum(other))
+}
+
+fn split_row(r: TexelRow, middle: f32, counts: simd<f32, 4>) -> simd<f32, 4> { split_depths(r.a, middle) * counts.lane(0) + split_depths(r.b, middle) * counts.lane(1) + split_depths(r.c, middle) * counts.lane(2) }
+
+fn texel_weights(k: u32, a: PenumbraSearch) -> simd<f32, 4> { (shade.vec3(0.5, -0.5, -1.5) - (k * 3).to_f32() + a.last).clamp(0.0, 1.0) }
+
+pub fn downsample_mip_fragment(position: simd<f32, 4>, shadow_mips_or_layer_color_map: shade.Texture, tile_copy: TileCopyParams) -> simd<f32, 4> {
+    let a = penumbra_search(position, tile_copy)
+    let threes = (tile_copy.tile.lane(3).to_u32() + 2) / 3
+    let near: f32 = 0.0
+    let far: f32 = 1.0
+    for y in 0..threes {
+        for x in 0..threes {
+            let own = read_3x3(x, y, a, shadow_mips_or_layer_color_map)
+            near = near.max(row_nearest(own.a)).max(row_nearest(own.b).max(row_nearest(own.c)))
+            far = far.min(row_farthest(own.a)).min(row_farthest(own.b).min(row_farthest(own.c)))
+        }
+    }
+    if near <= far { return shade.vec4(near, near, near, 1.0) }
+    let middle = (near + far) * 0.5
+    let sums = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for y in 0..threes {
+        let down = texel_weights(y, a)
+        for x in 0..threes {
+            let own = read_3x3(x, y, a, shadow_mips_or_layer_color_map)
+            let across = texel_weights(x, a)
+            sums = sums + split_row(own.a, middle, across) * down.lane(0) + split_row(own.b, middle, across) * down.lane(1) + split_row(own.c, middle, across) * down.lane(2)
+        }
+    }
+    if sums.lane(3) <= 0.0 || sums.lane(2) <= 0.0 { return shade.vec4(near, near, near, 1.0) }
+    shade.vec4(near, sums.lane(0) / sums.lane(2), sums.lane(1) / sums.lane(3), sums.lane(2) / (sums.lane(2) + sums.lane(3)))
+}
+
+fn mip_level(cells: f32, last: u32) -> u32 { cells.max(1.0).log2().min(last.to_f32()).to_u32() }
+
+@derive(Copy)
+struct PenumbraFilter { uv: simd<f32, 2>, slope: simd<f32, 2>, receiver_depth: f32, ray_length: f32, light_angle: f32, tile_corner: simd<f32, 2>, cell: simd<f32, 2>, tile_size: f32, last: u32 }
+
+@derive(Copy)
+struct TileCopyVarying { corner: simd<f32, 2>, spot: simd<f32, 2>, half: f32 }
+
+fn mip_tile(c: PenumbraFilter, rung: u32) -> TileCopyVarying {
+    let share = 1.0 / (1u32 << rung).to_f32()
+    let cells = c.tile_size * share
+    let half = cells * 0.5 - BORDER
+    TileCopyVarying { corner: mip_origin(rung) + c.tile_corner * share + c.cell * cells, spot: c.uv * half + cells * 0.5, half }
+}
+
+fn penumbra_filter(p: aion.world.light.ShadingPoint, off: simd<f32, 4>, code: u32, size: f32, flat: f32, near: f32) -> PenumbraFilter {
+    let size_class = code >> aion.world.light.TILE_SIZE_SHIFT & 3
+    let most = (128 >> size_class).to_f32()
+    let normal = shade.xyz(p.normal)
+    let ray = normal * p.terminator_offset.min(aion.world.light.highest(off.abs()) / most) - off
+    let way = aion.world.light.cube_face(ray, normal)
+    let deep = way.ray.lane(2).abs()
+    let back = way.ray.lane(2) < 0.0
+    let sign: f32 = if back { -1.0 } else { 1.0 }
+    let at = shade.vec2(way.ray.lane(0) * sign, -way.ray.lane(1)) / deep
+    let own = near / deep
+    let steep = shade.mix1(MIN_SLOPE_BIAS, MAX_SLOPE_BIAS, flat) * own
+    PenumbraFilter {
+        uv: at
+        slope: (shade.vec2(way.normal.lane(0) * sign, -way.normal.lane(1)) * (near / shade.dot(normal, ray).min(-0.0001))).clamp(-steep, steep)
+        receiver_depth: own
+        ray_length: (1.0 + shade.dot2(at, at)).sqrt()
+        light_angle: size / near
+        tile_corner: shade.vec2((code >> aion.world.light.TILE_X_SHIFT & 31).to_f32() * 32.0, (code >> aion.world.light.TILE_Y_SHIFT & 63).to_f32() * 16.0)
+        cell: shade.vec2(if back { 1.0 } else { 0.0 }, way.ray.lane(3))
+        tile_size: most
+        last: 3 - size_class
+    }
+}
+
+fn gather_mip(rung: u32, at: simd<f32, 2>, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    if rung == 0 { return bindings.shadow_mips_or_layer_color_map.gather(bindings.point, at / shade.vec2(MIP_ATLAS_WIDTH.to_f32(), MIP_ATLAS_WIDTH.to_f32())) }
+    bindings.coarser.gather(bindings.point, at / shade.vec2(MIP_ATLAS_WIDTH.to_f32(), MIP_ATLAS_HEIGHT.to_f32()))
+}
+
+@derive(Copy)
+struct Texels4x4 { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4> }
+
+fn read_4x4(rung: u32, at: simd<f32, 2>, bindings: aion.world.light.Bindings) -> Texels4x4 {
+    let a = shade.to_uvec2(at)
+    let b = shade.to_uvec2(at + shade.vec2(1.0, 0.0))
+    let c = shade.to_uvec2(at + shade.vec2(0.0, 1.0))
+    let d = shade.to_uvec2(at + shade.vec2(1.0, 1.0))
+    if rung == 0 { return Texels4x4 { a: bindings.shadow_mips_or_layer_color_map.read(a), b: bindings.shadow_mips_or_layer_color_map.read(b), c: bindings.shadow_mips_or_layer_color_map.read(c), d: bindings.shadow_mips_or_layer_color_map.read(d) } }
+    Texels4x4 { a: bindings.coarser.read(a), b: bindings.coarser.read(b), c: bindings.coarser.read(c), d: bindings.coarser.read(d) }
+}
+
+fn find_penumbra(c: PenumbraFilter, bindings: aion.world.light.Bindings) -> f32 {
+    let half = c.tile_size * 0.5 - BORDER
+    let steep = (c.slope.lane(0).abs() + c.slope.lane(1).abs()) * SLOPE_BIAS
+    let wide: f32 = 9.0
+    for _ in 0u32..2 {
+        let rung = mip_level(wide * half * 2.0, c.last)
+        let tile_copy_varying = mip_tile(c, rung)
+        let depths = gather_mip(rung, tile_copy_varying.corner + tile_copy_varying.spot, bindings)
+        let near = max_component(depths)
+        if near <= c.receiver_depth * DEPTH_EPSILON { return -1.0 }
+        if rung == 0 {
+            let aside = shade.vec2((tile_copy_varying.spot.lane(0) - 0.5).floor(), (tile_copy_varying.spot.lane(1) - 0.5).floor()) + 0.5 - tile_copy_varying.spot
+            let own = shade.vec4(aside.lane(0), aside.lane(0) + 1.0, aside.lane(0) + 1.0, aside.lane(0)) * c.slope.lane(0) + shade.vec4(aside.lane(1) + 1.0, aside.lane(1) + 1.0, aside.lane(1), aside.lane(1)) * c.slope.lane(1)
+            if max_component(depths - (own / tile_copy_varying.half + c.receiver_depth) * DEPTH_EPSILON) <= steep / tile_copy_varying.half { return -1.0 }
+        }
+        wide = wide.min(c.light_angle * c.ray_length * (near - c.receiver_depth * DEPTH_EPSILON))
+    }
+    wide
+}
+
+fn filter_mip(c: PenumbraFilter, level: u32, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let tile_copy_varying = mip_tile(c, level)
+    let low = tile_copy_varying.spot - 0.5
+    let first = shade.vec2(low.lane(0).floor(), low.lane(1).floor())
+    let part = low - first
+    let tilt = c.slope * (DEPTH_TOLERANCE / tile_copy_varying.half)
+    let least = c.receiver_depth * DEPTH_TOLERANCE + (c.slope.lane(0).abs() + c.slope.lane(1).abs()) * (SLOPE_BIAS / tile_copy_varying.half)
+    let cells = read_4x4(level, tile_copy_varying.corner + first, bindings)
+    weighted_depths(cells.a, -part, tilt, least) + weighted_depths(cells.b, shade.vec2(1.0, 0.0) - part, tilt, least) + weighted_depths(cells.c, shade.vec2(0.0, 1.0) - part, tilt, least) + weighted_depths(cells.d, 1.0 - part, tilt, least)
+}
+
+fn weighted_depths(depths: simd<f32, 4>, aside: simd<f32, 2>, tilt: simd<f32, 2>, least: f32) -> simd<f32, 4> {
+    let limit = least + shade.dot2(aside, tilt)
+    let near: f32 = if depths.lane(1) > limit { depths.lane(3) } else { 0.0 }
+    let far: f32 = if depths.lane(2) > limit { 1.0 - depths.lane(3) } else { 0.0 }
+    let weight = (1.0 - aside.lane(0).abs()) * (1.0 - aside.lane(1).abs())
+    let some = (weight + 0.05) * near
+    let more = (weight + 0.05) * far
+    shade.vec3(weight * (near + far), some * depths.lane(1) + more * depths.lane(2), some + more)
+}
+
+pub fn area_shadow(p: aion.world.light.ShadingPoint, off: simd<f32, 4>, code: u32, size: f32, flat: f32, bindings: aion.world.light.Bindings) -> simd<f32, 4> {
+    let c = penumbra_filter(p, off, code, size, flat, bindings.light_grid.size.lane(3))
+    let half = c.tile_size * 0.5 - BORDER
+    let wide = find_penumbra(c, bindings)
+    if wide < 0.0 { return shade.vec4(1.0, 1.0, 0.0, 0.0) }
+    if wide * half <= MIN_PENUMBRA_TEXELS { return shade.vec4(1.0, 0.0, 0.0, 0.0) }
+    let level = mip_level(wide * half * 2.0, c.last)
+    let seen = filter_mip(c, level, bindings)
+    if seen.lane(2) <= 0.002 { return shade.vec4(1.0, 0.0, 0.0, 0.0) }
+    let cells = c.light_angle * (seen.lane(1) / seen.lane(2) - c.receiver_depth) * half
+    let share = shade.smoothstep(MIN_PENUMBRA_TEXELS, 1.0, cells)
+    if share <= 0.0 { return shade.vec4(1.0, 0.0, 0.0, 0.0) }
+    let step = cells.max(1.0).log2().min(c.last.to_f32())
+    let low = step.to_u32()
+    let high = if low < c.last { low + 1 } else { low }
+    let fine = seen.lane(0)
+    let coarse = seen.lane(0)
+    if low != level { fine = filter_mip(c, low, bindings).lane(0) }
+    if high != level { coarse = filter_mip(c, high, bindings).lane(0) }
+    let reach = (cells * SEARCH_SCALE).min(MAX_SEARCH_TEXELS)
+    shade.vec4(1.0 - shade.mix1(fine, coarse, step - low.to_f32()), share, shade.saturate1(reach / MIN_PENUMBRA_TEXELS - 1.0), c.receiver_depth + reach / (c.light_angle * half))
+}

@@ -1,16 +1,16 @@
 namespace aion.audio
 
-const PLACES: u64 = 1_024
-const BINS: u64 = 1_280
-const SILENT: f32 = 0.0000316
-const KEPT: f32 = 1.19
-const HOLD_STEP: f32 = 0.25
-const STOP_BLOCKS: u32 = 4
+const MAX_ACTIVE_VOICES: u64 = 1_024
+const LOUDNESS_BINS: u64 = 1_280
+const SILENCE_THRESHOLD: f32 = 0.0000316
+const ACTIVE_VOICE_BONUS: f32 = 1.19
+const PAUSE_FADE_STEP: f32 = 0.25
+const STOP_FADE_BLOCKS: u32 = 4
 const LONGEST_WAIT: u32 = 75
 
 @derive(Copy)
 @repr(C)
-struct Player {
+struct MixVoice {
     id: u64 = 0
     wave: u64 = 0
     frames: u64 = 0
@@ -25,53 +25,53 @@ struct Player {
     bend: f64 = 0.0
     pitch: f64 = 1.0
     to_pitch: f64 = 1.0
-    kind: Kind = .Whole
+    kind: SourceKind = .Decoded
     channels: u32 = 1
-    group: u32 = 0
-    fade: u32 = 0
-    glide: u32 = 0
+    bus: u32 = 0
+    volume_ramp: u32 = 0
+    pitch_ramp: u32 = 0
     chunk: u32 = 0
-    rank: u32 = 0
+    audibility: u32 = 0
     heard: u32 = 0
     wait: u32 = 0
     then: u32 = 0
     volume: f32 = 0.0
     to_volume: f32 = 0.0
     gain: f32 = 1.0
-    hold: f32 = 1.0
+    pause_gain: f32 = 1.0
     level: f32 = 0.0
-    aim: f32 = 0.0
+    target_gain: f32 = 0.0
     peak: f32 = 1.0
     loops: bool = false
     turned: bool = false
-    held: bool = false
-    ends: bool = false
+    is_paused: bool = false
+    is_stopping: bool = false
     fresh: bool = true
     known: bool = false
 }
 
 @derive(Copy)
 @repr(C)
-struct Band {
+struct BusState {
     volume: f32 = 1.0
     to_volume: f32 = 1.0
     level: f32 = 1.0
     to_level: f32 = 1.0
     pitch: f64 = 1.0
     to_pitch: f64 = 1.0
-    fade: u32 = 0
-    glide: u32 = 0
-    held: bool = false
-    rests: bool = true
+    volume_ramp: u32 = 0
+    pitch_ramp: u32 = 0
+    is_paused: bool = false
+    pauses_with_game: bool = true
 }
 
 @repr(C)
 pub struct Mixer {
-    players: [Player; 1024]
-    bands: [Band; 16]
+    voices: [MixVoice; 1024]
+    buses: [BusState; 16]
     used: u64
     heard: u64
-    rest: u32
+    game_pause: u32
     loud: f32
     to_loud: f32
     muted: bool
@@ -80,31 +80,31 @@ pub struct Mixer {
     right: [f32; 128]
     fresh: [f32; 128]
     bins: [u16; 1280]
-    bench: Bench
+    resampler: Resampler
     limiter: Limiter
 }
 
 @derive(Copy, Eq, Show)
-pub struct Tally {
+pub struct MixStats {
     pub playing: u64
     pub heard: u64
     pub starved: u64
     pub least_gain: f32
 }
 
-fn bands() -> [Band; 16] {
-    let all: [Band; 16] = [Band {}; 16]
-    all[MENU.id.to_u64()].rests = false
+fn buses() -> [BusState; 16] {
+    let all: [BusState; 16] = [BusState {}; 16]
+    all[MENU.id.to_u64()].pauses_with_game = false
     all
 }
 
 pub fn Mixer.new() -> Mixer {
     Mixer {
-        players: [Player {}; 1024]
-        bands: bands()
+        voices: [MixVoice {}; 1024]
+        buses: buses()
         used: 0
         heard: Settings {}.max_voices.to_u64()
-        rest: 0
+        game_pause: 0
         loud: 1.0
         to_loud: 1.0
         muted: false
@@ -113,163 +113,163 @@ pub fn Mixer.new() -> Mixer {
         right: [0.0; 128]
         fresh: [0.0; 128]
         bins: [0; 1280]
-        bench: Bench { raw: [0.0; 2048], dense: [0.0; 4096], fine: [0.0; 2048], odd: [0.0; 1024], rows: rows() }
+        resampler: Resampler { raw: [0.0; 2048], dense: [0.0; 4096], fine: [0.0; 2048], odd: [0.0; 1024], rows: resampler_filter() }
         limiter: Limiter.new()
     }
 }
 
-pub fn Mixer.tally(m: Mixer) -> Tally {
+pub fn Mixer.stats(m: Mixer) -> MixStats {
     let (playing, heard) = (0u64, 0u64)
     for i in 0..m.used {
-        if m.players[i].id == 0 { continue }
+        if m.voices[i].id == 0 { continue }
         playing += 1
-        if m.players[i].level > 0.0 { heard += 1 }
+        if m.voices[i].level > 0.0 { heard += 1 }
     }
-    Tally { playing, heard, starved: m.starved, least_gain: m.limiter.least }
+    MixStats { playing, heard, starved: m.starved, least_gain: m.limiter.least }
 }
 
 pub fn Mixer.starved(m: Mixer) -> u64 { m.starved }
 
-fn blend(from: f32, to: f32, left: u32) -> f32 { if left <= 1 { to } else { from + (to - from) / left.to_f32() } }
+fn ramp_step(from: f32, to: f32, left: u32) -> f32 { if left <= 1 { to } else { from + (to - from) / left.to_f32() } }
 
-fn glided(from: f64, to: f64, left: u32) -> f64 { if left <= 1 { to } else { from + (to - from) / left.to_f64() } }
+fn ramp_step64(from: f64, to: f64, left: u32) -> f64 { if left <= 1 { to } else { from + (to - from) / left.to_f64() } }
 
-fn Mixer.free(mut m: Mixer) -> u64 {
-    for i in 0..m.used { if m.players[i].id == 0 { return i } }
-    if m.used < PLACES {
+fn Mixer.free_voice(mut m: Mixer) -> u64 {
+    for i in 0..m.used { if m.voices[i].id == 0 { return i } }
+    if m.used < MAX_ACTIVE_VOICES {
         m.used += 1
         return m.used - 1
     }
-    let (least, at) = (m.players[0].rank, 0u64)
-    for i in 1..PLACES {
-        if m.players[i].rank < least {
-            least = m.players[i].rank
+    let (least, at) = (m.voices[0].audibility, 0u64)
+    for i in 1..MAX_ACTIVE_VOICES {
+        if m.voices[i].audibility < least {
+            least = m.voices[i].audibility
             at = i
         }
     }
     at
 }
 
-fn Mixer.start<A: Around>(mut m: Mixer, mut around: A, c: Command, tell: (u64, u64) -> ()) {
-    let rounds = c.on != 0 && !(c.kind is .Stream)
+fn Mixer.start<A: Spatializer>(mut m: Mixer, mut around: A, c: Command, tell: (u64, u64) -> ()) {
+    let rounds = c.flag != 0 && !(c.source is .Streamed)
     if c.from >= c.frames && !rounds {
-        if c.kind is .Stream { tell(c.wave, DONE) }
+        if c.source is .Streamed { tell(c.buffer, STREAM_FINISHED) }
         return
     }
-    let at = m.free()
-    let old = m.players[at]
-    if old.id != 0 && old.kind is .Stream { tell(old.wave, DONE) }
-    let volume = aion.scene.within(c.to, aion.scene.VOLUMES).to_f32()
-    let pitch = aion.scene.within(c.pitch, aion.scene.PITCHES)
-    m.players[at] = Player {
+    let at = m.free_voice()
+    let old = m.voices[at]
+    if old.id != 0 && old.kind is .Streamed { tell(old.wave, STREAM_FINISHED) }
+    let volume = aion.scene.clamp_or_min(c.to, aion.scene.VOLUME_RANGE).to_f32()
+    let pitch = aion.scene.clamp_or_min(c.pitch, aion.scene.PITCH_RANGE)
+    m.voices[at] = MixVoice {
         id: c.id
-        wave: c.wave
+        wave: c.buffer
         frames: c.frames
         delay: c.delay
         length: c.length
         laps: if rounds { 0 } else { c.from / LAP }
         at: (c.from % if rounds { c.frames } else { LAP }).to_i64() << 32
-        step: stepped(pitch * m.bands[c.group.to_u64()].pitch)
+        step: pitch_step(pitch * m.buses[c.bus.to_u64()].pitch)
         since: c.at
-        heard: (c.from / BLOCK).to_u32()
+        heard: (c.from / BLOCK_FRAMES).to_u32()
         begin: c.begin
-        bend: c.bend
+        bend: c.pitch_slope
         pitch
         to_pitch: pitch
-        kind: c.kind
+        kind: c.source
         channels: c.channels
-        group: c.group
+        bus: c.bus
         volume
         to_volume: volume
-        gain: aion.scene.within(c.gain, aion.scene.VOLUMES).to_f32()
-        loops: c.on != 0
+        gain: aion.scene.clamp_or_min(c.gain, aion.scene.VOLUME_RANGE).to_f32()
+        loops: c.flag != 0
         turned: c.from >= c.frames
-        hold: if c.from > 0 { 0.0 } else { 1.0 }
+        pause_gain: if c.from > 0 { 0.0 } else { 1.0 }
     }
-    Around.begin(mut around, at, c)
+    Spatializer.start_voice(mut around, at, c)
 }
 
-fn stepped(pitch: f64) -> i64 { (aion.scene.within(pitch, aion.scene.PITCHES) * 4294967296.0).round().to_i64() }
+fn pitch_step(pitch: f64) -> i64 { (aion.scene.clamp_or_min(pitch, aion.scene.PITCH_RANGE) * 4294967296.0).round().to_i64() }
 
-pub fn Mixer.obey<A: Around>(mut m: Mixer, mut around: A, c: Command, tell: (u64, u64) -> ()) {
-    match c.act {
+pub fn Mixer.command<A: Spatializer>(mut m: Mixer, mut around: A, c: Command, tell: (u64, u64) -> ()) {
+    match c.kind {
         .Play => m.start(mut around, c, tell),
-        .Heard => m.heard = aion.scene.within(c.to, HEARD).to_u64(),
-        .Ceiling => m.limiter.ceiling = linear(aion.scene.within(c.to, CEILING)),
-        .Release => m.limiter.release = per_step(aion.scene.within(c.to, RELEASE)),
-        .Pause => m.rest = c.on,
-        .Mute => m.muted = c.on != 0,
-        .Level => {
+        .MaxVoices => m.heard = aion.scene.clamp_or_min(c.to, MAX_VOICES_RANGE).to_u64(),
+        .LimiterCeiling => m.limiter.ceiling = linear(aion.scene.clamp_or_min(c.to, LIMITER_CEILING_RANGE)),
+        .LimiterRelease => m.limiter.release = smoothing_factor(aion.scene.clamp_or_min(c.to, LIMITER_RELEASE_RANGE)),
+        .PauseGame => m.game_pause = c.flag,
+        .Mute => m.muted = c.flag != 0,
+        .OutputVolume => {
             let to = c.to.clamp(0.0, 1.0).to_f32()
-            if c.group.to_u64() < aion.scene.GROUPS { m.bands[c.group.to_u64()].to_level = to } else { m.to_loud = to }
+            if c.bus.to_u64() < aion.scene.MAX_BUSES { m.buses[c.bus.to_u64()].to_level = to } else { m.to_loud = to }
         }
-        .Rest => m.bands[c.group.to_u64()].rests = c.on != 0,
-        .Leave => {
+        .PauseVoicesWithGame => m.buses[c.bus.to_u64()].pauses_with_game = c.flag != 0,
+        .EndSession => {
             m.leave()
-            Around.obey(mut around, c)
+            Spatializer.command(mut around, c)
         }
-        .Clear => {
+        .StopAll => {
             m.clear(tell)
-            Around.clear(mut around)
+            Spatializer.clear(mut around)
         }
-        .Stop => for i in 0..m.used { if m.players[i].answers(c) { m.players[i].end(c) } },
-        .Volume | .Pitch | .Hold => {
-            if c.id == 0 { return m.steer(c) }
-            for i in 0..m.used { if m.players[i].id == c.id { m.players[i].obey(c) } }
+        .Stop => for i in 0..m.used { if m.voices[i].matches(c) { m.voices[i].end(c) } },
+        .Volume | .Pitch | .PauseVoice => {
+            if c.id == 0 { return m.bus_command(c) }
+            for i in 0..m.used { if m.voices[i].id == c.id { m.voices[i].command(c) } }
         }
         _ => {
-            if c.id == 0 { return Around.obey(mut around, c) }
-            for i in 0..m.used { if m.players[i].id == c.id { Around.steer(mut around, i, c) } }
+            if c.id == 0 { return Spatializer.command(mut around, c) }
+            for i in 0..m.used { if m.voices[i].id == c.id { Spatializer.voice_command(mut around, i, c) } }
         }
     }
 }
 
 fn Mixer.leave(mut m: Mixer) {
     for i in 0..m.used {
-        let band = m.bands[m.players[i].group.to_u64()]
-        m.players[i].volume *= band.volume
-        m.players[i].stop(STOP_BLOCKS)
+        let bus = m.buses[m.voices[i].bus.to_u64()]
+        m.voices[i].volume *= bus.volume
+        m.voices[i].stop(STOP_FADE_BLOCKS)
     }
     m.renew()
-    m.rest = 0
+    m.game_pause = 0
 }
 
 fn Mixer.renew(mut m: Mixer) {
-    let fresh = bands()
-    for g in 0..aion.scene.GROUPS { m.bands[g] = Band { level: m.bands[g].level, to_level: m.bands[g].to_level, ..fresh[g] } }
+    let fresh = buses()
+    for g in 0..aion.scene.MAX_BUSES { m.buses[g] = BusState { level: m.buses[g].level, to_level: m.buses[g].to_level, ..fresh[g] } }
 }
 
 fn Mixer.clear(mut m: Mixer, tell: (u64, u64) -> ()) {
     for i in 0..m.used {
-        if m.players[i].id != 0 && m.players[i].kind is .Stream { tell(m.players[i].wave, DONE) }
-        m.players[i].id = 0
+        if m.voices[i].id != 0 && m.voices[i].kind is .Streamed { tell(m.voices[i].wave, STREAM_FINISHED) }
+        m.voices[i].id = 0
     }
     m.used = 0
     m.renew()
     m.limiter.past = [[0.0; 200]; 2]
 }
 
-fn Mixer.steer(mut m: Mixer, c: Command) {
-    let g = c.group.to_u64()
-    match c.act {
+fn Mixer.bus_command(mut m: Mixer, c: Command) {
+    let g = c.bus.to_u64()
+    match c.kind {
         .Volume => {
-            m.bands[g].to_volume = aion.scene.within(c.to, aion.scene.VOLUMES).to_f32()
-            if c.blocks == 1 { m.bands[g].volume = m.bands[g].to_volume }
-            m.bands[g].fade = c.blocks
+            m.buses[g].to_volume = aion.scene.clamp_or_min(c.to, aion.scene.VOLUME_RANGE).to_f32()
+            if c.blocks == 1 { m.buses[g].volume = m.buses[g].to_volume }
+            m.buses[g].volume_ramp = c.blocks
         }
         .Pitch => {
-            m.bands[g].to_pitch = aion.scene.within(c.to, aion.scene.PITCHES)
-            if c.blocks == 1 { m.bands[g].pitch = m.bands[g].to_pitch }
-            m.bands[g].glide = c.blocks
+            m.buses[g].to_pitch = aion.scene.clamp_or_min(c.to, aion.scene.PITCH_RANGE)
+            if c.blocks == 1 { m.buses[g].pitch = m.buses[g].to_pitch }
+            m.buses[g].pitch_ramp = c.blocks
         }
-        _ => m.bands[g].held = c.on != 0,
+        _ => m.buses[g].is_paused = c.flag != 0,
     }
 }
 
-fn Player.answers(p: Player, c: Command) -> bool { if c.id == 0 { p.id != 0 && p.group == c.group } else { p.id == c.id } }
+fn MixVoice.matches(p: MixVoice, c: Command) -> bool { if c.id == 0 { p.id != 0 && p.bus == c.bus } else { p.id == c.id } }
 
-fn Player.end(mut p: Player, c: Command) {
-    let meant = ((c.at.saturating_sub(p.since) + BLOCK / 2) / BLOCK).to_u32()
+fn MixVoice.end(mut p: MixVoice, c: Command) {
+    let meant = ((c.at.saturating_sub(p.since) + BLOCK_FRAMES / 2) / BLOCK_FRAMES).to_u32()
     let wait = std.num.min(meant.saturating_sub(p.heard), LONGEST_WAIT)
     if wait == 0 { return p.stop(c.blocks) }
     if p.wait > 0 && wait + c.blocks >= p.wait + p.then { return }
@@ -277,73 +277,73 @@ fn Player.end(mut p: Player, c: Command) {
     p.then = c.blocks
 }
 
-fn Player.stop(mut p: Player, blocks: u32) {
-    if p.ends && p.fade <= blocks { return }
+fn MixVoice.stop(mut p: MixVoice, blocks: u32) {
+    if p.is_stopping && p.volume_ramp <= blocks { return }
     p.to_volume = 0.0
-    p.fade = blocks
-    p.ends = true
+    p.volume_ramp = blocks
+    p.is_stopping = true
 }
 
-fn Player.wait_on(mut p: Player) {
+fn MixVoice.wait_on(mut p: MixVoice) {
     if p.wait == 0 { return }
     p.wait -= 1
     if p.wait == 0 { p.stop(p.then) }
 }
 
-fn Player.obey(mut p: Player, c: Command) {
-    match c.act {
-        .Volume => if !p.ends {
-            p.to_volume = aion.scene.within(c.to, aion.scene.VOLUMES).to_f32()
-            p.fade = c.blocks
+fn MixVoice.command(mut p: MixVoice, c: Command) {
+    match c.kind {
+        .Volume => if !p.is_stopping {
+            p.to_volume = aion.scene.clamp_or_min(c.to, aion.scene.VOLUME_RANGE).to_f32()
+            p.volume_ramp = c.blocks
         },
         .Pitch => {
-            p.to_pitch = aion.scene.within(c.to, aion.scene.PITCHES)
-            p.glide = c.blocks
+            p.to_pitch = aion.scene.clamp_or_min(c.to, aion.scene.PITCH_RANGE)
+            p.pitch_ramp = c.blocks
         }
-        _ => p.held = c.on != 0,
+        _ => p.is_paused = c.flag != 0,
     }
 }
 
-fn neared(from: f32, to: f32) -> f32 { if to > from { (from + HOLD_STEP).min(to) } else { (from - HOLD_STEP).max(to) } }
+fn step_toward(from: f32, to: f32) -> f32 { if to > from { (from + PAUSE_FADE_STEP).min(to) } else { (from - PAUSE_FADE_STEP).max(to) } }
 
-fn Band.turn(mut b: Band) {
-    b.level = neared(b.level, b.to_level)
-    b.volume = blend(b.volume, b.to_volume, b.fade)
-    b.pitch = glided(b.pitch, b.to_pitch, b.glide)
-    b.fade = b.fade.saturating_sub(1)
-    b.glide = b.glide.saturating_sub(1)
+fn BusState.turn(mut b: BusState) {
+    b.level = step_toward(b.level, b.to_level)
+    b.volume = ramp_step(b.volume, b.to_volume, b.volume_ramp)
+    b.pitch = ramp_step64(b.pitch, b.to_pitch, b.pitch_ramp)
+    b.volume_ramp = b.volume_ramp.saturating_sub(1)
+    b.pitch_ramp = b.pitch_ramp.saturating_sub(1)
 }
 
-fn Player.turn(mut p: Player, band: Band, rest: u32, gain: f32) {
-    p.volume = blend(p.volume, p.to_volume, p.fade)
-    p.pitch = glided(p.pitch, p.to_pitch, p.glide)
-    p.fade = p.fade.saturating_sub(1)
-    p.glide = p.glide.saturating_sub(1)
-    let rests = p.held || band.held || rest == 2 || rest == 1 && band.rests
-    p.hold = if rests { (p.hold - HOLD_STEP).max(0.0) } else { (p.hold + HOLD_STEP).min(1.0) }
-    p.aim = p.volume * p.gain * band.volume * band.level * p.hold * gain
+fn MixVoice.turn(mut p: MixVoice, bus: BusState, rest: u32, gain: f32) {
+    p.volume = ramp_step(p.volume, p.to_volume, p.volume_ramp)
+    p.pitch = ramp_step64(p.pitch, p.to_pitch, p.pitch_ramp)
+    p.volume_ramp = p.volume_ramp.saturating_sub(1)
+    p.pitch_ramp = p.pitch_ramp.saturating_sub(1)
+    let rests = p.is_paused || bus.is_paused || rest == 2 || rest == 1 && bus.pauses_with_game
+    p.pause_gain = if rests { (p.pause_gain - PAUSE_FADE_STEP).max(0.0) } else { (p.pause_gain + PAUSE_FADE_STEP).min(1.0) }
+    p.target_gain = p.volume * p.gain * bus.volume * bus.level * p.pause_gain * gain
 }
 
 @overflow(wrap)
-fn Player.path(p: Player, pace: f64) -> Path {
-    let to = stepped(p.pitch * pace)
+fn MixVoice.path(p: MixVoice, pace: f64) -> SamplePosition {
+    let to = pitch_step(p.pitch * pace)
     let gap = to - p.step
-    if gap > -128 && gap < 128 { return Path { at: p.at, step: to, grow: 0, grew: p.grew } }
-    Path { at: p.at, step: p.step, grow: gap / 128, grew: p.grew }
+    if gap > -128 && gap < 128 { return SamplePosition { at: p.at, step: to, grow: 0, grew: p.grew } }
+    SamplePosition { at: p.at, step: p.step, grow: gap / 128, grew: p.grew }
 }
 
-fn Player.crest(mut p: Player, read: (u64, u64, mut [f32]) -> ()) -> f32 {
+fn MixVoice.peak(mut p: MixVoice, read: (u64, u64, mut [f32]) -> ()) -> f32 {
     let now = p.at.to_u64() >> 32
     match p.kind {
-        .Stream => 1.0,
+        .Streamed => 1.0,
         .Tone => {
-            if p.loops && now + CHUNK >= p.frames { now = 0 }
-            if now + CHUNK < p.delay { return 0.0 }
+            if p.loops && now + LEVEL_CHUNK_FRAMES >= p.frames { now = 0 }
+            if now + LEVEL_CHUNK_FRAMES < p.delay { return 0.0 }
             let rest = (1.0 - now.saturating_sub(p.delay).to_f32() / p.length.to_f32()).max(0.0);
             rest * rest
         }
-        .Whole => {
-            let chunk = (now / CHUNK).to_u32()
+        .Decoded => {
+            let chunk = (now / LEVEL_CHUNK_FRAMES).to_u32()
             if !p.known || chunk != p.chunk {
                 let two: [f32; 2] = [0.0; 2]
                 read(p.wave, p.channels.to_u64() * p.frames + chunk.to_u64(), mut two)
@@ -356,58 +356,58 @@ fn Player.crest(mut p: Player, read: (u64, u64, mut [f32]) -> ()) -> f32 {
     }
 }
 
-fn Mixer.choose<A: Around>(mut m: Mixer, mut around: A, read: (u64, u64, mut [f32]) -> ()) {
+fn Mixer.choose<A: Spatializer>(mut m: Mixer, mut around: A, read: (u64, u64, mut [f32]) -> ()) {
     let wanted: u64 = 0
     for i in 0..m.used {
-        if m.players[i].id == 0 { continue }
-        m.players[i].wait_on()
-        let band = m.bands[m.players[i].group.to_u64()]
-        m.players[i].turn(band, m.rest, Around.turn(mut around, i))
-        let aim = m.players[i].aim
-        let crest = if aim > 0.0 { m.players[i].crest(read) } else { 0.0 }
-        let loud = aim * crest * if m.players[i].level > 0.0 { KEPT } else { 1.0 }
-        let rank = if loud > SILENT { std.num.min(loud.to_bits() >> 20, BINS.to_u32() - 1) } else { 0 }
-        m.players[i].rank = rank
+        if m.voices[i].id == 0 { continue }
+        m.voices[i].wait_on()
+        let bus = m.buses[m.voices[i].bus.to_u64()]
+        m.voices[i].turn(bus, m.game_pause, Spatializer.voice_gain(mut around, i))
+        let aim = m.voices[i].target_gain
+        let peak = if aim > 0.0 { m.voices[i].peak(read) } else { 0.0 }
+        let loud = aim * peak * if m.voices[i].level > 0.0 { ACTIVE_VOICE_BONUS } else { 1.0 }
+        let rank = if loud > SILENCE_THRESHOLD { std.num.min(loud.to_bits() >> 20, LOUDNESS_BINS.to_u32() - 1) } else { 0 }
+        m.voices[i].audibility = rank
         if rank > 0 { wanted += 1 }
     }
     if wanted <= m.heard { return }
     m.bins.fill(0)
-    for i in 0..m.used { if m.players[i].id != 0 { m.bins[m.players[i].rank.to_u64()] += 1 } }
-    let (cut, room) = (BINS - 1, m.heard)
+    for i in 0..m.used { if m.voices[i].id != 0 { m.bins[m.voices[i].audibility.to_u64()] += 1 } }
+    let (cut, room) = (LOUDNESS_BINS - 1, m.heard)
     while m.bins[cut].to_u64() <= room {
         room -= m.bins[cut].to_u64()
         cut -= 1
     }
     for i in 0..m.used {
-        let rank = m.players[i].rank.to_u64()
-        if m.players[i].id == 0 || rank > cut { continue }
-        if rank == cut && room > 0 { room -= 1 } else { m.players[i].rank = 0 }
+        let rank = m.voices[i].audibility.to_u64()
+        if m.voices[i].id == 0 || rank > cut { continue }
+        if rank == cut && room > 0 { room -= 1 } else { m.voices[i].audibility = 0 }
     }
 }
 
-fn Player.gather(
-    p: Player,
+fn MixVoice.gather(
+    p: MixVoice,
     channel: u64,
     first: i64,
     mut into: [f32],
     read: (u64, u64, mut [f32]) -> (),
     span: (u64) -> (u64, u64),
 ) -> bool {
-    let (from, to) = if p.kind is .Stream {
+    let (from, to) = if p.kind is .Streamed {
         let (from, to) = span(p.wave);
         (from.to_i64() - (p.laps * LAP).to_i64(), to.to_i64() - (p.laps * LAP).to_i64())
     } else { (0i64, p.frames.to_i64()) }
-    let (size, frames) = (if p.kind is .Stream { ROOM } else { p.frames }, p.frames.to_i64())
+    let (size, frames) = (if p.kind is .Streamed { STREAM_BUFFER_FRAMES } else { p.frames }, p.frames.to_i64())
     let (i, whole) = (0u64, true)
     while i < into.len {
         let (at, rest) = (first + i.to_i64(), into.len - i)
-        let round = p.loops && p.kind is .Whole && (at >= frames || at < 0 && p.turned)
+        let round = p.loops && p.kind is .Decoded && (at >= frames || at < 0 && p.turned)
         let place = if round { std.i64.rem_floor(at, frames) } else { at }
         let gap = if place < from { (from - place).to_u64() } else if place >= to { rest } else { 0 }
         if gap > 0 {
             let count = std.num.min(gap, rest)
             for k in i..i + count { into[k] = 0.0 }
-            if p.kind is .Stream && place >= from && place < frames { whole = false }
+            if p.kind is .Streamed && place >= from && place < frames { whole = false }
             i += count
             continue
         }
@@ -420,9 +420,9 @@ fn Player.gather(
 }
 
 @overflow(wrap)
-fn Player.sing(p: Player, path: Path, mut out: [f32; 128]) {
+fn MixVoice.mix_resampled(p: MixVoice, path: SamplePosition, mut out: [f32; 128]) {
     let length = p.length.to_f64()
-    for i in 0..BLOCK {
+    for i in 0..BLOCK_FRAMES {
         let place = path.place(i.to_i64(), 0)
         if p.loops { place = std.i64.rem_floor(place, p.frames.to_i64() << 32) }
         let at = place.to_f64() / 4294967296.0 - p.delay.to_f64()
@@ -448,47 +448,47 @@ fn sine(turn: f64) -> f64 {
 @inline(always)
 @overflow(wrap)
 pub fn add(mut to: [f32; 128], from: [f32; 128], begin: f32, end: f32) {
-    let slope = wide((end - begin) / 128.0)
+    let slope = splat8((end - begin) / 128.0)
     let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
     for v in 0u64..16 {
         let k = 8 * v
-        let gain = wide(begin) + (ramp + wide(k.to_f32())) * slope
-        std.simd.f32x8.store_slice(eight(to, k) + eight(from, k) * gain, mut to, k)
+        let gain = splat8(begin) + (ramp + splat8(k.to_f32())) * slope
+        std.simd.f32x8.store_slice(load8(to, k) + load8(from, k) * gain, mut to, k)
     }
 }
 
-fn Mixer.listen(mut m: Mixer, p: Player, path: Path, channel: u64, read: (u64, u64, mut [f32]) -> (), span: (u64) -> (u64, u64)) -> bool {
+fn Mixer.listen(mut m: Mixer, p: MixVoice, path: SamplePosition, channel: u64, read: (u64, u64, mut [f32]) -> (), span: (u64) -> (u64, u64)) -> bool {
     if path.is_straight() { return p.gather(channel, path.at >> 32, mut m.fresh, read, span) }
     let whole = true
-    m.bench.read(path, mut m.fresh) { first, mut into => whole = p.gather(channel, first, mut into, read, span) && whole }
+    m.resampler.read(path, mut m.fresh) { first, mut into => whole = p.gather(channel, first, mut into, read, span) && whole }
     whole
 }
 
-fn Mixer.place<A: Around>(
+fn Mixer.place<A: Spatializer>(
     mut m: Mixer,
     mut around: A,
     mut room: [f32],
     i: u64,
-    p: Player,
-    path: Path,
+    p: MixVoice,
+    path: SamplePosition,
     to: f32,
     read: (u64, u64, mut [f32]) -> (),
     span: (u64) -> (u64, u64),
 ) -> bool {
     let whole = true
-    if p.kind is .Tone { p.sing(path, mut m.fresh) } else { whole = m.listen(p, path, 0, read, span) }
+    if p.kind is .Tone { p.mix_resampled(path, mut m.fresh) } else { whole = m.listen(p, path, 0, read, span) }
     if p.channels == 2 {
         let first = m.fresh
         whole = m.listen(p, path, 1, read, span) && whole
-        for k in 0..BLOCK { m.fresh[k] = 0.5 * (first[k] + m.fresh[k]) }
+        for k in 0..BLOCK_FRAMES { m.fresh[k] = 0.5 * (first[k] + m.fresh[k]) }
     }
     if !whole { m.starved += 1 }
-    Around.play(mut around, mut room, i, m.fresh, p.level, to)
+    Spatializer.mix_voice(mut around, mut room, i, m.fresh, p.level, to)
 }
 
-fn Mixer.play(mut m: Mixer, p: Player, path: Path, to: f32, read: (u64, u64, mut [f32]) -> (), span: (u64) -> (u64, u64)) {
+fn Mixer.play(mut m: Mixer, p: MixVoice, path: SamplePosition, to: f32, read: (u64, u64, mut [f32]) -> (), span: (u64) -> (u64, u64)) {
     if p.kind is .Tone {
-        p.sing(path, mut m.fresh)
+        p.mix_resampled(path, mut m.fresh)
         add(mut m.left, m.fresh, p.level, to)
         add(mut m.right, m.fresh, p.level, to)
         return
@@ -502,10 +502,10 @@ fn Mixer.play(mut m: Mixer, p: Player, path: Path, to: f32, read: (u64, u64, mut
     if !whole { m.starved += 1 }
 }
 
-fn Mixer.move_on(mut m: Mixer, i: u64, path: Path, to: f32, tell: (u64, u64) -> ()) {
-    let p = m.players[i]
+fn Mixer.move_on(mut m: Mixer, i: u64, path: SamplePosition, to: f32, tell: (u64, u64) -> ()) {
+    let p = m.voices[i]
     let next = path.moved()
-    let moves = p.level > 0.0 || p.hold > 0.0
+    let moves = p.level > 0.0 || p.pause_gain > 0.0
     p.level = to
     p.fresh = false
     if moves {
@@ -520,13 +520,13 @@ fn Mixer.move_on(mut m: Mixer, i: u64, path: Path, to: f32, tell: (u64, u64) -> 
         p.turned = true
         p.laps += 1
     }
-    let over = p.at >= end || p.ends && p.fade == 0 && p.volume == 0.0
-    if p.kind is .Stream { tell(p.wave, if over { DONE } else { p.laps * LAP + (p.at.to_u64() >> 32) }) }
+    let over = p.at >= end || p.is_stopping && p.volume_ramp == 0 && p.volume == 0.0
+    if p.kind is .Streamed { tell(p.wave, if over { STREAM_FINISHED } else { p.laps * LAP + (p.at.to_u64() >> 32) }) }
     if over { p.id = 0 }
-    m.players[i] = p
+    m.voices[i] = p
 }
 
-pub fn Mixer.mix<A: Around>(
+pub fn Mixer.mix<A: Spatializer>(
     mut m: Mixer,
     mut around: A,
     mut room: [f32],
@@ -534,20 +534,20 @@ pub fn Mixer.mix<A: Around>(
     read: (u64, u64, mut [f32]) -> (),
     span: (u64) -> (u64, u64),
     tell: (u64, u64) -> (),
-) requires out.len >= 2 * BLOCK {
+) requires out.len >= 2 * BLOCK_FRAMES {
     m.left.fill(0.0)
     m.right.fill(0.0)
-    for g in 0..aion.scene.GROUPS { m.bands[g].turn() }
-    Around.walk(mut around, mut room)
+    for g in 0..aion.scene.MAX_BUSES { m.buses[g].turn() }
+    Spatializer.begin_block(mut around, mut room)
     m.choose(mut around, read)
     for i in 0..m.used {
-        let p = m.players[i]
+        let p = m.voices[i]
         if p.id == 0 { continue }
-        let path = p.path(m.bands[p.group.to_u64()].pitch * Around.pace(around, i))
-        let to = if p.rank > 0 { p.aim } else { 0.0 }
+        let path = p.path(m.buses[p.bus.to_u64()].pitch * Spatializer.doppler_pitch(around, i))
+        let to = if p.audibility > 0 { p.target_gain } else { 0.0 }
         if p.fresh { p.level = to }
         if p.level > 0.0 || to > 0.0 {
-            if !Around.holds(around, i) {
+            if !Spatializer.is_spatial(around, i) {
                 m.play(p, path, to, read, span)
             } else if !m.place(mut around, mut room, i, p, path, to, read, span) {
                 to = 0.0
@@ -555,11 +555,11 @@ pub fn Mixer.mix<A: Around>(
         }
         m.move_on(i, path, to, tell)
     }
-    while m.used > 0 && m.players[m.used - 1].id == 0 { m.used -= 1 }
-    let next = neared(m.loud, if m.muted { 0.0 } else { m.to_loud })
-    Around.finish(mut around, mut room, mut m.left, mut m.right, m.loud, next)
+    while m.used > 0 && m.voices[m.used - 1].id == 0 { m.used -= 1 }
+    let next = step_toward(m.loud, if m.muted { 0.0 } else { m.to_loud })
+    Spatializer.finish_block(mut around, mut room, mut m.left, mut m.right, m.loud, next)
     if m.loud != 1.0 || next != 1.0 {
-        for i in 0..BLOCK {
+        for i in 0..BLOCK_FRAMES {
             let gain = m.loud + (next - m.loud) * i.to_f32() / 128.0
             m.left[i] *= gain
             m.right[i] *= gain

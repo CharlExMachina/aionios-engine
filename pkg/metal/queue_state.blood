@@ -1,0 +1,66 @@
+namespace aion.metal
+
+@derive(Copy) struct QueueState {}
+
+const INSTANCES: u64 = 4
+
+const COMMAND_QUEUE_SLOT: u64 = 0
+const FEEDBACK_SLOT: u64 = 1
+const ASYNC_QUEUE_SLOT: u64 = 2
+const LOST_EPOCH_SLOT: u64 = 3
+
+const USER_INTERACTIVE: u32 = 0x21
+
+fn instances() -> aion.objc.Class needs { Live } { aion.objc.Class.define(c"AionMetalQueueState", INSTANCES, []) }
+
+fn create_queue_state(device: aion.objc.Ref<MTLDevice>) -> aion.objc.Retained<QueueState> needs { Live } fails { Error } {
+    for place in 0..INSTANCES { if move instances().cell(place).pick<QueueState>() is .Some(kept) { return kept } }
+    let feedback = Mtl.new_serial(c"aionios.metal.feedback", Mtl.serial_at(0, USER_INTERACTIVE, 0))
+    errdefer feedback.release()
+    let queue = queue_to(device, feedback.borrow())?
+    let state = instances().instance<QueueState>(4)
+    state.borrow().cell(COMMAND_QUEUE_SLOT).put(queue)
+    state.borrow().cell(FEEDBACK_SLOT).put(feedback)
+    state
+}
+
+fn queue_to(device: aion.objc.Ref<MTLDevice>, feedback: aion.objc.Ref<DispatchObject>) -> aion.objc.Retained<MTL4CommandQueue> needs { Live } fails { Error } {
+    let descriptor = Mtl.new_descriptor(Mtl.queue_class())
+    defer descriptor.release()
+    let _ = Mtl.retain(feedback.any())
+    Mtl.set_feedback(descriptor.borrow(), feedback)
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Mtl.new_queue(device, descriptor.borrow(), mut error) else {
+            fail Error { text: "Metal refused a command queue: ${reason(error)}" }
+        }
+        raw
+    }
+}
+
+fn async_of(line: aion.objc.Ref<QueueState>, device: aion.objc.Ref<MTLDevice>) -> aion.objc.Ref<MTL4CommandQueue> needs { Live } fails { Error } {
+    if line.cell(ASYNC_QUEUE_SLOT).get() == 0 { line.cell(ASYNC_QUEUE_SLOT).put(queue_to(device, Mtl.bell(line.cell(FEEDBACK_SLOT), SEQUENTIALLY_CONSISTENT))?) }
+    Mtl.commands_at(line.cell(ASYNC_QUEUE_SLOT), SEQUENTIALLY_CONSISTENT)
+}
+
+fn commands_of(line: aion.objc.Ref<QueueState>) -> aion.objc.Ref<MTL4CommandQueue> needs { Live } {
+    Mtl.commands_at(line.cell(COMMAND_QUEUE_SLOT), SEQUENTIALLY_CONSISTENT)
+}
+
+fn close(move state: aion.objc.Retained<QueueState>, mut last: Recorder) needs { Live } {
+    last.commit_empty(state.borrow(), commands_of(state.borrow()))
+    if state.borrow().cell(ASYNC_QUEUE_SLOT).get() != 0 { last.commit_empty(state.borrow(), Mtl.commands_at(state.borrow().cell(ASYNC_QUEUE_SLOT), SEQUENTIALLY_CONSISTENT)) }
+    Mtl.drain(Mtl.bell(state.borrow().cell(FEEDBACK_SLOT), SEQUENTIALLY_CONSISTENT), .None, Mtl.nothing())
+    let kept = state
+    for place in 0..INSTANCES {
+        let .Some(other) = instances().cell(place).trade(kept) else { return }
+        kept = other
+    }
+    let _ = kept.keep()
+}
+
+fn Recorder.commit_empty(mut last: Recorder, line: aion.objc.Ref<QueueState>, queue: aion.objc.Ref<MTL4CommandQueue>) needs { Live } {
+    last.begin(line, 0)
+    last.commit(queue)
+    last.wait()
+}

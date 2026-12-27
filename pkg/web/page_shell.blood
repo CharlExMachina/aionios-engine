@@ -1,0 +1,200 @@
+namespace aion.web
+
+const MAIN_THREAD_DECODE: str = "The page decodes its textures itself, because the browser started no helper for it."
+const DEVICE_LOST: str = "The browser lost the graphics device before the game opened. Reload the page."
+
+struct FetchedFile {
+    name: str
+    bytes: Vec<u8>
+}
+
+enum PackState { Nothing, Listed, Coming, Lost(str), Held(aion.wasm.Ref) }
+
+fn PackState.request() -> PackState needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    listen_promise(aion.wasm.GLOBAL.call(.fetch, [text("./${aion.web.page.LISTS}")])?, .Brought, .Unbrought, 0)?
+    .Coming
+}
+
+fn PackState.next(step: u32, value: aion.wasm.Ref) -> PackState needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if step > 0 { return .Held(retain(value)) }
+    if !value.flag(.ok)? { return PackState.failed("HTTP ${value.number(.status)?.to_u64()}") }
+    listen_promise(value.call(.arrayBuffer, [])?, .Brought, .Unbrought, 1)?
+    .Coming
+}
+
+fn PackState.failed(reason: str) -> PackState { .Lost("${aion.web.page.LISTS} did not arrive. $reason") }
+
+pub struct PageShell<P> {
+    priv app: str
+    priv files: Vec<FetchedFile>
+    priv sounds: Vec<str>
+    priv ray_traced_audio: u64
+    priv packs: u64
+    priv missing: u64
+    priv pack_state: PackState
+    priv early_image: Vec<EarlyImage>
+    priv adapter_request: AdapterRequest
+    priv gpu: Option<Gpu>
+    priv page: Vec<GamePage<P>>
+    priv features: Result<aion.present.Features, aion.scene.Error>
+}
+
+fn pending_files(names: [str]) -> Vec<FetchedFile> { [FetchedFile { name: name.clone(), bytes: [] } for name in names] }
+
+pub fn PageShell.new<P>(app: str, files: [str], sounds: [str], move wishes: Result<aion.present.Features, aion.scene.Error>) -> PageShell<P> {
+    PageShell {
+        app: app.clone(),
+        files: pending_files(files),
+        sounds: sounds.to_vec(),
+        ray_traced_audio: 0,
+        packs: 0,
+        missing: 0,
+        pack_state: .Nothing,
+        early_image: [],
+        adapter_request: AdapterRequest {},
+        gpu: .None,
+        page: [],
+        features: wishes,
+    }
+}
+
+pub fn PageShell.handle_event<P: aion.scene.Player>(
+    mut h: PageShell<P>,
+    topic: u32,
+    detail: u32,
+    value: i32,
+    load: (mut aion.scene.Files, str) -> Result<P, aion.scene.Error>,
+) -> i32 needs { Drawing, RayTracedAudio, Forms, aion.build.Kind } {
+    let .Some(kind) = WorkerEvent.at(topic.to_u64()) else { return 0 }
+    h.event(kind, detail, aion.wasm.Ref { id: value }, load) catch {
+        aion.wasm.Thrown { error } => return h.end(error)
+    }
+    0
+}
+
+fn PageShell.end<P>(mut h: PageShell<P>, error: aion.wasm.Ref) -> i32 {
+    h.page.clear()
+    error.id
+}
+
+fn PageShell.event<P: aion.scene.Player>(
+    mut h: PageShell<P>,
+    worker_event: WorkerEvent,
+    detail: u32,
+    value: aion.wasm.Ref,
+    load: (mut aion.scene.Files, str) -> Result<P, aion.scene.Error>,
+) needs { Drawing, RayTracedAudio, Forms, aion.build.Kind } fails { aion.wasm.Thrown } {
+    if !h.page.is_empty() {
+        return h.play(worker_event, detail, value) catch {
+            aion.wasm.Thrown { error } => {
+                h.page[0].stop()?
+                fail aion.wasm.Thrown { error }
+            }
+        }
+    }
+    match worker_event {
+        .Start => h.begin()?
+        .Seal => if aion.scene.Player.saves<P>() { return seal_save<P>(value)? }
+        .Thin => return Forms.thin(value)?
+        .Hear => return h.handle_audio_message(detail, value)?
+        .Answered => h.on_response(detail, value)?
+        .Filled => {
+            let file = h.files[detail.to_u64()]
+            let bytes = value.bytes()
+            if texture_from_file(file.name, bytes) is .Some(texture) { for strip in texture.webp_strips() { h.early_image.push(EarlyImage.of(strip)?) } }
+            h.files[detail.to_u64()].bytes = bytes
+            h.missing -= 1
+        }
+        .Poured => {
+            let .ScreenPass(front) = Packs.handle_event(h.packs, detail, value)? else { return }
+            h.files[detail.to_u64()].bytes = front
+            h.missing -= 1
+        }
+        .Brought => h.pack_state = PackState.next(detail, value)?
+        .Unbrought => h.pack_state = PackState.failed(aion.wasm.Thrown { error: value }.reason())
+        .Adapter => if !h.adapter_request.accept(value, aion.build.Kind.dev())? { fail unsupported_error()? }
+        .Device => {
+            let gpu = h.adapter_request.open(value)?
+            if h.pack_state is .Listed && gpu.keeps_hdr_peak()? { h.pack_state = PackState.request()? }
+            h.gpu = .Some(gpu)
+        }
+        .Lost => fail aion.wasm.thrown(DEVICE_LOST)
+        .Faulted => fail aion.wasm.Thrown { error: value.get(.error)? }
+        _ => fail aion.wasm.Thrown { error: value }
+    }
+    if h.missing > 0 { return }
+    if h.gpu.take() is .Some(gpu) {
+        let features = match h.features { .Ok(features) => features, .Err(problem) => fail aion.wasm.thrown(problem.reason) }
+        h.dispatch_node(gpu, features, load)?
+    }
+}
+
+fn PageShell.handle_audio_message<P>(mut h: PageShell<P>, detail: u32, value: aion.wasm.Ref) needs { RayTracedAudio } fails { aion.wasm.Thrown } {
+    if RayTracedAudio.traces() && detail == 2 { h.ray_traced_audio = RayTracedAudio.trace(h.ray_traced_audio, value)? } else if detail == 0 { h.ray_traced_audio = RayTracedAudio.open(value)? } else { RayTracedAudio.handle_message(h.ray_traced_audio, value)? }
+}
+
+fn PageShell.play<P: aion.scene.Player>(mut h: PageShell<P>, worker_event: WorkerEvent, detail: u32, value: aion.wasm.Ref) needs { aion.build.Kind, Drawing, RayTracedAudio, Forms } fails { aion.wasm.Thrown } {
+    h.page[0].event(worker_event, detail, value)?
+    h.page[0].fit()?
+    if worker_event is .Drawn {
+        h.page[0].thin()?
+        h.page[0].upload_packs()?
+    }
+}
+
+fn PageShell.begin<P>(mut h: PageShell<P>) needs { aion.wasm.Browser, Packs } fails { aion.wasm.Thrown } {
+    h.adapter_request.request()?
+    h.packs = Packs.open()?
+    h.missing = h.files.len()
+    for i in 0..h.files.len() {
+        listen_promise(aion.wasm.GLOBAL.call(.fetch, [text("./${h.files[i].name}")])?, .Answered, .Broken, i.to_u32())?
+    }
+    if !aion.wasm.GLOBAL.get(.document)?.call(.getElementById, [text(aion.web.page.LISTED)])?.is_none() { h.pack_state = .Listed }
+}
+
+fn PageShell.on_response<P>(h: PageShell<P>, detail: u32, answer: aion.wasm.Ref) needs { aion.wasm.Browser, Packs } fails { aion.wasm.Thrown } {
+    if !answer.flag(.ok)? {
+        let name = h.files[detail.to_u64()].name
+        fail aion.wasm.thrown("Could not load $name (HTTP ${answer.number(.status)?.to_u64()}).")
+    }
+    if Packs.is_pack(h.files[detail.to_u64()].name) { return Packs.begin(h.packs, detail, h.files[detail.to_u64()].name, answer)? }
+    listen_promise(answer.call(.arrayBuffer, [])?, .Filled, .Broken, detail)?
+}
+
+fn PageShell.dispatch_node<P: aion.scene.Player>(
+    mut h: PageShell<P>,
+    gpu: Gpu,
+    features: aion.present.Features,
+    load: (mut aion.scene.Files, str) -> Result<P, aion.scene.Error>,
+) needs { Drawing, RayTracedAudio, Forms, aion.build.Kind } fails { aion.wasm.Thrown } {
+    let outside = Outside.open(gpu, std.mem.take(mut h.adapter_request), std.mem.take(mut h.sounds))?
+    outside.sound.automatic = outside.saved_setting(h.app, SOUND_KEY) != .Some(OFF)
+    let quality = aion.scene.Quality.from_name(outside.saved_setting(h.app, QUALITY_KEY) ?? "")
+    let antialiasing = aion.present.Antialiasing.from_name(outside.saved_setting(h.app, ANTIALIASING_KEY) ?? "")
+    let (loud, keys) = (outside.saved_setting(h.app, VOLUME_KEY) ?? "", outside.saved_setting(h.app, KEY_BINDINGS_KEY) ?? "")
+    if outside.saved_setting(h.app, HDR_KEY) == .Some(OFF) { outside.dom.at(.Hdr).set(.checked, flag(false))? }
+    if aion.scene.Vibration.used() && features.request_for(.ControllerVibration) != .Off { outside.pads.rumble.recall(outside.saved_setting(h.app, aion.scene.RUMBLE_SETTING_KEY) ?? "") }
+    let files = aion.scene.Files.new()
+    let fetched_file = std.mem.take(mut h.files)
+    for file in move fetched_file {
+        let FetchedFile { name, bytes } = file
+        files.give(name, move bytes)
+    }
+    let loaded = load(mut files, outside.saved_setting(h.app, PERSISTENT_KEY) ?? "")
+    let notes = files.notes().to_vec()
+    files.close()
+    match move loaded {
+        .Ok(player) => {
+            notes.append_move(aion.scene.Player.remarks(player))
+            h.page.push(GamePage.new(move player, h.app, move outside, std.mem.take(mut h.early_image), h.packs, Quality.of(quality)?, features, antialiasing))
+        }
+        .Err(problem) => fail aion.wasm.thrown(problem.reason)
+    }
+    h.page[0].restore_settings(loud, keys)
+    h.page[0].pack_state = std.mem.replace(mut h.pack_state, .Nothing)
+    h.page[0].prepare()?
+    h.page[0].fit()?
+    let alone = aion.wasm.ASIDE.get(.trouble)?.text()
+    if alone != "" { notes.push("$MAIN_THREAD_DECODE $alone") }
+    h.page[0].add_notes(notes)?
+}

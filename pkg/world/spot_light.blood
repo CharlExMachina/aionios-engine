@@ -1,0 +1,82 @@
+namespace aion.world
+
+priv const TINT_STEPS: f32 = 1023.0
+priv const OCTAHEDRAL_SCALE: f32 = 2047.0
+priv const CONE_ANGLE_STEPS: f32 = 255.0
+priv const RIGHT_ANGLE: f32 = 90.0
+priv const CONE_MARGIN_DEGREES: f32 = 0.5
+priv const AREA_LIGHT_MARGIN_DEGREES: f32 = 14.0
+priv const LIGHT_FLAG_FIELDS: [u32; 7] = [CASTS_STATIC | CASTS_DYNAMIC, 31 << aion.world.light.TILE_X_SHIFT, 63 << aion.world.light.TILE_Y_SHIFT, 3 << aion.world.light.TILE_SIZE_SHIFT, 63 << aion.world.light.TRANSPARENT, 1 << aion.world.light.DOUBLE_HEIGHT_SHIFT, aion.world.light.SPOT_LIGHT_BIT]
+priv const SPOT_LIGHT_FLAGS: u32 = aion.world.light.SPOT_LIGHT_BIT | unshared(LIGHT_FLAG_FIELDS, aion.world.light.IES_PROFILE_BIT)
+
+priv fn unshared(fields: [u32; 7], mark: u32) -> u32 {
+    let taken = mark
+    for field in fields {
+        assert(taken & field == 0)
+        taken |= field
+    }
+    assert(taken < 1 << 24)
+    mark
+}
+
+fn is_spot_light(l: aion.scene.Light) -> bool { l.direction != [0.0; 3] }
+
+priv fn is_flat(l: aion.scene.Light) -> bool { has_ies_profile(l) || l.cone_half_angles[1] <= 0.0 }
+
+priv fn edges(l: aion.scene.Light) -> [f32; 2] { if is_flat(l) { [0.0, RIGHT_ANGLE] } else { l.cone_half_angles } }
+
+priv fn edge_of(degrees: f32) -> u32 { ((1.0 - aion.libm.cos((degrees.clamp(0.0, RIGHT_ANGLE) * std.f32.PI / 180.0).to_f64()).to_f32()).max(0.0).sqrt() * CONE_ANGLE_STEPS + 0.5).to_u32() }
+
+priv fn pack_direction(way: [f32; 3]) -> u32 {
+    let whole = way[0].abs() + way[1].abs() + way[2].abs()
+    let over = (-way[1] / whole).max(0.0)
+    let x = way[0] / whole + if way[0] < 0.0 { -over } else { over }
+    let z = way[2] / whole + if way[2] < 0.0 { -over } else { over }
+    (x * OCTAHEDRAL_SCALE + OCTAHEDRAL_SCALE + 0.5).to_u32() | (z * OCTAHEDRAL_SCALE + OCTAHEDRAL_SCALE + 0.5).to_u32() << 12
+}
+
+fn sphere_of(l: aion.scene.Light) -> ([f32; 3], f32) {
+    if !aion.world.shader_features.HAS_SPOT_LIGHTS || !is_spot_light(l) || is_flat(l) { return (l.position, l.range) }
+    let half = (l.cone_half_angles[1].clamp(0.0, RIGHT_ANGLE) * std.f32.PI / 180.0).to_f64()
+    let (ahead, aside) = (aion.libm.cos(half).to_f32(), aion.libm.sin(half).to_f32())
+    let far = l.range / dot(l.direction, l.direction).sqrt()
+    if ahead > aside { (add_scaled(l.position, l.direction, far / (2.0 * ahead)), l.range / (2.0 * ahead)) } else { (add_scaled(l.position, l.direction, far * ahead), l.range * aside) }
+}
+
+priv fn nearest(ahead: f32, aside: f32, beside: f32) -> f32 {
+    let (wide, thin) = if aside > beside { (aside, beside) } else { (beside, aside) }
+    if ahead >= wide { return (ahead * ahead + wide * wide + thin * thin).sqrt() }
+    let edge = ahead + wide
+    let along = if 2.0 * thin < edge { 2.0 * thin / edge } else { 1.0 }
+    (edge + thin * along) / (2.0 + along * along).sqrt()
+}
+
+fn cube_face_mask(l: aion.scene.Light) -> u32 {
+    if !aion.world.shader_features.HAS_SPOT_LIGHTS || !is_spot_light(l) { return ALL_CUBE_FACES }
+    if aion.world.shader_features.LOAD_IES && l.profile is .Some(profile) && profile.full { return ALL_CUBE_FACES }
+    let widest = edges(l)[1].clamp(0.0, RIGHT_ANGLE) + CONE_MARGIN_DEGREES + if l.radius > 0.0 { AREA_LIGHT_MARGIN_DEGREES } else { 0.0 }
+    let least = aion.libm.cos((widest * std.f32.PI / 180.0).to_f64()).to_f32() * dot(l.direction, l.direction).sqrt()
+    let ways = 0u32
+    for k in 0u64..3 {
+        let (ahead, aside, beside) = (l.direction[k], l.direction[(k + 1) % 3].abs(), l.direction[(k + 2) % 3].abs())
+        if nearest(ahead, aside, beside) >= least { ways |= 1 << k.to_u32() }
+        if nearest(-ahead, aside, beside) >= least { ways |= 8 << k.to_u32() }
+    }
+    ways
+}
+
+fn pack_light(l: aion.scene.Light, shine: [f32; 3]) -> [f32; 4] {
+    let strongest = shine[0].max(shine[1]).max(shine[2]).max(std.f32.MIN_POSITIVE)
+    let edges = edges(l)
+    let tint = 0u32
+    for lane in 0u64..3 { tint |= (shine[lane] / strongest * TINT_STEPS + 0.5).to_u32() << (lane * 10).to_u32() }
+    if aion.world.shader_features.LOAD_IES && l.profile is .Some(profile) {
+        let roll = ((profile.roll - profile.roll.floor()) * 256.0 + 0.5).to_u32() & 255
+        let full = if profile.full { aion.world.light.FULL_PROFILE_BIT } else { 0 }
+        if profile.asymmetric { tint |= 1 << 31 }
+        if profile.mirrored { tint |= 1 << 30 }
+        return [std.f32.from_bits(strongest.to_bits() & ~1023u32 | full | (profile.first & 256) | roll), std.f32.from_bits(tint), std.f32.from_bits(pack_direction(l.direction) | profile.first << 24), SPOT_LIGHT_FLAGS.to_f32()]
+    }
+    if is_flat(l) { tint |= aion.world.light.ONE_SIDED_BIT }
+    [std.f32.from_bits(strongest.to_bits() & ~255u32 | edge_of(edges[1])), std.f32.from_bits(tint), std.f32.from_bits(pack_direction(l.direction) | edge_of(edges[0]) << 24), aion.world.light.SPOT_LIGHT_BIT.to_f32()]
+}

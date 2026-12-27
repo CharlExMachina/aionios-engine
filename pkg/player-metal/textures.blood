@@ -1,0 +1,110 @@
+namespace aion.player.metal
+
+const WHITE: [u8; 4] = [255; 4]
+
+fn with_context(context: str, problem: aion.metal.Error) -> aion.scene.Error {
+    aion.scene.Error { reason: "$context: ${problem.text}" }
+}
+
+linear struct TextureTable {
+    each: Vec<aion.metal.Texture>
+    linear_views: Vec<aion.metal.Texture>
+    linear_index: Vec<Option<u64>>
+}
+
+fn TextureTable.add(mut h: TextureTable, gpu: aion.metal.Gpu, move texture: aion.metal.Texture, colors: bool) needs { aion.metal.Live } fails { aion.metal.Error } {
+    errdefer texture.release()
+    if colors { h.linear_views.push_linear(gpu.linear_view(texture)?) }
+    h.linear_index.push(if colors { .Some(h.linear_views.len_linear() - 1) } else { .None })
+    h.each.push_linear(texture)
+}
+
+fn TextureTable.replace(mut h: TextureTable, gpu: aion.metal.Gpu, at: u64, move fresh: aion.metal.Texture) needs { aion.metal.Live } fails { aion.metal.Error } {
+    errdefer fresh.release()
+    if h.linear_index[at] is .Some(light) { std.mem.replace(mut h.linear_views[light], gpu.linear_view(fresh)?).release() }
+    std.mem.replace(mut h.each[at], fresh).release()
+}
+
+fn TextureTable.view_of(h: TextureTable, at: u64, light: bool) -> view aion.metal.Texture from { h } {
+    if light && h.linear_index[at] is .Some(own) { h.linear_views[own] } else { h.each[at] }
+}
+
+fn TextureTable.release(move h: TextureTable) needs { aion.metal.Live } {
+    let TextureTable { each, linear_views, .. } = h
+    release_all(linear_views)
+    release_all(each)
+}
+
+fn upload_texture(
+    mut gpu: aion.metal.Gpu,
+    texture_info: aion.scene.texture.TextureInfo,
+    format: aion.metal.Format,
+    mips: u32,
+    feed: aion.scene.texture.TextureFeed,
+) -> aion.metal.Texture needs { aion.metal.Live } fails { aion.metal.Error, aion.scene.Error } {
+    let (width, height) = texture_info.size
+    if texture_info.packed && gpu.info().blocks {
+        return gpu.blocks(width, height, mips, if texture_info.sky { .Bc6hUfloat } else if texture_info.two_channels { .Bc5Unorm } else { .Bc7Unorm }) { mut compressed_texture =>
+            while aion.scene.texture.next_rows(feed)? is .Some(row_batch) {
+                for texture_rows in row_batch.each() { compressed_texture.rows(texture_rows.level, texture_rows.row, texture_rows.texels)? }
+                feed.back(row_batch)
+            }
+        }?
+    }
+    let texture_descriptor = aion.metal.TextureDescriptor { width, height, format: if texture_info.sky { .Rgba16Float } else { format }, mips }
+    if texture_info.packed {
+        return gpu.upload(texture_descriptor) { mut upload =>
+            while aion.scene.texture.next_rows(feed)? is .Some(row_batch) {
+                for texture_rows in row_batch.each() {
+                    let w = std.num.max(width >> texture_rows.level, 1)
+                    let h = std.num.max(height >> texture_rows.level, 1)
+                    let rows = std.num.min(h - texture_rows.row, (texture_rows.texels.len() / aion.scene.texture.block_row(w)).to_u32() * 4)
+                    let plain = if texture_info.sky { aion.scene.decode_sky(texture_rows.texels, w) } else { aion.scene.texture.unpacked(texture_rows.texels, (w, rows), texture_info.two_channels) }
+                    upload.rows(texture_rows.level, texture_rows.row, plain)?
+                }
+                feed.back(row_batch)
+            }
+        }?
+    }
+    if texture_info.levels < mips { return gpu.upload_with_mips(texture_descriptor, texture_info.is_srgb) { mut upload => upload_rows(mut upload, feed)? }? }
+    gpu.upload(texture_descriptor) { mut upload => upload_rows(mut upload, feed)? }?
+}
+
+fn upload_rows(
+    mut upload: aion.metal.Upload,
+    feed: aion.scene.texture.TextureFeed,
+) needs { aion.metal.Live } fails { aion.metal.Error, aion.scene.Error } {
+    while aion.scene.texture.next_rows(feed)? is .Some(row_batch) {
+        for texture_rows in row_batch.each() { upload.rows(texture_rows.level, texture_rows.row, texture_rows.texels)? }
+        feed.back(row_batch)
+    }
+}
+
+fn release_all(move textures: Vec<aion.metal.Texture>) needs { aion.metal.Live } {
+    textures.drain_with() { move texture => texture.release() }
+}
+
+fn bind(
+    mut gpu: aion.metal.Gpu,
+    assets: aion.scene.RenderAssets,
+    feed: aion.scene.texture.TextureFeed,
+) -> TextureTable needs { aion.metal.Live } fails { aion.metal.Error, aion.scene.Error } {
+    let textures = TextureTable { each: Vec.new_linear(), linear_views: Vec.new_linear(), linear_index: [] }
+    errdefer textures.release()
+    while aion.scene.texture.next(feed)? is .Some(texture_info) {
+        let i = textures.linear_index.len()
+        let mips = if texture_info.sky { texture_info.levels } else { aion.scene.texture.levels(texture_info.size) }
+        let texture = if i < assets.textures.len() {
+            upload_texture(mut gpu, texture_info, .Rgba8Unorm, mips, feed) catch { aion.metal.Error { text } => fail with_context("Texture $i does not fit this GPU", aion.metal.Error { text }), _ => ? }
+        } else {
+            let covers = assets.render_graph is .Some(graph) && graph.data_textures[i - assets.textures.len()].lanes() == 1
+            let (format, mips): (aion.metal.Format, u32) = if covers { (.R8Unorm, 1) } else { (.Rgba8Unorm, mips) }
+            upload_texture(mut gpu, texture_info, format, mips, feed) catch { aion.metal.Error { text } => fail with_context("A data texture of the render graph does not fit this GPU", aion.metal.Error { text }), _ => ? }
+        }
+        textures.add(gpu, texture, texture_info.is_srgb)?
+    }
+    let blank = aion.metal.TextureDescriptor { width: 1, height: 1, format: .Rgba8Unorm }
+    let white = gpu.upload(blank) { mut upload => upload.rows(0, 0, WHITE)? }?
+    textures.add(gpu, white, true)?
+    textures
+}

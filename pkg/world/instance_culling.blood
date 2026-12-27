@@ -1,0 +1,702 @@
+namespace aion.world
+
+priv const SIMD_WIDTH: u64 = 8
+
+@derive(Copy)
+struct InstanceRun {
+    mesh: u32
+    mesh_piece: u64
+    start: u64
+    count: u64
+    max_radius: f32
+    is_large_static: bool
+}
+
+@derive(Copy)
+struct VisibleGroup {
+    index: u32
+    visible: u32
+}
+
+struct InstanceBounds {
+    count: u64
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    size: Vec<f32>
+    visible_since: Vec<u32>
+    added_at: Vec<u32>
+    version: Vec<f32>
+    owners: Vec<u32>
+    slots: Vec<u32>
+    groups: InstanceGroups
+    visible_groups: [Vec<VisibleGroup>; 5]
+    lod_distances: [f32; 5]
+    dynamic_slots: Vec<u32>
+    added_slots: Vec<u64>
+    added_spans: Vec<aion.scene.Span>
+    dynamic_spans: Vec<aion.scene.Span>
+}
+
+struct InstanceGroups {
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    size: Vec<f32>
+    low: Vec<f32>
+    visible: Vec<u32>
+    visited_at: Vec<u32>
+    moved: Vec<u32>
+}
+
+fn InstanceBounds.new(count: u64, runs: u64) -> InstanceBounds {
+    let room = count + (runs + 1) * SIMD_WIDTH
+    let instance_groups = room / SIMD_WIDTH + SIMD_WIDTH
+    InstanceBounds {
+        count: 0
+        x: Vec.filled(room, 0.0)
+        y: Vec.filled(room, 0.0)
+        z: Vec.filled(room, 0.0)
+        size: Vec.filled(room, 0.0)
+        visible_since: Vec.filled(room, NEVER)
+        added_at: Vec.filled(room, NEVER)
+        version: Vec.filled(room, 0.0)
+        owners: Vec.filled(room, 0)
+        slots: Vec.filled(room, 0)
+        groups: InstanceGroups { x: Vec.filled(instance_groups, 0.0), y: Vec.filled(instance_groups, 0.0), z: Vec.filled(instance_groups, 0.0), size: Vec.filled(instance_groups, 0.0), low: Vec.filled(instance_groups, UNKNOWN_HEIGHT), visible: Vec.filled(instance_groups, 0), visited_at: Vec.filled(instance_groups, NEVER), moved: Vec.with_capacity(instance_groups) }
+        visible_groups: [Vec.with_capacity(instance_groups), Vec.with_capacity(instance_groups), Vec.with_capacity(instance_groups), Vec.with_capacity(instance_groups), Vec.with_capacity(instance_groups)]
+        lod_distances: [0.0; 5]
+        dynamic_slots: []
+        added_slots: []
+        added_spans: []
+        dynamic_spans: []
+    }
+}
+
+fn InstanceBounds.push(mut c: InstanceBounds, i: u32, sphere: [f32; 4]) {
+    let k = c.count
+    c.x[k] = sphere[0]
+    c.y[k] = sphere[1]
+    c.z[k] = sphere[2]
+    c.size[k] = sphere[3]
+    c.owners[k] = i
+    c.count += 1
+}
+
+fn copy_range<T: Copy>(mut to: [T], at: u64, from: [T], first: u64, count: u64) { let _ = std.slice.copy_from(mut to[at..at + count], from[first..first + count]) }
+
+fn InstanceBounds.copy_run(mut c: InstanceBounds, was: InstanceBounds, instance_run: InstanceRun) {
+    let (at, first, instance_groups) = (c.count / SIMD_WIDTH, instance_run.start / SIMD_WIDTH, (instance_run.count + SIMD_WIDTH - 1) / SIMD_WIDTH)
+    let count = instance_groups * SIMD_WIDTH
+    copy_range(mut c.x, c.count, was.x, instance_run.start, count)
+    copy_range(mut c.y, c.count, was.y, instance_run.start, count)
+    copy_range(mut c.z, c.count, was.z, instance_run.start, count)
+    copy_range(mut c.size, c.count, was.size, instance_run.start, count)
+    copy_range(mut c.visible_since, c.count, was.visible_since, instance_run.start, count)
+    copy_range(mut c.added_at, c.count, was.added_at, instance_run.start, count)
+    copy_range(mut c.version, c.count, was.version, instance_run.start, count)
+    copy_range(mut c.owners, c.count, was.owners, instance_run.start, count)
+    copy_range(mut c.slots, c.count, was.slots, instance_run.start, count)
+    copy_range(mut c.groups.x, at, was.groups.x, first, instance_groups)
+    copy_range(mut c.groups.y, at, was.groups.y, first, instance_groups)
+    copy_range(mut c.groups.z, at, was.groups.z, first, instance_groups)
+    copy_range(mut c.groups.size, at, was.groups.size, first, instance_groups)
+    copy_range(mut c.groups.low, at, was.groups.low, first, instance_groups)
+    c.count += count
+}
+
+@inline fn InstanceBounds.slot_of(c: InstanceBounds, instance_run: InstanceRun, i: u64) -> u64 { instance_run.start + c.slots[instance_run.start + i].to_u64() }
+
+fn InstanceBounds.finish_run(mut c: InstanceBounds, instance_run: InstanceRun) {
+    for k in instance_run.start..c.count { c.slots[instance_run.start + c.owners[k].to_u64()] = (k - instance_run.start).to_u32() }
+    let last = c.count - 1
+    while c.count % SIMD_WIDTH != 0 { c.push(c.owners[last], c.sphere(last)) }
+    for instance_group in instance_run.start / SIMD_WIDTH..c.count / SIMD_WIDTH { c.update_group(instance_group) }
+}
+
+fn InstanceBounds.widest(c: InstanceBounds, instance_run: InstanceRun) -> f32 {
+    let (most, at) = (all(0.0), instance_run.start)
+    while at < instance_run.start + instance_run.count {
+        most = simd_max(load_f32x8(c.size, at), most)
+        at += SIMD_WIDTH
+    }
+    most.reduce_max()
+}
+
+fn InstanceBounds.update_group(mut c: InstanceBounds, instance_group: u64) {
+    let b = c.spheres(instance_group * SIMD_WIDTH, [0.0; 3])
+    let middle = [b.x.reduce_add() * 0.125, b.y.reduce_add() * 0.125, b.z.reduce_add() * 0.125]
+    let (x, y, z) = (b.x - all(middle[0]), b.y - all(middle[1]), b.z - all(middle[2]))
+    c.groups.x[instance_group] = middle[0]
+    c.groups.y[instance_group] = middle[1]
+    c.groups.z[instance_group] = middle[2]
+    c.groups.size[instance_group] = ((x * x + y * y + z * z).sqrt() * all(1.0001) + b.size).reduce_max()
+    c.groups.low[instance_group] = UNKNOWN_HEIGHT
+}
+
+@inline(always)
+fn InstanceBounds.sphere(c: InstanceBounds, i: u64) -> [f32; 4] { [c.x[i], c.y[i], c.z[i], c.size[i]] }
+
+@inline(always)
+fn InstanceBounds.move_to(mut c: InstanceBounds, i: u64, sphere: [f32; 4], turn: u32) {
+    let k = i
+    while true {
+        c.x[k] = sphere[0]
+        c.y[k] = sphere[1]
+        c.z[k] = sphere[2]
+        c.size[k] = sphere[3]
+        k += 1
+        if k % SIMD_WIDTH == 0 || c.owners[k] != c.owners[i] { break }
+    }
+    let instance_group = i / SIMD_WIDTH
+    if c.groups.visited_at[instance_group] != turn {
+        c.groups.visited_at[instance_group] = turn
+        c.groups.moved.push(instance_group.to_u32())
+    }
+}
+
+fn InstanceBounds.count_unsettled(c: InstanceBounds, turn: u32) -> u64 {
+    let waiting: u64 = 0
+    for at in c.dynamic_slots {
+        let since = load_u32x8(c.visible_since, at.to_u64())
+        waiting += std.simd.boolx8.bitmask((since > splat8(STATIC_AFTER_FRAMES)) & (since <= splat8(turn - STATIC_AFTER_FRAMES))).popcount().to_u64()
+    }
+    waiting
+}
+
+fn was_static(since: u32, cascade: Cascade) -> bool { since + STATIC_AFTER_FRAMES <= cascade.drawn_at }
+
+@inline(always)
+fn Cascade.near(cascade: Cascade, light: LightAxes, sphere: [f32; 4]) -> bool {
+    let at = light.to_light_space([sphere[0], sphere[1], sphere[2]])
+    (at[0] - cascade.center[0]).abs() < cascade.sides[0] + sphere[3] && (at[1] - cascade.center[1]).abs() < cascade.sides[1] + sphere[3] && at[2] - cascade.center[2] > -(cascade.half_size * 0.5 * aion.world.light.CASCADE_DEPTH + sphere[3])
+}
+
+@inline(always) fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always) fn simd_max(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+@inline(always) fn smaller(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+@inline(always) fn unsigned(x: simd<f32, 8>) -> simd<f32, 8> { simd_max(x, all(0.0) - x) }
+
+@inline(always) fn splat8(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always) fn load_u32x8(from: Vec<u32>, at: u64) -> simd<u32, 8> { std.simd.u32x8.load_slice(from, at) }
+
+@inline(always) fn load_f32x8(from: Vec<f32>, at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(from, at) }
+
+struct Spheres {
+    x: simd<f32, 8>
+    y: simd<f32, 8>
+    z: simd<f32, 8>
+    size: simd<f32, 8>
+}
+
+@inline(always)
+fn Spheres.touches(b: Spheres, reach: f32) -> u32 {
+    let far = all(reach) + b.size
+    std.simd.boolx8.bitmask(b.x * b.x + b.y * b.y + b.z * b.z < far * far)
+}
+
+@inline(always) fn Spheres.off(b: Spheres, d: [f32; 3]) -> simd<f32, 8> { dot8(b.x, b.y, b.z, d) }
+
+@inline(always)
+fn InstanceBounds.spheres(c: InstanceBounds, at: u64, eye: [f32; 3]) -> Spheres {
+    Spheres { x: load_f32x8(c.x, at) - all(eye[0]), y: load_f32x8(c.y, at) - all(eye[1]), z: load_f32x8(c.z, at) - all(eye[2]), size: load_f32x8(c.size, at) }
+}
+
+@inline(always)
+fn InstanceGroups.spheres(h: InstanceGroups, at: u64, eye: [f32; 3]) -> Spheres {
+    Spheres { x: load_f32x8(h.x, at) - all(eye[0]), y: load_f32x8(h.y, at) - all(eye[1]), z: load_f32x8(h.z, at) - all(eye[2]), size: load_f32x8(h.size, at) }
+}
+
+@inline(always) fn InstanceGroups.along(h: InstanceGroups, i: u64, d: [f32; 3]) -> f32 { h.x[i] * d[0] + h.y[i] * d[1] + h.z[i] * d[2] }
+
+@inline(always) fn within(seen: u32, left: u64) -> u32 { if left < SIMD_WIDTH { seen & ((1u32 << left.to_u32()) - 1) } else { seen } }
+
+@inline(always) fn dot8(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, d: [f32; 3]) -> simd<f32, 8> { x * all(d[0]) + y * all(d[1]) + z * all(d[2]) }
+
+@inline(always) fn Cascade.small(cascade: Cascade) -> f32 { cascade.cell(aion.world.light.STATIC_SHADOW_TEXELS) * 0.5 }
+
+@inline(always)
+fn InstanceBounds.near(c: InstanceBounds, at: u64, cascade: Cascade, light: LightAxes) -> u32 { c.spheres(at, [0.0; 3]).near(cascade, light) }
+
+@inline(always)
+fn Spheres.near(b: Spheres, cascade: Cascade, light: LightAxes) -> u32 {
+    let m = cascade.center
+    std.simd.boolx8.bitmask((b.size >= all(cascade.small()))
+        & (unsigned(b.off(light.right) - all(m[0])) < all(cascade.sides[0]) + b.size)
+        & (unsigned(b.off(light.up) - all(m[1])) < all(cascade.sides[1]) + b.size)
+        & (b.off(light.toward) - all(m[2]) + all(cascade.half_size * 0.5 * aion.world.light.CASCADE_DEPTH) + b.size > all(0.0)))
+}
+
+@inline(always)
+fn InstanceBounds.was_static(c: InstanceBounds, at: u64, drawn: u32) -> u32 { std.simd.boolx8.bitmask(load_u32x8(c.visible_since, at) + splat8(STATIC_AFTER_FRAMES) <= splat8(drawn)) }
+
+@inline(always)
+fn InstanceBounds.append_visible<T: Copy>(c: InstanceBounds, own: [T], at: u64, picked: u32, mut room: [T], mut visible: aion.scene.VisibleList) {
+    let seen = picked
+    while seen != 0 {
+        room[visible.count] = own[c.owners[at + seen.trailing_zeros().to_u64()].to_u64()]
+        visible.count += 1
+        seen &= seen - 1
+    }
+}
+
+fn InstanceBounds.static<T: Copy>(c: InstanceBounds, own: [T], instance_run: InstanceRun, cascade: Cascade, light: LightAxes, was: u32, shadow_casters: CascadeCasters, mut room: [T]) -> aion.scene.VisibleList {
+    let (visible, end, last, seen, held) = (aion.scene.VisibleList {}, instance_run.start + instance_run.count, (instance_run.start + instance_run.count + SIMD_WIDTH - 1) / SIMD_WIDTH, shadow_casters.visible_frustum(), shadow_casters.drawn_frustum())
+    let instance_group = instance_run.start / SIMD_WIDTH
+    while instance_group < last {
+        let instance_groups = within(c.groups.spheres(instance_group, [0.0; 3]).near(cascade, light), last - instance_group)
+        if instance_groups != 0 && seen is .Some(frustum) { instance_groups &= frustum.reaches(c.groups.spheres(instance_group, frustum.camera_position)) }
+        let known = if instance_groups != 0 && held is .Some(frustum) { frustum.reaches(c.groups.spheres(instance_group, frustum.camera_position)) } else { 0 }
+        while instance_groups != 0 {
+            let one = instance_groups.trailing_zeros()
+            let at = (instance_group + one.to_u64()) * SIMD_WIDTH
+            instance_groups &= instance_groups - 1
+            let near = within(c.near(at, cascade, light) & c.was_static(at, cascade.drawn_at) & ~c.was_static(at, was), end - at)
+            if near != 0 && seen is .Some(frustum) { near &= frustum.reaches(c.spheres(at, frustum.camera_position)) }
+            if near != 0 && known >> one & 1 != 0 && held is .Some(frustum) { near &= ~frustum.reaches(c.spheres(at, frustum.camera_position)) }
+            c.append_visible(own, at, near, mut room, mut visible)
+        }
+        instance_group += SIMD_WIDTH
+    }
+    visible
+}
+
+fn InstanceBounds.moving<T: Copy>(c: InstanceBounds, own: [T], strays: aion.scene.Span, cascade: Cascade, light: LightAxes, frustum: CasterFrustum, mut room: [T]) -> aion.scene.VisibleList {
+    let visible = aion.scene.VisibleList {}
+    for one in strays.of(c.dynamic_slots) {
+        let at = one.to_u64()
+        let near = c.near(at, cascade, light) & ~c.was_static(at, cascade.drawn_at)
+        if near != 0 { near &= frustum.reaches(c.spheres(at, frustum.camera_position)) }
+        c.append_visible(own, at, near, mut room, mut visible)
+    }
+    visible
+}
+
+fn InstanceBounds.has_overdraw(mut c: InstanceBounds, version: u64, widest: f32, culling_view: CullingView) -> bool {
+    let (from, share, deeps): (f32, f32, f32) = (dot(culling_view.eye, culling_view.forward), 0.0, 0.0)
+    for each in c.visible_groups[version] {
+        let deep = c.groups.along(each.index.to_u64() / SIMD_WIDTH, culling_view.forward) - from
+        let reach = widest / deep.max(widest).max(std.f32.MIN_POSITIVE)
+        share += reach * reach
+        deeps += reach * reach * deep
+    }
+    c.lod_distances[version] = deeps / share.max(std.f32.MIN_POSITIVE) + widest
+    share > culling_view.max_overdraw && c.visible_groups[version].len() > 1
+}
+
+fn InstanceBounds.before<T: Copy>(mut c: InstanceBounds, own: [T], instance_run: InstanceRun, piece: aion.scene.Piece, mut culling_view: CullingView, mut queue: DepthSortQueue, mut ends: [u64; 5], mut room: [T], turning: Option<u32>, mut motion_vector_draw: Vec<MotionVectorDraw>) -> aion.scene.VisibleList {
+    c.cull(instance_run, piece, mut culling_view)
+    let visible = aion.scene.VisibleList {}
+    for k in 0..piece.versions.to_u64() {
+        if turning is .Some(turn) { c.moved_at(instance_run, piece.meshes[k], k, turn, mut motion_vector_draw) }
+        if culling_view.sorts_front_to_back && c.has_overdraw(k, instance_run.max_radius, culling_view) {
+            let from = dot(culling_view.eye, culling_view.forward)
+            for i in 0..c.visible_groups[k].len() { queue.push(i.to_u32(), c.groups.along(c.visible_groups[k][i].index.to_u64() / SIMD_WIDTH, culling_view.forward) - from) }
+            queue.prefix_sum()
+            for i in queue.order { c.append_visible(own, c.visible_groups[k][i.to_u64()].index.to_u64(), c.visible_groups[k][i.to_u64()].visible, mut room, mut visible) }
+        } else { for each in c.visible_groups[k] { c.append_visible(own, each.index.to_u64(), each.visible, mut room, mut visible) } }
+        c.visible_groups[k].clear()
+        ends[k] = visible.count
+    }
+    visible
+}
+
+fn InstanceBounds.moved_at(c: InstanceBounds, instance_run: InstanceRun, mesh: u32, version: u64, turn: u32, mut motion_vector_draw: Vec<MotionVectorDraw>) {
+    for each in c.visible_groups[version] {
+        let at = each.index.to_u64()
+        let moved = each.visible & std.simd.boolx8.bitmask(load_u32x8(c.visible_since, at) == splat8(turn))
+        while moved != 0 {
+            motion_vector_draw.push(MotionVectorDraw { mesh_index: instance_run.mesh, first_instance: c.owners[at + moved.trailing_zeros().to_u64()].to_u64(), mesh })
+            moved &= moved - 1
+        }
+    }
+}
+
+fn InstanceBounds.cull_front_to_back<T: Copy>(mut c: InstanceBounds, own: [T], instance_run: InstanceRun, piece: aion.scene.Piece, mut culling_view: CullingView, mut queue: DepthSortQueue, mut ends: [u64; 5], mut room: [T], turning: Option<u32>, mut motion_vector_draw: Vec<MotionVectorDraw>) -> aion.scene.VisibleList {
+    c.cull(instance_run, piece, mut culling_view)
+    let visible = aion.scene.VisibleList {}
+    for k in 0..piece.versions.to_u64() {
+        if turning is .Some(turn) { c.moved_at(instance_run, piece.meshes[k], k, turn, mut motion_vector_draw) }
+        for each in c.visible_groups[k] { queue.push_visible(each.index, each.visible, c.spheres(each.index.to_u64(), culling_view.eye).off(culling_view.forward)) }
+        c.visible_groups[k].clear()
+        queue.prefix_sum()
+        for one in queue.order {
+            room[visible.count] = own[c.owners[one.to_u64()].to_u64()]
+            visible.count += 1
+        }
+        ends[k] = visible.count
+    }
+    visible
+}
+
+fn InstanceBounds.cull(mut c: InstanceBounds, instance_run: InstanceRun, piece: aion.scene.Piece, mut culling_view: CullingView) {
+    let eye = culling_view.eye
+    let sharp = culling_view.lod_scale * piece.sphere[3]
+    let bulk = if piece.sphere[3] > 0.0 { piece.occluder.volume() / piece.sphere[3] } else { 0.0 }
+    let (instance_group, last) = (instance_run.start / SIMD_WIDTH, (instance_run.start + instance_run.count + SIMD_WIDTH - 1) / SIMD_WIDTH)
+    while instance_group < last {
+        let instance_groups = c.groups.visible[instance_group]
+        while instance_groups != 0 {
+            let at = (instance_group + instance_groups.trailing_zeros().to_u64()) * SIMD_WIDTH
+            instance_groups &= instance_groups - 1
+            let sphere = c.spheres(at, eye)
+            let seen = within(culling_view.sees(sphere), instance_run.start + instance_run.count - at)
+            if seen != 0 { seen &= ~culling_view.hidden(sphere, seen) }
+            if seen == 0 { continue }
+            let deep = sphere.off(culling_view.forward)
+            if bulk > 0.0 {
+                let broad = sphere.size * all(bulk) / simd_max(deep, sphere.size)
+                let occluders = seen & std.simd.boolx8.bitmask(broad > all(culling_view.min_pixels))
+                while occluders != 0 {
+                    let k = occluders.trailing_zeros().to_u64()
+                    occluders &= occluders - 1
+                    culling_view.occluder(Occluder { mesh: instance_run.mesh, piece: instance_run.mesh_piece, instance: c.owners[at + k].to_u64(), min_size: broad.lane(k) })
+                }
+            }
+            let version = sphere.lod_versions(piece, (deep - sphere.size) * all(sharp), load_f32x8(c.version, at))
+            std.simd.f32x8.store_slice(version, mut c.version, at)
+            add_visible_lods(at.to_u32(), seen, version, mut c.visible_groups)
+        }
+        instance_group += SIMD_WIDTH
+    }
+}
+
+@inline(always)
+fn Spheres.lod_versions(b: Spheres, piece: aion.scene.Piece, allowed: simd<f32, 8>, was: simd<f32, 8>) -> simd<f32, 8> {
+    let (least, most) = (all(0.0), all(0.0))
+    for k in 1..piece.versions.to_u64() {
+        let mark = b.size * all(piece.error_steps[k])
+        least += std.simd.f32x8.select(allowed * all(LOD_HYSTERESIS) >= mark, all(1.0), all(0.0))
+        most += std.simd.f32x8.select(allowed >= mark, all(1.0), all(0.0))
+    }
+    smaller(simd_max(was, least), most)
+}
+
+@inline(always)
+fn add_visible_lods(at: u32, picked: u32, version: simd<f32, 8>, mut visible_groups: [Vec<VisibleGroup>; 5]) {
+    let seen = picked
+    while seen != 0 {
+        let one = version.lane(seen.trailing_zeros().to_u64())
+        let same = seen & std.simd.boolx8.bitmask(version == all(one))
+        visible_groups[one.to_u64()].push(VisibleGroup { index: at, visible: same })
+        seen &= ~same
+    }
+}
+
+fn shadow_mesh(piece: aion.scene.Piece, size: f32, stray: f32) -> u32 {
+    let version: u64 = 0
+    while version + 1 < piece.versions.to_u64() && piece.errors[version + 1] * size <= stray * piece.sphere[3] { version += 1 }
+    piece.meshes[version]
+}
+
+@inline(always) fn bounds(sphere: [f32; 4], transform: aion.scene.Transform) -> [f32; 4] {
+    let rotation_scale = transform.rotation_scale()
+    let off = rotation_scale.put([sphere[0], sphere[1], sphere[2]])
+    [transform.position[0] + off[0], transform.position[1] + off[1], transform.position[2] + off[2], sphere[3] * rotation_scale.size()]
+}
+
+@inline(always) fn split_transform(p: aion.scene.Transform) -> (simd<u32, 4>, simd<u32, 4>) {
+    (
+        std.simd.u32x4.from_array([p.position[0].to_bits(), p.position[1].to_bits(), p.position[2].to_bits(), std.bytes.load_u32_le(p.tint, 0)]),
+        std.simd.u32x4.from_array(p.rotation_scale),
+    )
+}
+
+@inline(always) fn difference(a: aion.scene.Transform, b: aion.scene.Transform) -> simd<u32, 4> {
+    let ((a0, a1), (b0, b1)) = (split_transform(a), split_transform(b))
+    (a0 ^ b0) | (a1 ^ b1)
+}
+
+@inline(always) fn is_zero(change: simd<u32, 4>) -> bool { (change == std.simd.u32x4.splat(0)).all() }
+
+@inline(always) fn next_changed(now: [aion.scene.Transform], before: [aion.scene.Transform], from: u64) -> u64 {
+    let i = from
+    while i < now.len {
+        if !is_zero(difference(now[i], before[i])) { return i }
+        i += 1
+        while i + 4 <= now.len {
+            let (a, b) = (now[i..i + 4], before[i..i + 4])
+            if !is_zero(difference(a[0], b[0]) | difference(a[1], b[1]) | difference(a[2], b[2]) | difference(a[3], b[3])) { break }
+            i += 4
+        }
+    }
+    i
+}
+
+fn World.track_instance_changes(mut w: World) {
+    let changes = std.mem.replace(mut w.changes, [])
+    while changes.len() < w.instance_counts.len() {
+        changes.push(InstanceChanges {})
+        w.woken_at.push(NEVER)
+    }
+    let (regroup, moved) = (false, false)
+    for mesh_index in 0..w.instance_counts.len() {
+        w.match_instances(mesh_index, mut changes[mesh_index])
+        if w.instance_counts[mesh_index] != w.previous_counts[mesh_index] || !changes[mesh_index].from.is_empty() { regroup = true }
+        if !changes[mesh_index].moved.is_empty() { moved = true }
+    }
+    w.history.is_static = !regroup && !moved
+    w.instance_bounds.added_slots.clear()
+    w.instance_bounds.added_spans.clear()
+    if !w.history.is_static { w.apply_instance_changes(mut changes, regroup) }
+    w.changes = changes
+}
+
+fn World.apply_instance_changes(mut w: World, mut changes: Vec<InstanceChanges>, regroup: bool) {
+    w.detect_jumps(mut changes)
+    if regroup { w.rebuild_instance_groups(changes) }
+    for r in 0..w.instance_runs.len() {
+        let instance_run = w.instance_runs[r]
+        let mesh_index = instance_run.mesh.to_u64()
+        if changes[mesh_index].moved.is_empty() && changes[mesh_index].teleported.is_empty() { continue }
+        for start in changes[mesh_index].moved {
+            let i = start.to_u64()
+            while i < instance_run.count {
+                let k = w.update_instance(instance_run, i)
+                instance_run.max_radius = instance_run.max_radius.max(w.instance_bounds.size[k])
+                w.instance_bounds.visible_since[k] = w.frame_index
+                i = if changes[mesh_index].moves_steadily { next_changed(w.current_instances[mesh_index][0..instance_run.count], w.previous_instances[mesh_index][0..instance_run.count], i + 1) } else { instance_run.count }
+            }
+        }
+        for i in changes[mesh_index].teleported {
+            let k = w.update_instance(instance_run, i.to_u64())
+            instance_run.max_radius = instance_run.max_radius.max(w.instance_bounds.size[k])
+            w.add_shadow_caster(k)
+        }
+        w.instance_runs[r].max_radius = instance_run.max_radius
+        while (try w.instance_bounds.groups.moved.pop()) is .Ok(instance_group) { w.instance_bounds.update_group(instance_group.to_u64()) }
+    }
+    w.instance_bounds.added_slots.sort()
+    let at: u64 = 0
+    for instance_run in w.instance_runs {
+        let start = at
+        while at < w.instance_bounds.added_slots.len() && w.instance_bounds.added_slots[at] < instance_run.start + instance_run.count { at += 1 }
+        w.instance_bounds.added_spans.push(aion.scene.Span { start, count: at - start })
+    }
+}
+
+@inline(always) fn World.update_instance(mut w: World, instance_run: InstanceRun, i: u64) -> u64 {
+    let k = w.instance_bounds.slot_of(instance_run, i)
+    w.invalidate_caches_at(k)
+    w.instance_bounds.move_to(k, bounds(w.pieces.each[instance_run.mesh_piece].sphere, w.current_instances[instance_run.mesh.to_u64()][i]), w.frame_index)
+    k
+}
+
+fn World.add_shadow_caster(mut w: World, k: u64) {
+    w.instance_bounds.visible_since[k] = NEVER
+    w.instance_bounds.added_at[k] = w.frame_index
+    w.invalidate_ray_tracing_scene()
+    w.instance_bounds.version[k] = 0.0
+    w.instance_bounds.added_slots.push(k)
+    w.light_shadows.invalidate_touching(w.instance_bounds.sphere(k))
+}
+
+fn World.is_at_rest(w: World, mesh_index: u64) -> bool { w.woken_at[mesh_index] == NEVER || w.woken_at[mesh_index] + STATIC_AFTER_FRAMES <= w.frame_index }
+
+fn World.detect_jumps(mut w: World, mut changes: Vec<InstanceChanges>) {
+    for instance_run in w.instance_runs {
+        let mesh_index = instance_run.mesh.to_u64()
+        if instance_run.mesh_piece != w.pieces.ranges[mesh_index].start || changes[mesh_index].moved.is_empty() { continue }
+        if w.is_at_rest(mesh_index) && !w.has_moved_vertices(instance_run.mesh) {
+            let moved = std.mem.replace(mut changes[mesh_index].moved, [])
+            moved.retain { i =>
+                let jumps = w.has_jumped(instance_run, i.to_u64())
+                if jumps { changes[mesh_index].teleported.push(i) }
+                !jumps
+            }
+            changes[mesh_index].moved = moved
+        }
+        if !changes[mesh_index].moved.is_empty() { w.woken_at[mesh_index] = w.frame_index }
+    }
+}
+
+fn World.has_jumped(w: World, instance_run: InstanceRun, i: u64) -> bool {
+    let k = w.instance_bounds.slot_of(instance_run, i)
+    if w.instance_bounds.visible_since[k] + STATIC_AFTER_FRAMES > w.frame_index { return false }
+    let (was, now) = (w.instance_bounds.sphere(k), bounds(w.pieces.each[instance_run.mesh_piece].sphere, w.current_instances[instance_run.mesh.to_u64()][i]))
+    let least = if w.instance_bounds.added_at[k] + NEW_INSTANCE_FRAMES > w.frame_index { CASCADE_RANGES[0] * w.units_per_meter } else { now[3].max(was[3]) * 0.5 }
+    let off = [now[0] - was[0], now[1] - was[1], now[2] - was[2]]
+    dot(off, off) > least * least
+}
+
+fn World.collect_moving_instances(mut w: World, shadow_bounds: ShadowBounds, culling_view: CullingView, light: LightAxes) {
+    let oldest = if shadow_bounds.has_near_casters { w.cascades[CLOSEST_CASCADE].drawn_at } else { w.frame_index }
+    for cascade in w.cascades[0..std.num.min(shadow_bounds.last + 1, DYNAMIC_CASCADES)] { oldest = std.num.min(oldest, cascade.drawn_at) }
+    w.instance_bounds.dynamic_slots.clear()
+    w.instance_bounds.dynamic_spans.clear()
+    let least = (oldest + 1).saturating_sub(STATIC_AFTER_FRAMES)
+    let far = std.num.min(shadow_bounds.last, DYNAMIC_CASCADES - 1)
+    let spare = (CASCADE_MARGIN + CASCADE_RANGES[far] / aion.world.light.CASCADE_USED_RANGE * 2.0 / ShadowMap.dynamic_map(far).size.to_f32() * CASCADE_BORDER_TEXELS) * w.units_per_meter
+    for r in 0..w.instance_runs.len() {
+        let start = w.instance_bounds.dynamic_slots.len()
+        w.instance_bounds.collect_moving(w.instance_runs[r], least)
+        let count = w.instance_bounds.dynamic_slots.len() - start
+        w.instance_bounds.dynamic_spans.push(aion.scene.Span { start, count })
+        w.instance_runs[r].is_large_static = count > 0 && w.is_large_static(r, culling_view, light, spare)
+    }
+}
+
+fn InstanceBounds.collect_moving(mut c: InstanceBounds, instance_run: InstanceRun, least: u32) {
+    let at = instance_run.start
+    while at < instance_run.start + instance_run.count {
+        if std.simd.boolx8.any(load_u32x8(c.visible_since, at) >= splat8(least)) { c.dynamic_slots.push(at.to_u32()) }
+        at += SIMD_WIDTH
+    }
+}
+
+fn World.invalidate_caches_at(mut w: World, i: u64) {
+    if w.instance_bounds.visible_since[i] + STATIC_AFTER_FRAMES > w.frame_index { return }
+    if aion.world.shader_features.HAS_REFLECTIONS && w.reflections && w.instance_bounds.visible_since[i] + STATIC_AFTER_FRAMES <= w.motion_state.last_change { w.motion_state.stale = true }
+    w.invalidate_shadows(w.instance_bounds.sphere(i), w.instance_bounds.visible_since[i])
+    w.light_shadows.invalidate_left(w.instance_bounds.visible_since[i], w.instance_bounds.sphere(i))
+}
+
+fn InstanceBounds.is_near_cascade(c: InstanceBounds, k: u64, cascade: Cascade, light: LightAxes) -> bool {
+    let sphere = c.sphere(k)
+    sphere[3] >= cascade.small() && cascade.near(light, sphere)
+}
+
+fn InstanceBounds.visible_casters<T: Copy>(c: InstanceBounds, own: [T], instance_run: InstanceRun, some: aion.scene.Span, on: ShadowView, shadow_casters: CascadeCasters, mut room: [T]) -> aion.scene.VisibleList {
+    match shadow_casters {
+        .NewlyStatic(was) => c.static(own, instance_run, on.cascade, on.light, was, shadow_casters, mut room)
+        .Added => c.visible_added(own, some, on.cascade, on.light, mut room)
+        .NewStaticBatches(_) => aion.scene.VisibleList {}
+        .Dynamic(frustum) => c.moving(own, some, on.cascade, on.light, frustum, mut room)
+        _ => c.static(own, instance_run, on.cascade, on.light, NEVER, shadow_casters, mut room)
+    }
+}
+
+fn InstanceBounds.visible_added<T: Copy>(c: InstanceBounds, own: [T], landed: aion.scene.Span, cascade: Cascade, light: LightAxes, mut room: [T]) -> aion.scene.VisibleList {
+    let visible = aion.scene.VisibleList {}
+    for k in landed.of(c.added_slots) {
+        if !c.is_near_cascade(k, cascade, light) { continue }
+        room[visible.count] = own[c.owners[k].to_u64()]
+        visible.stamp(c.owners[k])
+        visible.count += 1
+    }
+    visible
+}
+
+fn World.rebuild_instance_groups(mut w: World, changes: Vec<InstanceChanges>) {
+    let occluders: Vec<Occluder> = []
+    for occluder in w.occluders {
+        if occluder.batch is .Some(_) {
+            occluders.push(occluder)
+        } else if changes[occluder.mesh.to_u64()].now(occluder.instance, w.instance_counts[occluder.mesh.to_u64()]) is .Some(place) { occluders.push(Occluder { instance: place, ..occluder }) }
+    }
+    w.occluders = occluders
+    let first = w.frame_index == STATIC_AFTER_FRAMES
+    let (members, count) = (0u64, 0u64)
+    for mesh_index in 0..w.instance_counts.len() {
+        members += w.instance_counts[mesh_index] * w.pieces.ranges[mesh_index].count
+        count += w.pieces.ranges[mesh_index].count
+    }
+    let fresh = InstanceBounds.new(members, count)
+    let instance_runs: Vec<InstanceRun> = []
+    let old: u64 = 0
+    for mesh_index in 0..w.instance_counts.len() {
+        let (count, held, pieces, changes): (u64, u64, aion.scene.Span, view InstanceChanges) = (w.instance_counts[mesh_index], w.previous_counts[mesh_index], w.pieces.ranges[mesh_index], changes[mesh_index])
+        let newcomers = changes.added(held, count)
+        if !newcomers.is_empty() && !w.is_skinned(mesh_index.to_u32()) { newcomers = morton_order(w.current_instances[mesh_index], newcomers) }
+        let (rests, stays) = (w.is_at_rest(mesh_index), held == count && changes.from.is_empty())
+        for p in 0..if count > 0 { pieces.count } else { 0 } {
+            if stays {
+                instance_runs.push(InstanceRun { start: fresh.count, ..w.instance_runs[old + p] })
+                fresh.copy_run(w.instance_bounds, w.instance_runs[old + p])
+                continue
+            }
+            let instance_run = InstanceRun { mesh: mesh_index.to_u32(), mesh_piece: pieces.start + p, start: fresh.count, count, max_radius: 0.0, is_large_static: false }
+            if held > 0 {
+                let was = w.instance_runs[old + p]
+                for k in was.start..was.start + was.count {
+                    let i = changes.now(w.instance_bounds.owners[k].to_u64(), count) ?? continue
+                    fresh.visible_since[fresh.count] = w.instance_bounds.visible_since[k]
+                    fresh.added_at[fresh.count] = w.instance_bounds.added_at[k]
+                    fresh.version[fresh.count] = w.instance_bounds.version[k]
+                    fresh.push(i.to_u32(), w.instance_bounds.sphere(k))
+                }
+            }
+            let (from, sphere) = (fresh.count, w.pieces.each[instance_run.mesh_piece].sphere)
+            for i in newcomers { fresh.push(i, bounds(sphere, w.current_instances[mesh_index][i.to_u64()])) }
+            for k in from..fresh.count { fresh.added_at[k] = w.frame_index }
+            if !rests { for k in from..fresh.count { fresh.visible_since[k] = w.frame_index - 1 } }
+            if rests && !first {
+                if aion.world.shader_features.HAS_REFLECTIONS && w.reflections && fresh.count > from { w.motion_state.stale = true }
+                for k in from..fresh.count {
+                    fresh.added_slots.push(k)
+                    w.light_shadows.invalidate_touching(fresh.sphere(k))
+                }
+            }
+            fresh.finish_run(instance_run)
+            instance_run.max_radius = fresh.widest(instance_run)
+            instance_runs.push(instance_run)
+        }
+        if held == 0 { continue }
+        for r in old..if changes.has_no_removals(held, count) { old } else { old + pieces.count } {
+            let instance_run = w.instance_runs[r]
+            for k in instance_run.start..instance_run.start + instance_run.count { if changes.now(w.instance_bounds.owners[k].to_u64(), count).is_none() { w.invalidate_caches_at(k) } }
+        }
+        old += pieces.count
+    }
+    w.instance_bounds = fresh
+    w.instance_runs = instance_runs
+}
+
+fn morton_order(places: [aion.scene.Transform], some: Vec<u32>) -> Vec<u32> {
+    let (low, high) = (middle(places[some[0].to_u64()]), middle(places[some[0].to_u64()]))
+    for i in some {
+        let at = middle(places[i.to_u64()])
+        low = std.simd.f32x4.select(at < low, at, low)
+        high = std.simd.f32x4.select(at > high, at, high)
+    }
+    let (left, near) = (low.lane(0), low.lane(2))
+    let wide = (high.lane(0) - left).max(high.lane(2) - near).max(std.f32.MIN_POSITIVE)
+    let decals: Vec<u64> = []
+    decals.reserve(some.len())
+    for i in some {
+        let at = places[i.to_u64()].position
+        decals.push((spread_bits((at[0] - left) / wide) | spread_bits((at[2] - near) / wide) << 1).to_u64() << 32 | i.to_u64())
+    }
+    [(mark & 0xffff_ffff).to_u32() for mark in sorted(decals)]
+}
+
+@inline(always) fn middle(transform: aion.scene.Transform) -> simd<f32, 4> { std.simd.f32x4.from_array([transform.position[0], transform.position[1], transform.position[2], 0.0]) }
+
+@inline(always) fn radix_digit(mark: u64, turn: u64) -> u64 { mark >> 32 + turn * 11 & 2047 }
+
+fn sorted(move decals: Vec<u64>) -> Vec<u64> {
+    if decals.len() < 2048 {
+        decals.sort()
+        return decals
+    }
+    let ends: [[u32; 2048]; 3] = [[0; 2048]; 3]
+    for mark in decals { for turn in 0u64..3 { ends[turn][radix_digit(mark, turn)] += 1 } }
+    let lined: Vec<u64> = Vec.filled(decals.len(), 0)
+    for turn in 0u64..3 {
+        let start: u32 = 0
+        for end in mut ends[turn] {
+            let own = end
+            end = start
+            start += own
+        }
+        for mark in decals {
+            let step = radix_digit(mark, turn)
+            lined[ends[turn][step].to_u64()] = mark
+            ends[turn][step] += 1
+        }
+        std.mem.swap(mut decals, mut lined)
+    }
+    decals
+}
+
+fn spread_bits(part: f32) -> u32 {
+    let x = (part * 65535.0).to_u32()
+    x = (x | x << 8) & 0x00ff_00ff
+    x = (x | x << 4) & 0x0f0f_0f0f
+    x = (x | x << 2) & 0x3333_3333
+    (x | x << 1) & 0x5555_5555
+}

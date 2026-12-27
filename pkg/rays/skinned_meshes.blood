@@ -1,0 +1,109 @@
+namespace aion.rays
+
+struct SkinnedMesh {
+    vertices: Vec<aion.scene.Vertex>
+    indices: Vec<u32>
+    influences: Vec<aion.scene.Influence>
+    mask: Option<u32>
+}
+
+@derive(Copy)
+struct BvhSizes { nodes: u64, blocks: u64, instance_nodes: u64, roots: u64 }
+
+fn BvhBuffers.lengths<R>(w: BvhBuffers<R>) -> BvhSizes { BvhSizes { nodes: w.nodes.len(), blocks: w.blocks.len(), instance_nodes: w.instance_nodes.len(), roots: w.mesh_roots.len() } }
+
+fn BvhBuffers.trim<R>(mut w: BvhBuffers<R>, keep: BvhSizes) {
+    w.nodes.truncate(keep.nodes)
+    w.blocks.truncate(keep.blocks)
+    w.instance_nodes.truncate(keep.instance_nodes)
+    w.mesh_roots.truncate(keep.roots)
+}
+
+fn SkinnedMesh.of(m: aion.scene.Mesh, mask: Option<u32>) -> SkinnedMesh {
+    let influences = if m.skin is .Some(skin) { skin.influences.to_vec() } else { [] }
+    SkinnedMesh { vertices: m.vertices.to_vec(), indices: m.indices.to_vec(), influences, mask }
+}
+
+fn SkinnedMesh.shape(f: SkinnedMesh, vertices: [aion.scene.Vertex]) -> Bvh {
+    Bvh.drawn(aion.scene.Mesh { vertices, indices: f.indices.view_of(), skin: .None, texture: .None }, f.mask)
+}
+
+fn SkinnedMesh.bent(f: SkinnedMesh, rows: [simd<f32, 4>], cue: simd<u32, 4>, played: bool) -> Bvh {
+    let vertices = f.vertices.clone()
+    for i in 0..vertices.len() {
+        let influence = f.influences[i]
+        let j = influence.joints
+        let joints = shade.uvec4(j[0].to_u32(), j[1].to_u32(), j[2].to_u32(), j[3].to_u32())
+        let weights = std.simd.f32x4.from_array(influence.weights)
+        let bone = if played { aion.shaders.skinning.blend_animation(rows, cue, joints, weights) } else { aion.shaders.skinning.blend_bones(rows, cue.lane(0), joints, weights) }
+        vertices[i].position = shade.pack3(aion.shaders.skinning.transform_point(bone, shade.unpack3(f.vertices[i].position)))
+        vertices[i].normal = shade.pack3(aion.shaders.skinning.transform_normal(bone, shade.unpack3(f.vertices[i].normal)))
+    }
+    f.shape(vertices)
+}
+
+fn animation_params(animated_instance: aion.scene.AnimatedInstance) -> simd<u32, 4> {
+    shade.uvec4(animated_instance.clips[0].to_u32() | animated_instance.clips[1].to_u32() << 16, animated_instance.phases[0].to_bits(), animated_instance.phases[1].to_bits(), animated_instance.blend_weight.to_bits())
+}
+
+fn bones(mut rows: Vec<simd<f32, 4>>, parts: [aion.scene.Bone]) {
+    for part in parts { for row in part.rows { rows.push(std.simd.f32x4.from_array(row)) } }
+}
+
+fn clips(graph: aion.scene.RenderGraph) -> Vec<simd<f32, 4>> {
+    let rows = [std.simd.f32x4.from_array(head) for head in graph.pass_header_rows()]
+    for clip in graph.clips { bones(mut rows, clip.bones) }
+    rows
+}
+
+fn words(row: simd<u32, 4>) -> [u32; 4] { std.simd.u32x4.to_array(row) }
+
+fn seat(mut ray_instances: Vec<RayInstance>, tree: u32, transform: aion.scene.Transform, of: aion.scene.Opacity) {
+    let sizes = transform.rotation_scale().sizes
+    if sizes[0].min(sizes[1]).min(sizes[2]) > 0.0 { ray_instances.push(RayInstance { bvh: tree, transform, custom_index: pack_color(transform.tint), opacity: of }) }
+}
+
+fn BvhScene.scene_bvh(mut f: BvhScene, lots: [aion.scene.SceneInstance], frame: aion.scene.Frame) -> Vec<[u32; 4]> {
+    let ray_instances: Vec<RayInstance> = []
+    let rows: Vec<simd<f32, 4>> = []
+    for instance in lots {
+        let mesh = instance.mesh.to_u64()
+        if instance.source is .InstanceShader { .. } { continue }
+        if f.skinned[mesh] is .Some(skinned_mesh) {
+            match instance.source {
+                .Skinned(skinned_instances) => {
+                    if rows.is_empty() { bones(mut rows, frame.bones) }
+                    for skinned_instance in skinned_instances.of(frame.skinned_instances()) {
+                        let tree = f.bvh.add(skinned_mesh.bent(rows, shade.uvec4(skinned_instance.bones, 0, 0, 0), false), instance.mesh, words)
+                        seat(mut ray_instances, tree, skinned_instance.transform, instance.opacity)
+                    }
+                    continue
+                }
+                .Animated(selected) => {
+                    for index in selected.of(frame.chosen()) {
+                        let animated_instance = frame.animated_instances[index]
+                        let tree = f.bvh.add(skinned_mesh.bent(f.clips, animation_params(animated_instance), true), instance.mesh, words)
+                        seat(mut ray_instances, tree, animated_instance.transform, instance.opacity)
+                    }
+                    continue
+                }
+                .PausedAnimation { clip, phase, places: instances } => {
+                    let tree = f.bvh.add(skinned_mesh.bent(f.clips, shade.uvec4(clip, phase.to_bits(), 0, 0), true), instance.mesh, words)
+                    for transform in instances.of(frame.transforms()) { seat(mut ray_instances, tree, transform, instance.opacity) }
+                    continue
+                }
+                _ => {}
+            }
+        }
+        let places = match instance.source {
+            .Instances(span) => span.of(frame.transforms())
+            .StaticBatch { shelf: size_class, places: span } => span.of(f.static_batches[size_class].transforms)
+            _ => continue
+        }
+        let tree = if f.bvhs[mesh] is .Some(root) { root } else if f.skinned[mesh] is .Some(skinned_mesh) {
+            f.bvh.add(skinned_mesh.shape(skinned_mesh.vertices), instance.mesh, words)
+        } else { continue }
+        for transform in places { seat(mut ray_instances, tree, transform, instance.opacity) }
+    }
+    [std.simd.u32x4.to_array(row) for row in f.bvh.scene_bvh(ray_instances)]
+}

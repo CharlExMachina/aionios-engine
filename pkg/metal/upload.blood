@@ -1,14 +1,14 @@
 namespace aion.metal
 
 pub struct Upload {
-    priv staging: Store
+    priv staging: BufferStorage
     priv bytes: u64
-    priv shape: Shape
-    priv levels: Vec<Level>
+    priv texture_descriptor: TextureDescriptor
+    priv levels: Vec<MipLevel>
 }
 
 @derive(Copy)
-struct Level {
+struct MipLevel {
     offset: u64
     stride: u64
     row: u64
@@ -18,27 +18,27 @@ struct Level {
 
 pub fn Gpu.upload(
     mut gpu: Gpu,
-    shape: Shape,
+    texture_descriptor: TextureDescriptor,
     body: (mut Upload) -> () fails E,
 ) -> Texture needs { Live } fails { E, Error } {
-    gpu.stage(shape, shape.mips, false, body)?
+    gpu.stage(texture_descriptor, texture_descriptor.mips, false, body)?
 }
 
-pub fn Gpu.upload_halved(
+pub fn Gpu.upload_with_mips(
     mut gpu: Gpu,
-    shape: Shape,
+    texture_descriptor: TextureDescriptor,
     colors: bool,
     body: (mut Upload) -> () fails E,
 ) -> Texture needs { Live } fails { E, Error } {
-    if shape.format == Format.Rgba16Float || shape.format == Format.R16Float || !shape.halves() {
-        fail Error { text: "the levels of a ${shape.line()} texture are not halves in whole bytes" }
+    if texture_descriptor.format == Format.Rgba16Float || texture_descriptor.format == Format.R16Float || !texture_descriptor.halves() {
+        fail Error { text: "the levels of a ${texture_descriptor.line()} texture are not halves in whole bytes" }
     }
-    gpu.stage(shape, 1, colors, body)?
+    gpu.stage(texture_descriptor, 1, colors, body)?
 }
 
-fn Shape.halves(shape: Shape) -> bool {
-    for level in 1..shape.mips {
-        let (width, height) = shape.level(level - 1)
+fn TextureDescriptor.halves(texture_descriptor: TextureDescriptor) -> bool {
+    for level in 1..texture_descriptor.mips {
+        let (width, height) = texture_descriptor.level(level - 1)
         if width > 1 && width % 2 == 1 || height > 1 && height % 2 == 1 { return false }
     }
     true
@@ -46,31 +46,31 @@ fn Shape.halves(shape: Shape) -> bool {
 
 fn Gpu.stage(
     mut gpu: Gpu,
-    shape: Shape,
+    texture_descriptor: TextureDescriptor,
     given: u32,
     colors: bool,
     body: (mut Upload) -> () fails E,
 ) -> Texture needs { Live } fails { E, Error } {
-    let upload = Upload.stage(gpu, shape, given)?
-    defer gpu.home.tenants.leave(upload.staging.raw)
+    let upload = Upload.stage(gpu, texture_descriptor, given)?
+    defer gpu.residency_manager.resident_releases.leave(upload.staging.raw)
     body(mut upload)?
     upload.check()?
-    let texture = Texture.allocate(gpu, shape, PRIVATE)?
+    let texture = Texture.allocate(gpu, texture_descriptor, PRIVATE)?
     errdefer texture.release()
     if colors {
-        let light = gpu.in_light(texture)?
+        let light = gpu.linear_view(texture)?
         defer light.release()
-        gpu.lay(upload, texture, light)?
-    } else { gpu.lay(upload, texture, texture)? }
+        gpu.upload_levels(upload, texture, light)?
+    } else { gpu.upload_levels(upload, texture, texture)? }
     texture
 }
 
-fn Gpu.lay(mut gpu: Gpu, upload: Upload, texture: Texture, halved: Texture) needs { Live } fails { Error } {
-    let painter = gpu.painter(texture.shape.format, false)?
-    let halver = if upload.levels.len() < texture.shape.mips.to_u64() { gpu.painter(halved.shape.format, true)? } else { painter }
+fn Gpu.upload_levels(mut gpu: Gpu, upload: Upload, texture: Texture, halved: Texture) needs { Live } fails { Error } {
+    let upload_pipeline = gpu.upload_pipeline(texture.texture_descriptor.format, false)?
+    let halver = if upload.levels.len() < texture.texture_descriptor.mips.to_u64() { gpu.upload_pipeline(halved.texture_descriptor.format, true)? } else { upload_pipeline }
     gpu.fill(upload.bytes) { mut encoder =>
-        for i in 0..upload.levels.len() { encoder.paint(painter, upload, texture, i)? }
-        for i in upload.levels.len()..texture.shape.mips.to_u64() { encoder.halve(halver, texture, halved, i)? }
+        for i in 0..upload.levels.len() { encoder.paint(upload_pipeline, upload, texture, i)? }
+        for i in upload.levels.len()..texture.texture_descriptor.mips.to_u64() { encoder.halve(halver, texture, halved, i)? }
     }?
 }
 
@@ -83,7 +83,7 @@ pub fn Upload.rows(mut upload: Upload, level: u32, first: u32, pixels: [u8]) nee
     let count = pixels.len() / to.row
     if pixels.len() % to.row != 0 || first > to.rows || count > (to.rows - first).to_u64() {
         fail Error {
-            text: "${pixels.len()} bytes from row ${first} do not fit level ${level} of a ${upload.shape.line()} texture"
+            text: "${pixels.len()} bytes from row ${first} do not fit level ${level} of a ${upload.texture_descriptor.line()} texture"
         }
     }
     let base = upload.staging.base + to.offset + first.to_u64() * to.stride
@@ -97,19 +97,19 @@ pub fn Upload.rows(mut upload: Upload, level: u32, first: u32, pixels: [u8]) nee
     upload.levels[i].written = to.written + count.to_u32()
 }
 
-fn Upload.stage(gpu: Gpu, shape: Shape, given: u32) -> Upload needs { Live } fails { Error } {
-    shape.check()?
-    if !shape.is_readable() || !shape.format.is_target() { fail Error { text: "only single-sample color textures take pixels" } }
-    let levels: Vec<Level> = Vec.with_capacity(given.to_u64())
+fn Upload.stage(gpu: Gpu, texture_descriptor: TextureDescriptor, given: u32) -> Upload needs { Live } fails { Error } {
+    texture_descriptor.check()?
+    if !texture_descriptor.is_readable() || !texture_descriptor.format.is_target() { fail Error { text: "only single-sample color textures take pixels" } }
+    let levels: Vec<MipLevel> = Vec.with_capacity(given.to_u64())
     let bytes: u64 = 0
     for i in 0..given {
-        let (width, height) = shape.level(i)
-        let flat = Shape { width, height, mips: 1, ..shape }
+        let (width, height) = texture_descriptor.level(i)
+        let flat = TextureDescriptor { width, height, mips: 1, ..texture_descriptor }
         let stride = flat.stride(gpu)
-        levels.push(Level { offset: bytes, stride, row: flat.row(), rows: height })
+        levels.push(MipLevel { offset: bytes, stride, row: flat.row(), rows: height })
         bytes += stride * height.to_u64()
     }
-    Upload { staging: Store.allocate(gpu, bytes, SHARED)?, bytes, shape, levels }
+    Upload { staging: BufferStorage.allocate(gpu, bytes, SHARED)?, bytes, texture_descriptor, levels }
 }
 
 fn Upload.check(upload: Upload) fails { Error } {
@@ -117,47 +117,47 @@ fn Upload.check(upload: Upload) fails { Error } {
         let level = upload.levels[i]
         if level.written != level.rows {
             fail Error {
-                text: "level ${i} of a ${upload.shape.line()} texture has ${level.written} of its ${level.rows} rows"
+                text: "level ${i} of a ${upload.texture_descriptor.line()} texture has ${level.written} of its ${level.rows} rows"
             }
         }
     }
 }
 
-fn Gpu.painter(
+fn Gpu.upload_pipeline(
     mut gpu: Gpu,
     format: Format,
     halves: bool,
 ) -> aion.objc.Ref<MTLRenderPipelineState> needs { Live } fails { Error } {
-    for painter in gpu.painters.view_linear() {
-        if painter.pipeline.target.format == .Some(format) && painter.halves == halves { return painter.pipeline.raw.borrow() }
+    for upload_pipeline in gpu.upload_pipelines.view_linear() {
+        if upload_pipeline.pipeline.target.format == .Some(format) && upload_pipeline.halves_size == halves { return upload_pipeline.pipeline.raw.borrow() }
     }
     let library = gpu.library(gpu.upload)?
     defer library.release()
-    let fragment = if !halves { "upload_fragment" } else if format == .Rgba8Srgb { "halve_light_fragment" } else { "halve_fragment" }
-    let recipe = Recipe { library, vertex: "upload_vertex", fragment, format, streams: [] }
-    let pipeline = gpu.render_pipeline(recipe)?
+    let fragment = if !halves { "upload_fragment" } else if format == .Rgba8Srgb { "hdr_mip_fragment" } else { "mip_fragment" }
+    let descriptor = PipelineDescriptor { library, vertex: "upload_vertex", fragment, format, streams: [] }
+    let pipeline = gpu.render_pipeline(descriptor)?
     let raw = pipeline.raw.borrow()
-    gpu.painters.push_linear(Painter { halves, pipeline })
+    gpu.upload_pipelines.push_linear(UploadPipeline { halves_size: halves, pipeline })
     raw
 }
 
 fn Encoder.paint(
     mut encoder: Encoder,
-    painter: aion.objc.Ref<MTLRenderPipelineState>,
+    upload_pipeline: aion.objc.Ref<MTLRenderPipelineState>,
     upload: Upload,
     texture: Texture,
     i: u64,
 ) needs { Live } fails { Error } {
     let level = upload.levels[i]
-    let (width, height) = upload.shape.level(i.to_u32())
-    let flat = Shape { width, height, mips: 1, ..upload.shape }
+    let (width, height) = upload.texture_descriptor.level(i.to_u32())
+    let flat = TextureDescriptor { width, height, mips: 1, ..upload.texture_descriptor }
     let .Some(source) = upload.staging.lines(flat, level.offset, level.stride, SHARED, READ) else {
         fail Error { text: "Metal refused a view of ${level.rows} staged rows" }
     }
-    defer bury(encoder.door, source.keep())
-    encoder.order.advance()
-    encoder.order.writes(texture)
-    encoder.cover(painter, source.borrow(), texture, i)?
+    defer release_later(encoder.release_queue, source.keep())
+    encoder.barriers.advance()
+    encoder.barriers.writes(texture)
+    encoder.draw_fullscreen(upload_pipeline, source.borrow(), texture, i)?
 }
 
 fn Encoder.halve(
@@ -167,16 +167,16 @@ fn Encoder.halve(
     halved: Texture,
     i: u64,
 ) needs { Live } fails { Error } {
-    let above = texture.level(halved.shape.format, (i - 1).to_u32())?
+    let above = texture.level(halved.texture_descriptor.format, (i - 1).to_u32())?
     defer above.release()
-    encoder.order.advance()
-    encoder.order.writes(texture)
-    encoder.cover(halver, above.raw.borrow(), halved, i)?
+    encoder.barriers.advance()
+    encoder.barriers.writes(texture)
+    encoder.draw_fullscreen(halver, above.raw.borrow(), halved, i)?
 }
 
-fn Encoder.cover(
+fn Encoder.draw_fullscreen(
     mut encoder: Encoder,
-    painter: aion.objc.Ref<MTLRenderPipelineState>,
+    upload_pipeline: aion.objc.Ref<MTLRenderPipelineState>,
     source: aion.objc.Ref<MTLTexture>,
     texture: Texture,
     i: u64,
@@ -193,8 +193,8 @@ fn Encoder.cover(
         let .Some(raw) = Mtl.render_encoder(encoder.recorder.commands, d) else {
             fail Error { text: "Metal refused an upload pass" }
         }
-        Mtl.use_render_pipeline(raw, painter)
-        Mtl.use_render_table(raw, encoder.recorder.fragment, FRAGMENT)
+        Mtl.use_render_pipeline(raw, upload_pipeline)
+        Mtl.use_render_table(raw, encoder.recorder.fragment, FRAGMENT_STAGE)
         Mtl.put_texture(encoder.recorder.fragment, Mtl.texture_id(source), 0)
         Mtl.draw(raw, TRIANGLES, 0, 3, 1)
         end_draws(raw)

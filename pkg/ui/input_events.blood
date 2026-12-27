@@ -1,0 +1,448 @@
+namespace aion.ui
+
+const STICK_THRESHOLD: f32 = 0.55
+const STICK_DEAD_ZONE: f32 = 0.3
+const REPEAT_DELAY: f64 = 0.4
+const REPEAT_INTERVAL: f64 = 0.07
+const DRAG_START_DISTANCE: f32 = 4.0
+const DOUBLE_CLICK_US: u64 = 400_000
+
+fn resting(slot: u32) -> aion.scene.Controller { aion.scene.Controller.new(slot, 0.0, 0.0, 0, 0) }
+
+fn UiState.is_before(k: UiState, at_us: u64) -> bool { at_us < k.now.from_us }
+
+fn UiState.hit_test_map(k: UiState, at_us: u64) -> view HitTestMap from { k } { if k.is_before(at_us) { k.last } else { k.now } }
+
+@inline(never)
+fn UiState.say_out(mut k: UiState, at_us: u64, move what: InputAction<u32>) { k.out.push(HandledInput { at_us, what }) }
+
+@inline(never)
+fn UiState.pass(mut k: UiState, id: u64, at: [f32; 2], phase: aion.present.PointerPhase, at_us: u64) { k.say_out(at_us, .Pass(.Pointer { id, at: aion.scene.WindowFraction { x: at[X], y: at[Y] }, phase })) }
+
+fn UiState.weigh(mut k: UiState, move input: Option<aion.scene.Input>, at_us: u64) {
+    k.heard_us = std.num.max(k.heard_us, at_us)
+    match move input {
+        .Some(.CanvasPointer { id, at, phase }) => k.say_out(at_us, .Pass(.CanvasPointer { id, at, phase })),
+        .Some(.Pointer { id, at, phase }) => k.point(id, [at.x, at.y], phase, at_us),
+        .Some(.Key { code, down, cancel }) => k.strike(code, down, false, .Key { code: code.clone(), down, cancel }, at_us),
+        .Some(.Repeat(code)) => k.strike(code, true, true, .Repeat(code.clone()), at_us),
+        .Some(.Text(words)) => {
+            if k.typing(at_us) is .Some(target) { k.type_words(target, words) } else if k.layer_at(1, at_us).is_none() { k.say_out(at_us, .Pass(.Text(words))) }
+        },
+        .Some(.Paste(words)) => k.paste(words, at_us),
+        .Some(.Compose(part)) => if k.typing(at_us) is .Some(target) { k.compose(target, part) },
+        .Some(.Wheel(notches)) => k.wheel(notches, at_us),
+        .Some(.Connected(pad)) => k.handle(pad, true, at_us),
+        .Some(.Changed(pad)) => k.handle(pad, false, at_us),
+        .Some(.Disconnected { slot }) => {
+            if slot.to_u64() < k.pointers.len() { k.pointers[slot.to_u64()] = PointerState.new(slot) }
+            k.say_out(at_us, .Pass(.Disconnected { slot }))
+        },
+        .None => {
+            k.capture = .None
+            k.drag = .None
+            k.mouse = .None
+            k.unmark()
+            k.is_shifted = false
+            k.is_led = false
+            k.is_worded = false
+            k.keys.clear()
+            k.touches.clear()
+        },
+    }
+    k.light()
+}
+
+fn UiState.under(k: UiState, at: [f32; 2], at_us: u64) -> (Option<HitTarget>, bool) {
+    let hit_test_map = k.hit_test_map(at_us)
+    let hit: Option<HitTarget> = if hit_test_map.hit(at) is .Some(i) { .Some(hit_test_map.targets[i]) } else { .None }
+    (hit, !hit_test_map.layers.is_empty())
+}
+
+fn UiState.spot(k: UiState, share: [f32; 2]) -> [f32; 2] { [share[X] * k.tree.screen[X], share[Y] * k.tree.screen[Y]] }
+
+fn UiState.point(mut k: UiState, id: u64, share: [f32; 2], phase: aion.present.PointerPhase, at_us: u64) {
+    let at = k.spot(share)
+    let (hit, is_modal) = k.under(at, at_us)
+    let touch = k.touches.find_index { f => f.id == id }
+    match phase {
+        .Move => {
+            k.mouse = .Some(share)
+            k.by_keys = false
+            if k.drag is .Some(drag) && drag.id == id {
+                k.pull(drag, at, at_us)
+                if k.capture.is_none() { return }
+            }
+            if k.capture is .Some(capture) && capture.id == id { return k.keep_hold(capture, hit, at) }
+            if touch is .Some(f) { k.touches[f].at = share } else if is_modal { return }
+            k.pass(id, share, phase, at_us)
+        },
+        .Down(.Secondary | .Middle) | .Up(.Secondary | .Middle) => {
+            if !is_modal { k.pass(id, share, phase, at_us) }
+        },
+        .Down(.Primary) => {
+            k.mouse = .Some(share)
+            k.by_keys = false
+            let _ = k.asks_no_more()
+            let scroll_area = k.hit_test_map(at_us).scroll_area_at(at)
+            if scroll_area is .Some(p) && k.thumb_under(p, at) { return k.take_hold(id, at, at_us, p, true) }
+            let capture_kind = CaptureKind.Press
+            if hit is .Some(target) {
+                if !target.is_off && k.capture.is_none() {
+                    capture_kind = target.capture_kind(at, k.tree.unit, scroll_area.is_some())
+                    let is_twice = capture_kind is .Write && k.is_twice(at, at_us)
+                    k.clicked = if is_twice { .None } else { .Some((at_us, at)) }
+                    k.capture = .Some(PointerCapture { id, target, is_over: true, is_lost: false, capture_kind, from: at, is_twice })
+                    k.set_focus(target)
+                    if target.layer == NOWHERE { k.loose = if target.kind is .Field | .Page { hit } else { .None } }
+                    if capture_kind is .Slide { k.slide(target, at) }
+                    if is_twice { k.do_edit(target, Edit { act: .Word }) } else if capture_kind is .Write { k.point_at(target, at, k.is_shifted) }
+                }
+            } else {
+                k.loose = .None
+                if !is_modal && scroll_area.is_none() {
+                    k.touches.push(Touch { id, at: share })
+                    k.pass(id, share, phase, at_us)
+                }
+            }
+            if scroll_area is .Some(p) && k.drag.is_none() && capture_kind is .Press | .Wait { k.take_hold(id, at, at_us, p, false) }
+        },
+        .Up(.Primary) => {
+            if k.drag is .Some(drag) && drag.id == id { k.let_go(drag, at_us) }
+            if k.capture is .Some(capture) && capture.id == id {
+                k.capture = .None
+                let is_dead = capture.is_lost && !k.is_before(at_us)
+                if !is_dead && capture.is_over_same(hit) { k.release(capture, at, at_us) }
+            }
+        },
+        .Gone => {
+            k.mouse = .None
+            if k.drag is .Some(drag) && drag.id == id { k.drag = .None }
+            if k.capture is .Some(capture) && capture.id == id { k.capture = .None }
+        },
+    }
+    if phase is .Up(.Primary) | .Gone && touch is .Some(_) {
+        k.touches.retain { f => f.id != id }
+        k.pass(id, share, phase, at_us)
+    }
+}
+
+fn HitTarget.capture_kind(t: HitTarget, at: [f32; 2], unit: f32, is_in_pane: bool) -> CaptureKind {
+    match t.kind {
+        .Field | .Page => .Write,
+        .Slider => if at[0] < t.grip[0] - DRAG_THRESHOLD * unit { .Press } else if is_in_pane { .Wait } else { .Slide },
+        _ => .Press,
+    }
+}
+
+fn UiState.keep_hold(mut k: UiState, capture: PointerCapture, hit: Option<HitTarget>, at: [f32; 2]) {
+    let next = PointerCapture { is_over: capture.is_over_same(hit), ..capture }
+    if capture.capture_kind is .Wait && (at[0] - capture.from[0]).abs() > DRAG_START_DISTANCE * k.tree.unit {
+        next.capture_kind = .Slide
+        k.drag = .None
+    }
+    k.capture = .Some(next)
+    if next.is_lost { return }
+    if next.capture_kind is .Slide { k.slide(next.target, at) }
+    if next.capture_kind is .Write && !(capture.is_twice && k.is_near(capture.from, at)) { k.point_at(next.target, at, true) }
+}
+
+fn UiState.is_near(k: UiState, a: [f32; 2], b: [f32; 2]) -> bool { std.num.max((a[X] - b[X]).abs(), (a[Y] - b[Y]).abs()) <= DRAG_START_DISTANCE * k.tree.unit }
+
+fn UiState.is_twice(k: UiState, at: [f32; 2], at_us: u64) -> bool {
+    let .Some((before_us, before)) = k.clicked else { return false }
+    at_us.saturating_sub(before_us) < DOUBLE_CLICK_US && k.is_near(before, at)
+}
+
+fn UiState.release(mut k: UiState, capture: PointerCapture, at: [f32; 2], at_us: u64) {
+    let target = capture.target
+    match capture.capture_kind {
+        .Slide | .Write => {},
+        .Wait => k.slide(target, at),
+        .Press => match target.kind {
+            .Slider => {},
+            .Choice => k.give(.Step, target, if at[0] >= target.grip[0] && at[0] < target.grip[0] + target.grip[1] * 0.5 { -1.0 } else { 1.0 }),
+            _ => k.press(target, at_us),
+        },
+    }
+}
+
+@inline(never)
+fn UiState.give(mut k: UiState, task: PointerTask, target: HitTarget, amount: f32) {
+    k.pending_action = .Some(PendingAction { task, target: .Some(target), amount })
+    k.wants = true
+}
+
+fn UiState.slide(mut k: UiState, target: HitTarget, at: [f32; 2]) { k.give(.Slide, target, std.num.min(std.num.max((at[0] - target.grip[0]) / std.num.max(target.grip[1], 1.0), 0.0), 1.0)) }
+
+fn UiState.wheel(mut k: UiState, notches: f32, at_us: u64) {
+    let scroll_area: Option<u32> = if k.mouse is .Some(share) { k.now.scroll_area_at(k.spot(share)) } else if k.layer_at(1, at_us) is .Some(ui_layer) { k.scroll_area_near(ui_layer, NOWHERE) } else { .None }
+    if scroll_area is .Some(p) { let _ = k.scroll_by(p, notches * SCROLL_NOTCH_UNITS) } else if k.hit_test_map(at_us).layers.is_empty() { k.say_out(at_us, .Pass(.Wheel(notches))) }
+}
+
+fn PointerCapture.is_over_same(h: PointerCapture, hit: Option<HitTarget>) -> bool {
+    if hit is .Some(target) { target.key == h.target.key && !target.is_off } else { false }
+}
+
+fn UiState.press(mut k: UiState, target: HitTarget, at_us: u64, task: PointerTask = .Press) {
+    match target.kind {
+        .Slider | .Page => return,
+        .Field => return k.submit(target, at_us),
+        .Choice => return k.give(.Step, target, 1.0),
+        _ => {},
+    }
+    match target.key.button_action {
+        .Send(order) => k.say_out(at_us, .Order(order)),
+        .Ask(request) => k.say_out(at_us, .Wish(request)),
+        .Mine(_) => k.give(task, target, 0.0),
+        .Shut => if target.layer != NOWHERE { k.shut(k.hit_test_map(at_us).layers[target.layer.to_u64()], at_us) },
+    }
+}
+
+fn UiState.submit(mut k: UiState, target: HitTarget, at_us: u64) {
+    if target.layer == NOWHERE { return k.loose = .None }
+    let from = k.hit_test_map(at_us).find(target.key) ?? return
+    let next: Option<HitTarget> = .None
+    for i in from + 1..k.hit_test_map(at_us).targets.len() {
+        let t = k.hit_test_map(at_us).targets[i]
+        if next.is_none() && t.layer == target.layer && t.kind is .Button && t.is_open() { next = .Some(t) }
+    }
+    if next is .Some(button) { k.press(button, at_us) }
+}
+
+@inline(never)
+fn UiState.set_focus(mut k: UiState, target: HitTarget) {
+    if target.layer == NOWHERE { return }
+    let name = target.key.window
+    if k.focus_by_layer.find_index({ f => f.name == name }) is .Some(i) {
+        k.focus_by_layer[i] = Focus { name, target, is_gone: false }
+    } else {
+        k.focus_by_layer.push(Focus { name, target, is_gone: false })
+    }
+}
+
+@inline(never)
+fn UiState.layer_at(k: UiState, seat: u32, at_us: u64) -> Option<UiLayer> {
+    let hit_test_map = k.hit_test_map(at_us)
+    if hit_test_map.top(seat) is .Some(r) { .Some(hit_test_map.layers[r.to_u64()]) } else { .None }
+}
+
+@inline(never)
+fn UiState.focused(k: UiState, ui_layer: UiLayer, at_us: u64) -> Option<HitTarget> {
+    let hit_test_map = k.hit_test_map(at_us)
+    if k.focus_by_layer.find_index({ f => f.name == ui_layer.name }) is .Some(f) {
+        let target = k.focus_by_layer[f].target
+        if hit_test_map.like(target) is .Some(i) { return .Some(hit_test_map.targets[i]) }
+    }
+    let at = hit_test_map.layers.find_index { r => r.name == ui_layer.name }
+    if at is .Some(r) && hit_test_map.first(r.to_u32()) is .Some(i) { .Some(hit_test_map.targets[i]) } else { .None }
+}
+
+fn UiState.shut(mut k: UiState, ui_layer: UiLayer, at_us: u64) {
+    match ui_layer.close_action {
+        .Never => {},
+        .Flag => {
+            k.pending_action = .Some(PendingAction { task: .Shut, name: ui_layer.name })
+            k.wants = true
+        },
+        .Ask(request) => k.say_out(at_us, .Wish(request)),
+    }
+}
+
+fn UiState.turn(mut k: UiState, ui_layer: UiLayer, at_us: u64, focus_direction: FocusDirection) {
+    if k.asks is .Some(choice) && choice.who.window == ui_layer.name {
+        let next = choice
+        next.turn(focus_direction)
+        k.asks = .Some(next)
+        k.wants = true
+        return
+    }
+    let is_first = !k.by_keys && k.typing(at_us).is_none()
+    k.by_keys = true
+    let .Some(target) = k.focused(ui_layer, at_us) else { return k.nudge(ui_layer, NOWHERE, focus_direction) }
+    if is_first {
+        k.reveal(target)
+        return k.set_focus(target)
+    }
+    if focus_direction is .Left | .Right && target.kind is .Slider | .Choice && !target.is_off { return k.give(.Step, target, if focus_direction is .Left { -1.0 } else { 1.0 }) }
+    let from = k.hit_test_map(at_us).find(target.key)
+    let to: Option<u64> = if from is .Some(i) { k.hit_test_map(at_us).beside(i, focus_direction) } else { .None }
+    if to is .Some(i) {
+        let target = k.hit_test_map(at_us).targets[i]
+        k.reveal(target)
+        k.set_focus(target)
+    } else if focus_direction is .Left | .Right && target.kind is .Toggle {
+        if !target.is_off && k.tree.is_on(target.node.to_u64()) != (focus_direction is .Right) { k.press(target, at_us) }
+    } else {
+        k.nudge(ui_layer, target.scroll_area, focus_direction)
+    }
+}
+
+fn UiState.nudge(mut k: UiState, ui_layer: UiLayer, scroll_area: u32, focus_direction: FocusDirection) {
+    let distance = match focus_direction {
+        .Up => -SCROLL_NOTCH_UNITS,
+        .Down => SCROLL_NOTCH_UNITS,
+        _ => return,
+    }
+    if k.scroll_area_near(ui_layer, scroll_area) is .Some(p) { let _ = k.scroll_by(p, distance) }
+}
+
+fn UiState.leaf(mut k: UiState, ui_layer: UiLayer, target: Option<HitTarget>, code: str) -> bool {
+    if target is .Some(t) && t.kind is .Slider && !t.is_off && (code == "Home" || code == "End") {
+        k.give(.Slide, t, if code == "Home" { 0.0 } else { 1.0 })
+        return true
+    }
+    let .Some(p) = k.scroll_area_near(ui_layer, if target is .Some(t) { t.scroll_area } else { NOWHERE }) else { return false }
+    let .Some(i) = k.scroll_of(k.now.scroll_areas[p.to_u64()].name) else { return false }
+    let far = match code {
+        "PageUp" => -0.9 * k.scrolls[i].view,
+        "PageDown" => 0.9 * k.scrolls[i].view,
+        "Home" => -k.scrolls[i].most,
+        "End" => k.scrolls[i].most,
+        _ => return false,
+    }
+    let _ = k.scroll_by(p, far)
+    true
+}
+
+fn UiState.scroll_area_near(k: UiState, ui_layer: UiLayer, scroll_area: u32) -> Option<u32> {
+    if scroll_area != NOWHERE { return .Some(scroll_area) }
+    let i = k.now.scroll_areas.find_index { p => p.layer != NOWHERE && k.now.layers[p.layer.to_u64()].name == ui_layer.name }?
+    .Some(i.to_u32())
+}
+
+fn UiState.enter(mut k: UiState, ui_layer: UiLayer, at_us: u64, task: PointerTask = .Press) {
+    k.by_keys = true
+    if k.focused(ui_layer, at_us) is .Some(target) && !target.is_off { k.press(target, at_us, task) }
+}
+
+@inline(never)
+fn UiState.strike(mut k: UiState, code: str, down: bool, repeat: bool, move input: aion.scene.Input, at_us: u64) {
+    match code {
+        "ShiftLeft" | "ShiftRight" => k.is_shifted = down,
+        "ControlLeft" | "ControlRight" | "MetaLeft" | "MetaRight" => k.is_led = down,
+        "AltLeft" | "AltRight" => k.is_worded = down,
+        _ => {},
+    }
+    let given = k.keys.find_index { key => key == code }
+    if !down {
+        if given is .Some(_) {
+            k.keys.retain { key => key != code }
+            k.say_out(at_us, .Pass(input))
+        }
+        return
+    }
+    if k.catch_key(code, repeat) { return }
+    if k.typing(at_us) is .Some(target) && k.type_key(target, code, repeat, at_us) { return }
+    let .Some(ui_layer) = k.layer_at(1, at_us) else {
+        if given.is_none() { k.keys.push(code.clone()) }
+        return k.say_out(at_us, .Pass(input))
+    }
+    match code {
+        "ArrowUp" => k.turn(ui_layer, at_us, .Up),
+        "ArrowDown" => k.turn(ui_layer, at_us, .Down),
+        "ArrowLeft" => k.turn(ui_layer, at_us, .Left),
+        "ArrowRight" => k.turn(ui_layer, at_us, .Right),
+        "Tab" => k.turn(ui_layer, at_us, if k.is_shifted { .Back } else { .Next }),
+        "Enter" | "Space" => if !repeat { k.enter(ui_layer, at_us) },
+        "Escape" => if !repeat { k.shut(ui_layer, at_us) },
+        _ => {
+            if (code == "Home" || code == "End" || code == "PageUp" || code == "PageDown") && k.leaf(ui_layer, k.focused(ui_layer, at_us), code) { return }
+            k.say_out(at_us, .Spare(input))
+        },
+    }
+}
+
+fn PointerState.new(slot: u32) -> PointerState { PointerState { state: resting(slot), given: resting(slot), deaf: aion.scene.Buttons.default(), is_numb: false, lean: .None, held: .None, since: .None } }
+
+fn PointerState.leans(h: PointerState, state: aion.scene.Controller) -> Option<FocusDirection> {
+    let (x, y) = (state.x, state.y)
+    let reach = std.num.max(x.abs(), y.abs())
+    if reach < STICK_DEAD_ZONE { return .None }
+    if reach < STICK_THRESHOLD { return h.lean }
+    if x.abs() > y.abs() { .Some(if x > 0.0 { .Right } else { .Left }) } else { .Some(if y > 0.0 { .Down } else { .Up }) }
+}
+
+fn pressed(fresh: aion.scene.Buttons) -> Option<FocusDirection> {
+    if fresh.has(.Up) { .Some(.Up) }
+    else if fresh.has(.Down) { .Some(.Down) }
+    else if fresh.has(.Left) { .Some(.Left) }
+    else if fresh.has(.Right) { .Some(.Right) }
+    else { .None }
+}
+
+fn UiState.handle(mut k: UiState, state: aion.scene.Controller, is_new: bool, at_us: u64) {
+    let slot = state.slot.to_u64()
+    while k.pointers.len() <= slot { k.pointers.push(PointerState.new(k.pointers.len().to_u32())) }
+    let pointer = k.pointers[slot]
+    let fresh = state.buttons.without(pointer.state.buttons)
+    let lean = pointer.leans(state)
+    let .Some(ui_layer) = k.layer_at(state.slot + 1, at_us) else {
+        let (deaf, is_numb) = (pointer.deaf.common(state.buttons), pointer.is_numb && lean.is_some())
+        if k.has_paused && !is_new && fresh.has(.Start) {
+            k.by_keys = true
+            k.pointers[slot] = PointerState { state, deaf: deaf.with_button(.Start), ..pointer }
+            return k.say_out(at_us, .Wish(.Pause))
+        }
+        let given = state.filtered(if is_new { state } else { pointer.given }, deaf, !is_numb)
+        k.pointers[slot] = PointerState { state, given, deaf, is_numb, lean, held: .None, since: .None }
+        return k.say_out(at_us, .Pass(if is_new { .Connected(given) } else { .Changed(given) }))
+    }
+    let held: Option<FocusDirection> = if pressed(state.buttons) is .Some(focus_direction) { .Some(focus_direction) } else { lean }
+    k.pointers[slot] = PointerState { state, given: pointer.given, deaf: state.buttons, is_numb: lean.is_some(), lean, held, since: if held == pointer.held { pointer.since } else { .None } }
+    if held.is_some() { k.wants = true }
+    if is_new { return k.say_out(at_us, .Pass(.Connected(resting(state.slot)))) }
+    if k.asks is .Some(choice) && choice.who.window == ui_layer.name {
+        if fresh.has(.East) {
+            let _ = k.asks_no_more()
+            return
+        }
+        if fresh.has(.South) {
+            if choice.preview { let _ = k.catch_key(choice.code(), false) } else { let _ = k.asks_no_more() }
+            return
+        }
+    }
+    let focus_direction: Option<FocusDirection> = if pressed(fresh) is .Some(focus_direction) { .Some(focus_direction) } else if lean != pointer.lean { lean } else { .None }
+    if focus_direction is .Some(focus_direction) {
+        k.turn(ui_layer, at_us, focus_direction)
+    } else if fresh.has(.South) {
+        k.enter(ui_layer, at_us, .PadPress)
+    } else if fresh.has(.East) || fresh.has(.Start) && ui_layer.close_action is .Ask(_) {
+        k.shut(ui_layer, at_us)
+    } else if fresh.any() {
+        k.say_out(at_us, .Spare(.Changed(state)))
+    }
+}
+
+fn UiState.hold_on(mut k: UiState) {
+    for slot in 0..k.pointers.len() {
+        let pointer = k.pointers[slot]
+        let .Some(focus_direction) = pointer.held else { continue }
+        let .Some(top) = k.now.top(slot.to_u32() + 1) else {
+            k.pointers[slot].held = .None
+            continue
+        }
+        k.is_late = true
+        let since = pointer.since ?? k.time + REPEAT_DELAY
+        let is_due = k.time >= since && k.pending_action.is_none()
+        k.pointers[slot].since = .Some(if is_due { k.time + REPEAT_INTERVAL } else { since })
+        if !is_due { continue }
+        k.turn(k.now.layers[top.to_u64()], ALWAYS, focus_direction)
+    }
+}
+
+fn UiState.hush(mut k: UiState) {
+    if k.now.layers.is_empty() { return }
+    let at_us = k.heard_us
+    for f in std.mem.take(mut k.touches) { k.pass(f.id, f.at, .Gone, at_us) }
+    if k.now.top(1).is_some() {
+        let codes = std.mem.take(mut k.keys)
+        for code in move codes { k.say_out(at_us, .Pass(.Key { code, down: false })) }
+    }
+    for slot in 0..k.pointers.len() {
+        let (pointer, rest) = (k.pointers[slot], resting(slot.to_u32()))
+        if pointer.given == rest || k.now.top(slot.to_u32() + 1).is_none() { continue }
+        k.pointers[slot] = PointerState { given: rest, deaf: pointer.state.buttons, is_numb: pointer.lean.is_some(), ..pointer }
+        k.say_out(at_us, .Pass(.Changed(rest)))
+    }
+}

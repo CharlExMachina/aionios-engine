@@ -13,7 +13,7 @@ pub fn OpusPackets.new(channels: u64) -> OpusPackets fails { Unreadable } {
     OpusPackets { channels }
 }
 
-struct Bridge {
+struct TransitionBuffer {
     left: [f32; 240] = [0.0; 240]
     right: [f32; 240] = [0.0; 240]
 }
@@ -23,7 +23,7 @@ struct Pcm {
     right: [f32; 2880] = [0.0; 2880]
 }
 
-fn OpusPackets.bridge(mut d: OpusPackets, bytes: [u8], frames: OpusFrame, mut extra: Bridge) -> u32 fails { Unreadable } {
+fn OpusPackets.bridge(mut d: OpusPackets, bytes: [u8], frames: OpusFrame, mut extra: TransitionBuffer) -> u32 fails { Unreadable } {
     let f = frames
     f.coding = .Celt
     f.config = if frames.config < 4 { 16 } else if frames.config < 12 { 20 } else if frames.config < 14 { 24 } else { 28 }
@@ -36,7 +36,7 @@ fn OpusPackets.bridge(mut d: OpusPackets, bytes: [u8], frames: OpusFrame, mut ex
 
 fn OpusPackets.follows(d: OpusPackets, coding: Coding) -> bool { d.previous is .Some(old) && old.coding == coding }
 
-fn OpusPackets.linger(mut d: OpusPackets, old: OpusFrame, mut extra: Bridge) {
+fn OpusPackets.linger(mut d: OpusPackets, old: OpusFrame, mut extra: TransitionBuffer) {
     if !(old.coding is .Celt) {
         let (left, right) = ([0.0f32; 480], [0.0f32; 480])
         d.silk.pause(OpusFrame { samples: 480, ..old }, d.channels, mut left, mut right)
@@ -68,7 +68,7 @@ fn OpusPackets.frame(mut d: OpusPackets, bytes: [u8], f: OpusFrame, mut left: [f
             e.size -= count
         }
     }
-    let extra = Bridge {}
+    let extra = TransitionBuffer {}
     let range = 0u32
     let turns = count == 0 && if f.coding is .Celt { !d.redundant && (d.follows(.Silk) || d.follows(.Hybrid)) } else { d.follows(.Celt) }
     if turns && d.previous is .Some(old) { d.linger(old, mut extra) }
@@ -90,8 +90,8 @@ fn OpusPackets.frame(mut d: OpusPackets, bytes: [u8], f: OpusFrame, mut left: [f
         range = d.bridge(bytes[e.size..], f, mut extra)?
     }
     if if before { !d.follows(.Silk) || d.redundant } else { count != 0 || turns } {
-        joined(mut left, extra.left, f.samples, before || turns)
-        if d.channels == 2 { joined(mut right, extra.right, f.samples, before || turns) }
+        crossfade_frames(mut left, extra.left, f.samples, before || turns)
+        if d.channels == 2 { crossfade_frames(mut right, extra.right, f.samples, before || turns) }
     }
     d.previous = .Some(f)
     d.redundant = count != 0 && !before
@@ -111,26 +111,26 @@ fn OpusPackets.unpack(mut d: OpusPackets, bytes: [u8], f: OpusFrames, gain: f32,
         let at = j * samples
         let (from, to) = (std.num.min(first.saturating_sub(at), samples), std.num.min(samples, end.saturating_sub(at)))
         if from >= to { continue }
-        given(mut pcm.left[from..to], gain, mut out.left)?
-        if d.channels == 2 { given(mut pcm.right[from..to], gain, mut out.right)? }
+        output_pcm(mut pcm.left[from..to], gain, mut out.left)?
+        if d.channels == 2 { output_pcm(mut pcm.right[from..to], gain, mut out.right)? }
     }
     range
 }
 
 fn bounded(x: [f32]) -> bool {
     let whole = x.len / 8
-    for v in 0..whole { if !std.simd.boolx8.all(std.simd.f32x8.abs(eight(x, 8 * v)) <= wide(GREATEST)) { return false } }
-    for i in 8 * whole..x.len { if !(x[i].abs() <= GREATEST) { return false } }
+    for v in 0..whole { if !std.simd.boolx8.all(std.simd.f32x8.abs(load8(x, 8 * v)) <= splat8(MAX_SAMPLE_VALUE)) { return false } }
+    for i in 8 * whole..x.len { if !(x[i].abs() <= MAX_SAMPLE_VALUE) { return false } }
     true
 }
 
-fn given(mut pcm: [f32], gain: f32, mut out: Vec<f32>) fails { Unreadable } {
+fn output_pcm(mut pcm: [f32], gain: f32, mut out: Vec<f32>) fails { Unreadable } {
     scale_band(mut pcm, gain)
     if !bounded(pcm) { fail unreadable("an Opus sample is outside the mixer's range") }
     append(mut out, pcm)
 }
 
-fn joined(mut pcm: [f32], extra: [f32], samples: u64, before: bool) {
+fn crossfade_frames(mut pcm: [f32], extra: [f32], samples: u64, before: bool) {
     let first = std.num.min(samples - 120, 120)
     if before { let _ = pcm.copy_from(extra[..first]) }
     let at = if before { first } else { samples - 120 }
@@ -191,7 +191,7 @@ fn OpusState.read(mut d: OpusState, stream: OpusStream, file: [u8], mut bytes: V
 }
 
 impl Decoder for Opus {
-    fn shape(d: Self) -> Shape { d.stream.shape }
+    fn shape(d: Self) -> PcmFormat { d.stream.shape }
 
     fn next(mut d: Self, file: [u8], mut packet: Packet) -> bool fails { Unreadable } {
         d.state[0].read(d.stream, file, mut d.bytes, mut packet)?

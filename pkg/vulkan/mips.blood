@@ -1,0 +1,95 @@
+namespace aion.vulkan
+
+const MAX_MIP_LEVELS: u32 = 15
+const PREVIOUS_STATE: ImageState = ImageState { layout: aion.vk.ImageLayout.UNDEFINED, stages: COLOR.stages.with(SHADER_READ.stages), access: aion.vk.AccessFlags.NONE }
+
+linear struct MipGenerator {
+    color_pipeline: FullscreenPipeline
+    graph_pipeline: FullscreenPipeline
+    pool: DescriptorPool
+    descriptor_sets: Vec<aion.vk.DescriptorSet>
+}
+
+fn mip_pass(fragment: str) -> FullscreenPassDescriptor { FullscreenPassDescriptor { fragment: fragment.clone(), textures: [aion.shaders.upload.SOURCE], push: 0, blend: .Off } }
+
+fn Gpu.mip_generator(mut gpu: Gpu) -> MipGenerator needs { Live } fails { aion.vk.Refused } {
+    let pipeline = gpu.composite(mip_pass("aion.shaders.upload.hdr_mip_fragment"))?
+    errdefer pipeline.release(gpu)
+    let graph_pipeline = gpu.composite(mip_pass("aion.shaders.upload.mip_fragment"))?
+    errdefer graph_pipeline.release(gpu)
+    let kind = aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
+    let pool = gpu.pool(MAX_MIP_LEVELS, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: MAX_MIP_LEVELS }])?
+    errdefer pool.release(gpu)
+    let steps: Vec<aion.vk.DescriptorSet> = []
+    for _ in 0..MAX_MIP_LEVELS { steps.push(pool.set(mut gpu, graph_pipeline.sets)?) }
+    MipGenerator { color_pipeline: pipeline, graph_pipeline, pool, descriptor_sets: steps }
+}
+
+fn MipGenerator.release(move mip_generator: MipGenerator, gpu: Gpu) needs { Live } {
+    let MipGenerator { color_pipeline: pipeline, graph_pipeline, pool, .. } = mip_generator
+    pool.release(gpu)
+    pipeline.release(gpu)
+    graph_pipeline.release(gpu)
+}
+
+fn mip_image_options(options: ImageOptions, levels: u32, texture_format: TextureFormat) -> ImageOptions {
+    ImageOptions { usage: RENDER_TARGET_USAGE.with(aion.vk.ImageUsageFlags.TRANSFER_DST), levels, light: texture_format.srgb, ..options }
+}
+
+fn MipGenerator.generate(
+    mut mip_generator: MipGenerator,
+    mut gpu: Gpu,
+    immediate: ImmediateCommands,
+    texture: Image,
+    extent: aion.vk.Extent2D,
+    texture_format: TextureFormat,
+) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let colors = texture_format.srgb != aion.vk.Format.UNDEFINED
+    let format = if colors { texture_format.srgb } else { texture_format.format }
+    if colors { mip_generator.color_pipeline.set_format(gpu, format)? } else { mip_generator.graph_pipeline.set_format(gpu, format)? }
+    let levels = texture_format.levels((extent.width, extent.height))
+    let views: Vec<View> = Vec.new_linear()
+    defer views.drain_with() { move view => view.release(gpu) }
+    for level in 0..levels {
+        views.push_linear(View { raw: gpu.view(texture.raw, format, one(level))? })
+    }
+    for step in 0..levels.to_u64() - 1 {
+        gpu.bind_image(mip_generator.descriptor_sets[step], aion.shaders.upload.SOURCE, mip_generator.graph_pipeline.sampler.raw, views.view_linear()[step].raw)
+    }
+    let work = gpu.record(immediate.raw)?
+    work.barrier(texture.raw, mips(aion.vk.ImageAspectFlags.COLOR, 1, levels - 1), UNDEFINED_IMAGE, COLOR)
+    for level in 1..levels {
+        let area = aion.vk.Rect2D { extent: mip_extent(extent, level) }
+        let (from, into) = (mip_generator.descriptor_sets[level.to_u64() - 1], views.view_linear()[level.to_u64()].raw)
+        work = if colors { mip_generator.color_pipeline.draw(mut gpu, work, from, into, area, []) } else { mip_generator.graph_pipeline.draw(mut gpu, work, from, into, area, []) }
+        work.barrier(texture.raw, one(level), COLOR, SHADER_READ)
+    }
+    immediate.run(mut gpu, work.finish()?)?
+}
+
+fn CommandRecorder.generate_mips(move work: CommandRecorder, image: aion.vk.Image, extent: aion.vk.Extent2D, levels: u32, shown: ImageState) -> CommandRecorder needs { Live } {
+    work.barrier(image, one(0), COLOR, COPY)
+    work.barrier(image, mips(aion.vk.ImageAspectFlags.COLOR, 1, levels - 1), ImageState { stages: COLOR.stages.with(shown.stages), ..PREVIOUS_STATE }, TRANSFER_TARGET)
+    for level in 1..levels {
+        work.raw.blit_image(image, COPY.layout, image, TRANSFER_TARGET.layout, [aion.vk.ImageBlit {
+            src_subresource: layer(level - 1)
+            src_offsets: [aion.vk.Offset3D {}, vertex(extent, level - 1)]
+            dst_subresource: layer(level)
+            dst_offsets: [aion.vk.Offset3D {}, vertex(extent, level)]
+        }], aion.vk.Filter.LINEAR)
+        work.barrier(image, one(level), TRANSFER_TARGET, COPY)
+    }
+    work.barrier(image, mips(aion.vk.ImageAspectFlags.COLOR, 0, levels), COPY, shown)
+    work
+}
+
+fn vertex(extent: aion.vk.Extent2D, level: u32) -> aion.vk.Offset3D {
+    let extent = mip_extent(extent, level)
+    aion.vk.Offset3D { x: extent.width.to_i32(), y: extent.height.to_i32(), z: 1 }
+}
+
+fn one(level: u32) -> aion.vk.ImageSubresourceRange { mips(aion.vk.ImageAspectFlags.COLOR, level, 1) }
+
+fn mip_extent(extent: aion.vk.Extent2D, level: u32) -> aion.vk.Extent2D {
+    aion.vk.Extent2D { width: std.num.max(extent.width >> level, 1), height: std.num.max(extent.height >> level, 1) }
+}

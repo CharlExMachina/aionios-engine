@@ -1,0 +1,314 @@
+namespace aion.gltf
+
+const MIN_ANIMATION_SECONDS: f64 = 1.0 / 30.0
+const MAX_ANIMATION_SECONDS: f64 = 3600.0
+const SAME: f64 = 1e-6
+const MAX_INFLUENCES: u64 = 4
+const TOO_MANY_INFLUENCES: str = "Vertices with more than four joints keep the four strongest"
+const DUPLICATE_ANIMATION: str = "Animations with the name of an earlier one cannot be played. Give each its own name"
+const UNSUPPORTED_ANIMATION: str = "Only position, rotation, scale and morph weights are animated. Bake the other channels into bones before export"
+
+@derive(Copy)
+struct TranslationRotationScale { translation: [f64; 3], rotation: [f64; 4], scale: [f64; 3] }
+
+struct Node { name: str, weights: Vec<f32>, above: Option<u32>, trs: TranslationRotationScale, fixed: Option<Matrix> }
+
+@derive(Copy, Eq)
+enum ChannelTarget { Place, Rotation, Size }
+
+@derive(Copy, Eq)
+enum Interpolation { Step, Linear, CubicSpline }
+
+struct AnimationChannel { node: u32, target: ChannelTarget, interpolation: Interpolation, times: Vec<f64>, values: Vec<[f64; 4]> }
+
+pub struct AnimationClip { pub name: str, pub seconds: f64, priv channels: Vec<AnimationChannel>, pub weights: Map<u32, aion.scene.Weights> }
+
+@derive(Copy)
+pub struct ClipTime { pub seconds: f64, pub early: bool }
+
+@derive(Copy)
+pub struct KeyframeTime { pub seconds: f64, pub jumps: bool }
+
+pub struct Skin { pub joints: Vec<u32>, pub binds: Vec<Matrix> }
+
+@derive(Copy)
+pub struct SkinWeights { pub joints: [u32; 4], pub weights: [f32; 4] }
+
+fn TranslationRotationScale.matrix(s: TranslationRotationScale) -> Matrix {
+    let (x, y, z, w) = (s.rotation[0], s.rotation[1], s.rotation[2], s.rotation[3])
+    Matrix { rows: [
+        [(1.0 - 2.0 * (y * y + z * z)) * s.scale[0], 2.0 * (x * y - z * w) * s.scale[1], 2.0 * (x * z + y * w) * s.scale[2], s.translation[0]]
+        [2.0 * (x * y + z * w) * s.scale[0], (1.0 - 2.0 * (x * x + z * z)) * s.scale[1], 2.0 * (y * z - x * w) * s.scale[2], s.translation[1]]
+        [2.0 * (x * z - y * w) * s.scale[0], 2.0 * (y * z + x * w) * s.scale[1], (1.0 - 2.0 * (x * x + y * y)) * s.scale[2], s.translation[2]]
+    ] }
+}
+
+fn TranslationRotationScale.part(s: TranslationRotationScale, target: ChannelTarget) -> [f64; 4] {
+    match target {
+        .Place => [s.translation[0], s.translation[1], s.translation[2], 0.0]
+        .Rotation => s.rotation
+        .Size => [s.scale[0], s.scale[1], s.scale[2], 0.0]
+    }
+}
+
+fn TranslationRotationScale.take(mut s: TranslationRotationScale, target: ChannelTarget, v: [f64; 4]) {
+    match target {
+        .Place => s.translation = [v[0], v[1], v[2]]
+        .Rotation => s.rotation = v
+        .Size => s.scale = [v[0], v[1], v[2]]
+    }
+}
+
+pub fn Matrix.back(m: Matrix) -> Option<Matrix> {
+    let r = m.rows
+    let all = IDENTITY_MATRIX
+    for i in 0u64..3 {
+        let (a, b) = (r[(i + 1) % 3], r[(i + 2) % 3])
+        for k in 0u64..3 { all.rows[k][i] = a[(k + 1) % 3] * b[(k + 2) % 3] - a[(k + 2) % 3] * b[(k + 1) % 3] }
+    }
+    let whole = r[0][0] * all.rows[0][0] + r[0][1] * all.rows[1][0] + r[0][2] * all.rows[2][0]
+    let wide = 1.0f64
+    for row in r { wide *= (row[0] * row[0] + row[1] * row[1] + row[2] * row[2]).sqrt() }
+    if !(whole.abs() > SAME * wide) { return .None }
+    for k in 0u64..3 {
+        for i in 0u64..3 { all.rows[k][i] /= whole }
+        all.rows[k][3] = -(all.rows[k][0] * r[0][3] + all.rows[k][1] * r[1][3] + all.rows[k][2] * r[2][3])
+    }
+    .Some(all)
+}
+
+fn unit(q: [f64; 4]) -> [f64; 4] {
+    let long = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    if long > 0.0 { [q[0] / long, q[1] / long, q[2] / long, q[3] / long] } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+fn mixed(a: [f64; 4], b: [f64; 4], one: f64, two: f64) -> [f64; 4] { [a[0] * one + b[0] * two, a[1] * one + b[1] * two, a[2] * one + b[2] * two, a[3] * one + b[3] * two] }
+
+fn between(a: [f64; 4], b: [f64; 4], share: f64) -> [f64; 4] {
+    let near = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let way: f64 = if near < 0.0 { -1.0 } else { 1.0 }
+    let apart = near.abs().min(1.0)
+    if apart > 0.9995 { return unit(mixed(a, b, 1.0 - share, share * way)) }
+    let sine = (1.0 - apart * apart).sqrt()
+    let angle = aion.libm.atan2(sine, apart)
+    mixed(a, b, aion.libm.sin((1.0 - share) * angle) / sine, aion.libm.sin(share * angle) / sine * way)
+}
+
+fn AnimationChannel.value(t: AnimationChannel, k: u64) -> [f64; 4] { if t.interpolation == .CubicSpline { t.values[k * 3 + 1] } else { t.values[k] } }
+
+fn AnimationChannel.at(t: AnimationChannel, clip_time: ClipTime) -> [f64; 4] {
+    let seconds = clip_time.seconds
+    let next = t.times.view_of().partition_point { time => if clip_time.early { time < seconds } else { time <= seconds } }
+    if next == 0 { return t.value(0) }
+    if next == t.times.len() || t.interpolation == .Step { return t.value(next - 1) }
+    let k = next - 1
+    let long = t.times[next] - t.times[k]
+    let s = (seconds - t.times[k]) / long
+    match t.interpolation {
+        .Step | .Linear => if t.target == .Rotation { between(t.values[k], t.values[next], s) } else { mixed(t.values[k], t.values[next], 1.0 - s, s) }
+        .CubicSpline => {
+            let (square, cube) = (s * s, s * s * s)
+            let ends = mixed(t.value(k), t.value(next), 2.0 * cube - 3.0 * square + 1.0, 3.0 * square - 2.0 * cube)
+            let slopes = mixed(t.values[k * 3 + 2], t.values[next * 3], (cube - 2.0 * square + s) * long, (cube - square) * long)
+            let all = mixed(ends, slopes, 1.0, 1.0)
+            if t.target == .Rotation { unit(all) } else { all }
+        }
+    }
+}
+
+fn AnimationChannel.is_still(t: AnimationChannel, rest: [f64; 4]) -> bool {
+    for i in 0..t.values.len() {
+        let is_slope = t.interpolation == .CubicSpline && i % 3 != 1
+        for lane in 0u64..4 { if (t.values[i][lane] - if is_slope { 0.0 } else { rest[lane] }).abs() > SAME { return false } }
+    }
+    true
+}
+
+pub fn Model.keys(m: Model, clip: u64) -> Vec<KeyframeTime> {
+    let all: Vec<KeyframeTime> = [KeyframeTime { seconds: 0.0, jumps: false }, KeyframeTime { seconds: m.clips[clip].seconds, jumps: false }]
+    for channel in m.clips[clip].channels {
+        for k in 0..channel.times.len() { all.push(KeyframeTime { seconds: channel.times[k], jumps: channel.interpolation == .Step && k > 0 && channel.values[k] != channel.values[k - 1] }) }
+    }
+    all.sort_by { a, b => a.seconds.cmp(b.seconds) }
+    let keys: Vec<KeyframeTime> = [all[0]]
+    for key in all {
+        let last = keys.len() - 1
+        if key.seconds > keys[last].seconds { keys.push(key) } else { keys[last].jumps = keys[last].jumps || key.jumps }
+    }
+    keys
+}
+
+pub fn Model.pose(m: Model, playing: Option<(u64, ClipTime)>) -> Vec<Matrix> {
+    let transforms = [node.trs for node in m.nodes]
+    if playing is .Some((i, clip_time)) { for channel in m.clips[i].channels { transforms[channel.node.to_u64()].take(channel.target, channel.at(clip_time)) } }
+    let all = Vec.filled(m.nodes.len(), IDENTITY_MATRIX)
+    for i in m.order {
+        let own = m.nodes[i].fixed ?? transforms[i].matrix()
+        all[i] = if m.nodes[i].above is .Some(above) { all[above.to_u64()].of(own) } else { own }
+    }
+    all
+}
+
+pub fn Model.moved(m: Model, clip: u64) -> Vec<bool> {
+    let all = Vec.filled(m.nodes.len(), false)
+    for channel in m.clips[clip].channels { all[channel.node.to_u64()] = true }
+    for i in m.order { if m.nodes[i].above is .Some(above) && all[above.to_u64()] { all[i] = true } }
+    all
+}
+
+fn Source.nodes(s: Source) -> (Vec<Node>, Vec<u64>) fails { aion.scene.Error } {
+    let nodes: Vec<Node> = []
+    for i in 0..s.file.nodes.len() {
+        let node = s.file.nodes[i]
+        let fixed = node.fixed()?
+        let weights = s.weights(node, i)?
+        nodes.push(Node { weights, name: (node.name ?? "node $i").clone(), above: .None, trs: node.trs()?, fixed })
+    }
+    for i in 0..nodes.len() {
+        for child in s.file.nodes[i].children {
+            if child >= nodes.len() { fail fault("node $child is missing") }
+            if nodes[child].above.is_some() { fail fault("node $child has two parents") }
+            nodes[child].above = .Some(i.to_u32())
+        }
+    }
+    let order = [i for i in 0..nodes.len() if nodes[i].above.is_none()]
+    let next: u64 = 0
+    while next < order.len() {
+        for child in s.file.nodes[order[next]].children { order.push(child) }
+        next += 1
+    }
+    if order.len() != nodes.len() { fail fault("its nodes form a cycle") }
+    (nodes, order)
+}
+
+fn Source.skins(s: Source) -> Vec<Skin> fails { aion.scene.Error } {
+    let all: Vec<Skin> = []
+    for i in 0..s.file.skins.len() {
+        let skin_json = s.file.skins[i]
+        if skin_json.joints.is_empty() || skin_json.joints.any({ joint => joint >= s.file.nodes.len() }) { fail fault("a joint of skin $i is missing") }
+        let skin = Skin { joints: [joint.to_u32() for joint in skin_json.joints], binds: Vec.filled(skin_json.joints.len(), IDENTITY_MATRIX) }
+        if skin_json.inverse_bind_matrices is .Some(at) {
+            let cells = s.numbers(at)?
+            cells.wide(16, "the joints of skin $i")?
+            if cells.count < skin.joints.len() { fail fault("skin $i has bind matrices for ${cells.count} of its ${skin.joints.len()} joints") }
+            for k in 0..skin.joints.len() {
+                for r in 0u64..3 {
+                    for c in 0u64..4 {
+                        let cell = cells.real(k, c * 4 + r).to_f64()
+                        if !(cell.abs() <= MAX_COORDINATE) { fail fault("joint $k of skin $i has no bind matrix") }
+                        skin.binds[k].rows[r][c] = cell
+                    }
+                }
+            }
+        }
+        all.push(skin)
+    }
+    all
+}
+
+fn Source.track(s: Source, name: str, animation: AnimationJson, channel: Channel, node: u64, target: ChannelTarget) -> AnimationChannel fails { aion.scene.Error } {
+    let .Some(sampler) = animation.samplers.get_view(channel.sampler) else { fail fault("a channel of the animation $name is missing") }
+    let (input, output) = (s.numbers(sampler.input)?, s.numbers(sampler.output)?)
+    let interpolation: Interpolation = match sampler.interpolation ?? "LINEAR" {
+        "STEP" => .Step
+        "CUBICSPLINE" => .CubicSpline
+        _ => .Linear
+    }
+    let lanes: u64 = if target == .Rotation { 4 } else { 3 }
+    output.wide(lanes, "the animation $name")?
+    if input.count == 0 { fail fault("the animation $name has no key times") }
+    if output.count != input.count * (if interpolation == .CubicSpline { 3 } else { 1 }) { fail fault("the animation $name has ${output.count} values for ${input.count} key times") }
+    let channel = AnimationChannel { node: node.to_u32(), target, interpolation, times: [], values: [] }
+    for k in 0..input.count {
+        let time = input.real(k, 0).to_f64()
+        if !(time >= 0.0 && time <= MAX_ANIMATION_SECONDS) || k > 0 && time <= channel.times[k - 1] { fail fault("the key times of the animation $name are out of order or later than an hour") }
+        channel.times.push(time)
+    }
+    for k in 0..output.count {
+        let value: [f64; 4] = [0.0; 4]
+        for lane in 0..lanes { value[lane] = output.real(k, lane).to_f64() }
+        if value.any({ x => !(x.abs() <= MAX_COORDINATE) }) { fail fault("the animation $name moves too far away") }
+        channel.values.push(if target == .Rotation && (interpolation != .CubicSpline || k % 3 == 1) { unit(value) } else { value })
+    }
+    channel
+}
+
+fn Source.clips(s: Source, nodes: Vec<Node>, mut report: Report) -> Vec<AnimationClip> fails { aion.scene.Error } {
+    let all: Vec<AnimationClip> = []
+    for i in 0..s.file.animations.len() {
+        let animation = s.file.animations[i]
+        let clip = AnimationClip { name: (animation.name ?? "animation $i").clone(), seconds: MIN_ANIMATION_SECONDS, channels: [], weights: Map.new() }
+        for channel in animation.channels {
+            if channel.target.path == "weights" {
+                let node = channel.target.node ?? fail fault("the animation ${clip.name} lacks a node for its shape keys")
+                if node >= nodes.len() || nodes[node].weights.is_empty() { fail fault("the animation ${clip.name} moves shape keys that node $node does not have. Export the shape keys with the animation") }
+                let weights = s.curve(animation, channel, nodes[node].weights.len(), clip.name)?
+                clip.seconds = clip.seconds.max(weights.times[weights.times.len() - 1].to_f64())
+                if clip.weights.contains(node.to_u32()) { fail fault("the animation ${clip.name} sets the same shape keys twice. Combine the tracks first") }
+                clip.weights.insert(node.to_u32(), weights)
+                continue
+            }
+            let target: ChannelTarget = match channel.target.path {
+                "translation" => .Place
+                "rotation" => .Rotation
+                "scale" => .Size
+                "pointer" => fail fault("the animation ${clip.name} uses KHR_animation_pointer. Export the animated properties at a fixed value or animate node transforms instead")
+                _ => {
+                    report.say(UNSUPPORTED_ANIMATION, clip.name)
+                    continue
+                }
+            }
+            let .Some(node) = channel.target.node else { continue }
+            if node >= nodes.len() { fail fault("the animation ${clip.name} moves node $node, which is missing") }
+            if nodes[node].fixed.is_some() { fail fault("the animation ${clip.name} moves ${nodes[node].name}, which has a matrix instead of a transform. Export the model again") }
+            let channel = s.track(clip.name, animation, channel, node, target)?
+            clip.seconds = clip.seconds.max(channel.times[channel.times.len() - 1])
+            if !channel.is_still(nodes[node].trs.part(target)) { clip.channels.push(channel) }
+        }
+        if all.any({ other => other.name == clip.name }) { report.say(DUPLICATE_ANIMATION, clip.name) }
+        all.push(clip)
+    }
+    all
+}
+
+fn Source.skin_weights(s: Source, primitive: Primitive, count: u64, name: str, mut report: Report) -> Vec<SkinWeights> fails { aion.scene.Error } {
+    let skin_weights: Vec<SkinWeights> = []
+    let set: u64 = 0
+    while primitive.attributes.get_cloned("JOINTS_$set") is .Some(at) {
+        let .Some(shares) = primitive.attributes.get_cloned("WEIGHTS_$set") else { fail fault("$name has joints without weights") }
+        let (joints, weights) = (s.numbers(at)?, s.numbers(shares)?)
+        joints.wide(4, "the joints of $name")?
+        weights.wide(4, "the weights of $name")?
+        if joints.count != count || weights.count != count { fail fault("$name has ${joints.count} joints and ${weights.count} weights for $count vertices") }
+        if set == 0 { skin_weights = Vec.filled(count, SkinWeights { joints: [0; 4], weights: [0.0; 4] }) }
+        for v in 0..count {
+            for lane in 0u64..4 {
+                let share = weights.real(v, lane)
+                if !(share >= 0.0 && share.to_f64() <= MAX_COORDINATE) { fail fault("vertex $v of $name has a weight that is not between 0 and 1") }
+                if share == 0.0 { continue }
+                if skin_weights[v].weights[MAX_INFLUENCES - 1] > 0.0 { report.say(TOO_MANY_INFLUENCES, name) }
+                skin_weights[v].hold(joints.whole(v, lane), share)
+            }
+        }
+        set += 1
+    }
+    for skin_weights in mut skin_weights { skin_weights.settle() }
+    skin_weights
+}
+
+fn SkinWeights.hold(mut b: SkinWeights, joint: u32, share: f32) {
+    let (own, held) = (joint, share)
+    for i in 0..MAX_INFLUENCES {
+        if held <= b.weights[i] { continue }
+        let (next, left) = (b.joints[i], b.weights[i])
+        b.joints[i] = own
+        b.weights[i] = held
+        own = next
+        held = left
+    }
+}
+
+fn SkinWeights.settle(mut b: SkinWeights) {
+    let all = b.weights[0] + b.weights[1] + b.weights[2] + b.weights[3]
+    if all > 0.0 { for i in 0..MAX_INFLUENCES { b.weights[i] /= all } } else { b.weights[0] = 1.0 }
+}

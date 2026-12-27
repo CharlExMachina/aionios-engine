@@ -1,0 +1,173 @@
+namespace aion.audio.traced
+
+const PLANE_DISTANCE_TOLERANCE: f32 = 0.003
+const PLANE_NORMAL_TOLERANCE: f32 = 0.004
+const ASIDE: [f32; 3] = [0.0031, 0.0022, 0.0043]
+const MAX_REFLECTION_PLANES: u64 = 256
+
+@derive(Copy)
+struct ReflectionPlane { at: [f32; 3], normal: [f32; 3] }
+
+fn ReflectionPlane.of(hit: RayHit) -> ReflectionPlane { ReflectionPlane { at: add_scaled(hit.at, hit.normal, -RAY_OFFSET), normal: hit.normal } }
+
+fn ReflectionPlane.above(m: ReflectionPlane, at: [f32; 3]) -> f32 { dot(add_scaled(at, m.at, -1.0), m.normal) }
+
+fn ReflectionPlane.image(m: ReflectionPlane, of: [f32; 3]) -> [f32; 3] { add_scaled(of, m.normal, -2.0 * m.above(of)) }
+
+fn ReflectionPlane.holds(m: ReflectionPlane, other: ReflectionPlane) -> bool { m.above(other.at).abs() <= PLANE_DISTANCE_TOLERANCE && length(cross(m.normal, other.normal)) <= PLANE_NORMAL_TOLERANCE }
+
+@derive(Copy)
+struct Reflector { reflection_plane: ReflectionPlane, first: [f32; 3], offs: [f32; 3], normals: [f32; 3] }
+
+fn Reflector.of(m: ReflectionPlane) -> Reflector { Reflector { reflection_plane: m, first: m.at, offs: [0.0; 3], normals: m.normal } }
+
+fn Reflector.add_mesh(mut s: Reflector, met: ReflectionPlane) {
+    s.offs = add_scaled(s.offs, add_scaled(met.at, s.first, -1.0), 1.0)
+    s.normals = add_scaled(s.normals, met.normal, if dot(met.normal, s.normals) < 0.0 { -1.0 } else { 1.0 })
+    s.reflection_plane = ReflectionPlane { at: add_scaled(s.first, s.offs, 1.0 / length(s.normals)), normal: normalize(s.normals) }
+}
+
+@derive(Copy)
+struct ImageSource { sheet: u64, before: u64, met: u32 }
+
+struct ImageSourceTree {
+    reflectors: Vec<Reflector>
+    image_sources: Vec<ImageSource>
+    known: Map<u64, u64>
+}
+
+fn ImageSourceTree.which(image_source_tree: ImageSourceTree, met: ReflectionPlane) -> Option<u64> { image_source_tree.reflectors.find_index({ reflector => reflector.reflection_plane.holds(met) }) }
+
+fn ImageSourceTree.add_mesh(mut image_source_tree: ImageSourceTree, met: ReflectionPlane) {
+    if image_source_tree.which(met) is .Some(found) { image_source_tree.reflectors[found].add_mesh(met) } else { image_source_tree.reflectors.push(Reflector.of(met)) }
+}
+
+fn ImageSourceTree.child_of(mut image_source_tree: ImageSourceTree, before: u64, sheet: u64) -> u64 {
+    let key = before << 32 | sheet
+    if image_source_tree.known.lookup(key) is .Some(found) {
+        image_source_tree.image_sources[found - 1].met += 1
+        return found
+    }
+    image_source_tree.image_sources.push(ImageSource { sheet, before, met: 1 })
+    image_source_tree.known.insert(key, image_source_tree.image_sources.len())
+    image_source_tree.image_sources.len()
+}
+
+fn ImageSourceTree.keep(mut image_source_tree: ImageSourceTree, trail: [ReflectionPlane]) {
+    let last: u64 = 0
+    for met in trail {
+        let .Some(sheet) = image_source_tree.which(met) else { return }
+        if last > 0 && image_source_tree.image_sources[last - 1].sheet == sheet { return }
+        last = image_source_tree.child_of(last, sheet)
+    }
+}
+
+fn ImageSourceTree.sorted_by_hits(image_source_tree: ImageSourceTree) -> ImageSourceTree {
+    let best: Vec<u64> = [i for i in 0..image_source_tree.image_sources.len()]
+    best.sort_by { a, b => if image_source_tree.image_sources[a].met == image_source_tree.image_sources[b].met { a.cmp(b) } else { image_source_tree.image_sources[b].met.cmp(image_source_tree.image_sources[a].met) } }
+    best.truncate(MAX_REFLECTION_PLANES)
+    best.sort()
+    let fewer = ImageSourceTree { reflectors: [], image_sources: [], known: Map.new() }
+    let (names, sheets): (Vec<u64>, Vec<u64>) = (Vec.filled(image_source_tree.image_sources.len() + 1, 0), Vec.filled(image_source_tree.reflectors.len(), 0))
+    for i in best { sheets[image_source_tree.image_sources[i].sheet] = 1 }
+    for i in 0..sheets.len() {
+        if sheets[i] == 0 { continue }
+        sheets[i] = fewer.reflectors.len()
+        fewer.reflectors.push(image_source_tree.reflectors[i])
+    }
+    for i in best { names[i + 1] = fewer.child_of(names[image_source_tree.image_sources[i].before], sheets[image_source_tree.image_sources[i].sheet]) }
+    fewer
+}
+
+fn Room.trace_reflections(r: Room, listener: [f32; 3], toward: [f32; 3], order: u32) -> Vec<ReflectionPlane> {
+    let path: Vec<ReflectionPlane> = []
+    let (at, direction) = (listener, toward)
+    for _ in 0..order {
+        let .Some(hit) = r.raycast(at, direction, FAR) else { return path }
+        path.push(ReflectionPlane.of(hit))
+        at = hit.at
+        direction = add_scaled(direction, hit.normal, -2.0 * dot(direction, hit.normal))
+    }
+    path
+}
+
+fn ImageSourceTree.reflection(image_source_tree: ImageSourceTree, r: Room, last: u64, near_miss: NearMiss, from: [f32; 3], listener: [f32; 3], stand: [f32; 3]) -> Option<Reflection> {
+    let row: Vec<u64> = []
+    let images: Vec<[f32; 3]> = [from]
+    let turn = last
+    while turn > 0 {
+        let ImageSource { sheet, before } = image_source_tree.image_sources[turn - 1]
+        images.push(image_source_tree.reflectors[sheet].reflection_plane.image(images[row.len()]))
+        row.push(sheet)
+        turn = before
+    }
+    let count = row.len()
+    let band_gains: [f32; 6] = [1.0; 6]
+    let at = stand
+    for i in 1..=count {
+        let k = count - i
+        let reflection_plane = image_source_tree.reflectors[row[k]].reflection_plane
+        let behind = reflection_plane.above(images[k])
+        if behind.abs() > RAY_OFFSET && behind * reflection_plane.above(at) <= 0.0 { return .None }
+        let .Some(hit) = r.raycast(at, normalize(add_scaled(images[k + 1], at, -1.0)), FAR) else { return .None }
+        if image_source_tree.which(ReflectionPlane.of(hit)) != .Some(row[k]) { return .None }
+        let material = r.materials[hit.material]
+        for b in 0u64..6 { band_gains[b] *= (1.0 - material.absorption[b]) * (1.0 - material.scattering) }
+        at = hit.at
+    }
+    if !r.clear(at, from) { return .None }
+    let direction = add_scaled(images[count], listener, -1.0)
+    if count == 1 {
+        let (first, last) = (length(add_scaled(at, stand, -1.0)), length(add_scaled(from, at, -1.0)))
+        let (one, two) = (r.grazing_gains(near_miss, stand, at, [0.0, last]), r.grazing_gains(near_miss, at, from, [first, 0.0]))
+        for b in 0u64..6 { band_gains[b] *= one[b] * two[b] }
+    }
+    .Some(Reflection { toward: normalize(direction), meters: length(direction), band_gains, bounces: count.to_u32() })
+}
+
+fn Room.second_ear(r: Room, listener: [f32; 3]) -> [f32; 3] {
+    let stand = add_scaled(listener, ASIDE, 1.0)
+    if r.clear(listener, stand) { stand } else { add_scaled(listener, ASIDE, -1.0) }
+}
+
+fn Reflection.loud(e: Reflection) -> f32 {
+    let sum: f32 = 0.0
+    for keep in e.band_gains { sum += keep }
+    sum / (e.meters * e.meters)
+}
+
+fn Reflection.before(a: Reflection, b: Reflection) -> std.Ordering {
+    let (one, two) = (a.loud(), b.loud())
+    if one > two || one == two && a.meters < b.meters { .Less } else if one < two || a.meters > b.meters { .Greater } else { .Equal }
+}
+
+fn Room.rows(r: Room, listener: [f32; 3], rays: u32, order: u32) -> ImageSourceTree {
+    let image_source_tree = ImageSourceTree { reflectors: [], image_sources: [], known: Map.new() }
+    let paths = [r.trace_reflections(listener, fibonacci_direction(i, rays), order) for i in 0..rays]
+    for path in paths { for met in path { image_source_tree.add_mesh(met) } }
+    for path in paths { image_source_tree.keep(path) }
+    if image_source_tree.image_sources.len() > MAX_REFLECTION_PLANES { image_source_tree.sorted_by_hits() } else { image_source_tree }
+}
+
+fn ImageSourceTree.reflections(mut image_source_tree: ImageSourceTree, r: Room, near_miss: NearMiss, from: [f32; 3], listener: [f32; 3], order: u32) -> Vec<Reflection> {
+    let reflections: Vec<Reflection> = []
+    let stand = r.second_ear(listener)
+    let tried: u64 = 1
+    while tried <= image_source_tree.image_sources.len() {
+        let (at, turn) = (from, tried)
+        while turn > 0 {
+            at = image_source_tree.reflectors[image_source_tree.image_sources[turn - 1].sheet].reflection_plane.image(at)
+            turn = image_source_tree.image_sources[turn - 1].before
+        }
+        if image_source_tree.image_sources.len() < 2 * MAX_REFLECTION_PLANES { image_source_tree.keep(r.trace_reflections(listener, normalize(add_scaled(at, listener, -1.0)), order)) }
+        tried += 1
+    }
+    for turn in 1..=image_source_tree.image_sources.len() { if image_source_tree.reflection(r, turn, near_miss, from, listener, stand) is .Some(reflection) { reflections.push(reflection) } }
+    reflections.sort_by { a, b => a.before(b) }
+    reflections
+}
+
+pub fn Room.reflections(r: Room, from: [f32; 3], listener: [f32; 3], rays: u32, order: u32) -> Vec<Reflection> {
+    let image_source_tree = r.rows(listener, rays, order)
+    image_source_tree.reflections(r, NearMiss.none(), from, listener, order)
+}

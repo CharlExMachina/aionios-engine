@@ -1,0 +1,218 @@
+namespace aion.world.exposure
+
+@repr(C) @derive(Copy)
+pub struct ExposureParams { pub time: simd<f32, 4> }
+
+pub const EXPOSURE_PARAMS: u64 = 3
+pub const SIDE: u32 = 128
+pub const SLOTS: u32 = 16
+pub const LINES: u32 = 6
+pub const SPAN: u32 = 8
+priv const ACROSS: u32 = 16
+priv const DOWN: u32 = 9
+priv const APART: u32 = 8
+priv const BELOW: u32 = 14
+priv const PROBES: u32 = 4
+priv const GRAY: f32 = -2.4739312
+priv const DARKEST: f32 = -14.0
+priv const STEPS: f32 = 20.0
+priv const ROUND: f32 = 1024.0
+priv const MOST: f32 = 5.0
+priv const TOWARD_DARK: f32 = 120.0
+priv const TOWARD_LIGHT: f32 = 30.0
+priv const LOWEST_KNEE: f32 = 0.3
+
+pub fn downsample_fragment(position: simd<f32, 4>, source: shade.Texture, ao: shade.Texture, bilinear: shade.Sampler, frame: aion.world.light.FrameUniforms) -> simd<f32, 4> {
+    let x = position.lane(0).to_u32()
+    let y = position.lane(1).to_u32()
+    if x % APART > 1 || y % BELOW > 1 || y / BELOW >= DOWN { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let cell = shade.vec2((x / APART * 2 + x % APART).to_f32(), (y / BELOW * 2 + y % BELOW).to_f32())
+    let size = shade.vec2(ACROSS.to_f32(), DOWN.to_f32()) * 2.0
+    let all: f32 = 0.0
+    for k in 0u32..PROBES * PROBES {
+        let at = (cell + (shade.vec2((k % PROBES).to_f32(), (k / PROBES).to_f32()) + 0.5) / PROBES.to_f32()) / size
+        let c = source.sample_level(bilinear, at, 0.0)
+        let hidden: f32 = 0.0
+        if aion.world.light.apply_vignette(c, frame) {
+            let told = source.read(aion.world.light.texel(at * source.size(), source.size())).lane(3)
+            hidden = aion.world.light.heard(told, frame).lane(0) * (1.0 - ao.sample_level(bilinear, at, 0.0).lane(0))
+        }
+        all += aion.world.light.bright(shade.xyz(c)).clamp(0.0, 4096.0) * (1.0 - hidden)
+    }
+    shade.vec4((all / (PROBES * PROBES).to_f32()).max(0.00001).log2(), 0.0, 0.0, 1.0)
+}
+
+pub fn luminance_fragment(position: simd<f32, 4>, source: shade.Texture, bilinear: shade.Sampler, exposure_params: ExposureParams) -> simd<f32, 4> {
+    let line = position.lane(1).floor()
+    if line < 1.0 {
+        let now = exposure_params.time.lane(0)
+        return shade.vec4(now - (now / ROUND).floor() * ROUND, 0.0, 0.0, 1.0)
+    }
+    let edges = shade.vec4(0.0, 1.0, 2.0, 3.0) + (line - 1.0) * 4.0 + DARKEST + 0.5
+    let under = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let whole: f32 = 0.0
+    for k in 0u32..ACROSS * DOWN {
+        let block = shade.vec2((k % ACROSS).to_f32(), (k / ACROSS).to_f32())
+        let c = source.gather(bilinear, (block * shade.vec2(APART.to_f32(), BELOW.to_f32()) + 1.0) / SIDE.to_f32())
+        let off = (block + 0.5) / shade.vec2(ACROSS.to_f32(), DOWN.to_f32()) - 0.5
+        let weight = (-5.5555556 * shade.dot2(off, off)).exp()
+        let part = (edges - c.lane(0)).clamp(0.0, 1.0) + (edges - c.lane(1)).clamp(0.0, 1.0) + (edges - c.lane(2)).clamp(0.0, 1.0) + (edges - c.lane(3)).clamp(0.0, 1.0)
+        under = under + part * weight
+        whole += weight
+    }
+    under / (whole * 4.0)
+}
+
+fn average_luminance(low: f32, high: f32, a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>) -> f32 {
+    let all = a.clamp(low, high) + b.clamp(low, high) + c.clamp(low, high) + d.clamp(low, high) + e.clamp(low, high)
+    let sum = shade.dot(shade.xyz(all), shade.splat3(1.0)) + all.lane(3)
+    DARKEST + (high * (STEPS - 0.5) + low * 0.5 - sum) / (high - low)
+}
+
+fn target_exposure(source: shade.Texture, slot: u32, share: f32, dusk: f32) -> simd<f32, 2> {
+    let a = source.read(shade.uvec2(slot, 1))
+    let b = source.read(shade.uvec2(slot, 2))
+    let c = source.read(shade.uvec2(slot, 3))
+    let d = source.read(shade.uvec2(slot, 4))
+    let e = source.read(shade.uvec2(slot, 5))
+    let up = (share * (GRAY + dusk - average_luminance(0.1, 0.9, a, b, c, d, e))).clamp(0.0, MOST)
+    shade.vec2(up, (0.2 * (average_luminance(0.9, 0.98, a, b, c, d, e) + up + 0.8)).max(0.0) * up.min(1.0))
+}
+
+fn ease_out(age: f32, whole: f32) -> f32 {
+    let rest = 1.0 - (age / whole).min(1.0)
+    1.0 - rest * rest * rest
+}
+
+pub fn adapt_fragment(source: shade.Texture, exposure_params: ExposureParams) -> simd<f32, 4> {
+    let now = exposure_params.time.lane(0)
+    let slot = (now / SPAN.to_f32()).floor()
+    let first = (slot - (slot / SLOTS.to_f32()).floor() * SLOTS.to_f32()).to_u32()
+    let known = now - exposure_params.time.lane(1)
+    let last = shade.vec2(0.0, 0.0)
+    let dark = last
+    let light = last
+    let dark_part: f32 = 0.0
+    let light_part: f32 = 0.0
+    for k in 0u32..SLOTS {
+        let own = (first + SLOTS - k) % SLOTS
+        let mark = source.read(shade.uvec2(own, 0))
+        let off = now - mark.lane(0)
+        let age = off - (off / ROUND).floor() * ROUND
+        if mark.lane(3) > 0.0 && age <= known && age < ((k + 1) * SPAN).to_f32() {
+            last = target_exposure(source, own, exposure_params.time.lane(2), exposure_params.time.lane(3))
+            let to_dark = ease_out(age, TOWARD_DARK)
+            let to_light = ease_out(age, TOWARD_LIGHT)
+            dark = dark + last * (to_dark - dark_part)
+            light = light + last * (to_light - light_part)
+            dark_part = to_dark
+            light_part = to_light
+        }
+    }
+    dark = dark + last * (1.0 - dark_part)
+    light = light + last * (1.0 - light_part)
+    let all = light
+    if dark.lane(0) < light.lane(0) { all = dark }
+    shade.vec4(all.lane(0).exp2(), aion.world.light.TONE_MAP_KNEE - all.lane(1).min(aion.world.light.TONE_MAP_KNEE - LOWEST_KNEE), 0.0, 1.0)
+}
+
+fn roll_off_highlights(c: simd<f32, 4>, knee: f32, peak: f32) -> simd<f32, 4> {
+    let high = aion.world.light.highest(c)
+    if high <= knee { return c }
+    let over = high - knee
+    let room = peak - knee
+    let less = over * over / (over + room)
+    aion.world.light.desaturate_highlights(c / high, 0.15 * less / peak) * (high - less)
+}
+
+pub fn tone_map(c: simd<f32, 4>, rim: f32, frame: aion.world.light.FrameUniforms, seen: simd<f32, 4>) -> simd<f32, 4> {
+    roll_off_highlights(aion.world.light.color_grade(c, frame) * rim, seen.lane(1), frame.post_process.lane(0))
+}
+
+pub fn environment_tone_map(c: simd<f32, 4>, rim: f32, frame: aion.world.light.FrameUniforms, environment: aion.world.environment.Environment, seen: simd<f32, 4>) -> simd<f32, 4> {
+    roll_off_highlights(aion.world.environment.color_grade(c, rim, frame, environment), seen.lane(1), frame.post_process.lane(0))
+}
+
+fn finish_color(c: simd<f32, 4>, uv: simd<f32, 2>, frame: aion.world.light.FrameUniforms, output_params: aion.shaders.present.OutputParams, seen: simd<f32, 4>) -> simd<f32, 4> {
+    aion.shaders.present.output_color(shade.with_w(tone_map(c, aion.world.light.vignette_amount(uv, frame), frame, seen), 1.0), shade.vec4(0.0, 0.0, 0.0, 0.0), output_params)
+}
+
+fn environment_finish_color(
+    c: simd<f32, 4>,
+    uv: simd<f32, 2>,
+    size: simd<f32, 2>,
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    bound: aion.world.lut.LutBindings,
+    output_params: aion.shaders.present.OutputParams,
+    seen: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let light = environment_tone_map(c, aion.world.light.vignette_amount(uv, frame), frame, environment, seen)
+    aion.shaders.present.output_color(shade.with_w(aion.world.environment.film_grain(aion.world.lut.apply_lut(shade.xyz(light), environment, bound), uv, size, environment), 1.0), shade.vec4(0.0, 0.0, 0.0, 0.0), output_params)
+}
+
+pub fn post_process_fragment(
+    v: aion.world.light.FullscreenVertex,
+    source: shade.Texture,
+    bloom: shade.Texture,
+    exposure: shade.Texture,
+    bilinear: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+    output_params: aion.shaders.present.OutputParams,
+) -> simd<f32, 4> {
+    let eye = exposure.read(shade.uvec2(0, 0))
+    finish_color(aion.world.light.add_bloom(shade.xyz(source.read(shade.to_uvec2(v.uv * source.size()))), aion.world.light.bloom_ring(v.uv, bloom, bilinear, frame), frame) * eye.lane(0), v.uv, frame, output_params, eye)
+}
+
+pub fn full_post_process_fragment(
+    v: aion.world.light.FullscreenVertex,
+    source: shade.Texture,
+    bloom: shade.Texture,
+    ao: shade.Texture,
+    depth: shade.Texture,
+    defocus: shade.Texture,
+    motion_blur: shade.Texture,
+    velocity_tiles: shade.Texture,
+    exposure: shade.Texture,
+    bilinear: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+    output_params: aion.shaders.present.OutputParams,
+) -> simd<f32, 4> {
+    let eye = exposure.read(shade.uvec2(0, 0))
+    finish_color(aion.world.light.add_bloom(aion.world.light.apply_lens_blur(v.uv, source, ao, depth, defocus, motion_blur, velocity_tiles, bilinear, frame), aion.world.light.bloom_ring(v.uv, bloom, bilinear, frame), frame) * eye.lane(0), v.uv, frame, output_params, eye)
+}
+
+pub fn environment_post_process_fragment(
+    v: aion.world.light.FullscreenVertex,
+    source: shade.Texture,
+    bloom: shade.Texture,
+    exposure: shade.Texture,
+    bilinear: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    bound: aion.world.lut.LutBindings,
+    output_params: aion.shaders.present.OutputParams,
+) -> simd<f32, 4> {
+    let eye = exposure.read(shade.uvec2(0, 0))
+    environment_finish_color(aion.world.light.add_bloom(shade.xyz(source.read(shade.to_uvec2(v.uv * source.size()))), aion.world.light.bloom_ring(v.uv, bloom, bilinear, frame), frame) * eye.lane(0), v.uv, source.size(), frame, environment, bound, output_params, eye)
+}
+
+pub fn environment_full_post_process_fragment(
+    v: aion.world.light.FullscreenVertex,
+    source: shade.Texture,
+    bloom: shade.Texture,
+    ao: shade.Texture,
+    depth: shade.Texture,
+    defocus: shade.Texture,
+    motion_blur: shade.Texture,
+    velocity_tiles: shade.Texture,
+    exposure: shade.Texture,
+    bilinear: shade.Sampler,
+    frame: aion.world.light.FrameUniforms,
+    environment: aion.world.environment.Environment,
+    bound: aion.world.lut.LutBindings,
+    output_params: aion.shaders.present.OutputParams,
+) -> simd<f32, 4> {
+    let eye = exposure.read(shade.uvec2(0, 0))
+    environment_finish_color(aion.world.light.add_bloom(aion.world.light.apply_lens_blur(v.uv, source, ao, depth, defocus, motion_blur, velocity_tiles, bilinear, frame), aion.world.light.bloom_ring(v.uv, bloom, bilinear, frame), frame) * eye.lane(0), v.uv, source.size(), frame, environment, bound, output_params, eye)
+}

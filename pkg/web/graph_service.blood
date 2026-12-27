@@ -1,0 +1,76 @@
+namespace aion.web
+
+const UNKNOWN_RENDER_GRAPH: str = "The game has a render graph, but it lists no aion.world and its aionios.json names no shaders of its own."
+
+pub bundle Drawing = { aion.shade.Shaders, aion.wasm.Browser, aion.scene.ComputeSupport, GraphRendering, Packs, Streams, Typing, aion.scene.Vibration }
+
+pub service Streams { fn enabled() -> bool }
+pub layer Streams.On: Streams { fn enabled() -> bool { true } }
+pub layer Streams.Off: Streams { fn enabled() -> bool { false } }
+
+fn uses_storage_buffers() -> bool needs { Streams, aion.scene.ComputeSupport } { Streams.enabled() || aion.scene.ComputeSupport.are_kept() }
+
+pub service GraphRendering {
+    fn open(mut r: Renderer, assets: aion.scene.RenderAssets) fails { aion.wasm.Thrown }
+    fn needed_pipelines(r: Renderer, options: OutputPassOptions) -> Vec<u64>
+    fn request_pipelines(mut r: Renderer, frame: aion.scene.Frame, options: OutputPassOptions)
+    fn is_compiling(r: Renderer) -> bool
+    fn pending_pipelines(_r: Renderer) -> Vec<u32> { [] }
+    fn bind(mut r: Renderer, size: (u32, u32), fxaa_color: Option<TextureKind>) fails { aion.wasm.Thrown }
+    fn draw_frame(mut r: Renderer, frame: aion.scene.Frame, options: OutputPassOptions, canvas: aion.wasm.Ref, inks: u64) -> Option<u64> fails { aion.wasm.Thrown }
+}
+
+pub layer GraphRendering.Bare: GraphRendering needs { aion.shade.Shaders, aion.wasm.Browser } {
+    fn open(mut r: Renderer, assets: aion.scene.RenderAssets) fails { aion.wasm.Thrown } {
+        if assets.render_graph.is_some() { fail aion.wasm.thrown(UNKNOWN_RENDER_GRAPH) }
+        r.open_sprites(assets)?
+    }
+    fn needed_pipelines(r: Renderer, _way: OutputPassOptions) -> Vec<u64> { r.sprite_pipelines[0].needed_pipelines(r.gpu) }
+    fn request_pipelines(mut r: Renderer, _frame: aion.scene.Frame, options: OutputPassOptions) { r.request_sprites(options) }
+    fn is_compiling(_r: Renderer) -> bool { false }
+    fn bind(mut r: Renderer, size: (u32, u32), fxaa_color: Option<TextureKind>) fails { aion.wasm.Thrown } { r.gpu.targets.allocate(size, fxaa_color, true, true)? }
+    fn draw_frame(mut r: Renderer, frame: aion.scene.Frame, _way: OutputPassOptions, _canvas: aion.wasm.Ref, inks: u64) -> Option<u64> fails { aion.wasm.Thrown } { r.draw_sprites(frame, inks)? }
+}
+
+pub layer GraphRendering.Worn: GraphRendering needs { aion.shade.Shaders, aion.wasm.Browser, aion.scene.ComputeSupport, Streams } {
+    fn open(mut r: Renderer, assets: aion.scene.RenderAssets) fails { aion.wasm.Thrown } {
+        let drawn = assets.with_antialiasing(r.active_antialiasing())
+        let .Some(graph) = drawn.render_graph else { return r.open_sprites(assets)? }
+        let uint_textures = drawn.numbers()
+        let kinds: Vec<Kind> = []
+        for i in 0..graph.data_textures.len() { if graph.data_textures[i].texels is .Color(_) { kinds.push(Kind { colors: !uint_textures[assets.textures.len() + i], holes: false }) } }
+        let shrunk: Vec<aion.scene.RenderTarget> = if aion.scene.ComputeSupport.are_kept() { graph.mipmapped_targets() } else { [] }
+        r.open_context(drawn, uint_textures, graph.passes.any({ pass => pass.target is .Overlay }), if aion.scene.ComputeSupport.are_kept() { shrunk.view_of() } else { graph.render_targets.view_of() }, kinds)?
+        r.graph_renderer.push(GraphRenderer.new(mut r.gpu, graph, assets.textures.len(), uint_textures, drawn.joints())?)
+    }
+    fn needed_pipelines(r: Renderer, options: OutputPassOptions) -> Vec<u64> { if r.graph_renderer.is_empty() { r.sprite_pipelines[0].needed_pipelines(r.gpu) } else { r.graph_renderer[0].needed_pipelines(r.gpu, options) } }
+    fn request_pipelines(mut r: Renderer, frame: aion.scene.Frame, options: OutputPassOptions) {
+        if r.graph_renderer.is_empty() { return r.request_sprites(options) }
+        if r.graph_renderer[0].request_pipelines(mut r.gpu, frame, options) { r.on_pipeline_created.clear() }
+        for draw in frame.draws {
+            r.gpu.pipelines.due.push(r.graph_renderer[0].pipeline_index(r.gpu.meshes, draw, options.front_kind()))
+            if r.graph_renderer[0].pipeline_pair(r.graph_renderer[0].variants.seat(draw)).then is .Some(then) { r.gpu.pipelines.due.push(then) }
+        }
+        if aion.scene.ComputeSupport.are_kept() { for dispatch_node in frame.dispatches { r.gpu.pipelines.due.push(r.graph_renderer[0].compute_nodes[dispatch_node.compute_shader.to_u64()].graph_pipeline.pipelines[0]) } }
+    }
+    fn is_compiling(r: Renderer) -> bool { r.graph_renderer.any({ renderer => renderer.is_compiling() }) }
+    fn pending_pipelines(r: Renderer) -> Vec<u32> { if r.graph_renderer.is_empty() { [] } else { r.graph_renderer[0].variants.pending_pipelines() } }
+    fn bind(mut r: Renderer, size: (u32, u32), fxaa_color: Option<TextureKind>) fails { aion.wasm.Thrown } {
+        if r.graph_renderer.is_empty() { r.gpu.targets.allocate(size, fxaa_color, true, true)? } else { r.gpu.targets.bind(r.graph_renderer[0], size, fxaa_color)? }
+    }
+    fn draw_frame(mut r: Renderer, frame: aion.scene.Frame, options: OutputPassOptions, canvas: aion.wasm.Ref, inks: u64) -> Option<u64> fails { aion.wasm.Thrown } {
+        if r.graph_renderer.is_empty() { return r.draw_sprites(frame, inks)? }
+        r.graph_renderer[0].layout.check(frame) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+        r.graph_renderer[0].allocate_targets(mut r.gpu, frame)?
+        r.graph_renderer[0].compile_output_formats(mut r.gpu, frame)?
+        if !r.gpu.upload_frame(frame, inks)? { return .None }
+        if aion.scene.ComputeSupport.are_kept() && r.gpu.storage_buffers.grow(mut r.gpu.resources, frame)? { r.gpu.drop_buffers() }
+        r.gpu.meshes.update_vertices(mut r.gpu.uploader, frame)?
+        if aion.scene.ComputeSupport.traces() && r.gpu.storage_buffers.upload_ray_scene(mut r.gpu.resources, frame)? { r.gpu.drop_buffers() }
+        r.gpu.write(frame, uses_storage_buffers())?
+        r.graph_renderer[0].draw_frame(mut r.gpu, frame, options, canvas)?
+        r.graph_renderer[0].variants.drawn(frame)
+        r.graph_renderer[0].is_drawn = true
+        .Some(r.graph_renderer[0].uses_history.len())
+    }
+}

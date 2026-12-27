@@ -1,0 +1,177 @@
+namespace aion.world
+
+priv const MOVED_FRAMES: u32 = 8
+priv const MAX_UNIQUE_POSES: u64 = 64
+priv const DISTANCE_KEY_SHIFT: u32 = 21
+priv const KEY_SAMPLES_PER_SECOND: f32 = 10.0
+priv const MIN_KEY_SAMPLES: f32 = 4.0
+priv const MAX_KEY_SAMPLES: f32 = 64.0
+
+@derive(Copy)
+struct MotionState { last_change: u32 = NEVER, previous_change: u32 = NEVER, stale: bool = true }
+
+fn World.invalidate_ray_tracing_scene(mut w: World) { if aion.world.shader_features.HAS_REFLECTIONS && w.reflections { w.motion_state.stale = true } }
+
+fn World.update_ray_tracing_scene(mut w: World, numbers: u32, mut out: aion.scene.Frame) {
+    if w.instance_bounds.count_settled(w.motion_state.last_change, w.frame_index) >= MIN_NEWLY_STATIC && w.frame_index - w.motion_state.last_change >= STATIC_REFRESH_FRAMES { w.motion_state.stale = true }
+    if w.motion_state.stale {
+        w.motion_state = MotionState { last_change: w.frame_index, previous_change: w.motion_state.last_change, stale: false }
+        out.has_new_transforms = true
+        out.static_instances = w.batch_meshes(0, w.frame_index, mut out)
+        for static_batch in w.static_batches.batches { if static_batch.is_live && static_batch.is_loaded { w.trace_static_batch(static_batch, mut out) } }
+    }
+    out.dynamic_instances = w.batch_meshes((if w.frame_index - w.motion_state.last_change < MOVED_FRAMES { w.motion_state.previous_change } else { w.motion_state.last_change }) + 1, std.u32.MAX, mut out)
+    if aion.world.shader_features.HAS_SKINNING { w.trace_skinned_instances(mut out) }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS { w.trace_instance_shader_draws(numbers, mut out) }
+}
+
+fn World.trace_skinned_instances(w: World, mut out: aion.scene.Frame) {
+    for mesh_index in 0..w.skinned_meshes.len() {
+        let own = w.skinned_meshes[mesh_index].instances.view_of()
+        if own.is_empty() { continue }
+        let skinned_instances = out.pick_skinned(own.len()) { mut room =>
+            room.copy_from(own)
+            aion.scene.VisibleList { count: own.len() }
+        }
+        out.dynamic_instances.push(aion.scene.SceneInstance { mesh: mesh_index.to_u32(), model: mesh_index.to_u32(), opacity: w.surface_pipelines[mesh_index + w.skinned_meshes.len()].opacity(), source: .Skinned(skinned_instances) })
+    }
+    let edge = w.edge_of_near()
+    for mesh_index in 0..w.instances.len() {
+        let instances: view aion.scene.AnimatedMeshInstances = w.instances[mesh_index]
+        if instances.instances.is_empty() { continue }
+        let far: Vec<u32> = []
+        let near = out.choose(instances.instances.len()) { mut room =>
+            let count: u64 = 0
+            for i in 0..instances.instances.len() {
+                if !instances.full && distance_key(instances, i, w.eye) >= edge {
+                    far.push(instances.instances[i])
+                    continue
+                }
+                room[count] = instances.instances[i]
+                count += 1
+            }
+            count
+        }
+        let of = w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].opacity()
+        if near.count > 0 { out.dynamic_instances.push(aion.scene.SceneInstance { mesh: mesh_index.to_u32(), model: mesh_index.to_u32(), opacity: of, source: .Animated(near) }) }
+        if !far.is_empty() { w.trace_paused_clips(mesh_index.to_u32(), of, far, mut out) }
+    }
+}
+
+fn distance_key(instances: aion.scene.AnimatedMeshInstances, i: u64, eye: [f32; 3]) -> u64 {
+    let (x, y, z) = (instances.x[i] - eye[0], instances.y[i] - eye[1], instances.z[i] - eye[2])
+    ((x * x + y * y + z * z).to_bits() >> DISTANCE_KEY_SHIFT).to_u64()
+}
+
+fn World.edge_of_near(w: World) -> u64 {
+    let rings: [u64; 1024] = [0; 1024]
+    for instances in w.instances { if !instances.full { for i in 0..instances.instances.len() { rings[distance_key(instances, i, w.eye)] += 1 } } }
+    let count: u64 = 0
+    for ring in 0..rings.len {
+        count += rings[ring]
+        if count > MAX_UNIQUE_POSES { return ring }
+    }
+    rings.len
+}
+
+fn World.trace_paused_clips(w: World, mesh: u32, of: aion.scene.Opacity, far: Vec<u32>, mut out: aion.scene.Frame) {
+    let roles = w.instances[mesh.to_u64()].playbacks.view_of()
+    let (steps, starts, ends): (Vec<f32>, Vec<u64>, Vec<u64>) = ([], [], [0])
+    for playback in roles {
+        steps.push((KEY_SAMPLES_PER_SECOND / playback.inverse_duration).round().clamp(MIN_KEY_SAMPLES, MAX_KEY_SAMPLES))
+        starts.push(ends.len() - 1)
+        for _ in 0..steps[steps.len() - 1].to_u64() + 1 { ends.push(0) }
+    }
+    let moments: Vec<u64> = Vec.with_capacity(far.len())
+    for animated_instance in far {
+        let own = out.animated_instances[animated_instance.to_u64()]
+        let lead = if own.blend_weight < 0.5 { 0u64 } else { 1 }
+        let part = (own.clips[lead] - roles[0].clip).to_u64()
+        let step = (own.phases[lead] * steps[part]).round()
+        let moment = starts[part] + if roles[part].loops && step == steps[part] { 0 } else { step.to_u64() }
+        ends[moment + 1] += 1
+        moments.push(moment)
+    }
+    for k in 1..ends.len() { ends[k] += ends[k - 1] }
+    let (transforms, next): (Vec<aion.scene.Transform>, Vec<u64>) = (Vec.filled(far.len(), at([0.0; 3])), ends.clone())
+    for i in 0..far.len() {
+        transforms[next[moments[i]]] = out.animated_instances[far[i].to_u64()].transform
+        next[moments[i]] += 1
+    }
+    for part in 0..roles.len() {
+        for step in 0..steps[part].to_u64() + 1 {
+            let (first, end) = (ends[starts[part] + step], ends[starts[part] + step + 1])
+            if first == end { continue }
+            let instances = out.pick(end - first) { mut room =>
+                room.copy_from(transforms[first..end])
+                aion.scene.VisibleList { count: end - first }
+            }
+            out.dynamic_instances.push(aion.scene.SceneInstance { mesh, model: mesh, opacity: of, source: .PausedAnimation { clip: roles[part].clip.to_u32(), phase: step.to_f32() / steps[part], places: instances } })
+        }
+    }
+}
+
+fn World.trace_instance_shader_draws(w: World, numbers: u32, mut out: aion.scene.Frame) {
+    for shader_instances in w.shader_instances {
+        let .InstanceShader(pipelines) = w.instance_movements[shader_instances.mesh.to_u64()] else { continue }
+        out.dynamic_instances.push(aion.scene.SceneInstance { mesh: shader_instances.mesh, model: shader_instances.mesh, opacity: pipelines.pipelines.opacity(), source: .InstanceShader { pipeline: pipelines.pipelines.pipeline, numbers: pipelines.row(numbers, shader_instances), count: shader_instances.count } })
+    }
+}
+
+fn InstanceBounds.count_settled(c: InstanceBounds, from: u32, to: u32) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < c.count {
+        count += c.settled_mask(at, from + 1, to).popcount().to_u64()
+        at += SIMD_WIDTH
+    }
+    count
+}
+
+@inline(always)
+fn InstanceBounds.settled_mask(c: InstanceBounds, at: u64, from: u32, to: u32) -> u32 {
+    let calm = load_u32x8(c.visible_since, at) + splat8(STATIC_AFTER_FRAMES)
+    std.simd.boolx8.bitmask((calm >= splat8(from)) & (calm <= splat8(to)))
+}
+
+fn World.batch_meshes(w: World, from: u32, to: u32, mut out: aion.scene.Frame) -> Vec<aion.scene.SceneInstance> {
+    let scene_instances: Vec<aion.scene.SceneInstance> = []
+    for instance_run in w.instance_runs {
+        if w.is_skinned(instance_run.mesh) { continue }
+        let is_live = w.updates.any({ update => update.mesh == instance_run.mesh })
+        if is_live && to < std.u32.MAX { continue }
+        let since = if is_live { 0u32 } else { from }
+        let instances = out.pick(instance_run.count) { mut room =>
+            let (all, visible, at): (view [aion.scene.Transform], aion.scene.VisibleList, u64) = (w.current_instances[instance_run.mesh.to_u64()][0..instance_run.count], aion.scene.VisibleList {}, 0)
+            while at < instance_run.count {
+                w.instance_bounds.append_visible(all, instance_run.start + at, within(w.instance_bounds.settled_mask(instance_run.start + at, since, to), instance_run.count - at), mut room, mut visible)
+                at += SIMD_WIDTH
+            }
+            visible
+        }
+        if instances.count > 0 { scene_instances.push(aion.scene.SceneInstance { mesh: w.pieces.each[instance_run.mesh_piece].meshes[0], model: instance_run.mesh, opacity: w.opacity(instance_run.mesh), source: .Instances(instances) }) }
+    }
+    scene_instances
+}
+
+fn World.trace_static_batch(w: World, e: StaticBatchData, mut out: aion.scene.Frame) {
+    for batch_mesh in e.batch_meshes {
+        let end = batch_mesh.instances.start + batch_mesh.instances.count
+        let slot = batch_mesh.instances.start
+        while slot < end {
+            let first = slot
+            while slot < end && e.hidden_bits[slot / INSTANCE_GROUP].to_u32() >> (slot % INSTANCE_GROUP).to_u32() & 1 == 0 { slot += 1 }
+            if slot > first {
+                for piece in w.pieces.ranges[batch_mesh.mesh.to_u64()].of(w.pieces.each) { out.static_instances.push(aion.scene.SceneInstance { mesh: piece.meshes[0], model: batch_mesh.mesh, opacity: w.opacity(batch_mesh.mesh), source: .StaticBatch { shelf: e.size_class, places: aion.scene.Span { start: e.first_block + first, count: slot - first } } }) }
+            }
+            slot += 1
+        }
+    }
+}
+
+fn SurfacePipelines.opacity(c: SurfacePipelines) -> aion.scene.Opacity { if c.visible_sides > 0 { .Transparent } else { .Opaque } }
+
+fn World.opacity(w: World, mesh_index: u32) -> aion.scene.Opacity {
+    if w.light_shadows.emissive_shells.get_view(mesh_index.to_u64()) is .Some(emissive_shell) && emissive_shell is .Glowing { return .Emissive }
+    w.surface_pipelines[mesh_index.to_u64()].opacity()
+}

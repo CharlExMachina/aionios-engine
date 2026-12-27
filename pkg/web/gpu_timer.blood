@@ -1,0 +1,143 @@
+namespace aion.web
+
+priv const MAX_PENDING_REQUESTS: u64 = 8
+priv const FRAMES_PER_REPORT: u64 = 60
+priv const UNIFORM_BYTES: f64 = 16.0
+priv const MAP_READ: f64 = 1.0
+priv const COPY_TARGET_BUFFER: f64 = 8.0
+priv const QUERY_RESOLVE: f64 = 512.0
+
+@derive(Copy)
+struct QuerySet { set: aion.wasm.Ref, solved: aion.wasm.Ref, read: aion.wasm.Ref, frame: u64, busy: bool }
+
+struct GpuTimer {
+    answer: aion.present.FeatureStatus
+    label: aion.wasm.Ref
+    frame: u64
+    running: Option<u64>
+    query_sets: Vec<QuerySet>
+    times: Vec<aion.present.FrameTime>
+    untimed: u64
+}
+
+fn GamePage.attach_gauge<P>(mut p: GamePage<P>) needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let line = retain(p.dom.element("p")?)
+    let _ = p.dom.at(.Details).call(.append, [.Of(line)])?
+    let answer: aion.present.FeatureStatus = if has_feature(p.gpu.device, TIMESTAMP_QUERY)? { .On(TIMESTAMP_QUERY.clone()) } else { .Unsupported("The browser has no $TIMESTAMP_QUERY.") }
+    line.set(.textContent, text(if answer is .Unsupported(reason) { "Graphics: not timed. $reason" } else { "Graphics: no frame timed yet." }))?
+    p.gpu_timer = .Some(GpuTimer { answer, label: line, frame: 0, running: .None, query_sets: [], times: [], untimed: 0 })
+}
+
+fn GamePage.reset_gpu_timer<P>(mut p: GamePage<P>) needs { aion.build.Dev, aion.wasm.Browser } {
+    aion.build.Dev.only()
+    let .Some(gpu_timer) = p.gpu_timer.take() else { return }
+    for queries in gpu_timer.query_sets { for each in [queries.set, queries.solved, queries.read] { aion.wasm.Browser.free(each) } }
+    gpu_timer.query_sets.clear()
+    gpu_timer.running = .None
+    p.gpu_timer = .Some(gpu_timer)
+}
+
+fn QuerySet.new(gpu: Gpu) -> QuerySet needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let set = call_by_name(gpu.device, "createQuerySet", [object_of([(.type, text("timestamp")), (.count, .Num(2.0))])?])?
+    QuerySet { set: retain(set), solved: gpu.timestamp_buffer(QUERY_RESOLVE + COPY_SOURCE)?, read: gpu.timestamp_buffer(MAP_READ + COPY_TARGET_BUFFER)?, frame: 0, busy: false }
+}
+
+fn Gpu.timestamp_buffer(g: Gpu, usage: f64) -> aion.wasm.Ref needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    retain(g.device.call(.createBuffer, [object_of([(.size, .Num(UNIFORM_BYTES)), (.usage, .Num(usage))])?])?)
+}
+
+fn QuerySet.timestamp_writes(w: QuerySet) -> TimestampPass needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let (opens, closes) = (aion.wasm.record([])?, aion.wasm.record([])?)
+    for writes in [opens, closes] { writes.assign(text("querySet"), .Of(w.set))? }
+    opens.assign(text("beginningOfPassWriteIndex"), .Num(0.0))?
+    closes.assign(text("endOfPassWriteIndex"), .Num(1.0))?
+    TimestampPass { descriptor_key: aion.wasm.Browser.text("timestampWrites"), opens, closes }
+}
+
+fn QuerySet.resolve(w: QuerySet, gpu: Gpu) -> aion.wasm.Ref needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let encoder = gpu.device.call(.createCommandEncoder, [])?
+    let _ = call_by_name(encoder, "resolveQuerySet", [.Of(w.set), .Num(0.0), .Num(2.0), .Of(w.solved), .Num(0.0)])?
+    call_method(encoder, .copyBufferToBuffer, [.Of(w.solved), .Num(0.0), .Of(w.read), .Num(0.0), .Num(UNIFORM_BYTES)])?
+    encoder.call(.finish, [])?
+}
+
+fn GamePage.start_timer<P>(mut p: GamePage<P>) needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let .Some(gpu_timer) = p.gpu_timer.take() else { return }
+    gpu_timer.frame = p.driver.frame().get()
+    if gpu_timer.answer is .On(_) && !p.lost && p.ready() {
+        let at = gpu_timer.query_sets.find_index({ queries => !queries.busy }) ?? gpu_timer.query_sets.len()
+        if at < MAX_PENDING_REQUESTS {
+            if at == gpu_timer.query_sets.len() { gpu_timer.query_sets.push(QuerySet.new(p.gpu)?) }
+            p.renderer.timestamp_pass = .Some(gpu_timer.query_sets[at].timestamp_writes()?)
+            gpu_timer.running = .Some(at)
+        }
+    }
+    p.gpu_timer = .Some(gpu_timer)
+}
+
+fn GamePage.stop_timer<P>(mut p: GamePage<P>) needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let .Some(gpu_timer) = p.gpu_timer.take() else { return }
+    let frame = p.driver.frame().get()
+    let drawn = p.renderer.timestamp_pass.take().is_none() && frame != gpu_timer.frame
+    let running = gpu_timer.running.take()
+    if drawn && running is .Some(at) {
+        p.gpu.submit([gpu_timer.query_sets[at].resolve(p.gpu)?])?
+        gpu_timer.query_sets[at].frame = frame
+        gpu_timer.query_sets[at].busy = true
+        listen_promise(gpu_timer.query_sets[at].read.call(.mapAsync, [.Num(MAP_READ)])?, .Timed, .Unheard, at.to_u32())?
+    } else if drawn { gpu_timer.untimed += 1 }
+    p.gpu_timer = .Some(gpu_timer)
+}
+
+fn GamePage.read_timer<P>(mut p: GamePage<P>, at: u64) needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let .Some(gpu_timer) = p.gpu_timer.take() else { return }
+    if at < gpu_timer.query_sets.len() && gpu_timer.query_sets[at].busy { gpu_timer.collect(at, p.dom)? }
+    p.gpu_timer = .Some(gpu_timer)
+}
+
+fn GpuTimer.collect(mut g: GpuTimer, at: u64, dom: Dom) needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let queries = g.query_sets[at]
+    let mapped = queries.read.call(.getMappedRange, [])?.bytes()
+    call_method(queries.read, .unmap, [])?
+    g.query_sets[at].busy = false
+    let (begun, ended) = (read_timestamp(mapped[0..8]), read_timestamp(mapped[8..16]))
+    let time = aion.present.FrameTime.whole(queries.frame, if ended > begun { (ended - begun).to_f64() } else { 0.0 }, ended > begun)
+    if time.worked_ns is .Some(ns) { dom.at(.Game).get(.dataset)?.assign(text("gpu"), text("$ns"))? }
+    g.times.push(time)
+    if g.times.len() + g.untimed >= FRAMES_PER_REPORT {
+        g.label.set(.textContent, text(summary(g.times, g.untimed)))?
+        g.times.clear()
+        g.untimed = 0
+    }
+}
+
+fn read_timestamp(bytes: [u8]) -> u64 {
+    let whole: u64 = 0
+    for k in 0..8 { whole |= bytes[k].to_u64() << (8 * k).to_u32() }
+    whole
+}
+
+fn summary(times: [aion.present.FrameTime], untimed: u64) -> str {
+    let (timed, sum, most) = (0u64, 0u64, 0u64)
+    for time in times {
+        let .Some(ns) = time.worked_ns else { continue }
+        timed += 1
+        sum += ns
+        most = std.num.max(most, ns)
+    }
+    let frames = times.len() + untimed
+    if timed == 0 { return "Graphics: none of the last $frames frames has a time." }
+    let mean = sum.to_f64() / timed.to_f64()
+    "Graphics: ${millis(mean)} ms a frame, ${millis(most.to_f64())} ms at most, from $timed of the last $frames frames."
+}
+
+fn millis(ns: f64) -> str { std.text.fmt_f64_fixed_ties_even(ns / 1_000_000.0, 2) }

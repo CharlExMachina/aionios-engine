@@ -1,0 +1,138 @@
+namespace aion.world
+
+priv const REMOVED: u32 = 0xffff_ffff
+
+struct InstanceChanges {
+    moved: Vec<u32> = []
+    moves_steadily: bool = false
+    teleported: Vec<u32> = []
+    from: Vec<u32> = []
+    to: Vec<u32> = []
+}
+
+fn InstanceChanges.has_no_removals(s: InstanceChanges, held: u64, count: u64) -> bool { s.to.is_empty() && held <= count }
+
+fn InstanceChanges.now(s: InstanceChanges, was: u64, count: u64) -> Option<u64> {
+    if s.to.is_empty() { return if was < count { .Some(was) } else { .None } }
+    if s.to[was] == REMOVED { .None } else { .Some(s.to[was].to_u64()) }
+}
+
+fn InstanceChanges.added(s: InstanceChanges, held: u64, count: u64) -> Vec<u32> {
+    if s.from.is_empty() { [i.to_u32() for i in held..count] } else { [i.to_u32() for i in 0..count if s.from[i] == REMOVED] }
+}
+
+struct InstanceMatcher {
+    slots: Vec<u32> = []
+    next: Vec<u32> = []
+    matched: Vec<bool> = []
+    matches: Vec<(u32, u32)> = []
+    last: u32 = 0
+}
+
+fn World.match_instances(mut w: World, mesh_index: u64, mut changes: InstanceChanges) {
+    let (count, held) = (w.instance_counts[mesh_index], w.previous_counts[mesh_index])
+    changes.moved.clear()
+    changes.teleported.clear()
+    changes.from.clear()
+    changes.to.clear()
+    if count == 0 || held == 0 { return }
+    if w.has_moved_vertices(mesh_index.to_u32()) {
+        changes.moves_steadily = false
+        for i in 0..std.num.min(count, held) { changes.moved.push(i.to_u32()) }
+        return
+    }
+    changes.moves_steadily = count == held && w.woken_at[mesh_index] + 1 == w.frame_index
+    changes.find(w.current_instances[mesh_index][0..count], w.previous_instances[mesh_index][0..held], mut w.instance_matcher)
+}
+
+fn World.find_moved(mut w: World) {
+    let changes = InstanceChanges {}
+    for instance_run in w.instance_runs {
+        let mesh_index = instance_run.mesh.to_u64()
+        if instance_run.mesh_piece == w.pieces.ranges[mesh_index].start {
+            changes.moved.clear()
+            changes.from.clear()
+            changes.to.clear()
+            let held = w.history.instance_counts.get_cloned(mesh_index) ?? 0
+            if held > 0 { changes.find(w.current_instances[mesh_index][0..instance_run.count], w.previous_instances[mesh_index][0..held], mut w.instance_matcher) }
+        }
+        for i in changes.moved { w.instance_bounds.visible_since[w.instance_bounds.slot_of(instance_run, i.to_u64())] = w.frame_index }
+    }
+}
+
+fn InstanceChanges.find(mut changes: InstanceChanges, now: [aion.scene.Transform], before: [aion.scene.Transform], mut instance_matcher: InstanceMatcher) {
+    let shared = std.num.min(now.len, before.len)
+    let i = next_changed(now[0..shared], before[0..shared], 0)
+    while i < shared {
+        changes.moved.push(i.to_u32())
+        if changes.moves_steadily { return }
+        i = next_changed(now[0..shared], before[0..shared], i + 1)
+    }
+    if changes.moved.is_empty() { return }
+    let changed = changes.moved.len()
+    for i in shared..before.len { changes.moved.push(i.to_u32()) }
+    instance_matcher.index(before, changes.moved)
+    for i in changes.moved[..changed] {
+        if instance_matcher.find(before, changes.moved, now[i.to_u64()]) is .Some(was) { instance_matcher.matches.push((i, was)) }
+    }
+    for i in shared..now.len {
+        if instance_matcher.find(before, changes.moved, now[i]) is .Some(was) { instance_matcher.matches.push((i.to_u32(), was)) }
+    }
+    changes.moved.truncate(changed)
+    if instance_matcher.matches.is_empty() { return }
+    for i in 0..now.len { changes.from.push(if i < shared { i.to_u32() } else { REMOVED }) }
+    for i in 0..before.len { changes.to.push(if i < shared { i.to_u32() } else { REMOVED }) }
+    for i in changes.moved {
+        changes.from[i.to_u64()] = REMOVED
+        changes.to[i.to_u64()] = REMOVED
+    }
+    changes.moved.clear()
+    for (i, was) in instance_matcher.matches {
+        changes.from[i.to_u64()] = was
+        changes.to[was.to_u64()] = i
+    }
+}
+
+fn InstanceMatcher.index(mut instance_matcher: InstanceMatcher, before: [aion.scene.Transform], old: Vec<u32>) {
+    let size: u64 = 2
+    while size < old.len() * 2 { size *= 2 }
+    instance_matcher.last = size.to_u32() - 1
+    instance_matcher.slots.clear()
+    instance_matcher.next.clear()
+    instance_matcher.matched.clear()
+    instance_matcher.matches.clear()
+    for _ in 0..size { instance_matcher.slots.push(REMOVED) }
+    for k in 0..old.len() {
+        let slot = instance_matcher.slot(before, old, before[old[k].to_u64()])
+        instance_matcher.next.push(instance_matcher.slots[slot])
+        instance_matcher.matched.push(false)
+        instance_matcher.slots[slot] = k.to_u32()
+    }
+}
+
+fn InstanceMatcher.slot(instance_matcher: InstanceMatcher, before: [aion.scene.Transform], old: Vec<u32>, transform: aion.scene.Transform) -> u64 {
+    let at = hash_transform(transform) & instance_matcher.last
+    while true {
+        let held = instance_matcher.slots[at.to_u64()]
+        if held == REMOVED || is_zero(difference(before[old[held.to_u64()].to_u64()], transform)) { break }
+        at = at + 1 & instance_matcher.last
+    }
+    at.to_u64()
+}
+
+fn InstanceMatcher.find(mut instance_matcher: InstanceMatcher, before: [aion.scene.Transform], old: Vec<u32>, transform: aion.scene.Transform) -> Option<u32> {
+    let slot = instance_matcher.slot(before, old, transform)
+    let held = instance_matcher.slots[slot]
+    if held == REMOVED || instance_matcher.matched[held.to_u64()] { return .None }
+    instance_matcher.matched[held.to_u64()] = true
+    if instance_matcher.next[held.to_u64()] != REMOVED { instance_matcher.slots[slot] = instance_matcher.next[held.to_u64()] }
+    .Some(old[held.to_u64()])
+}
+
+@overflow(wrap)
+@inline(always) fn hash_transform(transform: aion.scene.Transform) -> u32 {
+    let (at, look) = split_transform(transform)
+    let one = hash(combine_hash(at, look))
+    let two = (one ^ one >> 16) * 0x9e37_79b1
+    two ^ two >> 15
+}

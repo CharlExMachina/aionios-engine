@@ -1,0 +1,77 @@
+namespace aion.web
+
+const FIXED_PASSES: u64 = 4
+
+struct FinalPasses { fxaa_prepare: GraphPipeline, smooth: GraphPipeline, last: GraphPipeline, caption: GraphPipeline }
+
+fn read(slot: u64, from: TextureSource) -> BindingEntry { BindingEntry { slot: slot.to_u32(), from, sample_type: .Exact } }
+
+fn uniform_slot(slot: u64) -> Vec<UniformSlot> { [UniformSlot { slot: slot.to_u32(), rows: 1, at: .None }] }
+
+fn GpuContext.sprite_pipeline(mut d: GpuContext, move descriptor: PipelineDescriptor) -> GraphPipeline needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let sampler_binding = d.bind_groups.sampler(mut d.resources, aion.scene.Sampler { slot: aion.shaders.scene.BILINEAR }, d.pipelines.bare)?
+    descriptor.strip = true
+    descriptor.vertex = "aion.shaders.scene.sprite_vertex"
+    descriptor.fragment = "aion.shaders.scene.sprite_fragment"
+    descriptor.into = .Some(.Light)
+    descriptor.blend = .Straight
+    let texture_entry = BindingEntry { slot: aion.shaders.scene.TEXTURE.to_u32(), from: .Mesh, sample_type: .Smooth, sampler_binding: .Some(sampler_binding) }
+    let (descriptor, graph_pipeline) = d.graph_pipeline(move descriptor, [texture_entry], [UniformSlot { slot: aion.shaders.scene.SCALE.to_u32(), rows: 1, at: .Some(0) }], [(aion.shaders.scene.SPRITES.to_u32(), .Sprites)])?
+    graph_pipeline.pipelines[0] = d.pipelines.request(move descriptor)
+    graph_pipeline
+}
+
+fn FinalPasses.new(mut d: GpuContext) -> FinalPasses needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let hud = read(aion.shaders.antialiasing.HUD, .Overlay)
+    FinalPasses {
+        fxaa_prepare: d.fullscreen_pipeline(PipelineDescriptor { vertex: "aion.shaders.antialiasing.fxaa_vertex", fragment: "aion.shaders.antialiasing.fxaa_color_fragment" }, [read(aion.shaders.antialiasing.SOURCE, .Light)], uniform_slot(aion.shaders.antialiasing.OUTPUT_PARAMS))?
+        smooth: d.fullscreen_pipeline(PipelineDescriptor { vertex: "aion.shaders.antialiasing.fxaa_vertex", fragment: "aion.shaders.antialiasing.fxaa_fragment" }, [read(aion.shaders.antialiasing.SOURCE, .Codes), hud], uniform_slot(aion.shaders.antialiasing.OUTPUT_PARAMS))?
+        last: d.fullscreen_pipeline(
+            PipelineDescriptor { vertex: "aion.shaders.present.present_vertex", fragment: "aion.shaders.present.present_fragment" },
+            [read(aion.shaders.present.SCENE, .Light), read(aion.shaders.present.HUD, .Overlay)],
+            uniform_slot(aion.shaders.present.PARAMS),
+        )?
+        caption: d.sprite_pipeline(PipelineDescriptor { vertex: "" })?
+    }
+}
+
+@derive(Copy, Eq)
+struct OutputPassOptions { output_mode: OutputMode, lit: bool, fxaa: bool, captioned: bool }
+
+fn OutputPassOptions.has_output_pass(w: OutputPassOptions) -> bool { w.lit && (!w.fxaa || w.captioned) }
+
+fn FinalPasses.needed_pipelines(t: FinalPasses, options: OutputPassOptions) -> Vec<u64> {
+    let wanted: Vec<u64> = []
+    if options.fxaa {
+        if options.lit { wanted.push(t.fxaa_prepare.pipelines[format_index(options.output_mode.fxaa_color_kind())]) }
+        wanted.push(t.smooth.pipelines[format_index(if options.captioned { .Light } else { options.output_mode.canvas_kind() })])
+    }
+    if options.captioned { wanted.push(t.caption.pipelines[0]) }
+    if options.has_output_pass() { wanted.push(t.last.pipelines[format_index(options.output_mode.canvas_kind())]) }
+    wanted
+}
+
+fn FinalPasses.finish(t: FinalPasses, mut d: GpuContext, frame: aion.scene.Frame, options: OutputPassOptions, canvas: aion.wasm.Ref, key: u64, ui_renderer: [UiRenderer]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let shown = PassLayout { into: .Some(options.output_mode.canvas_kind()) }
+    let light = PassLayout { into: .Some(.Light) }
+    if options.fxaa {
+        if options.lit {
+            let first = d.commands.draw_commands.len()
+            d.draw_fullscreen(t.fxaa_prepare, options.output_mode.fxaa_color_kind(), options.output_mode.fxaa_color())?
+            d.run(key, d.targets.codes.clean, PassLayout { into: .Some(options.output_mode.fxaa_color_kind()) }, first)
+        }
+        let first = d.commands.draw_commands.len()
+        d.draw_fullscreen(t.smooth, if options.captioned { .Light } else { options.output_mode.canvas_kind() }, if options.captioned { .Light } else { options.output_mode.encoding() })?
+        if options.captioned { d.run(key + 1, d.targets.light.clean, light, first) } else { d.run(key + 1, canvas, shown, first) }
+    }
+    if options.captioned {
+        let first = d.commands.draw_commands.len()
+        d.draw_batches(t.caption, t.caption.pipelines[0], frame.after, frame.before.len(), frame.canvas.tile)?
+        d.run(key + 2, d.targets.light.kept, light, first)
+        if options.output_mode is .Encoded { d.upload_ui(ui_renderer, frame.ui, options.output_mode)? }
+    }
+    if !options.has_output_pass() { return }
+    let first = d.commands.draw_commands.len()
+    d.draw_fullscreen(t.last, options.output_mode.canvas_kind(), options.output_mode.last())?
+    d.run(key + 3, canvas, shown, first)
+}

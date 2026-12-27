@@ -1,0 +1,171 @@
+namespace aion.world
+
+priv const MAX_DIRTY_REGIONS: u64 = 8
+priv const SCROLL_STEPS: f32 = 16.0
+const CASCADE_OVERLAP: f32 = 0.2
+priv const MAX_SCROLL_DEPTH: f32 = aion.world.light.CASCADE_DEPTH * 0.5 - 1.0
+priv const RECENTER_LEAD: f32 = 0.4
+
+@derive(Copy)
+struct DirtyRegion { cascade: u64, rect: TexelRect }
+
+fn TexelRect.whole_cascade(k: u64) -> TexelRect { TexelRect { min: [0.0; 2], max: [cells(STATIC_SHADOW_PASS + k.to_u32()).to_f32(); 2] } }
+
+fn add_dirty_region(mut all: Vec<DirtyRegion>, k: u64, texel_rect: TexelRect) -> bool {
+    let (is_new, count, redrawn_texels) = (true, 0u64, 0.0f32)
+    for some in mut all {
+        if some.cascade != k { continue }
+        let both = some.rect.union(texel_rect)
+        if is_new && both.texel_count() - some.rect.texel_count() <= texel_rect.texel_count() {
+            some.rect = both
+            is_new = false
+        }
+        count += 1
+        redrawn_texels += some.rect.texel_count()
+    }
+    if is_new {
+        all.push(DirtyRegion { cascade: k, rect: texel_rect })
+        count += 1
+        redrawn_texels += texel_rect.texel_count()
+    }
+    count > MAX_DIRTY_REGIONS || redrawn_texels * 2.0 > TexelRect.whole_cascade(k).texel_count()
+}
+
+@derive(Copy)
+struct TexelRect { min: [f32; 2], max: [f32; 2] }
+
+fn TexelRect.texel_count(a: TexelRect) -> f32 { (a.max[0] - a.min[0]) * (a.max[1] - a.min[1]) }
+
+fn TexelRect.union(a: TexelRect, b: TexelRect) -> TexelRect {
+    let all = b
+    for axis in 0u64..2 {
+        if a.min[axis] < b.min[axis] { all.min[axis] = a.min[axis] }
+        if a.max[axis] > b.max[axis] { all.max[axis] = a.max[axis] }
+    }
+    all
+}
+
+fn TexelRect.tile(a: TexelRect) -> aion.scene.Tile { aion.scene.Tile { x: a.min[0].to_u32(), y: a.min[1].to_u32(), width: (a.max[0] - a.min[0]).to_u32(), height: (a.max[1] - a.min[1]).to_u32() } }
+
+fn Cascade.texel_rect(cascade: Cascade, k: u64, low: [f32; 2], high: [f32; 2]) -> Option<TexelRect> {
+    let side = cells(STATIC_SHADOW_PASS + k.to_u32())
+    let (cell, most, left, top) = (cascade.cell(side), side.to_f32(), cascade.center[0] - cascade.half_size, cascade.center[1] + cascade.half_size)
+    let (from, to) = ([(low[0] - left) / cell, (top - high[1]) / cell], [(high[0] - left) / cell, (top - low[1]) / cell])
+    let texel_rect = TexelRect { min: [0.0; 2], max: [0.0; 2] }
+    for axis in 0u64..2 {
+        texel_rect.min[axis] = (from[axis] - 1.0).clamp(0.0, most).floor()
+        texel_rect.max[axis] = (to[axis] + 2.0).clamp(0.0, most).floor()
+        if texel_rect.max[axis] <= texel_rect.min[axis] { return .None }
+    }
+    .Some(texel_rect)
+}
+
+fn ShadowView.cropped(s: ShadowView, texel_rect: TexelRect) -> ShadowView {
+    let (cascade, cell) = (s.cascade, s.cascade.cell(s.map.size))
+    cascade.center[0] += (texel_rect.min[0] + texel_rect.max[0]) * 0.5 * cell - cascade.half_size
+    cascade.center[1] += cascade.half_size - (texel_rect.min[1] + texel_rect.max[1]) * 0.5 * cell
+    cascade.sides = [((texel_rect.max[0] - texel_rect.min[0]) * 0.5 + 1.0) * cell, ((texel_rect.max[1] - texel_rect.min[1]) * 0.5 + 1.0) * cell]
+    ShadowView { cascade, ..s }
+}
+
+fn World.begin_full_redraw(mut w: World, k: u64, light: LightAxes, ahead: f32 = 0.0) {
+    let (cascade, was, side) = (w.cascades[k], w.cascade_axes[k], cells(STATIC_SHADOW_PASS + k.to_u32()))
+    cascade.half_size = w.cascade_half_size(k)
+    cascade.sides = [cascade.half_size; 2]
+    if cascade.drawn_at == NEVER || was.toward != light.toward || cascade.camera_drift(light, w.eye) > MAX_CAMERA_DRIFT {
+        let (eye, cell) = (light.to_light_space(w.eye), cascade.cell(side))
+        if was.toward != light.toward { cascade.center = light.to_light_space(was.to_world_space(cascade.center)) }
+        for axis in 0u64..3 { cascade.center[axis] += ((eye[axis] - cascade.center[axis]) / cell).round() * cell }
+        cascade.center[2] += cascade.half_size * ahead
+    }
+    cascade.drawn_center = [cascade.center[0], cascade.center[1]]
+    cascade.scroll_texels = [0.0; 2]
+    cascade.drawn_at = w.frame_index
+    cascade.last_change = w.frame_index
+    cascade.stale = false
+    cascade.needs_full_redraw = false
+    w.cascades[k] = cascade
+    w.cascade_axes[k] = light
+    if k == CLOSEST_CASCADE { return }
+    w.cascade_uses[k] = .None
+}
+
+fn LightAxes.scroll_margin(l: LightAxes) -> f32 { CASCADE_OVERLAP * MAX_CAMERA_DRIFT - aion.world.light.CASCADE_USED_RANGE * SQRT_3 * l.skew }
+
+fn LightAxes.is_too_skewed_to_scroll(l: LightAxes) -> bool { l.scroll_margin() * SCROLL_STEPS < 1.0 }
+
+fn World.scroll_cascade(mut w: World, k: u64) {
+    let (cascade, light, all) = (w.cascades[k], w.cascade_axes[k], TexelRect.whole_cascade(k))
+    if cascade.stale || light.is_too_skewed_to_scroll() || w.has_visible_terrain() { return }
+    let eye = light.to_light_space(w.eye)
+    let off = [eye[0] - cascade.center[0], eye[1] - cascade.center[1], eye[2] - cascade.center[2]]
+    if off.any({ x => x.abs() > cascade.half_size }) {
+        w.cascades[k].stale = true
+        return
+    }
+    if off[2].abs() > cascade.half_size * MAX_SCROLL_DEPTH {
+        w.begin_full_redraw(k, light, if off[2] > 0.0 { RECENTER_LEAD } else { -RECENTER_LEAD })
+        return
+    }
+    let side = all.max[0]
+    for axis in 0u64..2 {
+        let past = off[axis].abs() - cascade.half_size * light.scroll_margin()
+        if past <= 0.0 { continue }
+        let (count, texel_rect) = ((past / (cascade.half_size * 2.0 / SCROLL_STEPS)).ceil() * (side / SCROLL_STEPS), all)
+        let by = if off[axis] > 0.0 { count } else { -count }
+        if (by > 0.0) == (axis == 0) { texel_rect.min[axis] = side - count } else { texel_rect.max[axis] = count }
+        cascade.scroll_texels[axis] += by
+        cascade.center[axis] = cascade.drawn_center[axis] + cascade.scroll_texels[axis] * cascade.half_size * 2.0 / side
+        cascade.scrolled_at = w.frame_index
+        cascade.needs_full_redraw = add_dirty_region(mut w.dirty_regions, k, texel_rect) || cascade.needs_full_redraw
+    }
+    w.cascades[k] = cascade
+}
+
+fn Cascade.is_valid(cascade: Cascade) -> bool { !cascade.stale && !cascade.needs_full_redraw }
+
+fn Cascade.scroll_offset(cascade: Cascade, side: f32) -> [f32; 2] { [wrap_texels(cascade.scroll_texels[0], side), wrap_texels(-cascade.scroll_texels[1], side)] }
+
+fn wrap_texels(x: f32, side: f32) -> f32 { x - (x / side).floor() * side }
+
+fn World.invalidate_shadows(mut w: World, sphere: [f32; 4], since: u32) {
+    for k in 0..w.cascades.len() {
+        let (cascade, light) = (w.cascades[k], w.cascade_axes[k])
+        if !cascade.is_valid() || !was_static(since, cascade) || sphere[3] < cascade.small() || !cascade.near(light, sphere) { continue }
+        let at = light.to_light_space([sphere[0], sphere[1], sphere[2]])
+        w.invalidate_shadow_rect(k, [at[0] - sphere[3], at[1] - sphere[3]], [at[0] + sphere[3], at[1] + sphere[3]])
+    }
+}
+
+fn World.invalidate_shadow_rect(mut w: World, k: u64, low: [f32; 2], high: [f32; 2]) {
+    if !w.cascades[k].is_used { w.cascades[k].stale = true } else if w.cascades[k].texel_rect(k, low, high) is .Some(texel_rect) { w.cascades[k].needs_full_redraw = add_dirty_region(mut w.dirty_regions, k, texel_rect) }
+}
+
+fn World.shadow_view(w: World, k: u64) -> ShadowView { ShadowView.over(ShadowMap.full_map(STATIC_SHADOW_PASS + k.to_u32()), w.cascades[k], w.cascade_axes[k]) }
+
+fn World.redraw_region(mut w: World, dirty: DirtyRegion, shadow_casters: CascadeCasters, mut out: aion.scene.Frame) {
+    let (on, cascade, rect) = (w.shadow_view(dirty.cascade).cropped(dirty.rect), w.cascades[dirty.cascade], dirty.rect)
+    let side = on.map.size.to_f32()
+    let scroll = cascade.scroll_offset(side)
+    for axis in 0u64..2 {
+        let (seam, by) = (side - scroll[axis], scroll[axis])
+        if rect.min[axis] < seam && seam < rect.max[axis] {
+            let (before_seam, after_seam) = (dirty, dirty)
+            before_seam.rect.max[axis] = seam
+            after_seam.rect.min[axis] = seam
+            w.redraw_region(before_seam, shadow_casters, mut out)
+            w.redraw_region(after_seam, shadow_casters, mut out)
+            return
+        }
+        if rect.min[axis] >= seam { by -= side }
+        rect.min[axis] += by
+        rect.max[axis] += by
+        cascade.center[axis] = cascade.drawn_center[axis] + (cascade.scroll_texels[axis] + if axis == 0 { -by } else { by }) * cascade.cell(on.map.size)
+    }
+    on.map.tile = .Some(rect.tile())
+    on.block = out.uniform_block(cascade.shadow_view(on.light, aion.world.light.CASCADE_DEPTH))
+    if !(shadow_casters is .Added) { w.cascades[dirty.cascade].last_change = w.frame_index }
+    if shadow_casters.clears_depth() { draw_shadow_caster(on, CLEAR_DEPTH_PIPELINE, [], FULLSCREEN_TRIANGLE, mut out) }
+    if !(shadow_casters is .NewStaticBatches(_)) { let _ = w.draw_shadow_casters(on, shadow_casters, mut out) }
+    if shadow_casters.clears_depth() || shadow_casters is .NewStaticBatches(_) || shadow_casters is .Extended { .. } { let _ = w.draw_static_batch_casters(on, shadow_casters, mut out) }
+}

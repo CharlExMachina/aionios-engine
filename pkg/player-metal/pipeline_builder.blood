@@ -1,0 +1,99 @@
+namespace aion.player.metal
+
+const CULLING_SHADER: str = "aion.shaders.culling"
+const CULLING_COMPUTE_NAMES: [str; 3] = ["count_visible_vertex", "prefix_sum_vertex", "compact_vertex"]
+
+struct PipelineRequest {
+    vertex_module: str
+    cull_vertex: str
+    fragment_module: str
+    state: PipelineState
+}
+
+linear struct PipelineBuilder {
+    requests: Vec<PipelineRequest>
+    reuses_libraries: bool
+    position_invariant: bool
+    modules: Vec<str>
+    libraries: Vec<aion.metal.PendingCompile<aion.metal.WritePipelineId>>
+    draw_to_cull: Vec<u64>
+    cull_pipelines: Vec<aion.metal.PendingCompile<aion.metal.IndirectRuns>>
+    draw_pipelines: Vec<aion.metal.PendingCompile<aion.metal.PipelinePlan>>
+    gpu_culling: Vec<GpuCulling>
+}
+
+fn PipelineBuilder.new(move requests: Vec<PipelineRequest>, repeats: bool, still: bool = false) -> PipelineBuilder {
+    PipelineBuilder {
+        requests, reuses_libraries: repeats, position_invariant: still, modules: [], libraries: Vec.new_linear(), draw_to_cull: [], cull_pipelines: Vec.new_linear(), draw_pipelines: Vec.new_linear()
+        gpu_culling: Vec.new_linear()
+    }
+}
+
+fn PipelineBuilder.release(move p: PipelineBuilder) needs { aion.metal.Live } {
+    let PipelineBuilder { libraries, cull_pipelines, draw_pipelines, gpu_culling, .. } = p
+    libraries.drain_with() { move each => each.release() }
+    cull_pipelines.drain_with() { move each => each.release() }
+    draw_pipelines.drain_with() { move each => each.release() }
+    gpu_culling.drain_with() { move each => each.release() }
+}
+
+fn PipelineBuilder.batch(p: PipelineBuilder, draw: u64) -> Option<CullBatch> { if p.gpu_culling.is_empty() { .None } else { p.gpu_culling[0].batch(draw) } }
+
+fn PipelineBuilder.run(
+    p: PipelineBuilder,
+    mut encoder: aion.metal.Encoder,
+    numbers: (mut aion.metal.WritePass, u64) -> () fails E,
+) needs { aion.metal.Live } fails { E, aion.metal.Error } {
+    if !p.gpu_culling.is_empty() && p.gpu_culling[0].is_active() { p.gpu_culling[0].run(mut encoder, numbers)? }
+}
+
+fn PipelineBuilder.begin(mut p: PipelineBuilder, mut gpu: aion.metal.Gpu, large: bool) -> bool needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if p.gpu_culling.is_empty() {
+        if large { p.prepare(mut gpu)? }
+        if p.gpu_culling.is_empty() { return false }
+    }
+    p.gpu_culling[0].begin(mut gpu)?
+    true
+}
+
+fn PipelineBuilder.prepare(mut p: PipelineBuilder, mut gpu: aion.metal.Gpu) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if p.modules.is_empty() { p.ask(gpu)? }
+    if !p.libraries.is_empty() && are_ready(p.libraries) { p.finish_libraries(gpu)? }
+    if !p.cull_pipelines.is_empty() && are_ready(p.cull_pipelines) && are_ready(p.draw_pipelines) { p.gpu_culling.push_linear(GpuCulling.new(mut gpu, mut p.cull_pipelines, mut p.draw_pipelines, p.draw_to_cull.clone())?) }
+}
+
+fn are_ready<T>(asked: Vec<aion.metal.PendingCompile<T>>) -> bool needs { aion.metal.Live } {
+    for i in 0..asked.len_linear() { if !asked.view_linear()[i].is_ready() { return false } }
+    true
+}
+
+fn PipelineBuilder.ask(mut p: PipelineBuilder, gpu: aion.metal.Gpu) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let names: Vec<str> = [CULLING_SHADER.clone()]
+    for request in p.requests {
+        if !names.contains(request.vertex_module) { names.push(request.vertex_module.clone()) }
+        if !names.contains(request.fragment_module) { names.push(request.fragment_module.clone()) }
+    }
+    for name in names { p.libraries.push_linear(gpu.library_later(shader_source(name, aion.scene.ALL_FEATURES, p.reuses_libraries, p.position_invariant)?, p.position_invariant)) }
+    p.modules = names
+}
+
+fn PipelineBuilder.finish_libraries(mut p: PipelineBuilder, gpu: aion.metal.Gpu) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let libraries: Vec<aion.metal.Library> = Vec.new_linear()
+    defer libraries.drain_with() { move library => library.release() }
+    while move p.libraries.try_remove(0) is .Some(pending) { libraries.push_linear(pending.library()?) }
+    let slots: [[aion.metal.Slot]; 3] = [[aion.shaders.culling.PREFIX_SUMS], [], [aion.shaders.culling.VISIBILITY_MASK]]
+    for i in 0..CULLING_COMPUTE_NAMES.len { p.cull_pipelines.push_linear(gpu.write_pipeline_later(libraries[0], CULLING_COMPUTE_NAMES[i], slots[i])?) }
+    let seen: Vec<(u64, str)> = []
+    for request in p.requests {
+        let home = p.modules.find_index({ name => name == request.vertex_module }) ?? 0
+        let fragments = p.modules.find_index({ name => name == request.fragment_module }) ?? 0
+        p.draw_pipelines.push_linear(request.state.compile_async(gpu, libraries[home], libraries[fragments])?)
+        let look = (home, request.cull_vertex.clone())
+        let at = seen.find_index({ known => known == look }) ?? seen.len()
+        if at == seen.len() {
+            p.cull_pipelines.push_linear(gpu.write_pipeline_later(libraries[home], request.cull_vertex, [aion.shaders.culling.VISIBILITY_MASK])?)
+            seen.push(look)
+        }
+        p.draw_to_cull.push(CULLING_COMPUTE_NAMES.len + at)
+    }
+}

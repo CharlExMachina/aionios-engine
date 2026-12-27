@@ -1,0 +1,292 @@
+namespace aion.metal
+
+const ACCELERATION_STRUCTURE_STAGE: u64 = 1 << 29
+priv const FAST_BUILD: u64 = 16
+priv const REFIT_BUILD: u64 = 1
+priv const FLOAT3: u64 = 30
+pub const SKIN_STRIDE: u64 = 12
+priv const INDIRECT: u64 = 3
+priv const COMPACTED_SIZE_BYTES: u64 = 256
+pub const INSTANCE_WORDS: u64 = 18
+const NO_RESOURCE: ResourceId = ResourceId { raw: 0 }
+
+pub linear struct MeshStructure {
+    priv raw: aion.objc.Ref<MTLAccelerationStructure>
+    priv build: Vec<StructureBuild>
+    priv release_queue: ReleaseQueue
+    priv owner: u64
+}
+
+linear struct StructureBuild {
+    plan: aion.objc.Retained<Descriptor>
+    scratch: BufferStorage
+    scratch_bytes: u64
+    size_buffer: BufferStorage
+    uncompacted: Option<aion.objc.Ref<MTLAccelerationStructure>>
+}
+
+pub linear struct SkinnedMeshStructure {
+    priv raw: aion.objc.Ref<MTLAccelerationStructure>
+    priv plan: aion.objc.Retained<Descriptor>
+    priv descriptor: aion.objc.Retained<Descriptor>
+    priv vertex_bytes: u64
+    priv build: u64
+    priv refit: u64
+    priv built: std.sync.Atomic<u64>
+    priv release_queue: ReleaseQueue
+    priv owner: u64
+}
+
+pub linear struct InstanceStructure {
+    priv raw: aion.objc.Ref<MTLAccelerationStructure>
+    priv most: u64
+    priv buffers: Vec<InstanceStructureBuffers>
+    priv release_queue: ReleaseQueue
+    priv owner: u64
+}
+
+linear struct InstanceStructureBuffers {
+    plan: aion.objc.Retained<Descriptor>
+    rows: Buffer<UniformRow>
+    scratch: BufferStorage
+    scratch_bytes: u64
+}
+
+@derive(Copy)
+pub struct StructureGeometry {
+    priv range: GpuAddressRange
+    priv kind: u64
+    priv count: u64
+    priv vertices: u64
+}
+
+@derive(Copy)
+pub struct Triangles {
+    priv vertices: GpuAddressRange
+    priv stride: u64
+    priv range: StructureGeometry
+    priv primitive_data: Option<GpuAddressRange>
+}
+
+pub struct RefitPass { priv raw: aion.objc.Ref<MTL4ComputeCommandEncoder>, priv owner: u64, priv now: u64 }
+
+pub fn Gpu.traces(gpu: Gpu) -> bool needs { Live } { Mtl.traces(gpu.device.borrow()).yes() }
+
+pub fn Indices.part(indices: Indices, first: u64, count: u64) -> StructureGeometry requires (first + count) * 3 <= indices.count.to_u64() {
+    let (kind, wide) = indices.width()
+    StructureGeometry { range: GpuAddressRange { address: indices.address + first * 3 * wide, bytes: count * 3 * wide }, kind, count, vertices: indices.vertices.to_u64() }
+}
+
+pub fn Buffer.triangles<T>(vertices: Buffer<T>, first: u64, structure_geometry: StructureGeometry) -> Triangles {
+    let stride = std.mem.size_of<T>()
+    Triangles { vertices: vertices.reach(first, structure_geometry.vertices * stride), stride, range: structure_geometry, primitive_data: .None }
+}
+
+fn Buffer.reach<T>(buffer: Buffer<T>, first: u64, bytes: u64) -> GpuAddressRange { GpuAddressRange { address: buffer.now.address + first * std.mem.size_of<T>(), bytes } }
+
+pub fn Buffer.name<T>(buffer: Buffer<T>, first: u64 = 0) -> [u32; 2] { words(buffer.reach(first, 0).address) }
+
+pub fn Indices.name(indices: Indices) -> [u32; 2] { words(indices.address) }
+
+pub fn Triangles.with_primitive_data<T>(t: Triangles, skins: Buffer<T>) -> Triangles { Triangles { primitive_data: .Some(GpuAddressRange { address: skins.now.address, bytes: skins.bytes() }), ..t } }
+
+fn Triangles.planned(triangles: Triangles, usage: u64) -> (aion.objc.Retained<Descriptor>, aion.objc.Retained<Descriptor>) needs { Live } {
+    let (plan, descriptor) = (Mtl.new_descriptor(Mtl.mesh_structure_class()), Mtl.new_descriptor(Mtl.triangles_class()))
+    let f = descriptor.borrow()
+    Mtl.set_vertex_buffer(f, triangles.vertices)
+    Mtl.set_vertex_format(f, FLOAT3)
+    Mtl.set_vertex_stride(f, triangles.stride)
+    Mtl.set_index_buffer(f, triangles.range.range)
+    Mtl.set_index_type(f, triangles.range.kind)
+    Mtl.set_triangle_count(f, triangles.range.count)
+    Mtl.set_geometry_opaque(f, triangles.primitive_data.is_none())
+    if triangles.primitive_data is .Some(skins) {
+        Mtl.set_primitive_data(f, skins)
+        Mtl.set_primitive_data_stride(f, SKIN_STRIDE)
+        Mtl.set_primitive_data_size(f, SKIN_STRIDE)
+    }
+    let all = Mtl.new_array(Mtl.array_class())
+    defer all.release()
+    Mtl.add_object(all.borrow(), f.any())
+    Mtl.set_triangles(plan.borrow(), all.borrow())
+    Mtl.set_ray_usage(plan.borrow(), usage)
+    (plan, descriptor)
+}
+
+pub fn Gpu.mesh_structure(gpu: Gpu, triangles: Triangles) -> MeshStructure needs { Live } fails { Error } {
+    let (plan, descriptor) = triangles.planned(FAST_BUILD)
+    descriptor.release()
+    errdefer plan.release()
+    let sizes = Mtl.acceleration_structure_sizes(gpu.device.borrow(), plan.borrow())
+    let raw = gpu.acceleration_structure(sizes.structure)?
+    errdefer gpu.residency_manager.resident_releases.leave(raw)
+    let told = BufferStorage.allocate(gpu, COMPACTED_SIZE_BYTES, SHARED)?
+    errdefer gpu.residency_manager.resident_releases.leave(told.raw)
+    let scratch = BufferStorage.allocate(gpu, sizes.build + COMPACTED_SIZE_BYTES, PRIVATE)?
+    let build: Vec<StructureBuild> = Vec.new_linear()
+    build.push_linear(StructureBuild { plan, scratch, scratch_bytes: sizes.build + COMPACTED_SIZE_BYTES, size_buffer: told, uncompacted: .None })
+    MeshStructure { raw, build, release_queue: gpu.residency_manager.resident_releases.another(), owner: gpu.id }
+}
+
+pub fn Gpu.skinned_mesh_structure(gpu: Gpu, triangles: Triangles, follows: bool) -> SkinnedMeshStructure needs { Live } fails { Error } {
+    let (plan, descriptor) = triangles.planned(if follows { REFIT_BUILD } else { FAST_BUILD })
+    errdefer descriptor.release()
+    errdefer plan.release()
+    let sizes = Mtl.acceleration_structure_sizes(gpu.device.borrow(), plan.borrow())
+    let raw = gpu.acceleration_structure(sizes.structure)?
+    errdefer gpu.residency_manager.resident_releases.leave(raw)
+    SkinnedMeshStructure { raw, plan, descriptor, vertex_bytes: triangles.vertices.bytes, build: sizes.build, refit: sizes.refit, built: std.sync.Atomic.new(0), release_queue: gpu.residency_manager.resident_releases.another(), owner: gpu.id }
+}
+
+pub fn SkinnedMeshStructure.is_built(skinned_mesh_structure: SkinnedMeshStructure) -> bool { skinned_mesh_structure.built.load(.Relaxed) != 0 }
+
+pub fn SkinnedMeshStructure.rows(skinned_mesh_structure: SkinnedMeshStructure) -> u64 { ((if skinned_mesh_structure.is_built() { skinned_mesh_structure.refit } else { skinned_mesh_structure.build }) + COMPACTED_SIZE_BYTES) / COMPACTED_SIZE_BYTES * (COMPACTED_SIZE_BYTES / 16) }
+
+pub fn Encoder.refit(mut encoder: Encoder, body: (RefitPass) -> () fails E) needs { Live } fails { E, Error } {
+    let owner = encoder.owner
+    let now = encoder.barriers.now + 1
+    encoder.building() { raw => body(RefitPass { raw, owner, now })? }?
+}
+
+pub fn RefitPass.bend<T>(refit_pass: RefitPass, skinned_mesh_structure: SkinnedMeshStructure, vertices: Buffer<T>, first: u64, desk: Buffer<UniformRow>, at: u64) needs { Live } fails { Error } {
+    owned(refit_pass.owner, skinned_mesh_structure.owner)?
+    owned(refit_pass.owner, vertices.owner)?
+    owned(refit_pass.owner, desk.owner)?
+    let _ = vertices.usage.reads(refit_pass.now)
+    let _ = desk.usage.reads(refit_pass.now)
+    let scratch = GpuAddressRange { address: desk.now.address + at * 16, bytes: skinned_mesh_structure.rows() * 16 }
+    Mtl.set_vertex_buffer(skinned_mesh_structure.descriptor.borrow(), vertices.reach(first, skinned_mesh_structure.vertex_bytes))
+    if skinned_mesh_structure.built.swap(1, .Relaxed) == 0 { Mtl.build(refit_pass.raw, skinned_mesh_structure.raw, skinned_mesh_structure.plan.borrow(), scratch) } else { Mtl.refit(refit_pass.raw, skinned_mesh_structure.raw, skinned_mesh_structure.plan.borrow(), .None, scratch) }
+}
+
+pub fn SkinnedMeshStructure.name(skinned_mesh_structure: SkinnedMeshStructure) -> [u32; 2] needs { Live } { named(skinned_mesh_structure.raw) }
+
+pub fn SkinnedMeshStructure.release(move skinned_mesh_structure: SkinnedMeshStructure) needs { Live } {
+    let SkinnedMeshStructure { raw, plan, descriptor, release_queue, .. } = skinned_mesh_structure
+    plan.release()
+    descriptor.release()
+    release_queue.leave(raw)
+    release_queue.close()
+}
+
+fn Gpu.acceleration_structure(gpu: Gpu, bytes: u64) -> aion.objc.Ref<MTLAccelerationStructure> needs { Live } fails { Error } {
+    let .Some(raw) = Mtl.new_acceleration_structure(gpu.device.borrow(), bytes) else {
+        fail Error { text: "Metal could not allocate ${bytes} bytes for rays", full: true }
+    }
+    errdefer Mtl.release(raw.any())
+    gpu.residency_manager.take(raw)?
+    raw
+}
+
+pub fn Encoder.build_mesh_structure(mut encoder: Encoder, mesh_structure: MeshStructure) needs { Live } fails { Error } {
+    owned(encoder.owner, mesh_structure.owner)?
+    let (plan, told) = (mesh_structure.build[0].plan.borrow(), GpuAddressRange { address: mesh_structure.build[0].size_buffer.address, bytes: COMPACTED_SIZE_BYTES })
+    let scratch = GpuAddressRange { address: mesh_structure.build[0].scratch.address, bytes: mesh_structure.build[0].scratch_bytes }
+    encoder.building() { pass =>
+        Mtl.build(pass, mesh_structure.raw, plan, scratch)
+        Mtl.dispatch_after(pass, ACCELERATION_STRUCTURE_STAGE, ACCELERATION_STRUCTURE_STAGE, DEVICE)
+        Mtl.write_compacted_size(pass, mesh_structure.raw, told)
+    }?
+}
+
+pub fn MeshStructure.shrink(mut mesh_structure: MeshStructure, gpu: Gpu) needs { Live } fails { Error } {
+    let bytes: [u8; 8] = [0; 8]
+    let _ = Mtl.get_bytes(mut bytes, mesh_structure.build[0].size_buffer.base, 8)
+    let raw = gpu.acceleration_structure(std.bytes.load_u64_le(bytes, 0))?
+    mesh_structure.build[0].uncompacted = .Some(mesh_structure.raw)
+    mesh_structure.raw = raw
+}
+
+pub fn Encoder.compact_mesh_structure(mut encoder: Encoder, mesh_structure: MeshStructure) needs { Live } fails { Error } {
+    owned(encoder.owner, mesh_structure.owner)?
+    let .Some(loose) = mesh_structure.build[0].uncompacted else { return }
+    encoder.building() { pass => Mtl.compact_mesh_structure(pass, loose, mesh_structure.raw) }?
+}
+
+pub fn MeshStructure.settle(mut mesh_structure: MeshStructure) needs { Live } { std.mem.replace(mut mesh_structure.build, Vec.new_linear()).drain_with() { move build => build.leave(mesh_structure.release_queue) } }
+
+fn StructureBuild.leave(move build: StructureBuild, release_queue: ReleaseQueue) needs { Live } {
+    let StructureBuild { plan, scratch, size_buffer, uncompacted, .. } = build
+    plan.release()
+    release_queue.leave(scratch.raw)
+    release_queue.leave(size_buffer.raw)
+    if uncompacted is .Some(raw) { release_queue.leave(raw) }
+}
+
+fn Encoder.building(mut encoder: Encoder, body: (aion.objc.Ref<MTL4ComputeCommandEncoder>) -> () fails E) needs { Live } fails { E, Error } {
+    let raw = aion.objc.pooled() {
+        let .Some(raw) = Mtl.compute_encoder(encoder.recorder.commands) else { fail Error { text: "Metal refused a pass that builds" } }
+        let _ = Mtl.retain(raw.any())
+        raw
+    }
+    defer Mtl.release(raw.any())
+    encoder.barriers.advance()
+    Mtl.compute_after(raw, DISPATCH_STAGE + ACCELERATION_STRUCTURE_STAGE, ACCELERATION_STRUCTURE_STAGE, DEVICE)
+    body(raw)?
+    Mtl.compute_before(raw, ACCELERATION_STRUCTURE_STAGE, DISPATCH_STAGE + ACCELERATION_STRUCTURE_STAGE, DEVICE)
+    Mtl.end_compute(raw)
+}
+
+pub fn MeshStructure.release(move mesh_structure: MeshStructure) needs { Live } {
+    mesh_structure.settle()
+    let MeshStructure { raw, build, release_queue, .. } = mesh_structure
+    build.drain_with() { move last => last.leave(release_queue) }
+    release_queue.leave(raw)
+    release_queue.close()
+}
+
+pub fn MeshStructure.name(mesh_structure: MeshStructure) -> [u32; 2] needs { Live } { named(mesh_structure.raw) }
+
+fn named(mesh_structure: aion.objc.Ref<MTLAccelerationStructure>) -> [u32; 2] needs { Live } { words(Mtl.acceleration_structure_id(mesh_structure).raw) }
+
+fn words(raw: u64) -> [u32; 2] { [(raw & 0xffffffff).to_u32(), (raw >> 32).to_u32()] }
+
+pub fn Gpu.new_instance_structure(mut gpu: Gpu, most: u64, follows: bool) -> InstanceStructure needs { Live } fails { Error } {
+    let wide = INSTANCE_WORDS * 4
+    let rows = gpu.zeroed<UniformRow>((most * wide + 15) / 16)?
+    errdefer rows.release()
+    let plan = Mtl.new_descriptor(Mtl.instanced_class())
+    errdefer plan.release()
+    let p = plan.borrow()
+    Mtl.set_instance_stride(p, wide)
+    Mtl.set_instance_type(p, INDIRECT)
+    Mtl.set_instance_buffer(p, GpuAddressRange { address: rows.now.address, bytes: rows.bytes() })
+    Mtl.set_instance_count(p, most)
+    Mtl.set_ray_usage(p, if follows { FAST_BUILD + REFIT_BUILD } else { FAST_BUILD })
+    let sizes = Mtl.acceleration_structure_sizes(gpu.device.borrow(), p)
+    let raw = gpu.acceleration_structure(sizes.structure)?
+    errdefer gpu.residency_manager.resident_releases.leave(raw)
+    let scratch_bytes = sizes.build + COMPACTED_SIZE_BYTES
+    let scratch = BufferStorage.allocate(gpu, scratch_bytes, PRIVATE)?
+    let buffers: Vec<InstanceStructureBuffers> = Vec.new_linear()
+    buffers.push_linear(InstanceStructureBuffers { plan, rows, scratch, scratch_bytes })
+    InstanceStructure { raw, most, buffers, release_queue: gpu.residency_manager.resident_releases.another(), owner: gpu.id }
+}
+
+pub fn InstanceStructure.rows(instance_structure: InstanceStructure) -> view Buffer<UniformRow> from { instance_structure } { instance_structure.buffers[0].rows }
+
+pub fn InstanceStructure.most(instance_structure: InstanceStructure) -> u64 { instance_structure.most }
+
+pub fn InstanceStructure.settle(mut instance_structure: InstanceStructure) needs { Live } { std.mem.replace(mut instance_structure.buffers, Vec.new_linear()).drain_with() { move buffers => buffers.leave(instance_structure.release_queue) } }
+
+fn InstanceStructureBuffers.leave(move buffers: InstanceStructureBuffers, release_queue: ReleaseQueue) needs { Live } {
+    let InstanceStructureBuffers { plan, rows, scratch, .. } = buffers
+    plan.release()
+    rows.release()
+    release_queue.leave(scratch.raw)
+}
+
+pub fn InstanceStructure.release(move instance_structure: InstanceStructure) needs { Live } {
+    instance_structure.settle()
+    let InstanceStructure { raw, buffers, release_queue, .. } = instance_structure
+    buffers.drain_with() { move last => last.leave(release_queue) }
+    release_queue.leave(raw)
+    release_queue.close()
+}
+
+pub fn Encoder.raise(mut encoder: Encoder, instance_structure: InstanceStructure, count: u64, anew: bool) needs { Live } fails { Error } {
+    owned(encoder.owner, instance_structure.owner)?
+    let (plan, scratch) = (instance_structure.buffers[0].plan.borrow(), GpuAddressRange { address: instance_structure.buffers[0].scratch.address, bytes: instance_structure.buffers[0].scratch_bytes })
+    Mtl.set_instance_count(plan, count)
+    encoder.building() { pass => if anew { Mtl.build(pass, instance_structure.raw, plan, scratch) } else { Mtl.refit(pass, instance_structure.raw, plan, .None, scratch) } }?
+}

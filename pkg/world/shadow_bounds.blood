@@ -1,0 +1,209 @@
+namespace aion.world
+
+const LARGE_MESH_SIZE: f32 = 2.0
+priv const BACKFACE_COSINE: f32 = -0.2
+const INFINITE_DISTANCE: f32 = 1e30
+priv const UNKNOWN_HEIGHT: f32 = -INFINITE_DISTANCE
+priv const LANE_BITS: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
+
+@derive(Copy)
+struct ShadowBounds {
+    last: u64
+    lowest_height: f32
+    limits: [f32; 4]
+    has_near_casters: bool
+    priv nearest_depth: f32
+}
+
+fn World.shadow_bounds(mut w: World, culling_view: CullingView, light: LightAxes) -> ShadowBounds {
+    let s = ShadowBounds {
+        last: w.environment.first_cascade()
+        lowest_height: INFINITE_DISTANCE
+        limits: [(cascade_fade_start(0) - CASCADE_MARGIN) * w.units_per_meter, (cascade_fade_start(1) - CASCADE_MARGIN) * w.units_per_meter, (cascade_fade_start(2) - CASCADE_MARGIN) * w.units_per_meter, INFINITE_DISTANCE]
+        has_near_casters: false
+        nearest_depth: if w.environment.first_soft_cascade() == 0 { SQRT_3 * (CASCADE_RANGES[CLOSEST_CASCADE] + CASCADE_MARGIN) * w.units_per_meter } else { -INFINITE_DISTANCE }
+    }
+    for r in 0..w.instance_runs.len() {
+        let instance_run = w.instance_runs[r]
+        let (instance_group, last) = (instance_run.start / SIMD_WIDTH, (instance_run.start + instance_run.count + SIMD_WIDTH - 1) / SIMD_WIDTH)
+        while instance_group < last {
+            let near = w.instance_bounds.groups.spheres(instance_group, culling_view.eye)
+            let seen = within(culling_view.sees(near), last - instance_group)
+            if seen != 0 { seen &= ~culling_view.hidden(near, seen) }
+            w.instance_bounds.groups.visible[instance_group] = seen
+            if seen != 0 { s.lowest_height = s.lowest_height.min(w.lowest_height(instance_run, instance_group, seen) - culling_view.eye[1]) }
+            let asked = if seen != 0 { seen & (s.cascades_for_near(near.front(culling_view)) | if s.last < CASCADES - 1 { s.cascades_for_far(near.reach(light)) } else { 0 }) } else { 0 }
+            while asked != 0 {
+                w.measure_run(instance_run, (instance_group + asked.trailing_zeros().to_u64()) * SIMD_WIDTH, culling_view, light, mut s)
+                asked &= asked - 1
+            }
+            instance_group += SIMD_WIDTH
+        }
+    }
+    if aion.world.shader_features.HAS_STATIC_BATCHES { w.cull_static_batches(culling_view, light, mut s) }
+    if aion.world.shader_features.HAS_SKINNING { for instances in w.instances { s.include_animated_casters(instances, culling_view, light) } }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS {
+        for shader_instances in w.shader_instances { if w.instance_movements[shader_instances.mesh.to_u64()] is .Terrain(t) { s.fxaa_prepare_bounds(t.bounds(), culling_view, light) } else { s.include_casters(single_sphere(shader_instances.sphere, culling_view.eye), 1, culling_view, light) } }
+    }
+    if aion.world.shader_features.DRAW_WATER { for wave in w.features.draw_water[0].components { s.fxaa_prepare_bounds(w.features.draw_water[0].bounds(wave.0, w.units_per_meter), culling_view, light) } }
+    s
+}
+
+fn ShadowBounds.include_animated_casters(mut s: ShadowBounds, instances: aion.scene.AnimatedMeshInstances, culling_view: CullingView, light: LightAxes) {
+    let at: u64 = 0
+    while at < instances.instances.len() {
+        s.include_casters(bounds_at(instances, at, culling_view.eye), instances.instances.len() - at, culling_view, light)
+        at += SIMD_WIDTH
+    }
+}
+
+@inline(always)
+fn Spheres.reach(b: Spheres, light: LightAxes) -> simd<f32, 8> { simd_max(simd_max(unsigned(b.off(light.right)), unsigned(b.off(light.up))), unsigned(b.off(light.toward))) + b.size }
+
+@inline(always) fn Spheres.front(b: Spheres, culling_view: CullingView) -> simd<f32, 8> { b.off(culling_view.forward) - b.size }
+
+@inline(always)
+fn InstanceGroups.lowest(h: InstanceGroups, at: u64, seen: u32) -> f32 { std.simd.f32x8.select((splat8(seen) & std.simd.u32x8.from_array(LANE_BITS)) == splat8(0), all(INFINITE_DISTANCE), load_f32x8(h.low, at)).reduce_min() }
+
+@inline(always)
+fn World.lowest_height(mut w: World, instance_run: InstanceRun, at: u64, seen: u32) -> f32 {
+    let low = w.instance_bounds.groups.lowest(at, seen)
+    if low > UNKNOWN_HEIGHT { return low }
+    let left = seen
+    while left != 0 {
+        let instance_group = at + left.trailing_zeros().to_u64()
+        left &= left - 1
+        if w.instance_bounds.groups.low[instance_group] == UNKNOWN_HEIGHT { w.instance_bounds.groups.low[instance_group] = w.lowest_point(instance_run, instance_group * SIMD_WIDTH) }
+    }
+    w.instance_bounds.groups.lowest(at, seen)
+}
+
+fn World.lowest_point(w: World, instance_run: InstanceRun, at: u64) -> f32 {
+    let sphere = w.instance_bounds.spheres(at, [0.0; 3])
+    let bulky = LARGE_MESH_SIZE * w.units_per_meter
+    if instance_run.max_radius <= bulky { return (sphere.y - sphere.size).reduce_min() }
+    let (low, piece): (f32, view aion.scene.Piece) = (INFINITE_DISTANCE, w.pieces.each[instance_run.mesh_piece])
+    for k in 0..SIMD_WIDTH {
+        low = low.min(sphere.y.lane(k) - below(piece, w.current_instances[instance_run.mesh.to_u64()][w.instance_bounds.owners[at + k].to_u64()], sphere.size.lane(k), bulky))
+    }
+    low
+}
+
+@inline(always)
+fn ShadowBounds.cascades_for_far(s: ShadowBounds, reach: simd<f32, 8>) -> u32 { std.simd.boolx8.bitmask(reach > all(s.limits[s.last])) }
+
+@inline(always)
+fn ShadowBounds.cascades_for_near(s: ShadowBounds, front: simd<f32, 8>) -> u32 { if s.has_near_casters { 0 } else { std.simd.boolx8.bitmask(front < all(s.nearest_depth)) } }
+
+@inline(always)
+fn ShadowBounds.cascades_for(s: ShadowBounds, b: Spheres, culling_view: CullingView, light: LightAxes) -> u32 { s.cascades_for_far(b.reach(light)) | s.cascades_for_near(b.front(culling_view)) | std.simd.boolx8.bitmask(b.y - b.size < all(s.lowest_height)) }
+
+@inline(always)
+fn ShadowBounds.include(mut s: ShadowBounds, front: f32, reach: f32) {
+    s.has_near_casters = s.has_near_casters || front < s.nearest_depth
+    while reach > s.limits[s.last] { s.last += 1 }
+}
+
+@derive(Copy)
+struct Bounds { middle: [f32; 3], half: [f32; 3] }
+
+fn ShadowBounds.fxaa_prepare_bounds(mut s: ShadowBounds, bounds: Bounds, culling_view: CullingView, light: LightAxes) {
+    let (off, corners): ([f32; 3], [[f32; 3]; 8]) = (add_scaled(bounds.middle, culling_view.eye, -1.0), [[0.0; 3]; 8])
+    for i in 0u64..8 { for k in 0u64..3 { corners[i][k] = off[k] + if i >> k & 1 == 0 { -bounds.half[k] } else { bounds.half[k] } } }
+    let own = culling_view.cut(corners, [0u64, 1, 2].all({ k => off[k].abs() <= bounds.half[k] }), light)
+    if own[0] == INFINITE_DISTANCE { return }
+    s.lowest_height = s.lowest_height.min(off[1] - bounds.half[1])
+    s.include(own[0], own[1])
+}
+
+fn ShadowBounds.include_casters(mut s: ShadowBounds, b: Spheres, left: u64, culling_view: CullingView, light: LightAxes) {
+    let asked = culling_view.of_asked(b, within(s.cascades_for(b, culling_view, light), left))
+    while asked != 0 {
+        let k = asked.trailing_zeros().to_u64()
+        asked &= asked - 1
+        s.lowest_height = s.lowest_height.min(b.y.lane(k) - b.size.lane(k))
+        s.include(b.front(culling_view).lane(k), b.reach(light).lane(k))
+    }
+}
+
+@inline(never)
+fn CullingView.of_asked(s: CullingView, b: Spheres, asked: u32) -> u32 {
+    if asked == 0 { return 0 }
+    let seen = asked & s.sees(b)
+    if seen == 0 { 0 } else { seen & ~s.hidden(b, seen) }
+}
+
+fn World.measure_run(w: World, instance_run: InstanceRun, at: u64, culling_view: CullingView, light: LightAxes, mut s: ShadowBounds) {
+    let sphere = w.instance_bounds.spheres(at, culling_view.eye)
+    let (piece, front, reach): (view aion.scene.Piece, simd<f32, 8>, simd<f32, 8>) = (w.pieces.each[instance_run.mesh_piece], sphere.front(culling_view), sphere.reach(light))
+    let asked = culling_view.of_asked(sphere, within(s.cascades_for_near(front) | s.cascades_for_far(reach), instance_run.start + instance_run.count - at))
+    while asked != 0 {
+        let k = asked.trailing_zeros().to_u64()
+        asked &= asked - 1
+        w.measure_caster(instance_run.mesh, piece, w.current_instances[instance_run.mesh.to_u64()][w.instance_bounds.owners[at + k].to_u64()], sphere.size.lane(k), [front.lane(k), reach.lane(k)], culling_view, light, mut s)
+    }
+}
+
+@inline
+fn below(piece: aion.scene.Piece, transform: aion.scene.Transform, size: f32, bulky: f32) -> f32 {
+    if size > bulky { thickness(transform, piece.half_size, [0.0, 1.0, 0.0]).min(size) } else { size }
+}
+
+@inline
+fn World.measure_caster(w: World, mesh_index: u32, piece: aion.scene.Piece, transform: aion.scene.Transform, size: f32, span: [f32; 2], culling_view: CullingView, light: LightAxes, mut s: ShadowBounds) {
+    if span[1] <= s.limits[s.last] && (s.has_near_casters || span[0] >= s.nearest_depth) { return }
+    if piece.is_flat() && !w.surface_pipelines[mesh_index.to_u64()].has_custom_shader && dot(normalize(transform.rotation_scale().facing(piece.normal)), light.toward) < BACKFACE_COSINE - w.environment.light_wrap.max(0.0) { return }
+    let own = if size > LARGE_MESH_SIZE * w.units_per_meter { culling_view.span(piece, transform, light) } else { span }
+    s.include(own[0], own[1])
+}
+
+priv const BOX_FACES: [[u64; 4]; 6] = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]]
+
+@derive(Copy)
+struct ClippedPolygon { vertices: [[f32; 3]; 8], count: u64 }
+
+fn ClippedPolygon.trim(c: ClippedPolygon, out: [f32; 3]) -> ClippedPolygon {
+    let left = ClippedPolygon { vertices: [[0.0; 3]; 8], count: 0 }
+    for i in 0..c.count {
+        let (here, next) = (c.vertices[i], c.vertices[(i + 1) % c.count])
+        let (own, other) = (dot(out, here), dot(out, next))
+        if own <= 0.0 { left.push(here) }
+        if (own <= 0.0) != (other <= 0.0) { left.push(add_scaled(here, add_scaled(next, here, -1.0), own / (own - other))) }
+    }
+    left
+}
+
+fn ClippedPolygon.push(mut c: ClippedPolygon, point: [f32; 3]) {
+    c.vertices[c.count] = point
+    c.count += 1
+}
+
+fn CullingView.span(s: CullingView, piece: aion.scene.Piece, transform: aion.scene.Transform, light: LightAxes) -> [f32; 2] {
+    let (rotation_scale, corners): (aion.scene.RotationScale, [[f32; 3]; 8]) = (transform.rotation_scale(), [[0.0; 3]; 8])
+    for i in 0u64..8 {
+        let corner: [f32; 3] = [0.0; 3]
+        for k in 0u64..3 { corner[k] = piece.sphere[k] + if i >> k & 1 == 0 { -piece.half_size[k] } else { piece.half_size[k] } }
+        corners[i] = add_scaled(add_scaled(rotation_scale.put(corner), transform.position, 1.0), s.eye, -1.0)
+    }
+    let own = rotation_scale.inverse_rotated(add_scaled(s.eye, transform.position, -1.0))
+    s.cut(corners, [0u64, 1, 2].all({ k => (own[k] - piece.sphere[k] * rotation_scale.sizes[k]).abs() <= piece.half_size[k] * rotation_scale.sizes[k] }), light)
+}
+
+fn CullingView.cut(s: CullingView, corners: [[f32; 3]; 8], is_inside: bool, light: LightAxes) -> [f32; 2] {
+    let (front, reach): (f32, f32) = (if is_inside { 0.0 } else { INFINITE_DISTANCE }, 0.0)
+    let edges = [
+        add_scaled(s.right, s.forward, -s.tan_half_width), add_scaled(add_scaled([0.0; 3], s.right, -1.0), s.forward, -s.tan_half_width)
+        add_scaled(s.up, s.forward, -s.tan_half_height), add_scaled(add_scaled([0.0; 3], s.up, -1.0), s.forward, -s.tan_half_height)
+    ]
+    for side in BOX_FACES {
+        let cut = ClippedPolygon { vertices: [[0.0; 3]; 8], count: 4 }
+        for i in 0u64..4 { cut.vertices[i] = corners[side[i]] }
+        for out in edges { cut = cut.trim(out) }
+        for point in cut.vertices[..cut.count] {
+            let at = light.to_light_space(point)
+            front = front.min(dot(s.forward, point))
+            reach = reach.max(at[0].abs()).max(at[1].abs()).max(at[2].abs())
+        }
+    }
+    [front, reach]
+}

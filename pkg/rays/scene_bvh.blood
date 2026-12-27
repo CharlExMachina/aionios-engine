@@ -1,0 +1,133 @@
+namespace aion.rays
+
+priv const ZERO_ROW: simd<u32, 4> = std.simd.u32x4.from_array([0, 0, 0, 0])
+priv const EMPTY_RANGE: aion.scene.Span = aion.scene.Span { start: 0, count: 0 }
+priv const MAX_INSTANCE_NODES: u64 = 341
+priv const INSTANCED_COST_BONUS: u64 = 1024
+priv const MIN_SURFACE_AREA_RATIO: f32 = 0.0005
+
+@derive(Copy)
+struct MeshRoot { min: [f32; 3], cell: f32, first_node: u64, leaf_offset: u32, side_offset: u32 }
+
+@derive(Copy)
+struct InstanceNode { node: u32, bounds: MeshBounds, children: aion.scene.Span }
+
+@derive(Copy)
+struct TraversalStep { instance: u64, node: u64, box: Box }
+
+pub struct BvhBuffers<R> {
+    pub nodes: Vec<R>
+    pub blocks: Vec<R>
+    priv mesh_roots: Vec<MeshRoot>
+    priv instance_nodes: Vec<InstanceNode>
+}
+
+@derive(Copy)
+pub struct RayInstance { pub bvh: u32, pub transform: aion.scene.Transform, pub custom_index: u32, pub opacity: aion.scene.Opacity = .Opaque }
+
+pub fn BvhBuffers.new<R: std.Clone>(head: [R; 2]) -> BvhBuffers<R> { BvhBuffers { nodes: [], blocks: head.to_vec(), mesh_roots: [], instance_nodes: [] } }
+
+pub fn BvhBuffers.add<R>(mut w: BvhBuffers<R>, bvh: Bvh, model: u32, own: (simd<u32, 4>) -> R) -> u32 {
+    let (node, block) = ((w.nodes.len() / 4).to_u32(), (w.blocks.len() / 2).to_u32())
+    let door = w.instance_nodes.len()
+    w.instance_nodes.push(InstanceNode { node: 0, bounds: bvh.hull(), children: EMPTY_RANGE })
+    let next = door
+    while next < w.instance_nodes.len() && w.instance_nodes.len() - door + 4 <= MAX_INSTANCE_NODES {
+        if w.instance_nodes[next].node < aion.rays.traversal.LEAF {
+            let inner = bvh.within(w.instance_nodes[next].node)
+            w.instance_nodes[next].children = aion.scene.Span { start: w.instance_nodes.len(), count: inner.len() }
+            for (who, bounds) in inner { w.instance_nodes.push(InstanceNode { node: who, bounds, children: EMPTY_RANGE }) }
+        }
+        next += 1
+    }
+    for i in door..w.instance_nodes.len() { w.instance_nodes[i].node += if w.instance_nodes[i].node < aion.rays.traversal.LEAF { node } else { block } }
+    for i in 0..bvh.nodes.len() {
+        let row = bvh.nodes[i]
+        if i % 4 == 3 {
+            let who = std.simd.u32x4.to_array(row)
+            for k in 0u64..4 { if who[k] != aion.rays.traversal.NOTHING { who[k] += if who[k] < aion.rays.traversal.LEAF { node } else { block } } }
+            row = std.simd.u32x4.from_array(who)
+        }
+        w.nodes.push(own(row))
+    }
+    for row in bvh.blocks { w.blocks.push(own(row)) }
+    let leaves = if bvh.leaves.is_empty() { aion.rays.traversal.NOTHING } else { bvh.blocks.len().to_u32() }
+    for row in bvh.leaves { w.blocks.push(own(std.simd.u32x4.from_array(row))) }
+    let sides = w.blocks.len().to_u32()
+    w.blocks.push(own(std.simd.u32x4.from_array([bvh.cell.to_bits(), block * 2, model, sides + 1 + bvh.blocks.len().to_u32()])))
+    for row in bvh.sides { w.blocks.push(own(std.simd.u32x4.from_array(row))) }
+    if w.blocks.len() % 2 == 1 { w.blocks.push(own(ZERO_ROW)) }
+    w.mesh_roots.push(MeshRoot { min: bvh.min, cell: bvh.cell, first_node: door, leaf_offset: leaves, side_offset: sides })
+    (w.mesh_roots.len() - 1).to_u32()
+}
+
+pub fn BvhBuffers.scene_bvh<R>(w: BvhBuffers<R>, stands: [RayInstance]) -> Vec<simd<u32, 4>> {
+    if stands.is_empty() { return [bits([0.0, 0.0, 0.0, 1.0]), NO_CHILDREN, ZERO_ROW, ZERO_ROW] }
+    let traversal_steps = [w.way(stands, i, w.mesh_roots[stands[i].bvh].first_node) for i in 0..stands.len()]
+    let whole = Box.empty()
+    for traversal_step in traversal_steps { whole = whole.join(traversal_step.box) }
+    let (skin, end) = (whole.half_area(), if stands.len() == 1 { 1 } else { stands.len() + INSTANCED_COST_BONUS })
+    while skin > whole.half_area() * MIN_SURFACE_AREA_RATIO {
+        skin *= 0.25
+        for i in 0..traversal_steps.len() {
+            let inner = w.instance_nodes[traversal_steps[i].node].children
+            if traversal_steps[i].box.half_area() <= skin || inner.count == 0 || traversal_steps.len() + 3 > end { continue }
+            for k in 1..inner.count { traversal_steps.push(w.way(stands, traversal_steps[i].instance, inner.start + k)) }
+            traversal_steps[i] = w.way(stands, traversal_steps[i].instance, inner.start)
+        }
+    }
+    let wide = std.simd.f32x4.to_array(whole.max - whole.min)
+    let cell = wide[0].max(wide[1]).max(wide[2]).max(1.0e-6) / QUANTIZATION_STEPS
+    let corner = whole.min - CELLS_PER_EDGE * cell
+    let bvh_builder = BvhBuilder { items: [BvhItem { box: traversal_steps[i].box.quantized_bounds(corner, cell), name: i.to_u32() } for i in 0..traversal_steps.len()], nodes: [], order: [], leaf_size: 1 }
+    bvh_builder.grow(SCENE_BVH_SIZE)
+    let low = std.simd.f32x4.to_array(corner)
+    let first = (bvh_builder.nodes.len() / 4).to_u32() + 1
+    let start = if traversal_steps.len() == 1 { aion.rays.traversal.INSTANCE_BIT | first } else { 1 }
+    let rows: Vec<simd<u32, 4>> = [bits([low[0], low[1], low[2], 1.0 / cell]), std.simd.u32x4.from_array([start, 0, 0, 0]), ZERO_ROW, ZERO_ROW]
+    for i in 0..bvh_builder.nodes.len() {
+        if i % 4 < 3 { rows.push(bvh_builder.nodes[i]) } else {
+            let who = std.simd.u32x4.to_array(bvh_builder.nodes[i])
+            for k in 0u64..4 { if who[k] != aion.rays.traversal.NOTHING { who[k] += if who[k] < aion.rays.traversal.LEAF { 1 } else { first } } }
+            rows.push(std.simd.u32x4.from_array(who))
+        }
+    }
+    for i in bvh_builder.order { w.enter(stands[traversal_steps[i].instance], traversal_steps[i], mut rows) }
+    rows
+}
+
+fn BvhBuffers.way<R>(w: BvhBuffers<R>, stands: [RayInstance], instance: u64, door: u64) -> TraversalStep {
+    let (bounds, transform) = (w.instance_nodes[door].bounds, stands[instance].transform)
+    let rotation_scale = transform.rotation_scale()
+    let box = Box.empty()
+    for corner in 0u32..8 {
+        let at = [0.0f32; 3]
+        for d in 0u32..3 { at[d] = if corner >> d & 1 == 1 { bounds.max[d] } else { bounds.min[d] } }
+        let p = stood(transform.position, rotation_scale, at)
+        box = box.reach(std.simd.f32x4.from_array([p[0], p[1], p[2], 0.0]))
+    }
+    TraversalStep { instance, node: door, box }
+}
+
+fn Box.quantized_bounds(b: Box, low: simd<f32, 4>, cell: f32) -> Box {
+    let (from, to) = (std.simd.f32x4.to_array((b.min - low) / cell), std.simd.f32x4.to_array((b.max - low) / cell))
+    Box {
+        min: std.simd.f32x4.from_array([from[0].floor(), from[1].floor(), from[2].floor(), 0.0])
+        max: std.simd.f32x4.from_array([to[0].ceil() + 1.0, to[1].ceil() + 1.0, to[2].ceil() + 1.0, 0.0])
+    }
+}
+
+fn BvhBuffers.enter<R>(w: BvhBuffers<R>, s: RayInstance, traversal_step: TraversalStep, mut rows: Vec<simd<u32, 4>>) {
+    let mesh_root = w.mesh_roots[s.bvh]
+    let pose = s.transform.rotation_scale()
+    let (a, b, c) = (pose.inverse_rotated([1.0, 0.0, 0.0]), pose.inverse_rotated([0.0, 1.0, 0.0]), pose.inverse_rotated([0.0, 0.0, 1.0]))
+    let at = pose.inverse_rotated(s.transform.position)
+    for d in 0u64..3 {
+        let scale = 1.0 / (pose.sizes[d] * mesh_root.cell)
+        rows.push(bits([a[d] * scale, b[d] * scale, c[d] * scale, -at[d] * scale - mesh_root.min[d] / mesh_root.cell]))
+    }
+    let sides = mesh_root.side_offset | match s.opacity { .Opaque => 0u32, .Transparent => aion.rays.traversal.TRANSPARENT_BIT, .Emissive => aion.rays.traversal.GLOWS }
+    rows.push(std.simd.u32x4.from_array([w.instance_nodes[traversal_step.node].node, mesh_root.leaf_offset, sides, s.custom_index]))
+}
+
+@inline fn bits(v: [f32; 4]) -> simd<u32, 4> { std.simd.u32x4.from_array([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()]) }

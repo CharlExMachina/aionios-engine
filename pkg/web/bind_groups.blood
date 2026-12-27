@@ -1,0 +1,106 @@
+namespace aion.web
+
+@derive(Copy, Eq)
+enum TextureSource { Texture(u32), FrameBindGroup(u32), Picture(u32), Now(u32), Before(u32), Mesh, Worn(u32), Light, Codes, Overlay }
+
+@derive(Copy, Eq)
+struct SamplerBinding { slot: u32, sampler: aion.wasm.Ref, sample_type: TextureSampleType }
+
+@derive(Copy, Eq)
+struct BindingEntry { slot: u32, from: TextureSource, sample_type: TextureSampleType, sampler_binding: Option<SamplerBinding> = .None, light: bool = false }
+
+@derive(Copy, Eq)
+struct UniformSlot { slot: u32, rows: u32, at: Option<u64> }
+
+struct TextureBinding { layout: u64, binding_entries: Vec<BindingEntry>, per_mesh: bool, per_material: bool, turns: bool, groups: Vec<aion.wasm.Ref> }
+
+struct FrameBindGroup { layout: u64, slots: Vec<UniformSlot>, group: aion.wasm.Ref }
+
+struct BufferBindGroup { layout: u64, gives: Vec<(u32, BufferSource)>, stored: bool, shelved: bool, groups: Vec<aion.wasm.Ref> }
+
+@derive(Copy)
+struct GraphPipeline { pipelines: [u64; 4], then: Option<u64> = .None, hanging: u64, sheet: u64, buffer_bind_group: u64 }
+
+struct BindGroups {
+    texture_bind_groups: Vec<TextureBinding>
+    frame_bind_groups: Vec<FrameBindGroup>
+    buffer_bind_groups: Vec<BufferBindGroup>
+    kinds: Vec<(aion.scene.Wrap, u32, TextureSampleType)>
+    samplers: Vec<aion.wasm.Ref>
+}
+
+fn sample_type(sampler: aion.scene.Sampler) -> TextureSampleType { if sampler.compares { .DepthTexture } else if sampler.exact { .Exact } else { .Smooth } }
+
+fn BindGroups.new() -> BindGroups { BindGroups { texture_bind_groups: [], frame_bind_groups: [], buffer_bind_groups: [], kinds: [], samplers: [] } }
+
+fn BindGroups.sampler(mut k: BindGroups, mut resources: GpuResources, wanted: aion.scene.Sampler, bare: bool) -> SamplerBinding needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let kind = (wanted.wrap, wanted.sharpness, sample_type(wanted))
+    let at = k.kinds.find_index({ known => known == kind }) ?? {
+        k.samplers.push(resources.sampler(wanted, bare)?)
+        k.kinds.push(kind)
+        k.kinds.len() - 1
+    }
+    SamplerBinding { slot: wanted.slot.to_u32(), sampler: k.samplers[at], sample_type: kind.2 }
+}
+
+fn BindGroups.bind(mut k: BindGroups, mut resources: GpuResources, mut pipelines: PipelineCache, move binding_entries: Vec<BindingEntry>) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if k.texture_bind_groups.find_index({ known => known.binding_entries == binding_entries }) is .Some(i) { return i }
+    let instances: Vec<BindingLayout> = [.Texture { slot: binding_entry.slot, sample_type: binding_entry.sample_type } for binding_entry in binding_entries]
+    for binding_entry in binding_entries {
+        let .Some(sampler_binding) = binding_entry.sampler_binding else { continue }
+        let binding_layout = BindingLayout.SamplerBinding { slot: sampler_binding.slot, sample_type: sampler_binding.sample_type }
+        if !instances.contains(binding_layout) { instances.push(binding_layout) }
+    }
+    let layout = pipelines.layouts.find(mut resources, move instances)?
+    k.texture_bind_groups.push(TextureBinding { layout, per_mesh: binding_entries.any({ binding_entry => binding_entry.from is .Mesh }), per_material: binding_entries.any({ binding_entry => binding_entry.from is .Worn(_) }), turns: binding_entries.any({ binding_entry => binding_entry.from is .Now(_) | .Before(_) }), binding_entries, groups: [] })
+    k.texture_bind_groups.len() - 1
+}
+
+fn BindGroups.add_frame_group(mut k: BindGroups, mut resources: GpuResources, mut pipelines: PipelineCache, move slots: Vec<UniformSlot>) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for i in 1..slots.len() { for k in 0..i { if slots[i].slot < slots[k].slot { slots.swap(i, k) } } }
+    if k.frame_bind_groups.find_index({ known => known.slots == slots }) is .Some(i) { return i }
+    let layout = pipelines.layouts.find(mut resources, [.UniformBlock { slot: each.slot, rows: each.rows } for each in slots])?
+    k.frame_bind_groups.push(FrameBindGroup { layout, slots, group: aion.wasm.NOTHING })
+    k.frame_bind_groups.len() - 1
+}
+
+fn BindGroups.buffer_bind_group(mut k: BindGroups, mut resources: GpuResources, mut pipelines: PipelineCache, move gives: Vec<(u32, BufferSource)>) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if k.buffer_bind_groups.find_index({ known => known.gives == gives }) is .Some(i) { return i }
+    let layout = pipelines.layouts.find(mut resources, [if source is .MaterialTable(_) { BindingLayout.UniformTable { slot } } else { BindingLayout.StorageBuffer { slot, visibility: source.visibility() } } for (slot, source) in gives])?
+    k.buffer_bind_groups.push(BufferBindGroup { layout, stored: gives.any({ each => each.1 is .Vertices | .SkinWeights }), shelved: gives.any({ each => each.1 == .StaticBatch }), gives, groups: [] })
+    k.buffer_bind_groups.len() - 1
+}
+
+fn BindGroups.drop_textures(mut k: BindGroups) needs { aion.wasm.Browser } { for each in mut k.texture_bind_groups { free_groups(mut each.groups) } }
+
+fn BindGroups.drop_buffers(mut k: BindGroups) needs { aion.wasm.Browser } { for each in mut k.buffer_bind_groups { free_groups(mut each.groups) } }
+
+fn BindGroups.drop_uniforms(mut k: BindGroups) needs { aion.wasm.Browser } {
+    for each in mut k.frame_bind_groups {
+        if !each.group.is_none() { aion.wasm.Browser.free(each.group) }
+        each.group = aion.wasm.NOTHING
+    }
+}
+
+fn BindGroups.close(mut k: BindGroups) needs { aion.wasm.Browser } {
+    k.drop_textures()
+    k.drop_buffers()
+    k.drop_uniforms()
+    k = BindGroups.new()
+}
+
+fn free_groups(mut groups: Vec<aion.wasm.Ref>) needs { aion.wasm.Browser } {
+    for group in groups { if !group.is_none() { aion.wasm.Browser.free(group) } }
+    groups.clear()
+}
+
+fn file(mut groups: Vec<aion.wasm.Ref>, at: u64, group: aion.wasm.Ref) {
+    while groups.len() <= at { groups.push(aion.wasm.NOTHING) }
+    groups[at] = group
+}
+
+fn create_bind_group(gpu: Gpu, layout: aion.wasm.Ref, parts: [(u32, aion.wasm.Arg)]) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let entries: Vec<aion.wasm.Arg> = []
+    for (binding, part) in parts { entries.push(object_of([(.binding, .Num(binding.to_f64())), (.resource, part)])?) }
+    retain(gpu.device.call(.createBindGroup, [object_of([(.layout, .Of(layout)), (.entries, array_of(entries)?)])?])?)
+}

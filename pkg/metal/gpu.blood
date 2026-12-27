@@ -1,19 +1,19 @@
 namespace aion.metal
 
 @derive(Eq, Show)
-pub struct Info {
+pub struct DeviceInfo {
     pub name: str
     pub blocks: bool
 }
 
-struct Work {
+struct QueuedWork {
     serial: u64
-    is_aside: bool
-    part: Option<Share> = .None
+    is_async: bool
+    share: Option<FrameShare> = .None
     recorder: Option<Recorder> = .None
 }
 
-struct Failure {
+struct GpuFailure {
     first: u64
     last: u64
     reason: str
@@ -22,45 +22,45 @@ struct Failure {
 
 const OVERFLOW: str = "OutOfMemoryForParameterBuffer"
 
-linear struct Painter {
-    halves: bool
+linear struct UploadPipeline {
+    halves_size: bool
     pipeline: RenderPipeline
 }
 
 pub linear struct Gpu {
     priv device: aion.objc.Retained<MTLDevice>
-    priv line: aion.objc.Retained<Line>
+    priv state: aion.objc.Retained<QueueState>
     priv queue: aion.objc.Ref<MTL4CommandQueue>
-    priv beside: Option<aion.objc.Ref<MTL4CommandQueue>>
+    priv async: Option<aion.objc.Ref<MTL4CommandQueue>>
     priv compiler: aion.objc.Retained<MTL4Compiler>
-    priv home: Home
-    priv idle: Vec<Recorder>
+    priv residency_manager: ResidencyManager
+    priv idle_recorders: Vec<Recorder>
     priv id: u64
-    priv info: Info
-    priv limit: u64
+    priv info: DeviceInfo
+    priv max_buffer_bytes: u64
     priv upload: str
-    priv painters: Vec<Painter>
-    priv issued: u64
-    priv live: Vec<Work>
-    priv failures: Vec<Failure>
-    priv stores: bool
+    priv upload_pipelines: Vec<UploadPipeline>
+    priv last_ticket: u64
+    priv live: Vec<QueuedWork>
+    priv gpu_failures: Vec<GpuFailure>
+    priv stores_targets: bool
     priv epoch: u64
-    priv sound: u64
-    priv unplanned: u64
-    priv filling: Vec<Encoder>
-    priv staged: u64
-    priv clock: Clock
+    priv stored_since: u64
+    priv immediate_presents: u64
+    priv open_encoders: Vec<Encoder>
+    priv staged_bytes: u64
+    priv clock: GpuClock
 }
 
 @derive(Copy, Eq, Show)
-pub struct Ticket {
+pub struct CommitTicket {
     priv owner: u64
     priv serial: u64
 }
 
-const MODEL_UNREAD: str = "sysctl hw.model returned no name"
-const CPU_UNREAD: str = "sysctl machdep.cpu.brand_string returned no name"
-const STAGED: u64 = 16 << 20
+const NO_MODEL_NAME: str = "sysctl hw.model returned no name"
+const NO_CPU_NAME: str = "sysctl machdep.cpu.brand_string returned no name"
+const STAGING_LIMIT: u64 = 16 << 20
 
 pub fn Gpu.open() -> Gpu needs { Live, aion.shade.Shaders } fails { Error } {
     let upload = shader("aion.shaders.upload")?
@@ -80,67 +80,67 @@ fn Gpu.on(
     errdefer first.release()
     let set = residency(raw)?
     errdefer set.release()
-    let line = line_to(raw)?
-    line.borrow().cell(LOST).set(0)
-    let queue = commands_of(line.borrow())
-    let home = Home.new(raw, queue, set)
-    let info = aion.objc.pooled() { Info { name: text(Mtl.device_name(raw)), blocks: Mtl.supports_bc(raw).yes() } }
+    let state = create_queue_state(raw)?
+    state.borrow().cell(LOST_EPOCH_SLOT).set(0)
+    let queue = commands_of(state.borrow())
+    let residency_manager = ResidencyManager.new(raw, queue, set)
+    let info = aion.objc.pooled() { DeviceInfo { name: text(Mtl.device_name(raw)), blocks: Mtl.supports_bc(raw).yes() } }
     Gpu {
         device
-        line
+        state
         queue
-        beside: .None
+        async: .None
         compiler
-        home
-        idle: [first]
+        residency_manager
+        idle_recorders: [first]
         id: std.sync.next_unique_id()
         info
-        limit: Mtl.buffer_limit(raw)
+        max_buffer_bytes: Mtl.buffer_limit(raw)
         upload
-        painters: Vec.new_linear()
-        issued: 0
+        upload_pipelines: Vec.new_linear()
+        last_ticket: 0
         live: []
-        failures: []
-        stores: false
+        gpu_failures: []
+        stores_targets: false
         epoch: 1
-        sound: 0
-        unplanned: 0
-        filling: Vec.new_linear()
-        staged: 0
-        clock: Clock.new()
+        stored_since: 0
+        immediate_presents: 0
+        open_encoders: Vec.new_linear()
+        staged_bytes: 0
+        clock: GpuClock.new()
     }
 }
 
 pub fn Gpu.close(move gpu: Gpu) needs { Live } {
-    let Gpu { device, line, compiler, home, idle, live, painters, filling, failures, .. } = gpu
-    for failure in failures {
-        if !failure.reported { Warnings.tell(failure.error().text) }
+    let Gpu { device, state, compiler, residency_manager, idle_recorders, live, upload_pipelines, open_encoders, gpu_failures, .. } = gpu
+    for gpu_failure in gpu_failures {
+        if !gpu_failure.reported { Warnings.tell(gpu_failure.error().text) }
     }
-    filling.drain_with() { move encoder => idle.push(encoder.abandon()) }
-    painters.drain_with() { move painter =>
-        let Painter { pipeline, .. } = painter
+    open_encoders.drain_with() { move encoder => idle_recorders.push(encoder.abandon()) }
+    upload_pipelines.drain_with() { move upload_pipeline =>
+        let UploadPipeline { pipeline, .. } = upload_pipeline
         pipeline.release()
     }
-    for work in live {
-        if work.recorder is .Some(kept) {
+    for queued_work in live {
+        if queued_work.recorder is .Some(kept) {
             let recorder = kept
             recorder.wait()
             recorder.report_fault()
-            idle.push(recorder)
+            idle_recorders.push(recorder)
         }
     }
-    home.release()
-    hang_up(line, mut idle[0])
-    for recorder in idle { recorder.release() }
+    residency_manager.release()
+    close(state, mut idle_recorders[0])
+    for recorder in idle_recorders { recorder.release() }
     compiler.release()
     device.release()
 }
 
 pub fn Gpu.describe(gpu: Gpu) -> aion.present.Device needs { Live } {
     aion.present.Device {
-        model: sysctl_name(c"hw.model", MODEL_UNREAD)
+        model: sysctl_name(c"hw.model", NO_MODEL_NAME)
         memory: .Known(.Exact(aion.objc.pooled() { Mtl.memory(Mtl.process(Mtl.process_class())) }))
-        cpu: sysctl_name(c"machdep.cpu.brand_string", CPU_UNREAD)
+        cpu: sysctl_name(c"machdep.cpu.brand_string", NO_CPU_NAME)
         gpu: .Known(gpu.info.name.clone())
     }
 }
@@ -161,56 +161,56 @@ fn Gpu.takes(gpu: Gpu, samples: u32) needs { Live } fails { Error } {
     if !Mtl.draws_samples(gpu.device.borrow(), samples.to_u64()).yes() { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
 }
 
-pub fn Gpu.info(gpu: Gpu) -> view Info { gpu.info }
+pub fn Gpu.info(gpu: Gpu) -> view DeviceInfo { gpu.info }
 
 pub fn Gpu.encoder(mut gpu: Gpu) -> Encoder needs { Live } fails { Error } { gpu.encoder_on(.None)? }
 
-fn Gpu.encoder_on(mut gpu: Gpu, beside: Option<aion.objc.Ref<MTL4CommandQueue>>) -> Encoder needs { Live } fails { Error } {
+fn Gpu.encoder_on(mut gpu: Gpu, async: Option<aion.objc.Ref<MTL4CommandQueue>>) -> Encoder needs { Live } fails { Error } {
     gpu.settle()
-    for failure in mut gpu.failures {
-        if !failure.reported && (gpu.stores || !failure.is_overflow()) {
-            failure.reported = true
-            fail failure.error()
+    for gpu_failure in mut gpu.gpu_failures {
+        if !gpu_failure.reported && (gpu.stores_targets || !gpu_failure.is_overflow()) {
+            gpu_failure.reported = true
+            fail gpu_failure.error()
         }
     }
-    let recorder = match gpu.idle.try_pop() { .Some(kept) => kept, .None => Recorder.new(gpu.device.borrow())? }
-    recorder.begin(gpu.line.borrow(), gpu.epoch)
-    gpu.issued = gpu.issued + 1
-    gpu.live.push(Work { serial: gpu.issued, is_aside: beside.is_some() })
-    let order = Order.starts(gpu.issued, gpu.oldest(), beside.is_some())
-    Encoder { recorder, beside, owner: gpu.id, serial: gpu.issued, door: gpu.home.tenants.list.borrow(), order }
+    let recorder = match gpu.idle_recorders.try_pop() { .Some(kept) => kept, .None => Recorder.new(gpu.device.borrow())? }
+    recorder.begin(gpu.state.borrow(), gpu.epoch)
+    gpu.last_ticket = gpu.last_ticket + 1
+    gpu.live.push(QueuedWork { serial: gpu.last_ticket, is_async: async.is_some() })
+    let barriers = BarrierTracker.starts(gpu.last_ticket, gpu.oldest(), async.is_some())
+    Encoder { recorder, async, owner: gpu.id, serial: gpu.last_ticket, release_queue: gpu.residency_manager.resident_releases.list.borrow(), barriers }
 }
 
-pub fn Gpu.submit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } fails { Error } {
+pub fn Gpu.submit(mut gpu: Gpu, move encoder: Encoder) -> CommitTicket needs { Live } fails { Error } {
     if encoder.owner != gpu.id {
         encoder.abandon().release()
-        fail foreign()
+        fail foreign_object()
     }
     gpu.commit(encoder)
 }
 
-fn Gpu.commit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
+fn Gpu.commit(mut gpu: Gpu, move encoder: Encoder) -> CommitTicket needs { Live } {
     gpu.lead(encoder)
     gpu.send(encoder)
 }
 
-pub fn Gpu.cut(mut gpu: Gpu, mut encoder: Encoder) -> Ticket needs { Live } fails { Error } {
+pub fn Gpu.commit_and_continue(mut gpu: Gpu, mut encoder: Encoder) -> CommitTicket needs { Live } fails { Error } {
     gpu.owns(encoder.owner)?
     let next = gpu.encoder()?
-    next.part = encoder.part
-    encoder.part = before(encoder.part)
+    next.share = encoder.share
+    encoder.share = before(encoder.share)
     let first = std.mem.replace(mut encoder, next)
     gpu.commit(first)
 }
 
 fn Gpu.lead(mut gpu: Gpu, encoder: Encoder) needs { Live } {
-    if gpu.filling.len_linear() == 1 { gpu.filling[0].part = before(encoder.part) }
+    if gpu.open_encoders.len_linear() == 1 { gpu.open_encoders[0].share = before(encoder.share) }
     gpu.flush()
 }
 
 pub fn Gpu.flush(mut gpu: Gpu) needs { Live } {
-    gpu.staged = 0
-    if move gpu.filling.try_remove(0) is .Some(encoder) { let _ = gpu.send(encoder) }
+    gpu.staged_bytes = 0
+    if move gpu.open_encoders.try_remove(0) is .Some(encoder) { let _ = gpu.send(encoder) }
 }
 
 fn Gpu.fill(
@@ -218,110 +218,110 @@ fn Gpu.fill(
     staged: u64,
     body: (mut Encoder) -> () fails E,
 ) needs { Live } fails { E, Error } {
-    if gpu.filling.len_linear() == 0 { gpu.filling.push_linear(gpu.encoder()?) }
-    body(mut gpu.filling[0])?
-    gpu.staged += staged
-    if gpu.staged > STAGED { gpu.flush() }
+    if gpu.open_encoders.len_linear() == 0 { gpu.open_encoders.push_linear(gpu.encoder()?) }
+    body(mut gpu.open_encoders[0])?
+    gpu.staged_bytes += staged
+    if gpu.staged_bytes > STAGING_LIMIT { gpu.flush() }
 }
 
-fn Gpu.send(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
-    let Encoder { recorder, beside, serial, part, .. } = encoder
-    gpu.home.settle(serial)
-    recorder.commit(beside ?? gpu.queue)
+fn Gpu.send(mut gpu: Gpu, move encoder: Encoder) -> CommitTicket needs { Live } {
+    let Encoder { recorder, async, serial, share, .. } = encoder
+    gpu.residency_manager.settle(serial)
+    recorder.commit(async ?? gpu.queue)
     if gpu.place_of(serial) is .Some(at) {
-        gpu.live[at].part = part
+        gpu.live[at].share = share
         gpu.live[at].recorder = .Some(recorder)
     }
-    Ticket { owner: gpu.id, serial }
+    CommitTicket { owner: gpu.id, serial }
 }
 
 pub fn Gpu.discard(mut gpu: Gpu, move encoder: Encoder) needs { Live } {
     let serial = encoder.serial
-    gpu.idle.push(encoder.abandon())
-    gpu.live.retain() { work => work.serial != serial }
+    gpu.idle_recorders.push(encoder.abandon())
+    gpu.live.retain() { queued_work => queued_work.serial != serial }
     gpu.record_failure(serial, "the work was discarded before it was submitted", true)
 }
 
 pub fn Gpu.encode(
     mut gpu: Gpu,
     body: (mut Encoder) -> () fails E,
-) -> Ticket needs { Live } fails { E, Error } {
+) -> CommitTicket needs { Live } fails { E, Error } {
     let encoder = gpu.encoder()?
     errdefer gpu.discard(move encoder)
     body(mut encoder)?
     gpu.commit(encoder)
 }
 
-pub fn Gpu.encode_beside(
+pub fn Gpu.encode_async(
     mut gpu: Gpu,
     body: (mut Encoder) -> () fails E,
-) -> Ticket needs { Live } fails { E, Error } {
-    if gpu.beside.is_none() {
-        let queue = beside_of(gpu.line.borrow(), gpu.device.borrow())?
-        gpu.home.open(queue)
-        gpu.beside = .Some(queue)
+) -> CommitTicket needs { Live } fails { E, Error } {
+    if gpu.async.is_none() {
+        let queue = async_of(gpu.state.borrow(), gpu.device.borrow())?
+        gpu.residency_manager.open(queue)
+        gpu.async = .Some(queue)
     }
-    let encoder = gpu.encoder_on(gpu.beside)?
+    let encoder = gpu.encoder_on(gpu.async)?
     errdefer gpu.discard(move encoder)
     body(mut encoder)?
     gpu.commit(encoder)
 }
 
-pub fn Gpu.is_past(mut gpu: Gpu, ticket: Ticket) -> bool needs { Live } {
-    let last = gpu.through(ticket)
-    if gpu.is_done(last) { return true }
-    for work in gpu.live { if last.holds(work) && work.recorder is .Some(recorder) { recorder.call_main() } }
-    gpu.is_done(last)
+pub fn Gpu.is_past(mut gpu: Gpu, commit_ticket: CommitTicket) -> bool needs { Live } {
+    let last_write = gpu.through(commit_ticket)
+    if gpu.is_done(last_write) { return true }
+    for queued_work in gpu.live { if last_write.holds(queued_work) && queued_work.recorder is .Some(recorder) { recorder.call_main() } }
+    gpu.is_done(last_write)
 }
 
-pub fn Gpu.is_over(mut gpu: Gpu, ticket: Ticket) -> bool needs { Live } {
+pub fn Gpu.is_over(mut gpu: Gpu, commit_ticket: CommitTicket) -> bool needs { Live } {
     gpu.settle()
-    gpu.place_of(ticket.serial).is_none()
+    gpu.place_of(commit_ticket.serial).is_none()
 }
 
-fn Gpu.through(gpu: Gpu, ticket: Ticket) -> Last {
-    if gpu.place_of(ticket.serial) is .Some(at) && gpu.live[at].is_aside { Last { aside: ticket.serial } } else { Last { picture: ticket.serial } }
+fn Gpu.through(gpu: Gpu, commit_ticket: CommitTicket) -> LastWrite {
+    if gpu.place_of(commit_ticket.serial) is .Some(at) && gpu.live[at].is_async { LastWrite { async: commit_ticket.serial } } else { LastWrite { frame: commit_ticket.serial } }
 }
 
-pub fn Gpu.wait(mut gpu: Gpu, ticket: Ticket) needs { Live } fails { Error } {
-    gpu.owns(ticket.owner)?
-    if gpu.place_of(ticket.serial) is .Some(at) && gpu.live[at].recorder is .Some(recorder) {
+pub fn Gpu.wait(mut gpu: Gpu, commit_ticket: CommitTicket) needs { Live } fails { Error } {
+    gpu.owns(commit_ticket.owner)?
+    if gpu.place_of(commit_ticket.serial) is .Some(at) && gpu.live[at].recorder is .Some(recorder) {
         recorder.wait()
         gpu.retire(at)
     }
     gpu.settle()
-    for failure in mut gpu.failures {
-        if failure.covers(ticket.serial) {
-            failure.reported = true
-            fail failure.error()
+    for gpu_failure in mut gpu.gpu_failures {
+        if gpu_failure.covers(commit_ticket.serial) {
+            gpu_failure.reported = true
+            fail gpu_failure.error()
         }
     }
 }
 
 pub fn Gpu.has_failed(mut gpu: Gpu) -> bool needs { Live } {
     gpu.settle()
-    gpu.failures.any({ failure => !failure.reported })
+    gpu.gpu_failures.any({ gpu_failure => !gpu_failure.reported })
 }
 
 pub fn Gpu.has_overflowed(mut gpu: Gpu) -> bool needs { Live } {
     gpu.settle()
-    !gpu.stores && gpu.failures.any({ failure => !failure.reported && failure.is_overflow() })
+    !gpu.stores_targets && gpu.gpu_failures.any({ gpu_failure => !gpu_failure.reported && gpu_failure.is_overflow() })
 }
 
-fn Gpu.has_lost_targets(gpu: Gpu) -> bool needs { Live } { gpu.line.borrow().cell(LOST).get() == gpu.epoch }
+fn Gpu.has_lost_targets(gpu: Gpu) -> bool needs { Live } { gpu.state.borrow().cell(LOST_EPOCH_SLOT).get() == gpu.epoch }
 
 pub fn Gpu.store_targets(mut gpu: Gpu) {
-    gpu.stores = true
+    gpu.stores_targets = true
     gpu.epoch += 1
-    gpu.sound = gpu.issued + 1
-    gpu.unplanned = DRAWABLES
-    for failure in mut gpu.failures { if failure.is_overflow() { failure.reported = true } }
+    gpu.stored_since = gpu.last_ticket + 1
+    gpu.immediate_presents = DRAWABLES
+    for gpu_failure in mut gpu.gpu_failures { if gpu_failure.is_overflow() { gpu_failure.reported = true } }
 }
 
 pub fn Gpu.finish(mut gpu: Gpu) needs { Live } fails { Error } {
     let encoder = gpu.encoder()?
-    let ticket = gpu.submit(encoder)?
-    gpu.wait(ticket)?
+    let commit_ticket = gpu.submit(encoder)?
+    gpu.wait(commit_ticket)?
 }
 
 fn shader(name: str) -> str needs { aion.shade.Shaders } fails { Error } {
@@ -332,60 +332,60 @@ fn shader(name: str) -> str needs { aion.shade.Shaders } fails { Error } {
     }
 }
 
-fn foreign() -> Error { Error { text: "a Metal object of one Gpu was used with another" } }
+fn foreign_object() -> Error { Error { text: "a Metal object of one Gpu was used with another" } }
 
-fn Gpu.owns(gpu: Gpu, owner: u64) fails { Error } { if owner != gpu.id { fail foreign() } }
+fn Gpu.owns(gpu: Gpu, owner: u64) fails { Error } { if owner != gpu.id { fail foreign_object() } }
 
-fn Failure.covers(failure: Failure, serial: u64) -> bool { failure.first <= serial && serial <= failure.last }
+fn GpuFailure.covers(gpu_failure: GpuFailure, serial: u64) -> bool { gpu_failure.first <= serial && serial <= gpu_failure.last }
 
-fn Failure.is_overflow(failure: Failure) -> bool { failure.reason.contains(OVERFLOW) }
+fn GpuFailure.is_overflow(gpu_failure: GpuFailure) -> bool { gpu_failure.reason.contains(OVERFLOW) }
 
-fn Failure.error(failure: Failure) -> Error { Error { text: "Metal command buffer failed: ${failure.reason}" } }
+fn GpuFailure.error(gpu_failure: GpuFailure) -> Error { Error { text: "Metal command buffer failed: ${gpu_failure.reason}" } }
 
 fn Gpu.record_failure(mut gpu: Gpu, serial: u64, move reason: str, reported: bool) {
-    let count = gpu.failures.len()
-    if count > 0 && gpu.failures[count - 1].last + 1 == serial && gpu.failures[count - 1].reason == reason {
-        gpu.failures[count - 1].last = serial
-        gpu.failures[count - 1].reported = reported
+    let count = gpu.gpu_failures.len()
+    if count > 0 && gpu.gpu_failures[count - 1].last + 1 == serial && gpu.gpu_failures[count - 1].reason == reason {
+        gpu.gpu_failures[count - 1].last = serial
+        gpu.gpu_failures[count - 1].reported = reported
     } else {
-        gpu.failures.push(Failure { first: serial, last: serial, reason, reported })
+        gpu.gpu_failures.push(GpuFailure { first: serial, last: serial, reason, reported })
     }
 }
 
 fn Gpu.settle(mut gpu: Gpu) needs { Live } {
     let at: u64 = 0
     while at < gpu.live.len() { if gpu.live[at].is_done() { gpu.retire(at) } else { at += 1 } }
-    gpu.home.clear(gpu.issued, gpu.oldest())
+    gpu.residency_manager.clear(gpu.last_ticket, gpu.oldest())
 }
 
-fn Work.is_done(work: Work) -> bool needs { Live } {
-    if work.recorder is .Some(recorder) { recorder.is_done() } else { false }
+fn QueuedWork.is_done(queued_work: QueuedWork) -> bool needs { Live } {
+    if queued_work.recorder is .Some(recorder) { recorder.is_done() } else { false }
 }
 
-fn Gpu.place_of(gpu: Gpu, serial: u64) -> Option<u64> { gpu.live.find_index({ work => work.serial == serial }) }
+fn Gpu.place_of(gpu: Gpu, serial: u64) -> Option<u64> { gpu.live.find_index({ queued_work => queued_work.serial == serial }) }
 
 fn Gpu.retire(mut gpu: Gpu, at: u64) needs { Live } {
-    if gpu.live.try_remove(at) is .Some(work) && work.recorder is .Some(kept) {
+    if gpu.live.try_remove(at) is .Some(queued_work) && queued_work.recorder is .Some(kept) {
         let recorder = kept
         if recorder.fault() is .Some(reason) {
-            let is_cured = work.serial < gpu.sound && reason.contains(OVERFLOW)
-            gpu.record_failure(work.serial, reason, is_cured)
+            let is_cured = queued_work.serial < gpu.stored_since && reason.contains(OVERFLOW)
+            gpu.record_failure(queued_work.serial, reason, is_cured)
         }
-        if work.part is .Some(part) { gpu.clock.shifts.push(recorder.shift(part)) }
-        gpu.idle.push(recorder)
+        if queued_work.share is .Some(share) { gpu.clock.spans.push(recorder.shift(share)) }
+        gpu.idle_recorders.push(recorder)
     }
 }
 
 fn Gpu.oldest(gpu: Gpu) -> u64 {
-    if gpu.live.len() == 0 { gpu.issued + 1 } else { gpu.live[0].serial }
+    if gpu.live.len() == 0 { gpu.last_ticket + 1 } else { gpu.live[0].serial }
 }
 
-fn Gpu.is_done(mut gpu: Gpu, last: Last) -> bool needs { Live } {
-    if gpu.has_done(last) { return true }
+fn Gpu.is_done(mut gpu: Gpu, last_write: LastWrite) -> bool needs { Live } {
+    if gpu.has_done(last_write) { return true }
     gpu.settle()
-    gpu.has_done(last)
+    gpu.has_done(last_write)
 }
 
-fn Gpu.has_done(gpu: Gpu, last: Last) -> bool { !gpu.live.any({ work => last.holds(work) }) }
+fn Gpu.has_done(gpu: Gpu, last_write: LastWrite) -> bool { !gpu.live.any({ queued_work => last_write.holds(queued_work) }) }
 
-fn Last.holds(last: Last, work: Work) -> bool { work.serial <= if work.is_aside { last.aside } else { last.picture } }
+fn LastWrite.holds(last_write: LastWrite, queued_work: QueuedWork) -> bool { queued_work.serial <= if queued_work.is_async { last_write.async } else { last_write.frame } }

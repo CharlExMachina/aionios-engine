@@ -1,0 +1,352 @@
+namespace aion.scene
+
+@derive(Eq)
+pub struct StorageTexture {
+    pub name: str
+    pub slot: u64
+    pub target: u32
+}
+
+@derive(Eq)
+pub struct ComputeShader {
+    pub before_pass: u32
+    pub shaders: str
+    pub name: str
+    pub workgroup_size: [u32; 2] = [8, 8]
+    pub uniforms: Vec<UniformBlock> = []
+    pub textures: Vec<TextureBinding> = []
+    pub reads: Vec<StorageBinding> = []
+    pub writes: Vec<StorageBinding> = []
+    pub storage_textures: Vec<StorageTexture> = []
+    pub ray_tracing: bool = false
+    pub sharp_ray_pictures: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum DispatchSize {
+    Groups { wide: u32, high: u32 }
+    Texture(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dispatch {
+    pub compute_shader: u32
+    pub blocks: Span
+    pub grid: DispatchSize
+}
+
+@derive(Copy)
+struct ComputeLayout {
+    group: [u32; 2]
+    blocks: Span
+}
+
+struct MipChain {
+    target_index: u64
+    compute_shaders: Vec<u32>
+}
+
+@derive(Copy)
+struct Done {
+    passes: u64
+    compute_shaders: u64
+}
+
+const MAX_WORKGROUP_INVOCATIONS: u32 = 256
+const MAX_WORKGROUPS: u32 = 65535
+const MAX_STORAGE_BUFFERS: u64 = 8
+const MAX_STORAGE_TEXTURES: u64 = 4
+const MIP_LEVEL_STRIDE: u32 = 65536
+
+pub fn level_of(target_index: u32, level: u32) -> u32 { target_index + (level + 1) * MIP_LEVEL_STRIDE }
+
+fn base_target(named: u32) -> u32 { named % MIP_LEVEL_STRIDE }
+
+fn mip_level_of(named: u32) -> u32 { if named < MIP_LEVEL_STRIDE { 0 } else { named / MIP_LEVEL_STRIDE - 1 } }
+
+pub fn StorageTexture.base(c: StorageTexture) -> u32 { base_target(c.target) }
+
+pub fn StorageTexture.level(c: StorageTexture) -> u32 { mip_level_of(c.target) }
+
+pub fn RenderGraph.computes(l: RenderGraph) -> bool { !l.compute_shaders.is_empty() || l.parts is .Some(parts) && !parts.compute_shaders.is_empty() }
+
+pub fn ComputeShader.path(k: ComputeShader) -> str { "${k.shaders}.${k.name}" }
+
+pub fn ComputeShader.tree_path(k: ComputeShader) -> str { "${switched(k.shaders, "SOFTWARE_BVH")}.${k.name}" }
+
+pub fn ComputeShader.home(k: ComputeShader, on_chip: bool) -> str { if on_chip { switched(k.shaders, "HARDWARE_RAYS") } else { k.shaders.clone() } }
+
+pub fn switched(shaders: str, way: str) -> str {
+    let at = shaders.find(":") ?? return "$shaders:$way"
+    let start = at + 1
+    for end in start..shaders.len() + 1 {
+        if end != shaders.len() && shaders.byte(end) != '+' { continue }
+        match std.Ord.cmp(way, shaders[start..end]) {
+            .Less => return "${shaders[..start]}$way+${shaders[start..]}"
+            .Equal => return "$shaders"
+            .Greater => { start = end + 1 }
+        }
+    }
+    "$shaders+$way"
+}
+
+pub fn ComputeShader.groups(k: ComputeShader, threads: (u32, u32)) -> (u32, u32) { (parts(threads.0, k.workgroup_size[0]), parts(threads.1, k.workgroup_size[1])) }
+
+pub fn ComputeShader.thread_count(k: ComputeShader, grid: DispatchSize, pictures: [RenderTarget], screen: (u32, u32)) -> (u32, u32) {
+    let level: u32 = 0
+    for storage_texture in k.storage_textures {
+        let count = pictures[storage_texture.base().to_u64()].levels(screen)
+        if storage_texture.level() >= count || k.textures.any({ texture => texture.sampled_mip() is .Some((target_index, read)) && target_index == storage_texture.base() && read >= count }) { return (0, 0) }
+        if grid == .Texture(storage_texture.base()) { level = storage_texture.level() }
+    }
+    match grid {
+        .Groups { wide, high } => (wide, high)
+        .Texture(target_index) => {
+            let (width, height) = pictures[target_index.to_u64()].size.on(screen)
+            (std.num.max(width >> level, 1), std.num.max(height >> level, 1))
+        }
+    }
+}
+
+fn TextureBinding.sampled_mip(a: TextureBinding) -> Option<(u32, u32)> { if a.from is .RenderTarget(i) && i >= MIP_LEVEL_STRIDE { .Some((base_target(i), mip_level_of(i))) } else { .None } }
+
+pub fn ComputeShader.steps(k: ComputeShader) -> Vec<Option<(u32, u32)>> { [texture.sampled_mip() for texture in k.textures] }
+
+pub fn ComputeShader.sampled_targets(k: ComputeShader) -> Vec<TextureBinding> { [TextureBinding { from: if texture.from is .RenderTarget(i) { .RenderTarget(base_target(i)) } else { texture.from }, ..texture.clone() } for texture in k.textures] }
+
+pub fn ComputeShader.samples_target(k: ComputeShader, target_index: u32) -> bool { k.textures.any({ texture => texture.from is .RenderTarget(i) && base_target(i) == target_index }) }
+
+pub fn ComputeShader.reads_previous_mip(k: ComputeShader, target_index: u32) -> bool { k.textures.any({ texture => texture.sampled_mip() is .Some((from, _)) && from == target_index }) }
+
+pub fn ComputeShader.writes_target(k: ComputeShader, target_index: u32) -> bool { k.storage_textures.any({ storage_texture => storage_texture.base() == target_index }) }
+
+pub fn RenderTarget.levels(p: RenderTarget, screen: (u32, u32)) -> u32 {
+    let (width, height) = p.size.on(screen)
+    std.num.min(p.extra_mip_levels + 1, 32 - std.num.max(width, height).leading_zeros())
+}
+
+pub fn has_compute_mips(pictures: [RenderTarget], compute_shaders: [ComputeShader], target_index: u32) -> bool { pictures[target_index.to_u64()].extra_mip_levels > 0 && compute_shaders.any({ compute_shader => compute_shader.writes_target(target_index) }) }
+
+pub fn RenderGraph.has_compute_mips(l: RenderGraph, target_index: u32) -> bool { has_compute_mips(l.render_targets, l.compute_shaders, target_index) }
+
+pub fn RenderGraph.mipmapped_targets(l: RenderGraph) -> Vec<RenderTarget> { [l.render_targets[i] for i in 0..l.render_targets.len() if l.render_targets[i].extra_mip_levels > 0 && !l.has_compute_mips(i.to_u32())] }
+
+pub fn RenderGraph.first_with_same_shader(l: RenderGraph, at: u64) -> u64 {
+    for i in 0..at { if l.are_same_shader(l.compute_shaders[i], l.compute_shaders[at]) { return i } }
+    at
+}
+
+fn RenderGraph.are_same_shader(l: RenderGraph, a: ComputeShader, b: ComputeShader) -> bool {
+    let (mine, others) = (a.sampled_targets(), b.sampled_targets())
+    if a.path() != b.path() || a.ray_tracing != b.ray_tracing || a.workgroup_size != b.workgroup_size || a.uniforms != b.uniforms || mine.len() != others.len() || a.storage_textures.len() != b.storage_textures.len() { return false }
+    for i in 0..mine.len() {
+        let one = mine[i]
+        let two = others[i]
+        if one.slot != two.slot || one.sampler != two.sampler || one.sample_type != two.sample_type || one.from != two.from && !l.are_alike(one.from, two.from) { return false }
+    }
+    for i in 0..a.storage_textures.len() {
+        let one = a.storage_textures[i]
+        let two = b.storage_textures[i]
+        if one.slot != two.slot || l.render_targets[one.base().to_u64()].format != l.render_targets[two.base().to_u64()].format { return false }
+    }
+    [list.slot for list in a.reads] == [list.slot for list in b.reads] && [list.slot for list in a.writes] == [list.slot for list in b.writes]
+}
+
+fn RenderGraph.are_alike(l: RenderGraph, a: TextureSource, b: TextureSource) -> bool {
+    let (.RenderTarget(one) | .PreviousFrame(one), .RenderTarget(two) | .PreviousFrame(two)) = (a, b) else { return false }
+    let format = l.render_targets[one.to_u64()].format
+    format != TextureFormat.Depth32Float && format == l.render_targets[two.to_u64()].format
+}
+
+pub fn ComputeShader.uses_buffer(k: ComputeShader, buffer_index: u32) -> bool { k.reads.any({ list => list.buffer == buffer_index }) || k.writes.any({ list => list.buffer == buffer_index }) }
+
+pub fn RenderGraph.traces_rays(l: RenderGraph) -> bool needs { ComputeSupport } { ComputeSupport.traces() && l.compute_shaders.any({ compute_shader => compute_shader.ray_tracing }) }
+
+fn ComputeShader.refused(k: ComputeShader, why: str) -> Error { Error { reason: "Compute shader `${k.name}` $why" } }
+
+fn RenderGraph.check_compute_shader(l: RenderGraph, at: u64, textures: u64) needs { ComputeSupport } fails { Error } {
+    let k = l.compute_shaders[at]
+    if k.before_pass.to_u64() >= l.passes.len() { fail k.refused("runs before pass ${k.before_pass}, and the render graph has ${l.passes.len()}, counted from 0") }
+    if at > 0 && l.compute_shaders[at - 1].before_pass > k.before_pass { fail k.refused("runs before pass ${k.before_pass} and stands behind one that runs before pass ${l.compute_shaders[at - 1].before_pass}. List compute shaders in the order they run") }
+    if k.workgroup_size[0] == 0 || k.workgroup_size[1] == 0 || k.workgroup_size[0].to_u64() * k.workgroup_size[1].to_u64() > MAX_WORKGROUP_INVOCATIONS.to_u64() {
+        fail k.refused("has groups of ${k.workgroup_size[0]} times ${k.workgroup_size[1]} threads, and a group holds 1 to $MAX_WORKGROUP_INVOCATIONS")
+    }
+    if k.writes.is_empty() && k.storage_textures.is_empty() { fail k.refused("writes nothing. Give it a buffer in `writes` or a render target in `storage_textures`") }
+    let (lists, canvases) = (k.reads.len() + k.writes.len(), k.storage_textures.len())
+    if lists > MAX_STORAGE_BUFFERS { fail k.refused("takes $lists buffers, and $MAX_STORAGE_BUFFERS is the most") }
+    if canvases > MAX_STORAGE_TEXTURES { fail k.refused("writes $canvases textures, and $MAX_STORAGE_TEXTURES is the most") }
+    if k.uniforms.len() > MAX_UNIFORM_BLOCKS || k.uniforms.any({ block => block.rows == 0 || block.rows > MAX_UNIFORM_BLOCK_ROWS }) {
+        fail k.refused("takes at most $MAX_UNIFORM_BLOCKS uniform blocks of 1 to $MAX_UNIFORM_BLOCK_ROWS rows")
+    }
+    let slots = [block.slot for block in k.uniforms]
+    for list in k.reads { slots.push(list.slot) }
+    for list in k.writes { slots.push(list.slot) }
+    if k.sharp_ray_pictures && !k.ray_tracing { fail k.refused("asks for sharp textures of rays. Say `ray_tracing: true` to read them.") }
+    if k.ray_tracing && slots.any({ slot => slot >= 26 && slot <= 30 }) { fail k.refused("uses one of slots 26 through 30, which belong to the scene when a compute shader traces rays") }
+    if first_duplicate(slots) is .Some(slot) { fail k.refused("gives slot $slot to two of its uniform blocks and buffers") }
+    let texture_bindings = k.sampled_targets()
+    let seen = [texture.slot for texture in texture_bindings]
+    for storage_texture in k.storage_textures { seen.push(storage_texture.slot) }
+    if first_duplicate(seen) is .Some(slot) { fail k.refused("gives slot $slot to two of its textures") }
+    let done = Done { passes: k.before_pass.to_u64(), compute_shaders: at }
+    if texture_bindings.len() > MAX_TEXTURES { fail k.refused("reads ${texture_bindings.len()} textures, and $MAX_TEXTURES is the most") }
+    for i in 0..texture_bindings.len() {
+        let texture = texture_bindings[i]
+        if k.textures[i].sampled_mip() is .Some((target_index, level)) {
+            l.check_mip_read(k, target_index, level, done)?
+            if l.supports_sampler(target_index, texture.sampler) { continue }
+        }
+        if !l.can_read_texture(texture, done, textures) { fail k.refused("cannot read `${texture.name}`: nothing before it fills that texture, the render graph does not have it, or its sampler does not fit") }
+    }
+    for i in 0..k.reads.len() + k.writes.len() {
+        let buffer_index = if i < k.reads.len() { k.reads[i].buffer } else { k.writes[i - k.reads.len()].buffer }
+        if buffer_index.to_u64() >= l.buffers.len() { fail k.refused("takes buffer $buffer_index, and the render graph has ${l.buffers.len()}, counted from 0") }
+    }
+    for i in 0..k.writes.len() {
+        let buffer_index = k.writes[i].buffer
+        if k.reads.any({ list => list.buffer == buffer_index }) || k.writes[0..i].any({ list => list.buffer == buffer_index }) { fail k.refused("takes buffer $buffer_index twice. A buffer in `writes` can be read as well, so name it only there") }
+        if l.buffers[buffer_index.to_u64()].dynamic || l.buffers[buffer_index.to_u64()].upload_bytes > 0 { fail k.refused("writes buffer $buffer_index, which the game fills. Give the compute shader a buffer of its own") }
+    }
+    for storage_texture in k.storage_textures {
+        let (at, level) = (storage_texture.base(), storage_texture.level())
+        let target = l.render_targets.get_cloned(at.to_u64()) ?? fail k.refused("writes render target $at, and the render graph has ${l.render_targets.len()}")
+        if !(target.format is .Rgba16Float | .Rgba32Uint) { fail k.refused("writes render target $at, which is a ${target.format} render target. A compute shader writes only `Rgba16Float` and `Rgba32Uint` render targets: draw into this one") }
+        if level > target.highest() { fail k.refused("writes level $level of render target $at, ${target.told()}") }
+        if k.textures.any({ texture => texture.from == .RenderTarget(at) }) { fail k.refused(if target.extra_mip_levels > 0 { "reads all of render target $at while it writes level $level of it. Name the one level it reads: `.RenderTarget(aion.scene.level_of(target, level))`" } else { "reads render target $at while it writes it. Read another one, or its `PreviousFrame`" }) }
+        if k.storage_textures.count({ other => other.base() == at }) > 1 { fail k.refused("writes render target $at through two storage textures. Give each level a compute shader of its own") }
+        let (first, other) = (k.storage_textures[0].base(), k.storage_textures[0].level())
+        if level != other || level > 0 && target.size != l.render_targets[first.to_u64()].size { fail k.refused("writes level $other of render target $first and level $level of render target $at. In a small window one of them can be missing: write the same level of render targets of one size, or use two compute shaders") }
+    }
+}
+
+fn RenderGraph.check_mip_read(l: RenderGraph, k: ComputeShader, at: u32, level: u32, done: Done) needs { ComputeSupport } fails { Error } {
+    let target = l.render_targets.get_cloned(at.to_u64()) ?? fail k.refused("reads a level of render target $at, and the render graph has ${l.render_targets.len()}")
+    if level > target.highest() { fail k.refused("reads level $level of render target $at, ${target.told()}") }
+    if k.storage_textures.any({ storage_texture => storage_texture.base() == at && storage_texture.level() == level }) { fail k.refused("reads level $level of render target $at and writes it in the same run. Write another level, or another render target") }
+    if !l.is_written(at, level, done) { fail k.refused("reads level $level of render target $at before anything writes it. List it behind the compute shader that does") }
+}
+
+fn RenderTarget.highest(p: RenderTarget) -> u32 { if p.size is .Fixed { .. } { p.levels((1, 1)) - 1 } else { p.extra_mip_levels } }
+
+fn RenderTarget.told(p: RenderTarget) -> str {
+    let most = p.highest()
+    if most < p.extra_mip_levels { "whose size ends at level $most" } else if most == 0 { "which has only level 0. Give it `extra_mip_levels`, the number of levels above it" } else { "which has levels 0 to $most. Raise its `extra_mip_levels`" }
+}
+
+fn RenderGraph.is_written(l: RenderGraph, target_index: u32, level: u32, done: Done) -> bool needs { ComputeSupport } {
+    if !l.has_compute_mips(target_index) { return l.is_ready(target_index, done) }
+    if level == 0 && l.passes[0..done.passes].any({ pass => pass.target == .RenderTarget(target_index) }) { return true }
+    l.compute_shaders[0..done.compute_shaders].any({ compute_shader => compute_shader.storage_textures.any({ storage_texture => storage_texture.base() == target_index && storage_texture.level() == level }) })
+}
+
+fn RenderGraph.has_all_mips(l: RenderGraph, target_index: u32, done: Done) -> bool needs { ComputeSupport } {
+    for level in 0..l.render_targets[target_index.to_u64()].highest() + 1 { if !l.is_written(target_index, level, done) { return false } }
+    true
+}
+
+fn RenderGraph.check_compute_mips(l: RenderGraph) needs { ComputeSupport } fails { Error } {
+    let done = Done { passes: l.passes.len(), compute_shaders: l.compute_shaders.len() }
+    for i in 0u32..l.render_targets.len().to_u32() {
+        if !l.has_compute_mips(i) { continue }
+        let target = l.render_targets[i.to_u64()]
+        for level in 0..target.highest() + 1 {
+            if !l.is_written(i, level, done) { fail Error { reason: "Nothing writes level $level of render target $i. A compute shader writes a level of it, so the engine makes none: list a compute shader for each level, or lower its `extra_mip_levels`" } }
+        }
+        for k in 0..l.pipelines.len() {
+            let pipeline = l.pipelines[k]
+            if pipeline.textures.any({ texture => texture.from == .RenderTarget(i) }) && !l.has_all_mips(i, Done { passes: pipeline.pass.to_u64(), compute_shaders: l.compute_shaders.count({ compute_shader => compute_shader.before_pass <= pipeline.pass }) }) { fail Error { reason: "Pipeline $k reads render target $i before every level of it is written. Run the compute shaders that write its levels before pass ${pipeline.pass}" } }
+        }
+        for k in 0..l.compute_shaders.len() {
+            let compute_shader = l.compute_shaders[k]
+            if compute_shader.textures.any({ texture => texture.from == .RenderTarget(i) }) && !l.has_all_mips(i, Done { passes: compute_shader.before_pass.to_u64(), compute_shaders: k }) { fail compute_shader.refused("reads all of render target $i before every level of it is written. Name the one level it reads, `.RenderTarget(aion.scene.level_of(target, level))`, or list it behind the compute shaders that write them") }
+        }
+    }
+}
+
+fn first_duplicate(slots: Vec<u64>) -> Option<u64> {
+    for i in 0..slots.len() { if slots[0..i].any({ slot => slot == slots[i] }) { return .Some(slots[i]) } }
+    .None
+}
+
+pub fn Frame.run(mut f: Frame, compute_shader: u32, blocks: [u32], grid: DispatchSize) {
+    let start = f.blocks.len()
+    for block in blocks { f.blocks.push(block) }
+    f.dispatches.push(Dispatch { compute_shader, blocks: Span { start, count: blocks.len() }, grid })
+}
+
+fn RenderGraph.compute_layouts(l: RenderGraph, textures: u64, mut rows: Vec<u32>) -> Vec<ComputeLayout> needs { ComputeSupport } fails { Error } {
+    let layouts: Vec<ComputeLayout> = []
+    if !ComputeSupport.are_kept() { return layouts }
+    for i in 0..l.compute_shaders.len() {
+        let compute_shader = l.compute_shaders[i]
+        l.check_compute_shader(i, textures)?
+        layouts.push(ComputeLayout { group: compute_shader.workgroup_size, blocks: Span { start: rows.len(), count: compute_shader.uniforms.len() } })
+        for block in compute_shader.uniforms { rows.push(block.rows) }
+    }
+    l.check_compute_mips()?
+    layouts
+}
+
+fn RenderGraph.mip_chains(l: RenderGraph) -> Vec<MipChain> needs { ComputeSupport } {
+    let mip_chain: Vec<MipChain> = []
+    if !ComputeSupport.are_kept() { return mip_chain }
+    for i in 0..l.render_targets.len() {
+        if !l.render_targets[i].keeps_previous || l.passes.any({ pass => pass.target == .RenderTarget(i.to_u32()) }) { continue }
+        let compute_shaders = [k.to_u32() for k in 0..l.compute_shaders.len() if l.compute_shaders[k].writes_target(i.to_u32())]
+        if !compute_shaders.is_empty() { mip_chain.push(MipChain { target_index: i, compute_shaders }) }
+    }
+    mip_chain
+}
+
+fn GraphLayout.check_dispatches(o: GraphLayout, f: Frame) needs { ComputeSupport } fails { Error } {
+    if !ComputeSupport.are_kept() { return }
+    for each in o.mip_chains {
+        if !f.dispatches.any({ launch => each.compute_shaders.contains(launch.compute_shader) }) { fail Error { reason: "Nothing writes render target ${each.target_index} in this frame, and it keeps the one of the frame before. Run a compute shader that writes it in every frame" } }
+    }
+    let last: u32 = 0
+    for i in 0..f.dispatches.len() {
+        let launch = f.dispatches[i]
+        let layout = o.compute_shaders.get_cloned(launch.compute_shader.to_u64()) ?? fail invalid_frame("dispatch", i)
+        if launch.compute_shader < last { fail Error { reason: "Run $i of the frame is of compute shader ${launch.compute_shader}, after one of compute shader $last. Compute shaders run in the order the render graph lists them" } }
+        if !o.lays(layout.blocks, launch.blocks, f) { fail invalid_frame("dispatch", i) }
+        last = launch.compute_shader
+        match launch.grid {
+            .Groups { wide, high } => if parts(wide, layout.group[0]) > MAX_WORKGROUPS || parts(high, layout.group[1]) > MAX_WORKGROUPS {
+                fail Error { reason: "Run $i of the frame asks for $wide times $high threads in groups of ${layout.group[0]} times ${layout.group[1]}. A side holds at most $MAX_WORKGROUPS groups: use both sides, or bigger groups" }
+            }
+            .Texture(target_index) => if target_index >= MIP_LEVEL_STRIDE { fail Error { reason: "Run $i of the frame covers level ${mip_level_of(target_index)} of render target ${base_target(target_index)}. Name the render target alone: the run covers the level that its compute shader writes" } } else if target_index.to_u64() >= o.render_targets { fail Error { reason: "Run $i of the frame covers render target $target_index, and the render graph has ${o.render_targets}" } }
+        }
+    }
+}
+
+fn GraphLayout.lays(o: GraphLayout, wanted: Span, given: Span, f: Frame) -> bool {
+    if given.count != wanted.count { return false }
+    for k in 0..given.count { if f.blocks[given.start + k].to_u64() + o.rows[wanted.start + k].to_u64() > f.rows.len() { return false } }
+    true
+}
+
+pub const SKY_REFLECTIONS_ONLY: str = " Smooth surfaces reflect the sky alone."
+
+pub shareable service ComputeSupport {
+    fn are_kept() -> bool
+    fn traces() -> bool
+    fn miss_rays() -> bool
+}
+
+pub layer ComputeSupport.Kept: ComputeSupport {
+    fn are_kept() -> bool { true }
+    fn traces() -> bool { true }
+    fn miss_rays() -> bool { false }
+}
+
+pub layer ComputeSupport.Compute: ComputeSupport {
+    fn are_kept() -> bool { true }
+    fn traces() -> bool { false }
+    fn miss_rays() -> bool { false }
+}
+
+pub layer ComputeSupport.LeftOut: ComputeSupport {
+    fn are_kept() -> bool { false }
+    fn traces() -> bool { false }
+    fn miss_rays() -> bool { false }
+}

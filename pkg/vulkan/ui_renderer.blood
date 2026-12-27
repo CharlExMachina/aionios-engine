@@ -1,0 +1,223 @@
+namespace aion.vulkan
+
+const UI_VERTEX: str = "aion.shaders.ui.ui_vertex"
+const UI_PRIMITIVE_BYTES: u64 = 48
+const PUSH_CONSTANT_BYTES: u32 = 16
+const INDIRECT_USAGE: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.STORAGE_BUFFER
+const UI_PIPELINES: [str; 2] = ["aion.shaders.ui.ui_fragment", "aion.shaders.ui.flat_fragment"]
+const UI_VERTEX_USAGE: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER
+
+linear struct UiRenderer {
+    layout: Layout
+    lists: SetLayout
+    pool: DescriptorPool
+    table: aion.vk.DescriptorSet
+    pipelines: Vec<Pipeline>
+    formats: Vec<aion.vk.Format>
+    primitives: MappedBuffer
+    curve_ends: MappedBuffer
+    curve_controls: MappedBuffer
+    bands: MappedBuffer
+    cells: MappedBuffer
+    upload_state: aion.scene.UiUploadState
+    drawn: Vec<aion.scene.UiBatch>
+    texture_count: u64
+    in_light: bool
+    moved: bool
+}
+
+fn has_ui_shaders() -> bool needs { aion.shade.Shaders } { (try aion.shade.Shaders.words(UI_VERTEX)).is_ok() }
+
+fn Gpu.ui_renderer(mut gpu: Gpu, texture_layout: SetLayout, paints: u64) -> UiRenderer needs { Live } fails { aion.vk.Refused, Error } {
+    let slots: Vec<u64> = [aion.shaders.ui.ENDS, aion.shaders.ui.BANDS, aion.shaders.ui.MIDS, aion.shaders.ui.CELLS]
+    let kind = aion.vk.DescriptorType.STORAGE_BUFFER
+    let lists = gpu.set_layout(bindings(slots, kind, aion.vk.ShaderStageFlags.FRAGMENT))?
+    errdefer lists.release(gpu)
+    let layout = gpu.layout([texture_layout.raw, lists.raw], aion.vk.PushConstantRange { stage_flags: VERTEX_AND_FRAGMENT, size: PUSH_CONSTANT_BYTES })?
+    errdefer layout.release(gpu)
+    let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: slots.len().to_u32() }])?
+    errdefer pool.release(gpu)
+    let table = pool.set(mut gpu, lists)?
+    let primitives = gpu.upload_buffer(PAGE, UI_VERTEX_USAGE)?
+    errdefer primitives.release(gpu)
+    let ends = gpu.upload_buffer(PAGE, INDIRECT_USAGE)?
+    errdefer ends.release(gpu)
+    let mids = gpu.upload_buffer(PAGE, INDIRECT_USAGE)?
+    errdefer mids.release(gpu)
+    let bands = gpu.upload_buffer(PAGE, INDIRECT_USAGE)?
+    errdefer bands.release(gpu)
+    let cells = gpu.upload_buffer(PAGE, INDIRECT_USAGE)?
+    gpu.bind_storage_buffer(table, aion.shaders.ui.ENDS, ends.raw, 0)
+    gpu.bind_storage_buffer(table, aion.shaders.ui.MIDS, mids.raw, 0)
+    gpu.bind_storage_buffer(table, aion.shaders.ui.BANDS, bands.raw, 0)
+    gpu.bind_storage_buffer(table, aion.shaders.ui.CELLS, cells.raw, 0)
+    UiRenderer {
+        layout
+        lists
+        pool
+        table
+        pipelines: Vec.new_linear()
+        formats: []
+        primitives
+        curve_ends: ends
+        curve_controls: mids
+        bands
+        cells
+        upload_state: aion.scene.UiUploadState.new()
+        drawn: []
+        texture_count: paints
+        in_light: false
+        moved: false
+    }
+}
+
+fn UiRenderer.release(move ui_renderer: UiRenderer, gpu: Gpu) needs { Live } {
+    let UiRenderer { layout, lists, pool, pipelines, primitives, curve_ends, curve_controls, bands, cells, .. } = ui_renderer
+    pipelines.drain_with() { move face => face.release(gpu) }
+    primitives.release(gpu)
+    curve_ends.release(gpu)
+    curve_controls.release(gpu)
+    bands.release(gpu)
+    cells.release(gpu)
+    pool.release(gpu)
+    layout.release(gpu)
+    lists.release(gpu)
+}
+
+fn UiRenderer.descriptor(ui_renderer: UiRenderer, ui_pipeline: str, format: aion.vk.Format) -> PipelineDescriptor needs { aion.shade.Shaders } fails { Error } {
+    let four = aion.vk.Format.R32G32B32A32_SFLOAT
+    PipelineDescriptor {
+        layout: ui_renderer.layout.raw
+        vertex: module(UI_VERTEX)?
+        fragment: module(ui_pipeline)?
+        raster: Raster {
+            inputs: [stream(0, UI_PRIMITIVE_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE)]
+            attributes: [attribute(0, 0, four, 0), attribute(1, 0, four, 16), attribute(2, 0, aion.vk.Format.R32G32B32A32_UINT, 32)]
+            constants: []
+            topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
+            depth: .Absent
+            blend: .Premultiplied
+            samples: aion.vk.SampleCountFlags.COUNT_1
+            format
+        }
+    }
+}
+
+fn UiRenderer.recipes(ui_renderer: UiRenderer, format: aion.vk.Format) -> Vec<PipelineDescriptor> needs { aion.shade.Shaders } fails { Error } {
+    [ui_renderer.descriptor(ui_pipeline, format)? for ui_pipeline in UI_PIPELINES]
+}
+
+fn UiRenderer.set_pipelines(mut ui_renderer: UiRenderer, raw: [aion.vk.Pipeline], format: aion.vk.Format) {
+    for each in raw { ui_renderer.pipelines.push_linear(Pipeline { raw: each, layout: ui_renderer.layout.raw }) }
+    ui_renderer.formats.push(format)
+}
+
+fn UiRenderer.add_output_format(
+    mut ui_renderer: UiRenderer,
+    gpu: Gpu,
+    format: aion.vk.Format,
+) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    if format == aion.vk.Format.UNDEFINED || ui_renderer.formats.contains(format) { return }
+    let descriptors = ui_renderer.recipes(format)?
+    let full = descriptors[0].compile(gpu.device)?
+    errdefer gpu.device.destroy_pipeline(full)
+    let flat = descriptors[1].compile(gpu.device)?
+    ui_renderer.set_pipelines([full, flat], format)
+}
+
+fn MappedBuffer.reserve(
+    mut into: MappedBuffer,
+    gpu: Gpu,
+    count: u64,
+    stride: u64,
+    usage: aion.vk.BufferUsageFlags,
+    due: aion.scene.Span,
+) -> (bool, aion.scene.Span) needs { Live } fails { aion.vk.Refused, Error } {
+    if into.grow_device_local(gpu, count * stride, usage)? { (true, aion.scene.Span { start: 0, count }) } else { (false, due) }
+}
+
+fn UiRenderer.write(mut ui_renderer: UiRenderer, mut gpu: Gpu, draw_list: aion.scene.UiDrawList) needs { Live } fails { aion.vk.Refused, Error } {
+    ui_renderer.moved = ui_renderer.drawn != draw_list.batches
+    if ui_renderer.moved {
+        ui_renderer.drawn.clear()
+        ui_renderer.drawn.append_copy(draw_list.batches)
+    }
+    if draw_list.is_blank() { return }
+    let ui_upload = ui_renderer.upload_state.take(draw_list, ui_renderer.texture_count) catch { aion.scene.Error { reason } => fail Error.Frame(reason) }
+    let (wider, primitives) = ui_renderer.primitives.reserve(gpu, draw_list.primitives.len(), UI_PRIMITIVE_BYTES, UI_VERTEX_USAGE, ui_upload.primitives)?
+    let (longer, ends) = ui_renderer.curve_ends.reserve(gpu, draw_list.curve_ends.len(), ROW_BYTES, INDIRECT_USAGE, ui_upload.curves)?
+    let (fuller, mids) = ui_renderer.curve_controls.reserve(gpu, draw_list.curve_controls.len(), ROW_BYTES, INDIRECT_USAGE, ui_upload.curves)?
+    let (taller, bands) = ui_renderer.bands.reserve(gpu, draw_list.curve_bands.len(), ROW_BYTES, INDIRECT_USAGE, ui_upload.curve_bands)?
+    let (deeper, cells) = ui_renderer.cells.reserve(gpu, draw_list.glyph_cells.len(), ROW_BYTES, INDIRECT_USAGE, ui_upload.glyph_cells)?
+    let _ = Upload.marks(ui_renderer.primitives.address_at(primitives.start * UI_PRIMITIVE_BYTES, primitives.count * UI_PRIMITIVE_BYTES), primitives.of(draw_list.primitives), size(primitives.count * UI_PRIMITIVE_BYTES))
+    let _ = Upload.rows(ui_renderer.curve_ends.address_at(ends.start * ROW_BYTES, ends.count * ROW_BYTES), ends.of(draw_list.curve_ends), size(ends.count * ROW_BYTES))
+    let _ = Upload.rows(ui_renderer.curve_controls.address_at(mids.start * ROW_BYTES, mids.count * ROW_BYTES), mids.of(draw_list.curve_controls), size(mids.count * ROW_BYTES))
+    let _ = Upload.bands(ui_renderer.bands.address_at(bands.start * ROW_BYTES, bands.count * ROW_BYTES), bands.of(draw_list.curve_bands), size(bands.count * ROW_BYTES))
+    let _ = Upload.bands(ui_renderer.cells.address_at(cells.start * ROW_BYTES, cells.count * ROW_BYTES), cells.of(draw_list.glyph_cells), size(cells.count * ROW_BYTES))
+    if longer { gpu.bind_storage_buffer(ui_renderer.table, aion.shaders.ui.ENDS, ui_renderer.curve_ends.raw, 0) }
+    if fuller { gpu.bind_storage_buffer(ui_renderer.table, aion.shaders.ui.MIDS, ui_renderer.curve_controls.raw, 0) }
+    if taller { gpu.bind_storage_buffer(ui_renderer.table, aion.shaders.ui.BANDS, ui_renderer.bands.raw, 0) }
+    if deeper { gpu.bind_storage_buffer(ui_renderer.table, aion.shaders.ui.CELLS, ui_renderer.cells.raw, 0) }
+    ui_renderer.moved = ui_renderer.moved || wider || longer || fuller || taller || deeper
+}
+
+fn Pass.reset_layout(mut pass: Pass, layout: Layout) {
+    pass.layout = layout.raw
+    pass.pipeline = aion.vk.Pipeline {}
+    pass.descriptor_set = aion.vk.DescriptorSet {}
+    pass.uniform_set = aion.vk.DescriptorSet {}
+    pass.offsets_changed = false
+}
+
+fn UiRenderer.draw(
+    ui_renderer: UiRenderer,
+    mut pass: Pass,
+    texture_sets: Vec<aion.vk.DescriptorSet>,
+    draw_list: aion.scene.UiDrawList,
+    format: aion.vk.Format,
+    area: aion.vk.Rect2D,
+) needs { Live } {
+    let .Some(face) = ui_renderer.formats.find_index({ known => known == format }) else { return }
+    pass.reset_layout(ui_renderer.layout)
+    pass.push_constants(VERTEX_AND_FRAGMENT, [
+        (2.0 / area.extent.width.to_f32()).to_bits(), (2.0 / area.extent.height.to_f32()).to_bits(), (0.0 - area.offset.y.to_f32()).to_bits(), 1.0f32.to_bits(),
+    ])
+    pass.bind_uniforms(ui_renderer.table, 0)
+    pass.stream(0, ui_renderer.primitives.raw, 0)
+    for batch in draw_list.batches {
+        if batch.primitives.count == 0 { continue }
+        pass.use(ui_renderer.pipelines.view_linear()[face * UI_PIPELINES.len + (if batch.curved { 0 } else { 1 })])
+        pass.show(if batch.texture is .Some(t) { texture_sets[t.to_u64()] } else { texture_sets[texture_sets.len() - 1] })
+        pass.draw(6, batch.primitives.count.to_u32(), batch.primitives.start.to_u32())
+    }
+}
+
+fn Scene.has_ui(scene: Scene, frame: aion.scene.Frame) -> bool { scene.ui_renderer.len_linear() == 1 && !frame.ui.is_blank() }
+
+fn Scene.has_hdr_ui(scene: Scene, frame: aion.scene.Frame) -> bool { scene.has_ui(frame) && scene.ui_renderer.view_linear()[0].in_light }
+
+fn Scene.draws_after_output(scene: Scene, frame: aion.scene.Frame) -> bool { !frame.after.is_empty() || scene.has_hdr_ui(frame) }
+
+fn Scene.set_hdr_ui(mut scene: Scene, in_light: bool) {
+    if scene.ui_renderer.len_linear() == 0 || scene.ui_renderer.view_linear()[0].in_light == in_light { return }
+    scene.ui_renderer[0].in_light = in_light
+    scene.command_ring.invalidate()
+}
+
+fn Scene.ui_pipeline(mut scene: Scene, gpu: Gpu, format: aion.vk.Format) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    if scene.ui_renderer.len_linear() == 1 { scene.ui_renderer[0].add_output_format(gpu, format)? }
+}
+
+fn Scene.has_new_ui(scene: Scene) -> bool { scene.ui_renderer.len_linear() == 1 && scene.ui_renderer.view_linear()[0].moved }
+
+fn Scene.draw_ui(
+    scene: Scene,
+    mut pass: Pass,
+    frame: aion.scene.Frame,
+    format: aion.vk.Format,
+    area: aion.vk.Rect2D,
+    in_light: bool,
+) needs { Live } {
+    if !scene.has_ui(frame) || scene.ui_renderer.view_linear()[0].in_light != in_light { return }
+    scene.ui_renderer.view_linear()[0].draw(mut pass, scene.texture_sets, frame.ui, format, area)
+}

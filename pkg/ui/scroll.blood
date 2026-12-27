@@ -1,0 +1,233 @@
+namespace aion.ui
+
+const SCROLL_NOTCH_UNITS: f32 = 84.0
+const SCROLL_SECONDS: f32 = 0.04
+const FLING_SECONDS: f32 = 0.16
+const LN_2: f32 = 0.6931472
+const DRAG_THRESHOLD: f32 = 8.0
+const MAX_FRAME_SECONDS: f64 = 0.0334
+const MAX_FLING_AGE_US: u64 = 60000
+
+@derive(Copy)
+struct ScrollState {
+    name: u64
+    at: f32 = 0.0
+    to: f32 = 0.0
+    pace: f32 = SCROLL_SECONDS
+    most: f32 = 0.0
+    view: f32 = 0.0
+    width: f32 = 0.0
+    is_used: bool = true
+}
+
+@derive(Copy, Eq)
+struct ListItem {
+    name: u64
+    node: u32
+    layer: u32
+}
+
+@derive(Copy)
+struct Drag {
+    id: u64
+    name: u64
+    from: [f32; 2]
+    start: f32
+    last: f32
+    at_us: u64
+    speed: f32
+    is_on: bool
+    is_thumb: bool
+}
+
+fn UiState.scroll_of(k: UiState, name: u64) -> Option<u64> { k.scrolls.find_index { r => r.name == name } }
+
+fn UiState.list_here(mut k: UiState) -> ScrollState {
+    let name = mixed(k.window ^ k.row, 9, k.lists)
+    k.lists += 1
+    k.scroll_named(name)
+}
+
+fn UiState.scroll_named(mut k: UiState, name: u64) -> ScrollState {
+    if k.scroll_of(name) is .Some(i) {
+        k.scrolls[i].is_used = true
+        return k.scrolls[i]
+    }
+    let scroll = ScrollState { name }
+    k.scrolls.push(scroll)
+    scroll
+}
+
+fn UiState.note_list(mut k: UiState, name: u64, node: u32) {
+    let (i, list_item) = (k.next_list, ListItem { name, node, layer: k.layer })
+    k.next_list = i + 1
+    if i < k.list_item.len() {
+        if k.list_item[i] == list_item { return }
+        k.list_item[i] = list_item
+    } else {
+        k.list_item.push(list_item)
+    }
+    k.is_rekeyed = true
+}
+
+fn UiState.open_list(mut k: UiState, scroll: ScrollState, style: Style, lead: f32, whole: f32) {
+    k.note_list(scroll.name, k.tree.at)
+    k.tree.enter(WidgetOptions { kind: .List, style, share: [scroll.at, lead, whole] })
+}
+
+fn UiState.update_scroll_areas(mut k: UiState) {
+    k.now.scroll_areas.clear()
+    for l in k.list_item {
+        let node = l.node.to_u64()
+        let pixel_rect = if k.tree.widget_record[node].kind is .Page { k.tree.sheet(node).well } else { k.tree.area(node) }
+        k.now.scroll_areas.push(ScrollArea {
+            name: l.name
+            node: l.node
+            outer: k.scroll_area_of(k.tree.spots[node].scroll_area)
+            layer: l.layer
+            is_live: k.now.rules(l.layer) && k.tree.spots[node].fade > 0.0
+            scrolls: if k.scroll_of(l.name) is .Some(i) { k.scrolls[i].most > 0.0 } else { false }
+            area: [pixel_rect.left, pixel_rect.top, pixel_rect.width, pixel_rect.height]
+        })
+    }
+}
+
+fn UiState.scroll_area_of(k: UiState, node: u32) -> u32 {
+    if node == NO_NODE { return NOWHERE }
+    if k.now.scroll_areas.find_index({ p => p.node == node }) is .Some(i) { i.to_u32() } else { NOWHERE }
+}
+
+fn UiState.measure_scrolls(mut k: UiState) {
+    if k.scrolls.any({ r => !r.is_used }) { k.scrolls.retain { r => r.is_used } }
+    for i in 0..k.list_item.len() {
+        let l = k.list_item[i]
+        let .Some(r) = k.scroll_of(l.name) else { continue }
+        let (node, old) = (l.node.to_u64(), k.scrolls[r])
+        let new = old
+        if k.tree.widget_record[node].kind is .Page {
+            if !k.tree.moved.has(node) { continue }
+            let text_area_layout = k.tree.sheet(node)
+            new.view = text_area_layout.well.height / k.tree.unit
+            new.most = k.tree.rows(node).to_f32() * text_area_layout.step / k.tree.unit - new.view
+            if new.most < 0.25 * text_area_layout.step / k.tree.unit { new.most = 0.0 }
+            if k.is_followed && k.tree.caret_of(node) is .Some(caret) { new.show(k.tree.row_of(node, caret.at.to_u64()).0.to_f32() * text_area_layout.step / k.tree.unit, text_area_layout.step / k.tree.unit, 0.0) }
+        } else {
+            let s = k.tree.spots[node]
+            new.view = s.size[Y]
+            new.most = std.num.max(s.max_content_width - s.size[Y], 0.0)
+            new.width = s.size[X] - 2.0 * s.style.padding - k.tree.slot(node)
+        }
+        new.to = std.num.min(std.num.max(new.to, 0.0), new.most)
+        new.at = std.num.min(new.at, new.most)
+        k.scrolls[r] = new
+        if new.at != new.to || new.at != old.at || new.view != old.view || new.width != old.width { k.is_late = true }
+    }
+    k.is_followed = false
+}
+
+fn ScrollState.show(mut r: ScrollState, from: f32, height: f32, spare: f32) {
+    let to = std.num.max(std.num.min(r.to, from - spare), from + height + spare - r.view)
+    if to == r.to { return }
+    r.to = to
+    r.pace = SCROLL_SECONDS
+}
+
+fn UiState.continue_scroll(mut k: UiState, seconds: f32) {
+    for r in mut k.scrolls {
+        r.is_used = false
+        if r.at == r.to { continue }
+        let rest = (r.to - r.at) * aion.libm.exp2f(-seconds / r.pace)
+        r.at = if rest.abs() < 0.25 { r.to } else { r.to - rest }
+        k.is_late = true
+    }
+}
+
+fn UiState.scroll_by(mut k: UiState, scroll_area: u32, distance: f32) -> bool {
+    let p = scroll_area
+    while p != NOWHERE {
+        let here = k.now.scroll_areas[p.to_u64()]
+        if k.scroll_of(here.name) is .Some(i) {
+            let r = k.scrolls[i]
+            let to = std.num.min(std.num.max(r.to + distance, 0.0), r.most)
+            if to != r.to {
+                k.scrolls[i] = ScrollState { to, pace: SCROLL_SECONDS, ..r }
+                k.wants = true
+                return true
+            }
+        }
+        p = here.outer
+    }
+    false
+}
+
+fn UiState.reveal(mut k: UiState, target: HitTarget) {
+    if target.scroll_area == NOWHERE || target.scroll_area.to_u64() >= k.now.scroll_areas.len() { return }
+    let scroll_area = k.now.scroll_areas[target.scroll_area.to_u64()]
+    let .Some(i) = k.scroll_of(scroll_area.name) else { return }
+    let r = k.scrolls[i]
+    let height = target.area[3] / k.tree.unit
+    r.show((target.area[1] - scroll_area.area[1]) / k.tree.unit + r.at, height, std.num.min(height, (r.view - height) * 0.5))
+    r.to = std.num.min(std.num.max(r.to, 0.0), r.most)
+    if r.to != k.scrolls[i].to { k.wants = true }
+    k.scrolls[i] = r
+}
+
+fn UiState.take_hold(mut k: UiState, id: u64, at: [f32; 2], at_us: u64, scroll_area: u32, is_thumb: bool) {
+    let name = k.now.scroll_areas[scroll_area.to_u64()].name
+    let start = if k.scroll_of(name) is .Some(i) { k.scrolls[i].at } else { 0.0 }
+    if k.scroll_of(name) is .Some(i) { k.scrolls[i].to = start }
+    k.drag = .Some(Drag { id, name, from: at, start, last: at[1], at_us, speed: 0.0, is_on: is_thumb, is_thumb })
+}
+
+fn UiState.pull(mut k: UiState, drag: Drag, at: [f32; 2], at_us: u64) {
+    let d = drag
+    let (across, down) = ((at[0] - d.from[0]).abs(), at[1] - d.from[1])
+    if !d.is_on {
+        if down.abs() < DRAG_THRESHOLD * k.tree.unit || down.abs() < across { return }
+        d.is_on = true
+        d.from = at
+        k.capture = .None
+    }
+    let .Some(i) = k.scroll_of(d.name) else { return k.drag = .None }
+    let r = k.scrolls[i]
+    let moved = (at[1] - d.from[1]) / k.tree.unit
+    let to = if d.is_thumb { d.start + moved * k.thumb_ratio(d.name) } else { d.start - moved }
+    r.at = std.num.min(std.num.max(to, 0.0), r.most)
+    r.to = r.at
+    k.scrolls[i] = r
+    if at_us > d.at_us {
+        let speed = (at[1] - d.last) / k.tree.unit / ((at_us - d.at_us).to_f32() / 1000000.0)
+        d.speed = d.speed * 0.3 + speed * 0.7
+        d.last = at[1]
+        d.at_us = at_us
+    }
+    k.drag = .Some(d)
+    k.wants = true
+}
+
+fn UiState.thumb_ratio(k: UiState, name: u64) -> f32 {
+    let .Some(i) = k.now.scroll_areas.find_index({ p => p.name == name }) else { return 0.0 }
+    let node = k.now.scroll_areas[i].node.to_u64()
+    let (pixel_rect, whole) = (k.tree.area(node), k.tree.spots[node].max_content_width)
+    let thumb = k.tree.thumb(node, pixel_rect)
+    (whole - k.tree.spots[node].size[Y]) / std.num.max((pixel_rect.height - thumb[1]) / k.tree.unit, 1.0)
+}
+
+fn UiState.let_go(mut k: UiState, drag: Drag, at_us: u64) {
+    k.drag = .None
+    if !drag.is_on || drag.is_thumb || at_us > drag.at_us + MAX_FLING_AGE_US { return }
+    let .Some(i) = k.scroll_of(drag.name) else { return }
+    let r = k.scrolls[i]
+    r.to = std.num.min(std.num.max(r.at - drag.speed * FLING_SECONDS / LN_2, 0.0), r.most)
+    r.pace = FLING_SECONDS
+    k.scrolls[i] = r
+    k.wants = true
+}
+
+fn UiState.thumb_under(k: UiState, scroll_area: u32, at: [f32; 2]) -> bool {
+    let node = k.now.scroll_areas[scroll_area.to_u64()].node.to_u64()
+    if node >= k.tree.widget_record.len() || k.tree.widget_record[node].kind is .Page { return false }
+    let pixel_rect = k.tree.area(node)
+    let thumb = k.tree.thumb(node, pixel_rect)
+    thumb[1] > 0.0 && at[0] >= pixel_rect.left + pixel_rect.width - SLOT * k.tree.unit && at[1] >= thumb[0] && at[1] < thumb[0] + thumb[1]
+}

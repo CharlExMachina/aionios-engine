@@ -1,0 +1,146 @@
+namespace aion.player.metal
+
+struct ComputeNode {
+    compute_shader: aion.scene.ComputeShader
+    uniform_slots: Vec<aion.metal.Slot>
+    lists: Vec<BufferBinding>
+    texture_bindings: Vec<TextureBinding>
+    mip_targets: Vec<Option<(u32, u32)>>
+    canvases: Vec<StorageTextureBinding>
+    compute_pipeline: u64
+}
+
+@derive(Copy)
+struct StorageTextureBinding {
+    slot: aion.metal.Slot
+    target_index: u64
+    level: u32
+}
+
+fn ComputeNode.new(
+    compute_shader: aion.scene.ComputeShader,
+    mut pipeline_cache: PipelineCache,
+    mut samplers: SamplerCache,
+    gpu: aion.metal.Gpu,
+    still: bool,
+) -> ComputeNode needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let lists: Vec<BufferBinding> = []
+    for list in compute_shader.reads { lists.push(BufferBinding { slot: check_slot(list.slot)?, buffer: list.buffer.to_u64() }) }
+    for list in compute_shader.writes { lists.push(BufferBinding { slot: check_slot(list.slot)?, buffer: list.buffer.to_u64() }) }
+    ComputeNode {
+        uniform_slots: [check_slot(block.slot)? for block in compute_shader.uniforms]
+        lists
+        texture_bindings: [TextureBinding.of(texture_binding, mut samplers, gpu)? for texture_binding in compute_shader.sampled_targets()]
+        mip_targets: compute_shader.steps()
+        canvases: [StorageTextureBinding { slot: check_slot(storage_texture.slot)?, target_index: storage_texture.base().to_u64(), level: storage_texture.level() } for storage_texture in compute_shader.storage_textures]
+        compute_pipeline: pipeline_cache.compile_compute(gpu, compute_shader.home(compute_shader.ray_tracing && gpu.traces()), compute_shader.name, still)?
+        compute_shader: compute_shader.clone()
+    }
+}
+
+fn compute_nodes(
+    graph: aion.scene.RenderGraph,
+    mut pipeline_cache: PipelineCache,
+    mut samplers: SamplerCache,
+    gpu: aion.metal.Gpu,
+    still: bool,
+) -> Vec<ComputeNode> needs { aion.metal.Live, aion.scene.ComputeSupport, aion.shade.Shaders } fails { aion.metal.Error } {
+    if !aion.scene.ComputeSupport.are_kept() { return [] }
+    [ComputeNode.new(compute_shader, mut pipeline_cache, mut samplers, gpu, still)? for compute_shader in graph.compute_shaders]
+}
+
+fn PipelineCache.read_compute_shaders(mut f: PipelineCache, gpu: aion.metal.Gpu, graph: aion.scene.RenderGraph, still: bool) needs { aion.metal.Live, aion.scene.ComputeSupport, aion.shade.Shaders } fails { aion.metal.Error } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    for compute_shader in graph.compute_shaders { let _ = f.text(gpu, compute_shader.home(compute_shader.ray_tracing && gpu.traces()), aion.scene.ALL_FEATURES, still)? }
+    if graph.traces_rays() && gpu.traces() { for home in ray_shader_files(graph) { let _ = f.text(gpu, home, aion.scene.ALL_FEATURES, false)? } }
+}
+
+fn tracing(gpu: aion.metal.Gpu) -> aion.present.FeatureStatus needs { aion.metal.Live } {
+    if gpu.traces() { return .On("metal") }
+    .Unsupported("The graphics chip traces no rays, so none meets anything.")
+}
+
+fn GraphRenderer.needs_ray_tracing(renderer: GraphRenderer, frame: aion.scene.Frame) -> bool needs { aion.scene.ComputeSupport } {
+    aion.scene.ComputeSupport.traces() && frame.dispatches.any({ dispatch_node => renderer.compute_nodes[dispatch_node.compute_shader.to_u64()].compute_shader.ray_tracing })
+}
+
+fn FrameBindings.dispatches(w: FrameBindings, renderer: GraphRenderer, frame: aion.scene.Frame) -> Vec<bool> needs { aion.scene.ComputeSupport } {
+    let launched: Vec<bool> = Vec.filled(w.pipeline_cache.compute_pipelines.len_linear(), false)
+    if !aion.scene.ComputeSupport.are_kept() { return launched }
+    for dispatch_node in frame.dispatches { launched[renderer.compute_nodes[dispatch_node.compute_shader.to_u64()].compute_pipeline] = true }
+    if renderer.needs_ray_tracing(frame) && !w.ray_tracing_scene.is_empty() { for compute_pipeline in w.ray_tracing_scene[0].compute_pipelines() { launched[compute_pipeline] = true } }
+    launched
+}
+
+fn GraphRenderer.is_compute_written(renderer: GraphRenderer, target_index: u64) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return false }
+    for compute_node in renderer.compute_nodes { if compute_node.canvases.any({ canvas => canvas.target_index == target_index }) { return true } }
+    false
+}
+
+fn GraphRenderer.is_computed_from(renderer: GraphRenderer, frame: aion.scene.Frame, target_index: u32) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return false }
+    for dispatch_node in frame.dispatches { if renderer.compute_nodes[dispatch_node.compute_shader.to_u64()].compute_shader.samples_target(target_index) { return true } }
+    false
+}
+
+fn GraphRenderer.allocate_storage_textures(mut renderer: GraphRenderer, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) -> Vec<u64> needs { aion.metal.Live, aion.scene.ComputeSupport } fails { aion.metal.Error } {
+    let painted: Vec<u64> = []
+    if !aion.scene.ComputeSupport.are_kept() { return painted }
+    for dispatch_node in frame.dispatches { for canvas in renderer.compute_nodes[dispatch_node.compute_shader.to_u64()].canvases { if !painted.contains(canvas.target_index) { painted.push(canvas.target_index) } } }
+    for target_index in painted {
+        renderer.bind(mut gpu, target_index, frame.double_resolution)?
+        renderer.targets.has_contents[target_index] = true
+        renderer.swap_history(target_index)
+    }
+    painted
+}
+
+fn GraphRenderer.dispatch_node(
+    renderer: GraphRenderer,
+    mut encoder: aion.metal.Encoder,
+    from: FrameBindings,
+    frame: aion.scene.Frame,
+    pass: u64,
+    first: u64,
+) -> u64 needs { aion.metal.Live, aion.scene.ComputeSupport } fails { aion.metal.Error } {
+    if !aion.scene.ComputeSupport.are_kept() { return first }
+    let end = first
+    while end < frame.dispatches.len() && renderer.compute_nodes[frame.dispatches[end].compute_shader.to_u64()].compute_shader.before_pass.to_u64() == pass { end += 1 }
+    if first < end {
+        encoder.compute() { mut to =>
+            let bound_pipeline: Option<u64> = .None
+            for dispatch_node in frame.dispatches[first..end] { renderer.dispatch(mut to, from, frame, dispatch_node, mut bound_pipeline)? }
+        }?
+    }
+    end
+}
+
+fn GraphRenderer.has_compute_mips(renderer: GraphRenderer, target_index: u64) -> bool needs { aion.scene.ComputeSupport } { renderer.render_targets[target_index].extra_mip_levels > 0 && renderer.is_compute_written(target_index) }
+
+fn GraphRenderer.mip_view(renderer: GraphRenderer, target_index: u64, level: u32) -> view aion.metal.Texture from { renderer } { renderer.targets.mip_views[target_index].level(renderer.targets.textures[target_index], level) }
+
+fn GraphRenderer.dispatch(
+    renderer: GraphRenderer,
+    mut to: aion.metal.ComputePass,
+    from: FrameBindings,
+    frame: aion.scene.Frame,
+    dispatch_node: aion.scene.Dispatch,
+    mut bound_pipeline: Option<u64>,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let compute_node: view ComputeNode = renderer.compute_nodes[dispatch_node.compute_shader.to_u64()]
+    let threads = compute_node.compute_shader.thread_count(dispatch_node.grid, renderer.render_targets, renderer.targets.size)
+    if threads.0 == 0 || threads.1 == 0 { return }
+    if bound_pipeline != .Some(compute_node.compute_pipeline) { to.pipeline(from.pipeline_cache.compute_shader(compute_node.compute_pipeline))? }
+    bound_pipeline = .Some(compute_node.compute_pipeline)
+    if compute_node.compute_shader.ray_tracing && !from.ray_tracing_scene.is_empty() { from.ray_tracing_scene[0].bind(mut to, from.meshes, aion.rays.ray_query.MODELS)? }
+    for k in 0..compute_node.uniform_slots.len() { to.buffer(compute_node.uniform_slots[k], renderer.rows, frame.blocks[dispatch_node.blocks.start + k].to_u64())? }
+    for buffer_binding in compute_node.lists { to.buffer(buffer_binding.slot, renderer.storage_buffers[buffer_binding.buffer], 0)? }
+    for i in 0..compute_node.texture_bindings.len() {
+        let texture_binding = compute_node.texture_bindings[i]
+        if compute_node.mip_targets[i] is .Some((target_index, level)) { to.texture(texture_binding.slot, renderer.mip_view(target_index.to_u64(), level))? } else if renderer.bound(from.textures, texture_binding) is .Some(texture) { to.texture(texture_binding.slot, texture)? }
+        if texture_binding.sampler is .Some(sampler) { to.sampler(sampler.slot, renderer.samplers.each[sampler.sampler_index])? }
+    }
+    for canvas in compute_node.canvases { to.storage_texture(canvas.slot, renderer.mip_view(canvas.target_index, canvas.level))? }
+    to.dispatch([threads.0, threads.1], compute_node.compute_shader.workgroup_size)?
+}

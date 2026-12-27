@@ -1,0 +1,218 @@
+namespace aion.vulkan
+
+const NO_DEFAULT_INCLUDES: u32 = 1
+const KEYMAP_TEXT: u32 = 1
+const EVDEV: u32 = 8
+const MAX_KEY_TEXT_BYTES: u64 = 256
+const IGNORED: i32 = 0
+const NO_COMPOSITION: i32 = 0
+const COMPOSED: i32 = 2
+const DELETE_KEY: u8 = 127
+
+shareable extern service Keymaps {
+    fn open(flags: u32) -> aion.vk.Address = "xkb_context_new";
+    fn close(library: aion.vk.Address) = "xkb_context_unref";
+    fn search(library: aion.vk.Address) -> i32 = "xkb_context_include_path_reset_defaults";
+    fn compile(
+        library: aion.vk.Address, @ptr text: [u8], bytes: std.ffi.CSize, format: u32, flags: u32,
+    ) -> aion.vk.Address = "xkb_keymap_new_from_buffer";
+    fn default_keymap(library: aion.vk.Address, names: aion.vk.Address, flags: u32) -> aion.vk.Address = "xkb_keymap_new_from_names";
+    fn release_keymap(keymap: aion.vk.Address) = "xkb_keymap_unref";
+    fn create_keyboard_state(keymap: aion.vk.Address) -> aion.vk.Address = "xkb_state_new";
+    fn release_keyboard_state(keyboard: aion.vk.Address) = "xkb_state_unref";
+    fn update_modifiers(
+        keyboard: aion.vk.Address, depressed: u32, latched: u32, locked: u32, pressed_group: u32, latched_group: u32, group: u32,
+    ) -> u32 = "xkb_state_update_mask";
+    fn key_symbol(keyboard: aion.vk.Address, key: u32) -> u32 = "xkb_state_key_get_one_sym";
+    fn key_text(keyboard: aion.vk.Address, key: u32, @ptr mut out: [u8], bytes: std.ffi.CSize) -> i32 = "xkb_state_key_get_utf8";
+    fn compose_table(library: aion.vk.Address, locale: aion.vk.Address, flags: u32) -> aion.vk.Address = "xkb_compose_table_new_from_locale";
+    fn release_compose_table(table: aion.vk.Address) = "xkb_compose_table_unref";
+    fn create_compose_state(table: aion.vk.Address, flags: u32) -> aion.vk.Address = "xkb_compose_state_new";
+    fn release_compose_state(sequence: aion.vk.Address) = "xkb_compose_state_unref";
+    fn feed(sequence: aion.vk.Address, symbol: u32) -> i32 = "xkb_compose_state_feed";
+    fn reset(sequence: aion.vk.Address) = "xkb_compose_state_reset";
+    fn progress(sequence: aion.vk.Address) -> i32 = "xkb_compose_state_get_status";
+    fn result(sequence: aion.vk.Address, @ptr mut out: [u8], bytes: std.ffi.CSize) -> i32 = "xkb_compose_state_get_utf8";
+}
+
+@derive(Copy, Eq, Show)
+struct Mask {
+    depressed: u32 = 0
+    latched: u32 = 0
+    locked: u32 = 0
+    group: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+enum Origin {
+    Untold
+    Compositor
+    System
+    Missing
+}
+
+linear struct KeyboardState { at: aion.vk.Address }
+
+linear struct ComposeState { at: aion.vk.Address }
+
+linear struct KeymapFile {
+    file: std.os.Fd
+    format: u32
+    bytes: u64
+}
+
+linear struct TextInput {
+    library: aion.vk.Address
+    locale: str
+    origin: Origin
+    repeat_rate: Option<u32>
+    changed: bool
+    pending_keymaps: Vec<KeymapFile>
+    keyboards: Vec<KeyboardState>
+    sequences: Vec<ComposeState>
+}
+
+fn KeyboardState.free(move keyboard: KeyboardState) needs { Keymaps } {
+    let KeyboardState { at } = keyboard
+    Keymaps.release_keyboard_state(at)
+}
+
+fn ComposeState.free(move sequence: ComposeState) needs { Keymaps } {
+    let ComposeState { at } = sequence
+    Keymaps.release_compose_state(at)
+}
+
+fn KeymapFile.close(move keymap_file: KeymapFile) needs { std.sys.Fs } {
+    let KeymapFile { file, .. } = keymap_file
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn KeymapFile.compile(keymap_file: KeymapFile, library: aion.vk.Address) -> aion.vk.Address needs { Keymaps, std.sys.Fs } {
+    if keymap_file.format != KEYMAP_TEXT { return aion.vk.Address {} }
+    let text = std.sys.Fs.read_exact_at(keymap_file.file, 0, keymap_file.bytes) catch {
+        std.sys.IoError { .. } => { return aion.vk.Address {} }
+    }
+    Keymaps.compile(library, text, size(keymap_file.bytes), KEYMAP_TEXT, 0)
+}
+
+pub fn language() -> str needs { std.sys.Env } { locale_for("LC_MESSAGES") }
+
+fn locale() -> str needs { std.sys.Env } { locale_for("LC_CTYPE") }
+
+fn locale_for(category: str) -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", category.clone(), "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) && !value.is_empty() { return value }
+    }
+    "C"
+}
+
+fn TextInput.open(locale: str) -> TextInput needs { Keymaps } {
+    TextInput {
+        library: Keymaps.open(NO_DEFAULT_INCLUDES)
+        locale: locale.clone()
+        origin: .Untold
+        repeat_rate: .None
+        changed: false
+        pending_keymaps: Vec.new_linear()
+        keyboards: Vec.new_linear()
+        sequences: Vec.new_linear()
+    }
+}
+
+fn TextInput.compose(mut text_input: TextInput) needs { Keymaps, aion.vk.Memory } {
+    let words = aion.vk.Stack.new(text_input.locale.len() + TEXT_BYTES)
+    let table = Keymaps.compose_table(text_input.library, words.text(text_input.locale), 0)
+    words.free()
+    if table.raw != 0 {
+        text_input.sequences.push_linear(ComposeState { at: Keymaps.create_compose_state(table, 0) })
+        Keymaps.release_compose_table(table)
+    }
+}
+
+fn TextInput.close(move text_input: TextInput) needs { Keymaps, std.sys.Fs } {
+    let TextInput { library, pending_keymaps, keyboards, sequences, .. } = text_input
+    pending_keymaps.drain_with() { move keymap_file => keymap_file.close() }
+    sequences.drain_with() { move sequence => sequence.free() }
+    keyboards.drain_with() { move keyboard => keyboard.free() }
+    Keymaps.close(library)
+}
+
+fn TextInput.handle_event(mut text_input: TextInput, move event: Event) -> Event needs { Keymaps, aion.vk.Memory, std.sys.Fs, std.sys.Stdio } {
+    match event {
+        .Keymap { fd, format, bytes } => {
+            text_input.drop_keymaps()
+            text_input.pending_keymaps.push_linear(KeymapFile { file: std.os.from_raw(fd), format, bytes: bytes.to_u64() })
+            if text_input.origin != .Untold { text_input.load_keymap() }
+        }
+        .Modified(mask) => text_input.modify(mask),
+        .Focused(focused) => {
+            if focused && text_input.origin == .Untold {
+                text_input.compose()
+                text_input.load_keymap()
+            }
+            text_input.reset_compose()
+        }
+        .Typed { stroke: .Up, .. } => (),
+        .Typed { code, stroke: action, .. } => return .Typed { code, stroke: action, text: text_input.text(code) },
+        .Paced { rate } => {
+            text_input.repeat_rate = .Some(rate)
+            text_input.changed = true
+        }
+        _ => (),
+    }
+    event
+}
+
+fn TextInput.drop_keymaps(mut text_input: TextInput) needs { std.sys.Fs } {
+    std.mem.replace(mut text_input.pending_keymaps, Vec.new_linear()).drain_with() { move keymap_file => keymap_file.close() }
+}
+
+fn TextInput.load_keymap(mut text_input: TextInput) needs { Keymaps, std.sys.Fs, std.sys.Stdio } {
+    let keymap = aion.vk.Address {}
+    for keymap_file in text_input.pending_keymaps.view_linear() { keymap = keymap_file.compile(text_input.library) }
+    text_input.drop_keymaps()
+    text_input.origin = .Compositor
+    if keymap.raw == 0 {
+        if Keymaps.search(text_input.library) != 0 {
+            keymap = Keymaps.default_keymap(text_input.library, aion.vk.Address {}, 0)
+        } else {
+            std.sys.Stdio.eprintln("No system keyboard layout. xkb_context_include_path_reset_defaults failed.")
+        }
+        text_input.origin = if keymap.raw == 0 { .Missing } else { .System }
+    }
+    std.mem.replace(mut text_input.keyboards, Vec.new_linear()).drain_with() { move keyboard => keyboard.free() }
+    if keymap.raw != 0 {
+        text_input.keyboards.push_linear(KeyboardState { at: Keymaps.create_keyboard_state(keymap) })
+        Keymaps.release_keymap(keymap)
+    }
+    text_input.reset_compose()
+    text_input.changed = true
+}
+
+fn TextInput.modify(text_input: TextInput, mask: Mask) needs { Keymaps } {
+    for keyboard in text_input.keyboards.view_linear() {
+        let _ = Keymaps.update_modifiers(keyboard.at, mask.depressed, mask.latched, mask.locked, 0, 0, mask.group)
+    }
+}
+
+fn TextInput.reset_compose(text_input: TextInput) needs { Keymaps } { for sequence in text_input.sequences.view_linear() { Keymaps.reset(sequence.at) } }
+
+fn TextInput.text(text_input: TextInput, code: u32) -> str needs { Keymaps, std.sys.Stdio } {
+    let letters: [u8; 256] = [0; 256]
+    for keyboard in text_input.keyboards.view_linear() {
+        let count = Keymaps.key_text(keyboard.at, code + EVDEV, mut letters, size(MAX_KEY_TEXT_BYTES))
+        for sequence in text_input.sequences.view_linear() {
+            if Keymaps.feed(sequence.at, Keymaps.key_symbol(keyboard.at, code + EVDEV)) == IGNORED { continue }
+            let progress = Keymaps.progress(sequence.at)
+            if progress == NO_COMPOSITION { continue }
+            letters[0] = 0
+            if progress == COMPOSED { count = Keymaps.result(sequence.at, mut letters, size(MAX_KEY_TEXT_BYTES)) }
+        }
+        if count >= MAX_KEY_TEXT_BYTES.to_i32() {
+            std.sys.Stdio.eprintln("Could not read text for key $code. XKB returned $count bytes for a $MAX_KEY_TEXT_BYTES byte buffer.")
+            return ""
+        }
+    }
+    if letters[0] < ' ' || letters[0] == DELETE_KEY { return "" }
+    terminated(letters)
+}

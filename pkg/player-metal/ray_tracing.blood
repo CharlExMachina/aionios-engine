@@ -1,0 +1,500 @@
+namespace aion.player.metal
+
+const INSTANCES_SHADER: str = "aion.rays.instances"
+priv const MAX_INSTANCES_PER_DRAW: u64 = 524288
+const THREADS_PER_GROUP: [u32; 2] = [32, 1]
+priv const WORKGROUP_SIZE: [u32; 2] = [8, 8]
+priv const SKIN_WORDS: u64 = aion.metal.SKIN_STRIDE / 4
+priv const MASK_ROWS: u64 = 512
+priv const MASK_GRID: [u32; 2] = [8, 256]
+priv const INDEX_U16_BIT: u32 = 1 << 31
+const REBUILD_INTERVAL: u64 = 16
+priv const TIMING_WORDS: u64 = 8
+priv const MATERIAL_TABLE_SLOT: u64 = 3
+const MESH_RECORD_WORDS: u64 = 6
+
+struct StructureRequest { mesh: u64, model: u32, gpu_mesh: Mesh }
+
+linear struct MeshStructure {
+    gpu_mesh: Mesh
+    structure: aion.metal.MeshStructure
+    triangle_uvs: Vec<aion.metal.Buffer<u32>>
+}
+
+@derive(Copy)
+enum StructureWork { BuildMesh(aion.scene.Span), Compact(aion.scene.Span), BuildInstances }
+
+linear struct StructureBuild {
+    structure_work: StructureWork
+    commit_ticket: aion.metal.CommitTicket
+    instance_structure: Vec<InstanceStructure>
+}
+
+linear struct InstanceStructure { structure: aion.metal.InstanceStructure, colors: aion.metal.Buffer<u32> }
+
+@derive(Copy, Eq)
+enum StructureInstances {
+    Placed
+    Kept(u32)
+    Seated
+    Flown { flight: u64, numbers: Option<u64> }
+}
+
+struct InstanceRows {
+    groups: Vec<[u32; 4]>
+    batches: Vec<[u32; 4]>
+    sources: Vec<StructureInstances>
+    count: u32
+}
+
+@derive(Copy)
+struct PreviousInstance { mesh_structure: u64, opacity: aion.scene.Opacity, structure_id: [u32; 2] }
+
+linear struct InstanceTable {
+    groups: aion.metal.Buffer<[u32; 4]>
+    batches: aion.metal.Buffer<[u32; 4]>
+}
+
+linear struct RayTracingScene {
+    instances_pipeline: u64
+    triangle_uvs_pipeline: u64
+    alpha_masks_pipeline: u64
+    texture_ids: Vec<u64>
+    masks: aion.metal.Buffer<aion.metal.UniformRow>
+    mesh_structures: Vec<MeshStructure>
+    table: Vec<u32>
+    geometry_table: aion.metal.Buffer<u32>
+    material_table: aion.metal.Buffer<u32>
+    bound_textures: aion.metal.Buffer<u32>
+    texture_handles: Vec<u32>
+    geometry_ranges: Vec<aion.scene.Span>
+    ready: u64
+    requests: Vec<StructureRequest>
+    next: u64
+    part: u64
+    previous_static: Vec<aion.scene.SceneInstance>
+    static_transforms: aion.metal.Buffer<aion.scene.Transform>
+    has_static: bool
+    geometry_parts: aion.metal.Buffer<[u32; 4]>
+    static_table: InstanceTable
+    dynamic_table: InstanceTable
+    dynamic_rows: InstanceRows
+    age: u64
+    static_structure: Vec<InstanceStructure>
+    dynamic_structure: Vec<InstanceStructure>
+    skinned_structures: SkinnedAccelerationStructures
+    builds: Vec<StructureBuild>
+}
+
+priv const EMPTY_RANGE: aion.scene.Span = aion.scene.Span { start: 0, count: 0 }
+
+fn kinds_of(of: aion.scene.Opacity) -> u32 { match of { .Opaque => aion.rays.ray_query.SOLID | aion.rays.ray_query.SHADING, .Transparent => aion.rays.ray_query.CLEAR, .Emissive => aion.rays.ray_query.SOLID } }
+
+fn InstanceRows.new() -> InstanceRows { InstanceRows { groups: [], batches: [], sources: [], count: 0 } }
+
+fn InstanceRows.add(mut instance_rows: InstanceRows, structure_instances: StructureInstances, first: u64, count: u64, previous_instance: PreviousInstance) {
+    let last = instance_rows.sources.len()
+    if last == 0 || instance_rows.sources[last - 1] != structure_instances || structure_instances is .Flown { .. } {
+        instance_rows.sources.push(structure_instances)
+        instance_rows.batches.push([instance_rows.count, (instance_rows.groups.len() / 2).to_u32(), 0, 0])
+        last += 1
+    }
+    instance_rows.groups.push([first.to_u32(), instance_rows.count, 0, 0])
+    instance_rows.groups.push([previous_instance.mesh_structure.to_u32(), kinds_of(previous_instance.opacity), previous_instance.structure_id[0], previous_instance.structure_id[1]])
+    instance_rows.count += count.to_u32()
+    instance_rows.batches[last - 1][2] += 1
+    instance_rows.batches[last - 1][3] += count.to_u32()
+}
+
+fn InstanceRows.has_same_meshes(instance_rows: InstanceRows, other: InstanceRows) -> bool {
+    if instance_rows.count != other.count || instance_rows.groups.len() != other.groups.len() { return false }
+    for i in 0..instance_rows.groups.len() { if instance_rows.groups[i][1] != other.groups[i][1] || i % 2 == 1 && instance_rows.groups[i] != other.groups[i] { return false } }
+    true
+}
+
+fn InstanceStructure.new(mut gpu: aion.metal.Gpu, most: u64, follows: bool) -> InstanceStructure needs { aion.metal.Live } fails { aion.metal.Error } {
+    let instance_structure = gpu.new_instance_structure(most, follows)?
+    errdefer instance_structure.release()
+    InstanceStructure { structure: instance_structure, colors: gpu.zeroed<u32>(most)? }
+}
+
+fn InstanceStructure.release(move instance_structure: InstanceStructure) needs { aion.metal.Live } {
+    let InstanceStructure { structure: instance_structure, colors } = instance_structure
+    instance_structure.release()
+    colors.release()
+}
+
+fn InstanceTable.new(gpu: aion.metal.Gpu) -> InstanceTable needs { aion.metal.Live } fails { aion.metal.Error } {
+    let lots = gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)?
+    errdefer lots.release()
+    InstanceTable { groups: lots, batches: gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)? }
+}
+
+fn InstanceTable.write(mut l: InstanceTable, mut gpu: aion.metal.Gpu, instance_rows: InstanceRows) needs { aion.metal.Live } fails { aion.metal.Error } {
+    grow_buffer(mut l.groups, gpu, instance_rows.groups.len())?
+    l.groups.write(mut gpu, 0, instance_rows.groups.view_of())?
+    grow_buffer(mut l.batches, gpu, instance_rows.batches.len())?
+    l.batches.write(mut gpu, 0, instance_rows.batches.view_of())?
+}
+
+fn InstanceTable.release(move instance_table: InstanceTable) needs { aion.metal.Live } {
+    let InstanceTable { groups, batches } = instance_table
+    groups.release()
+    batches.release()
+}
+
+fn RayTracingScene.new(mut pipeline_cache: PipelineCache, gpu: aion.metal.Gpu, graph: aion.scene.RenderGraph) -> RayTracingScene needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let stand = pipeline_cache.compile_compute(gpu, INSTANCES_SHADER, "instances_compute", false)?
+    let material_slot = pipeline_cache.compile_compute(gpu, INSTANCES_SHADER, "triangle_uvs_compute", false)?
+    let mask = pipeline_cache.compile_compute(gpu, INSTANCES_SHADER, "alpha_masks_compute", false)?
+    let masks = gpu.zeroed<aion.metal.UniformRow>(MASK_ROWS)?
+    errdefer masks.release()
+    let resting = gpu.zeroed<aion.scene.Transform>(INITIAL_CAPACITY)?
+    errdefer resting.release()
+    let parts = gpu.zeroed<[u32; 4]>(INITIAL_CAPACITY)?
+    errdefer parts.release()
+    let static = InstanceTable.new(gpu)?
+    errdefer static.release()
+    let known = gpu.zeroed<u32>(INITIAL_CAPACITY * MESH_RECORD_WORDS)?
+    errdefer known.release()
+    let told_of = gpu.zeroed<u32>(TIMING_WORDS)?
+    errdefer told_of.release()
+    let bound = gpu.zeroed<u32>(INITIAL_CAPACITY)?
+    errdefer bound.release()
+    let skinned_structures = SkinnedAccelerationStructures.new(mut pipeline_cache, gpu, graph)?
+    errdefer skinned_structures.release()
+    RayTracingScene {
+        instances_pipeline: stand
+        triangle_uvs_pipeline: material_slot
+        alpha_masks_pipeline: mask
+        texture_ids: []
+        masks
+        mesh_structures: Vec.new_linear()
+        table: []
+        geometry_table: known
+        material_table: told_of
+        bound_textures: bound
+        texture_handles: []
+        geometry_ranges: []
+        ready: 0
+        requests: []
+        next: 0
+        part: 0
+        previous_static: []
+        static_transforms: resting
+        has_static: false
+        geometry_parts: parts
+        static_table: static
+        dynamic_table: InstanceTable.new(gpu)?
+        dynamic_rows: InstanceRows.new()
+        age: 0
+        static_structure: Vec.new_linear()
+        dynamic_structure: Vec.new_linear()
+        skinned_structures
+        builds: Vec.new_linear()
+    }
+}
+
+fn RayTracingScene.release(move ray_tracing_scene: RayTracingScene) needs { aion.metal.Live } {
+    let RayTracingScene { masks, mesh_structures, geometry_table, material_table, bound_textures, static_transforms, geometry_parts, static_table, dynamic_table, static_structure, dynamic_structure, skinned_structures, builds, .. } = ray_tracing_scene
+    masks.release()
+    mesh_structures.drain_with() { move body =>
+        let MeshStructure { structure, triangle_uvs, .. } = body
+        structure.release()
+        triangle_uvs.drain_with() { move each => each.release() }
+    }
+    geometry_table.release()
+    material_table.release()
+    bound_textures.release()
+    skinned_structures.release()
+    static_transforms.release()
+    geometry_parts.release()
+    static_table.release()
+    dynamic_table.release()
+    static_structure.drain_with() { move instance_structure => instance_structure.release() }
+    dynamic_structure.drain_with() { move instance_structure => instance_structure.release() }
+    builds.drain_with() { move structure_build =>
+        let StructureBuild { instance_structure, .. } = structure_build
+        instance_structure.drain_with() { move each => each.release() }
+    }
+}
+
+fn RayTracingScene.add_instance(ray_tracing_scene: RayTracingScene, instance: aion.scene.SceneInstance, structure_instances: StructureInstances, first: u64, count: u64, mut instance_rows: InstanceRows) needs { aion.metal.Live } {
+    let own = ray_tracing_scene.geometry_range(instance.mesh.to_u64())
+    if own.start + own.count > ray_tracing_scene.ready { return }
+    for k in own.start..own.start + own.count { instance_rows.add(structure_instances, first, count, PreviousInstance { mesh_structure: k, opacity: instance.opacity, structure_id: ray_tracing_scene.mesh_structures[k].structure.name() }) }
+}
+
+fn RayTracingScene.rows(ray_tracing_scene: RayTracingScene, scene_instances: Vec<aion.scene.SceneInstance>) -> InstanceRows needs { aion.metal.Live } {
+    let instance_rows = InstanceRows.new()
+    for instance in scene_instances {
+        match instance.source {
+            .Instances(instances) => ray_tracing_scene.add_instance(instance, .Placed, instances.start, instances.count, mut instance_rows)
+            .StaticBatch { shelf: size_class, places: instances } => ray_tracing_scene.add_instance(instance, .Kept(size_class), instances.start, instances.count, mut instance_rows)
+            _ => {}
+        }
+    }
+    instance_rows
+}
+
+fn RayTracingScene.geometry_range(ray_tracing_scene: RayTracingScene, mesh: u64) -> aion.scene.Span { if mesh < ray_tracing_scene.geometry_ranges.len() { ray_tracing_scene.geometry_ranges[mesh] } else { EMPTY_RANGE } }
+
+fn RayTracingScene.request_structures(mut ray_tracing_scene: RayTracingScene, meshes: Meshes, scene_instances: Vec<aion.scene.SceneInstance>) {
+    for instance in scene_instances {
+        let mesh = instance.mesh.to_u64()
+        if instance.source is .Skinned(_) | .Animated(_) | .PausedAnimation { .. } || ray_tracing_scene.geometry_range(mesh).count > 0 || ray_tracing_scene.requests.any({ known => known.mesh == mesh }) { continue }
+        if meshes.each[mesh] is .Some(gpu_mesh) && gpu_mesh.dynamic_buffer.is_none() { ray_tracing_scene.requests.push(StructureRequest { mesh, model: instance.model, gpu_mesh }) }
+    }
+}
+
+fn RayTracingScene.compute_pipelines(ray_tracing_scene: RayTracingScene) -> Vec<u64> {
+    let all = [ray_tracing_scene.instances_pipeline, ray_tracing_scene.triangle_uvs_pipeline, ray_tracing_scene.alpha_masks_pipeline]
+    for way in ray_tracing_scene.skinned_structures.pipelines { all.push(way) }
+    all
+}
+
+fn RayTracingScene.update_static_instances(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, meshes: Meshes, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if !frame.has_new_transforms { return }
+    ray_tracing_scene.previous_static = frame.static_instances.clone()
+    ray_tracing_scene.has_static = true
+    grow_buffer(mut ray_tracing_scene.static_transforms, gpu, frame.transforms().len())?
+    ray_tracing_scene.static_transforms.write(mut gpu, 0, frame.transforms())?
+    ray_tracing_scene.request_structures(meshes, ray_tracing_scene.previous_static)
+}
+
+fn RayTracingScene.restart(mut ray_tracing_scene: RayTracingScene) needs { aion.metal.Live } {
+    ray_tracing_scene.skinned_structures.restart()
+    std.mem.replace(mut ray_tracing_scene.dynamic_structure, Vec.new_linear()).drain_with() { move instance_structure => instance_structure.release() }
+}
+
+fn RayTracingScene.drop_updated_structures(mut ray_tracing_scene: RayTracingScene, frame: aion.scene.Frame) needs { aion.metal.Live } { for each in frame.mesh_updates { ray_tracing_scene.skinned_structures.release_mesh(each.mesh.to_u64()) } }
+
+fn RayTracingScene.write(
+    mut ray_tracing_scene: RayTracingScene,
+    mut gpu: aion.metal.Gpu,
+    pipeline_cache: PipelineCache,
+    meshes: Meshes,
+    textures: TextureTable,
+    renderer: GraphRenderer,
+    frame: aion.scene.Frame,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    ray_tracing_scene.request_structures(meshes, frame.dynamic_instances)
+    ray_tracing_scene.finish(mut gpu)?
+    if ray_tracing_scene.builds.is_empty() { ray_tracing_scene.begin(mut gpu, pipeline_cache, meshes, textures, renderer.static_batches)? }
+    if !renderer.waits_for_pipelines { ray_tracing_scene.finish_builds(mut gpu, pipeline_cache, meshes, textures, renderer.static_batches)? }
+    ray_tracing_scene.collect_dynamic_instances(mut gpu, pipeline_cache, meshes, textures, renderer, frame)?
+    ray_tracing_scene.dynamic_table.write(mut gpu, ray_tracing_scene.dynamic_rows)?
+    let most = ray_tracing_scene.dynamic_rows.count.to_u64()
+    if most > 0 && (ray_tracing_scene.dynamic_structure.is_empty() || ray_tracing_scene.dynamic_structure[0].structure.most() < most) {
+        if move (try ray_tracing_scene.dynamic_structure.pop_linear()) is .Ok(small) { small.release() }
+        ray_tracing_scene.dynamic_structure.push_linear(InstanceStructure.new(mut gpu, std.num.max(INITIAL_CAPACITY, next_power_of_two(most)), true)?)
+        ray_tracing_scene.age = 0
+    }
+    ray_tracing_scene.bind_textures(mut gpu, meshes, textures)?
+    ray_tracing_scene.upload_table(mut gpu)?
+}
+
+fn RayTracingScene.bind_textures(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, meshes: Meshes, textures: TextureTable) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let names: Vec<u32> = Vec.with_capacity(meshes.each.len() * 6)
+    for each in meshes.each {
+        let own: [[u32; 2]; 3] = if each is .Some(gpu_mesh) { [textures.view_of(gpu_mesh.texture, true).name(), textures.view_of(gpu_mesh.material_slots[0], false).name(), textures.view_of(gpu_mesh.material_slots[2], true).name()] } else { [[0; 2]; 3] }
+        for name in own { for word in name { names.push(word) } }
+    }
+    if names == ray_tracing_scene.texture_handles { return }
+    grow_buffer(mut ray_tracing_scene.bound_textures, gpu, names.len())?
+    ray_tracing_scene.bound_textures.write(mut gpu, 0, names.view_of())?
+    ray_tracing_scene.texture_handles = names
+}
+
+fn RayTracingScene.upload_table(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let words: [u32; 8] = [0; 8]
+    let own = ray_tracing_scene.geometry_table.name()
+    words[0] = own[0]
+    words[1] = own[1]
+    if !ray_tracing_scene.static_structure.is_empty() {
+        let own = ray_tracing_scene.static_structure[0].colors.name()
+        words[2] = own[0]
+        words[3] = own[1]
+    }
+    if !ray_tracing_scene.dynamic_structure.is_empty() {
+        let own = ray_tracing_scene.dynamic_structure[0].colors.name()
+        words[4] = own[0]
+        words[5] = own[1]
+    }
+    let own = ray_tracing_scene.bound_textures.name()
+    words[6] = own[0]
+    words[7] = own[1]
+    ray_tracing_scene.material_table.write(mut gpu, 0, words)?
+}
+
+fn RayTracingScene.finish_builds(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, pipeline_cache: PipelineCache, meshes: Meshes, textures: TextureTable, static_batches: Vec<StaticBatchBuffers>) needs { aion.metal.Live } fails { aion.metal.Error } {
+    while !ray_tracing_scene.builds.is_empty() {
+        gpu.wait(ray_tracing_scene.builds[0].commit_ticket)?
+        ray_tracing_scene.finish(mut gpu)?
+        if ray_tracing_scene.builds.is_empty() { ray_tracing_scene.begin(mut gpu, pipeline_cache, meshes, textures, static_batches)? }
+    }
+}
+
+fn RayTracingScene.finish(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if ray_tracing_scene.builds.is_empty() || !gpu.is_over(ray_tracing_scene.builds[0].commit_ticket) { return }
+    let structure_build = ray_tracing_scene.builds.pop_linear() catch { std.NotFound => return }
+    let StructureBuild { structure_work, instance_structure, .. } = structure_build
+    if structure_work is .BuildInstances {
+        for i in 0..instance_structure.len_linear() { instance_structure[i].structure.settle() }
+        std.mem.replace(mut ray_tracing_scene.static_structure, instance_structure).drain_with() { move old => old.release() }
+        return
+    }
+    instance_structure.drain_with() { move each => each.release() }
+    match structure_work {
+        .BuildMesh(own) => {
+            for i in own.start..own.start + own.count {
+                ray_tracing_scene.mesh_structures[i].structure.shrink(gpu)?
+                std.mem.replace(mut ray_tracing_scene.mesh_structures[i].triangle_uvs, Vec.new_linear()).drain_with() { move each => each.release() }
+            }
+            let commit_ticket = gpu.encode_async() { mut encoder => for i in own.start..own.start + own.count { encoder.compact_mesh_structure(ray_tracing_scene.mesh_structures[i].structure)? } }?
+            ray_tracing_scene.builds.push_linear(StructureBuild { structure_work: .Compact(own), commit_ticket, instance_structure: Vec.new_linear() })
+        }
+        .Compact(own) => {
+            for i in own.start..own.start + own.count { ray_tracing_scene.mesh_structures[i].structure.settle() }
+            ray_tracing_scene.ready = own.start + own.count
+        }
+        .BuildInstances => {}
+    }
+}
+
+fn RayTracingScene.begin(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, pipeline_cache: PipelineCache, meshes: Meshes, textures: TextureTable, static_batches: Vec<StaticBatchBuffers>) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if ray_tracing_scene.next < ray_tracing_scene.requests.len() { return ray_tracing_scene.build_mesh_structure(mut gpu, pipeline_cache, meshes, textures)? }
+    ray_tracing_scene.requests.clear()
+    ray_tracing_scene.next = 0
+    if !ray_tracing_scene.has_static { return }
+    ray_tracing_scene.has_static = false
+    let instance_rows = ray_tracing_scene.rows(ray_tracing_scene.previous_static)
+    if instance_rows.count == 0 {
+        std.mem.replace(mut ray_tracing_scene.static_structure, Vec.new_linear()).drain_with() { move old => old.release() }
+        return
+    }
+    ray_tracing_scene.static_table.write(mut gpu, instance_rows)?
+    let instance_structure: Vec<InstanceStructure> = Vec.new_linear()
+    errdefer instance_structure.drain_with() { move each => each.release() }
+    instance_structure.push_linear(InstanceStructure.new(mut gpu, instance_rows.count.to_u64(), false)?)
+    let commit_ticket = gpu.encode_async() { mut encoder =>
+        encoder.compute() { mut pass =>
+            for i in 0..instance_rows.batches.len() {
+                ray_tracing_scene.dispatch_instances(mut pass, pipeline_cache.compute_shader(ray_tracing_scene.instances_pipeline), ray_tracing_scene.static_table, i, instance_structure[0])?
+                if instance_rows.sources[i] is .Kept(size_class) { pass.buffer(aion.rays.instances.TRANSFORMS, static_batches[0].instances(size_class), 0)? } else { pass.buffer(aion.rays.instances.TRANSFORMS, ray_tracing_scene.static_transforms, 0)? }
+                pass.dispatch([instance_rows.batches[i][3], 1], THREADS_PER_GROUP)?
+            }
+        }?
+        encoder.raise(instance_structure[0].structure, instance_rows.count.to_u64(), true)?
+    }?
+    ray_tracing_scene.builds.push_linear(StructureBuild { structure_work: .BuildInstances, commit_ticket, instance_structure })
+}
+
+fn RayTracingScene.dispatch_instances(ray_tracing_scene: RayTracingScene, mut pass: aion.metal.ComputePass, how: aion.metal.ComputePipeline, instance_table: InstanceTable, turn: u64, instance_structure: InstanceStructure) needs { aion.metal.Live } fails { aion.metal.Error } {
+    pass.pipeline(how)?
+    pass.buffer(aion.rays.instances.INSTANCE_BATCH, instance_table.batches, turn)?
+    pass.buffer(aion.rays.instances.GROUPS, instance_table.groups, 0)?
+    pass.buffer(aion.rays.instances.ROWS, instance_structure.structure.rows(), 0)?
+    pass.buffer(aion.rays.instances.COLORS, instance_structure.colors, 0)?
+}
+
+fn RayTracingScene.build_mesh_structure(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, pipeline_cache: PipelineCache, meshes: Meshes, textures: TextureTable) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let (first, known, parts, sum): (u64, u64, Vec<[u32; 4]>, u64) = (ray_tracing_scene.mesh_structures.len_linear(), ray_tracing_scene.texture_ids.len(), [], 0)
+    while ray_tracing_scene.next < ray_tracing_scene.requests.len() {
+        let StructureRequest { mesh, model, gpu_mesh } = ray_tracing_scene.requests[ray_tracing_scene.next]
+        let count = meshes.indices[gpu_mesh.indices].count().to_u64() / 3
+        let pieces = aion.scene.parts(count.to_u32(), MAX_INSTANCES_PER_DRAW.to_u32()).to_u64()
+        let (from, to) = (count * ray_tracing_scene.part / pieces, count * (ray_tracing_scene.part + 1) / pieces)
+        if sum > 0 && sum + to - from > MAX_INSTANCES_PER_DRAW { break }
+        while ray_tracing_scene.geometry_ranges.len() <= mesh { ray_tracing_scene.geometry_ranges.push(EMPTY_RANGE) }
+        if ray_tracing_scene.part == 0 { ray_tracing_scene.geometry_ranges[mesh] = aion.scene.Span { start: ray_tracing_scene.mesh_structures.len_linear(), count: pieces } }
+        let triangle_uvs: Vec<aion.metal.Buffer<u32>> = Vec.new_linear()
+        errdefer triangle_uvs.drain_with() { move each => each.release() }
+        if gpu_mesh.alpha_masked { triangle_uvs.push_linear(gpu.zeroed<u32>((to - from) * SKIN_WORDS)?) }
+        let triangles = meshes.vertex_buffers[gpu_mesh.vertex_buffer].points.triangles(gpu_mesh.first_vertex, meshes.indices[gpu_mesh.indices].part(from, to - from))
+        let mesh_structure = gpu.mesh_structure(if triangle_uvs.is_empty() { triangles } else { triangles.with_primitive_data(triangle_uvs[0]) })?
+        ray_tracing_scene.mesh_structures.push_linear(MeshStructure { gpu_mesh, structure: mesh_structure, triangle_uvs })
+        for word in geometry_words(meshes.vertex_buffers[gpu_mesh.vertex_buffer].points.name(gpu_mesh.first_vertex), meshes.indices[gpu_mesh.indices].name(), from, model, gpu_mesh) { ray_tracing_scene.table.push(word) }
+        parts.push(ray_tracing_scene.geometry_row(gpu_mesh, from, to - from))
+        sum += to - from
+        ray_tracing_scene.part += 1
+        if ray_tracing_scene.part == pieces {
+            ray_tracing_scene.next += 1
+            ray_tracing_scene.part = 0
+        }
+    }
+    if ray_tracing_scene.texture_ids.len() > known { ray_tracing_scene.build_alpha_masks(mut gpu, pipeline_cache, textures)? }
+    grow_buffer(mut ray_tracing_scene.geometry_parts, gpu, parts.len())?
+    ray_tracing_scene.geometry_parts.write(mut gpu, 0, parts.view_of())?
+    let own = aion.scene.Span { start: first, count: parts.len() }
+    let commit_ticket = gpu.encode_async() { mut encoder =>
+        encoder.compute() { mut pass =>
+            for i in 0..parts.len() {
+                let body: view MeshStructure = ray_tracing_scene.mesh_structures[first + i]
+                if body.triangle_uvs.is_empty() { continue }
+                let triangle_uvs: view aion.metal.Buffer<u32> = body.triangle_uvs[0]
+                ray_tracing_scene.dispatch_mesh_materials(mut pass, pipeline_cache, meshes, body.gpu_mesh, ray_tracing_scene.geometry_parts, i, triangle_uvs, parts[i][3])?
+            }
+        }?
+        for i in own.start..own.start + own.count { encoder.build_mesh_structure(ray_tracing_scene.mesh_structures[i].structure)? }
+    }?
+    ray_tracing_scene.builds.push_linear(StructureBuild { structure_work: .BuildMesh(own), commit_ticket, instance_structure: Vec.new_linear() })
+}
+
+fn geometry_words(vertices: [u32; 2], indices: [u32; 2], first: u64, model: u32, gpu_mesh: Mesh) -> [u32; 6] {
+    [vertices[0], vertices[1], indices[0], indices[1], first.to_u32(), model | (if aion.scene.is_short(gpu_mesh.count) { INDEX_U16_BIT } else { 0 })]
+}
+
+fn RayTracingScene.geometry_row(mut ray_tracing_scene: RayTracingScene, gpu_mesh: Mesh, first: u64, count: u64) -> [u32; 4] {
+    [first.to_u32(), if aion.scene.is_short(gpu_mesh.count) { aion.rays.instances.SHORT } else { 0 }, if gpu_mesh.alpha_masked { ray_tracing_scene.mask_index(gpu_mesh.texture) } else { 0 }, count.to_u32()]
+}
+
+fn RayTracingScene.dispatch_mesh_materials(ray_tracing_scene: RayTracingScene, mut pass: aion.metal.ComputePass, pipeline_cache: PipelineCache, meshes: Meshes, gpu_mesh: Mesh, parts: aion.metal.Buffer<[u32; 4]>, part: u64, triangle_uvs: aion.metal.Buffer<u32>, count: u32) needs { aion.metal.Live } fails { aion.metal.Error } {
+    pass.pipeline(pipeline_cache.compute_shader(ray_tracing_scene.triangle_uvs_pipeline))?
+    pass.buffer(aion.rays.instances.GEOMETRY_PART, parts, part)?
+    pass.buffer(aion.rays.instances.POINTS, meshes.vertex_buffer(gpu_mesh), gpu_mesh.first_vertex)?
+    pass.indices(aion.rays.instances.INDICES, meshes.indices[gpu_mesh.indices])?
+    pass.buffer(aion.rays.instances.TRIANGLE_UVS, triangle_uvs, 0)?
+    pass.dispatch([count, 1], THREADS_PER_GROUP)?
+}
+
+fn Meshes.vertex_buffer(meshes: Meshes, gpu_mesh: Mesh) -> view aion.metal.Buffer<aion.shaders.scene.Vertex> from { meshes } {
+    if gpu_mesh.dynamic_buffer is .Some(at) { meshes.live[at] } else { meshes.vertex_buffers[gpu_mesh.vertex_buffer].points }
+}
+
+fn RayTracingScene.mask_index(mut ray_tracing_scene: RayTracingScene, texture_index: u64) -> u32 {
+    if ray_tracing_scene.texture_ids.find_index({ known => known == texture_index }) is .Some(at) { return at.to_u32() }
+    ray_tracing_scene.texture_ids.push(texture_index)
+    ray_tracing_scene.texture_ids.len().to_u32() - 1
+}
+
+fn RayTracingScene.build_alpha_masks(mut ray_tracing_scene: RayTracingScene, mut gpu: aion.metal.Gpu, pipeline_cache: PipelineCache, textures: TextureTable) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let turns = gpu.zeroed<[u32; 4]>(ray_tracing_scene.texture_ids.len())?
+    defer turns.release()
+    turns.write(mut gpu, 0, [[0u32, 0, k.to_u32(), 0] for k in 0..ray_tracing_scene.texture_ids.len()].view_of())?
+    let masks = gpu.zeroed<aion.metal.UniformRow>(ray_tracing_scene.texture_ids.len() * MASK_ROWS)?
+    errdefer masks.release()
+    let _ = gpu.encode() { mut encoder => encoder.compute() { mut pass =>
+        pass.pipeline(pipeline_cache.compute_shader(ray_tracing_scene.alpha_masks_pipeline))?
+        for k in 0..ray_tracing_scene.texture_ids.len() {
+            pass.buffer(aion.rays.instances.GEOMETRY_PART, turns, k)?
+            pass.texture(aion.rays.instances.TEXTURE, textures.each[ray_tracing_scene.texture_ids[k]])?
+            pass.buffer(aion.rays.instances.MASKS, masks, 0)?
+            pass.dispatch(MASK_GRID, WORKGROUP_SIZE)?
+        }
+    }? }?
+    std.mem.replace(mut ray_tracing_scene.masks, masks).release()
+}
+
+fn StaticBatchBuffers.instances(static_batches: StaticBatchBuffers, size_class: u32) -> view aion.metal.Buffer<aion.scene.Transform> from { static_batches } { static_batches.each[size_class.to_u64()].instances }
+
+fn RayTracingScene.bind(ray_tracing_scene: RayTracingScene, mut pass: aion.metal.ComputePass, meshes: Meshes, first: u64) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let stands: Option<view aion.metal.InstanceStructure> = if ray_tracing_scene.static_structure.is_empty() { .None } else { .Some(ray_tracing_scene.static_structure[0].structure) }
+    let instance_structure: Option<view aion.metal.InstanceStructure> = if ray_tracing_scene.dynamic_rows.count == 0 { .None } else { .Some(ray_tracing_scene.dynamic_structure[0].structure) }
+    pass.bind_acceleration_structure(check_slot(first)?, [stands, instance_structure], ray_tracing_scene.masks)?
+    pass.buffer(check_slot(first + MATERIAL_TABLE_SLOT)?, ray_tracing_scene.material_table, 0)?
+    pass.reads(ray_tracing_scene.geometry_table)?
+    pass.reads(ray_tracing_scene.bound_textures)?
+    if ray_tracing_scene.dynamic_rows.count > 0 { pass.reads(ray_tracing_scene.dynamic_structure[0].colors)? }
+    ray_tracing_scene.skinned_structures.is_read(mut pass, meshes)?
+}

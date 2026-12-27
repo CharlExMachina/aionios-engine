@@ -1,0 +1,485 @@
+namespace aion.world
+
+const COLORED_SHADOWS_VARIANT: str = "COLORED_SHADOWS"
+priv const DEPTH_BIAS: f32 = 0.5
+priv const SLOPE_BIAS_TEXELS: f32 = 4.0
+priv const CULLING_GRID_SIZE: u32 = 32
+priv const TILE_BORDER_TEXELS: f32 = 0.25
+priv const FULL_MASK: [u32; 32] = [0xffffffff; 32]
+
+priv const SHARES: u64 = 4
+priv const SHADOW_COLUMN_WIDTH: u32 = aion.world.light.COLORED_SHADOW_WIDTH / 2
+priv const COLORED_SHADOW_HEIGHT: u32 = aion.world.light.SHADOW_ATLAS_BAND + 2 * aion.world.colored_shadows.STEPS
+
+@derive(Copy)
+struct ColoredShadowTile { share: u64, cascade: u64, from: aion.scene.Tile, x: u32, y: u32 }
+
+struct ColoredShadows {
+    first: u32
+    count: u32
+    dirty_tiles: Vec<(aion.scene.Tile, u32)>
+    casters: [u32; 3]
+    instance_shader_draws: Vec<u32>
+    sun: [u32; 4]
+    caster_masks: [[u32; 32]; 4]
+    tiles: Vec<ColoredShadowTile>
+    local_lights: Vec<TransparentCaster>
+    has_casters: bool
+}
+
+@derive(Copy)
+struct TransparentCaster { light_flags: u32 = 0, cube_faces: u32 = 0 }
+
+@derive(Copy)
+enum ColoredShadowView {
+    Sun(Cascade, LightAxes)
+    LocalLight(LightShadowState)
+    CubeFace(LightShadowView, u64)
+}
+
+fn ColoredShadowView.eye(a: ColoredShadowView) -> [f32; 3] {
+    match a {
+        .Sun(_, _) => [0.0; 3]
+        .LocalLight(shadow) => shadow.position
+        .CubeFace(light_shadow, _) => light_shadow.position
+    }
+}
+
+@inline fn ColoredShadowView.sees(a: ColoredShadowView, spheres: Spheres) -> u32 {
+    match a {
+        .Sun(cascade, light) => spheres.near(cascade, light)
+        .LocalLight(shadow) => spheres.touches(shadow.range)
+        .CubeFace(light_shadow, k) => light_shadow.sees(spheres)[k]
+    }
+}
+
+fn ColoredShadows.new() -> ColoredShadows { ColoredShadows { first: 0, count: 0, dirty_tiles: [], casters: [0; 3], instance_shader_draws: [], sun: [0; 4], caster_masks: [FULL_MASK; 4], tiles: [], local_lights: [], has_casters: false } }
+
+fn shadow_params() -> aion.scene.UniformBlock { table<aion.world.colored_shadows.ColoredShadowParams>("params", aion.world.colored_shadows.PARAMS) }
+
+fn opaque_shadow_maps(move own: aion.scene.TextureBinding) -> Vec<aion.scene.TextureBinding> {
+    [
+        own
+        shadow_texture("static_shadow_near", TextureSlot.StaticShadowNear.slot(), STATIC_SHADOW_PASS)
+        shadow_texture("static_shadow_mid", TextureSlot.StaticShadowMid.slot(), STATIC_SHADOW_PASS + 1)
+        shadow_texture("static_shadow_far", TextureSlot.StaticShadowFar.slot(), STATIC_SHADOW_PASS + 2)
+        shadow_texture("static_shadow_farthest", TextureSlot.StaticShadowFarthest.slot(), STATIC_SHADOW_PASS + 3)
+        shadow_texture("static_light_shadows", TextureSlot.StaticLightShadows.slot(), STATIC_LIGHT_SHADOW_PASS)
+        shadow_texture("dynamic_light_shadows", TextureSlot.DynamicLightShadows.slot(), DYNAMIC_LIGHT_SHADOW_PASS)
+    ]
+}
+
+fn colored_shadow_caster() -> aion.scene.Pipeline {
+    aion.scene.Pipeline {
+        vertex_input: .Some(aion.scene.VertexInput { vertices: BufferSlot.Vertices.slot(), instances: .Some(BufferSlot.Instances.slot()) })
+        uniforms: [shadow_params()]
+        textures: opaque_shadow_maps(texture())
+        pass: COLORED_SHADOW_PASS
+        shaders: "aion.world.colored_shadows"
+        vertex: "shadow_vertex"
+        fragment: "shadow_fragment"
+        cull_back: true
+        surface: .ColoredShadow
+    }
+}
+
+fn add_colored_shadow_pipelines(meshes: Vec<Mesh>, mut all: Vec<aion.scene.Pipeline>) -> ColoredShadows {
+    let colored_shadows = ColoredShadows.new()
+    colored_shadows.local_lights = Vec.filled(MAX_TILES, TransparentCaster {})
+    colored_shadows.first = all.len().to_u32()
+    for k in 0..colored_shadows.casters.len {
+        colored_shadows.casters[k] = all.len().to_u32()
+        if meshes.any({ mesh => mesh.transparent && mesh.supports_vertex_path(VERTEX_PATHS[k]) }) { all.push(VERTEX_PATHS[k].apply_to(colored_shadow_caster())) }
+    }
+    for mesh in meshes {
+        colored_shadows.instance_shader_draws.push(all.len().to_u32())
+        if mesh.transparent && mesh.instance_shader is .Some(instance_shader) { all.push(instance_shader.with_vertex_shader(colored_shadow_caster())) }
+    }
+    all.push(aion.scene.Pipeline { shaders: "aion.world.colored_shadows", vertex: "aion.world.light.fullscreen_vertex", ..fullscreen_pipeline(COLORED_SHADOW_PASS, "blur_fragment", [shadow_params()], opaque_shadow_maps(read("transparents", PostProcessSlot.Transparents.slot(), TRANSPARENT_PASS))) })
+    colored_shadows.count = all.len().to_u32() - colored_shadows.first
+    for _ in 1..SHARES { for k in 0..colored_shadows.count { all.push(all[(colored_shadows.first + k).to_u64()].clone()) } }
+    colored_shadows
+}
+
+fn ColoredShadows.expand_passes(s: ColoredShadows, mut passes: Vec<aion.scene.RenderPass>, mut pipelines: Vec<aion.scene.Pipeline>, mut compute_shaders: Vec<aion.scene.ComputeShader>) {
+    let softened = passes[COLORED_SHADOW_PASS.to_u64()]
+    let whole: Vec<aion.scene.RenderPass> = []
+    for i in 0..passes.len() {
+        if i != COLORED_SHADOW_PASS.to_u64() {
+            whole.push(passes[i])
+            continue
+        }
+        for _ in 0..SHARES {
+            whole.push(aion.scene.RenderPass { target: .RenderTarget(TRANSPARENT_PASS), load_action: .Tiles, ..softened })
+            whole.push(softened)
+        }
+    }
+    let more = (whole.len() - passes.len()).to_u32()
+    passes = whole
+    for compute_shader in mut compute_shaders { compute_shader.before_pass += more }
+    for i in 0..pipelines.len() {
+        if pipelines[i].pass > COLORED_SHADOW_PASS { pipelines[i].pass += more }
+        if pipelines[i].pass != COLORED_SHADOW_PASS { continue }
+        let at = i.to_u32() - s.first
+        pipelines[i].pass += at / s.count * 2 + if at % s.count == s.count - 1 { 1 } else { 0 }
+    }
+}
+
+fn ColoredShadows.invalidate(mut s: ColoredShadows) {
+    s.sun = [0; 4]
+    s.caster_masks = [FULL_MASK; 4]
+    for one in mut s.local_lights { one = TransparentCaster {} }
+}
+
+fn World.blur_colored_shadows(mut w: World, share: u64, mut out: aion.scene.Frame) {
+    let pipeline_index = w.colored_shadows.first + w.colored_shadows.count * (share.to_u32() + 1) - 1
+    for (tile, shadow_view) in w.colored_shadows.dirty_tiles { out.draw_in(tile, pipeline_index, [shadow_view], FULLSCREEN_TRIANGLE) }
+    w.colored_shadows.dirty_tiles.clear()
+}
+
+fn inner_tile(tile: aion.scene.Tile) -> aion.scene.Tile {
+    let edge = aion.world.light.SHADOW_TILE_MARGIN
+    aion.scene.Tile { x: tile.x + edge, y: tile.y + edge, width: tile.width - edge * 2, height: tile.height - edge * 2 }
+}
+
+fn World.trace(mut w: World, cascade: Cascade, light: LightAxes, side: u32) -> [u32; 32] {
+    let (rows, view): ([u32; 32], ColoredShadowView) = ([0; 32], .Sun(cascade, light))
+    for instance_run in w.instance_runs {
+        if w.surface_pipelines[instance_run.mesh.to_u64()].visible_sides == 0 { continue }
+        let at = instance_run.start
+        while at < instance_run.start + instance_run.count {
+            let spheres = w.instance_bounds.spheres(at, [0.0; 3])
+            cascade.trace(light, spheres, within(view.sees(spheres), instance_run.start + instance_run.count - at), side, mut rows)
+            at += SIMD_WIDTH
+        }
+    }
+    if aion.world.shader_features.HAS_SKINNING {
+        for mesh_index in 0..w.instances.len() {
+            let instances: view aion.scene.AnimatedMeshInstances = w.instances[mesh_index]
+            if w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].visible_sides == 0 { continue }
+            let at: u64 = 0
+            while at < instances.instances.len() {
+                let spheres = bounds_at(instances, at, [0.0; 3])
+                cascade.trace(light, spheres, within(view.sees(spheres), instances.instances.len() - at), side, mut rows)
+                at += SIMD_WIDTH
+            }
+        }
+    }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS {
+        for shader_instances in w.shader_instances {
+            if w.instance_movements[shader_instances.mesh.to_u64()] is .InstanceShader(pipelines) && pipelines.pipelines.visible_sides > 0 {
+                let spheres = single_sphere(shader_instances.sphere, [0.0; 3])
+                cascade.trace(light, spheres, view.sees(spheres) & 1, side, mut rows)
+            }
+        }
+    }
+    w.each_transparent(view) { static_batch, batch_draw, _, visible_groups =>
+        for group in visible_groups { cascade.trace(light, static_batch.spheres(static_batch.slot(batch_draw, group), [0.0; 3]), group.visible, side, mut rows) }
+    }
+    rows
+}
+
+fn Cascade.trace(cascade: Cascade, light: LightAxes, b: Spheres, seen: u32, side: u32, mut rows: [u32; 32]) {
+    if seen == 0 { return }
+    let half = CULLING_GRID_SIZE.to_f32() * 0.5
+    let (scale, most) = (all(half / cascade.half_size), all(CULLING_GRID_SIZE.to_f32() - 1.0))
+    let reach = b.size * scale + all(((aion.world.light.SHADOW_TILE_MARGIN + 1) * CULLING_GRID_SIZE).to_f32() / side.to_f32())
+    let x = (b.off(light.right) - all(cascade.center[0])) * scale + all(half)
+    let y = (all(cascade.center[1]) - b.off(light.up)) * scale + all(half)
+    let (left, right) = ((x - reach).max(all(0.0)).min(most), (x + reach).max(all(0.0)).min(most))
+    let (top, foot) = ((y - reach).max(all(0.0)).min(most), (y + reach).max(all(0.0)).min(most))
+    let more = seen
+    while more != 0 {
+        let k = more.trailing_zeros().to_u64()
+        let (first, last) = (left.lane(k).to_u32(), right.lane(k).to_u32())
+        let marks = 0xffffffffu32 >> (CULLING_GRID_SIZE - 1 - last + first) << first
+        for row in top.lane(k).to_u64()..foot.lane(k).to_u64() + 1 { rows[row] |= marks }
+        more &= more - 1
+    }
+}
+
+fn ColoredShadows.mark_blocks(mut s: ColoredShadows, rows: [u32; 32], tile: aion.scene.Tile, rect: aion.scene.Tile, beam: u32) {
+    let block = tile.width / CULLING_GRID_SIZE
+    let (r, end) = ((rect.y - tile.y) / block, (rect.y + rect.height - tile.y + block - 1) / block)
+    while r < end {
+        let (left, last) = (rows[r.to_u64()], r + 1)
+        while last < end && rows[last.to_u64()] == left { last += 1 }
+        let (top, foot) = (std.num.max(tile.y + r * block, rect.y), std.num.min(tile.y + last * block, rect.y + rect.height))
+        while left != 0 {
+            let from = left.trailing_zeros()
+            let count = (~(left >> from)).trailing_zeros()
+            let (x, right) = (std.num.max(tile.x + from * block, rect.x), std.num.min(tile.x + (from + count) * block, rect.x + rect.width))
+            s.dirty_tiles.push((aion.scene.Tile { x, y: top, width: right - x, height: foot - top }, beam))
+            left &= ~(0xffffffffu32 >> (CULLING_GRID_SIZE - count) << from)
+        }
+        r = last
+    }
+}
+
+fn bounding_tile(rows: [u32; 32], tile: aion.scene.Tile) -> aion.scene.Tile {
+    let (block, all, first, last) = (tile.width / CULLING_GRID_SIZE, 0u32, CULLING_GRID_SIZE, 0u32)
+    for r in 0..rows.len {
+        if rows[r] == 0 { continue }
+        all |= rows[r]
+        first = std.num.min(first, r.to_u32())
+        last = r.to_u32()
+    }
+    let (whole, left, right) = (inner_tile(tile), all.trailing_zeros(), CULLING_GRID_SIZE - all.leading_zeros())
+    let (x, y) = (std.num.max(tile.x + left * block, whole.x), std.num.max(tile.y + first * block, whole.y))
+    aion.scene.Tile {
+        x, y
+        width: std.num.min(tile.x + right * block, whole.x + whole.width) - x
+        height: std.num.min(tile.y + (last + 1) * block, whole.y + whole.height) - y
+    }
+}
+
+fn ColoredShadows.pack(mut s: ColoredShadows, cascade: u64, rect: aion.scene.Tile, mut filled: [u32; 4]) {
+    let more = 2 * aion.world.colored_shadows.STEPS
+    if rect.width + more <= SHADOW_COLUMN_WIDTH {
+        for column in 1..filled.len {
+            if filled[column] + rect.height + more > COLORED_SHADOW_HEIGHT { continue }
+            s.tiles.push(ColoredShadowTile { share: column / 2, cascade, from: rect, x: (column % 2).to_u32() * SHADOW_COLUMN_WIDTH, y: filled[column] })
+            filled[column] += rect.height + more
+            return
+        }
+    }
+    let (share, y, left) = (2u64, rect.y, rect.height)
+    while left > 0 {
+        let height = std.num.min(left, aion.world.light.SHADOW_ATLAS_BAND)
+        s.tiles.push(ColoredShadowTile { share, cascade, from: aion.scene.Tile { y, height, ..rect }, x: 0, y: 0 })
+        share += 1
+        y += height
+        left -= height
+    }
+}
+
+fn World.transparent_casters(mut w: World, view: ColoredShadowView) -> u32 {
+    let (visible, any, eye) = (aion.scene.VisibleList {}, false, view.eye())
+    for r in 0..w.instance_runs.len() {
+        let instance_run = w.instance_runs[r]
+        if w.surface_pipelines[instance_run.mesh.to_u64()].visible_sides == 0 { continue }
+        let at = instance_run.start
+        while at < instance_run.start + instance_run.count {
+            let seen = within(view.sees(w.instance_bounds.spheres(at, eye)), instance_run.start + instance_run.count - at)
+            if seen != 0 {
+                any = true
+                visible.stamp(r.to_u32())
+            }
+            while seen != 0 {
+                let one = at + seen.trailing_zeros().to_u64()
+                visible.stamp(w.instance_bounds.owners[one])
+                visible.stamp(w.instance_bounds.visible_since[one])
+                seen &= seen - 1
+            }
+            at += SIMD_WIDTH
+        }
+    }
+    if aion.world.shader_features.HAS_SKINNING {
+        for mesh_index in 0..w.instances.len() {
+            let instances: view aion.scene.AnimatedMeshInstances = w.instances[mesh_index]
+            if w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].visible_sides == 0 { continue }
+            let at: u64 = 0
+            while at < instances.instances.len() {
+                if within(view.sees(bounds_at(instances, at, eye)), instances.instances.len() - at) != 0 {
+                    any = true
+                    visible.stamp(w.frame_index)
+                }
+                at += SIMD_WIDTH
+            }
+        }
+    }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS {
+        for shader_instances in w.shader_instances {
+            if w.instance_movements[shader_instances.mesh.to_u64()] is .InstanceShader(pipelines) && pipelines.pipelines.visible_sides > 0 && view.sees(single_sphere(shader_instances.sphere, eye)) != 0 {
+                any = true
+                visible.stamp(w.frame_index)
+            }
+        }
+    }
+    w.each_transparent(view) { static_batch, _, _, visible_groups =>
+        any = true
+        visible.stamp(static_batch.id)
+        for one in visible_groups { visible.stamp(one.index ^ one.visible) }
+    }
+    if any { visible.hash | 1 } else { 0 }
+}
+
+fn World.draw_colored_shadows(mut w: World, share: u64, into: aion.scene.Tile, shadow_view: u32, numbers: u32, view: ColoredShadowView, mut out: aion.scene.Frame) -> bool {
+    let (from, eye, any) = (w.colored_shadows.count * share.to_u32(), view.eye(), false)
+    let stiff = from + w.colored_shadows.casters[0]
+    for instance_run in w.instance_runs {
+        if w.surface_pipelines[instance_run.mesh.to_u64()].visible_sides == 0 { continue }
+        if w.is_skinned(instance_run.mesh) {
+            let skinned_mesh = instance_run.mesh.to_u64() - w.skinned_meshes.len()
+            let skinned_instances = out.pick_skinned(instance_run.count) { mut room => w.instance_bounds.cull_colored_shadow_casters(w.skinned_meshes[skinned_mesh].instances[0..instance_run.count], instance_run, view, mut room) }
+            if skinned_instances.count == 0 { continue }
+            out.draw_in(into, from + w.colored_shadows.casters[1], [shadow_view], .Skinned { mesh: skinned_mesh.to_u32(), instances: skinned_instances })
+            any = true
+            continue
+        }
+        let instances = out.pick(instance_run.count) { mut room => w.instance_bounds.cull_colored_shadow_casters(w.current_instances[instance_run.mesh.to_u64()][0..instance_run.count], instance_run, view, mut room) }
+        if instances.count == 0 { continue }
+        out.draw_in(into, stiff, [shadow_view], .Instances { mesh: w.pieces.each[instance_run.mesh_piece].meshes[0], instances })
+        any = true
+    }
+    if aion.world.shader_features.HAS_SKINNING {
+        for mesh_index in 0..w.instances.len() {
+            let instances: view aion.scene.AnimatedMeshInstances = w.instances[mesh_index]
+            if instances.instances.is_empty() || w.surface_pipelines[w.animated_mesh_index(mesh_index).to_u64()].visible_sides == 0 { continue }
+            let selected = out.choose(instances.instances.len()) { mut room => cull_animated_light(instances, view, mut room) }
+            if selected.count == 0 { continue }
+            out.draw_in(into, from + w.colored_shadows.casters[2], [shadow_view], .Animated { mesh: mesh_index.to_u32(), instances: selected })
+            any = true
+        }
+    }
+    if aion.world.shader_features.HAS_INSTANCE_SHADERS {
+        for shader_instances in w.shader_instances {
+            let .InstanceShader(pipelines) = w.instance_movements[shader_instances.mesh.to_u64()] else { continue }
+            if pipelines.pipelines.visible_sides == 0 || view.sees(single_sphere(shader_instances.sphere, eye)) == 0 { continue }
+            let (pipeline_index, geometry) = (from + w.colored_shadows.instance_shader_draws[shader_instances.mesh.to_u64()], aion.scene.DrawGeometry.InstanceShader { mesh: shader_instances.mesh, count: shader_instances.count })
+            if pipelines.row(numbers, shader_instances) is .Some(own) { out.draw_in(into, pipeline_index, [shadow_view, own], geometry) } else { out.draw_in(into, pipeline_index, [shadow_view], geometry) }
+            any = true
+        }
+    }
+    w.each_transparent(view) { static_batch, _, mesh, visible_groups =>
+        let instances = out.pick(count_visible(visible_groups)) { mut room =>
+            let visible = aion.scene.VisibleList {}
+            static_batch.copy_visible(visible_groups, mut room, mut visible)
+            visible
+        }
+        out.draw_in(into, stiff, [shadow_view], .Instances { mesh, instances })
+        any = true
+    }
+    any
+}
+
+fn InstanceBounds.cull_colored_shadow_casters<T: Copy>(c: InstanceBounds, own: [T], instance_run: InstanceRun, view: ColoredShadowView, mut room: [T]) -> aion.scene.VisibleList {
+    let (visible, at, end) = (aion.scene.VisibleList {}, instance_run.start, instance_run.start + instance_run.count)
+    while at < end {
+        c.append_visible(own, at, within(view.sees(c.spheres(at, view.eye())), end - at), mut room, mut visible)
+        at += SIMD_WIDTH
+    }
+    visible
+}
+
+fn World.draw_colored_sun_shadow(mut w: World, last: u64, numbers: u32, mut out: aion.scene.Frame) -> f32 {
+    if !aion.world.shader_features.HAS_COLORED_SHADOWS || w.colored_shadows.count == 0 { return 0.0 }
+    let (transparent, filled, due): (u32, [u32; 4], [[u32; 32]; 4]) = (0, [0; 4], [[0; 32]; 4])
+    for i in 0..last + 1 {
+        let k = last - i
+        let mark = w.transparent_casters(.Sun(w.cascades[k], w.cascade_axes[k]))
+        if mark != 0 {
+            transparent |= 1 << k.to_u32()
+            mark = hash_visible(mark, w.cascades[k].last_change)
+        }
+        let changed = mark != 0 && w.colored_shadows.sun[k] != mark
+        w.colored_shadows.sun[k] = mark
+        if !changed { continue }
+        let tile = colored_shadow_rect(k.to_u32())
+        let now = w.trace(w.cascades[k], w.cascade_axes[k], tile.width)
+        for r in 0..now.len { due[k][r] = now[r] | w.colored_shadows.caster_masks[k][r] }
+        w.colored_shadows.caster_masks[k] = now
+        w.colored_shadows.pack(k, bounding_tile(due[k], tile), mut filled)
+    }
+    for share in 0..SHARES {
+        for i in 0..w.colored_shadows.tiles.len() {
+            let colored_shadow_tile = w.colored_shadows.tiles[i]
+            if colored_shadow_tile.share == share { w.draw_colored_shadow_cascade(colored_shadow_tile, due[colored_shadow_tile.cascade], numbers, mut out) }
+        }
+        w.blur_colored_shadows(share, mut out)
+    }
+    w.colored_shadows.tiles.clear()
+    if transparent != 0 { w.colored_shadows.has_casters = true }
+    transparent.to_f32()
+}
+
+fn World.draw_colored_shadow_cascade(mut w: World, colored_shadow_tile: ColoredShadowTile, due: [u32; 32], numbers: u32, mut out: aion.scene.Frame) {
+    let (cascade, light, tile, edge) = (w.cascades[colored_shadow_tile.cascade], w.cascade_axes[colored_shadow_tile.cascade], colored_shadow_rect(colored_shadow_tile.cascade.to_u32()), aion.world.colored_shadows.STEPS)
+    let into = aion.scene.Tile { x: colored_shadow_tile.x, y: colored_shadow_tile.y, width: colored_shadow_tile.from.width + 2 * edge, height: colored_shadow_tile.from.height + 2 * edge }
+    let (left, top) = (colored_shadow_tile.from.x.to_f32() - (tile.x + edge).to_f32(), colored_shadow_tile.from.y.to_f32() - (tile.y + edge).to_f32())
+    let (side, wide, high) = (tile.width.to_f32(), into.width.to_f32(), into.height.to_f32())
+    let (shadow_view, solid) = (cascade.shadow_view(light, aion.world.light.CASCADE_DEPTH), cells(STATIC_SHADOW_PASS + colored_shadow_tile.cascade.to_u32()).to_f32())
+    let turned = cascade.scroll_offset(solid)
+    let (own, at) = (aion.world.light.ShadowView_ROW, aion.world.colored_shadows.ColoredShadowParams_ROW)
+    for x in mut shadow_view[own.across] { x *= side / wide }
+    for y in mut shadow_view[own.along] { y *= side / high }
+    shadow_view[own.across][3] += (side - 2.0 * left) / wide - 1.0
+    shadow_view[own.along][3] += 1.0 - (side - 2.0 * top) / high
+    let beam = out.rows.len().to_u32()
+    let rows = out.blank(shade.row_count<aion.world.colored_shadows.ColoredShadowParams>().to_u32())
+    rows[at.light_right] = shadow_view[own.across]
+    rows[at.light_up] = shadow_view[own.along]
+    rows[at.light_direction] = shadow_view[own.toward]
+    rows[at.distance_row] = [0.0, 0.0, 0.0, 1.0]
+    rows[at.light_position] = with_w(light.toward, 0.0)
+    rows[at.center] = [colored_shadow_tile.cascade.to_f32(), DEPTH_BIAS * w.units_per_meter / (aion.world.light.CASCADE_DEPTH * cascade.half_size), SLOPE_BIAS_TEXELS / (aion.world.light.CASCADE_DEPTH * side), colored_shadow_tile.x.to_f32() - left - tile.x.to_f32()]
+    rows[at.map_size] = [tile.x.to_f32(), tile.y.to_f32(), side, colored_shadow_tile.y.to_f32() - top - tile.y.to_f32()]
+    rows[at.face_params] = [side, 1.0, side * 0.5, 0.0]
+    rows[at.clip_rect] = corners(into)
+    rows[at.scroll] = [turned[0], turned[1], solid, 0.0]
+    if w.draw_colored_shadows(colored_shadow_tile.share, into, beam, numbers, .Sun(cascade, light), mut out) { w.colored_shadows.mark_blocks(due, tile, colored_shadow_tile.from, beam) }
+}
+
+fn World.draw_colored_light_shadow(mut w: World, place: u64, casts: u32, numbers: u32, mut out: aion.scene.Frame) -> u32 {
+    let shadow = w.light_shadows.states[place]
+    let (mark, solid) = (w.transparent_casters(.LocalLight(shadow)), if casts & CASTS_STATIC != 0 { aion.world.colored_shadows.RESTING } else if casts & CASTS_DYNAMIC != 0 { aion.world.colored_shadows.DYNAMIC_SHADOWS } else { aion.world.colored_shadows.OPEN })
+    if mark != 0 { for x in [shadow.position[0].to_bits(), shadow.position[1].to_bits(), shadow.position[2].to_bits(), shadow.range.to_bits(), solid, shadow.drawn_at] { mark = hash_visible(mark, x) } }
+    if w.colored_shadows.local_lights[place].light_flags == mark { return w.colored_shadows.local_lights[place].cube_faces }
+    w.colored_shadows.local_lights[place] = TransparentCaster { light_flags: mark }
+    if mark == 0 { return 0 }
+    let (shelf, own) = (colored_shadow_rect(aion.world.light.COLORED_LIGHT_SHADOWS), tile(place))
+    let part = aion.world.light.LIGHT_SHADOW_TEXELS / shelf.width
+    let whole = aion.scene.Tile { x: shelf.x + own.x / part, y: shelf.y + own.y / part, width: own.width / part, height: own.height / part }
+    let (side, near, faces) = (whole.width / 2, SHADOW_NEAR_PLANE * w.units_per_meter, 0u32)
+    let light_shadow = LightShadowView.new(shadow, side)
+    let seen = own.width / if solid == aion.world.colored_shadows.DYNAMIC_SHADOWS { 4 } else { 2 }
+    let spot = [shelf.x.to_f32(), shelf.y.to_f32(), shelf.width.to_f32(), -shelf.y.to_f32()]
+    for k in 0..CUBE_FACES {
+        let into = aion.scene.Tile { x: whole.x + (k / 3).to_u32() * side, y: whole.y + (k % 3).to_u32() * side, width: side, height: side }
+        let (shadow_view, rect) = (light_shadow.shadow_view(k, near), aion.scene.Tile { y: into.y - shelf.y, ..into })
+        let (own, at, beam) = (aion.world.light.ShadowView_ROW, aion.world.colored_shadows.ColoredShadowParams_ROW, out.rows.len().to_u32())
+        let rows = out.blank(shade.row_count<aion.world.colored_shadows.ColoredShadowParams>().to_u32())
+        rows[at.light_right] = shadow_view[own.across]
+        rows[at.light_up] = shadow_view[own.along]
+        rows[at.light_direction] = [0.0, 0.0, 0.0, 1.0]
+        rows[at.distance_row] = shadow_view[own.toward]
+        rows[at.light_position] = with_w(shadow.position, 1.0)
+        rows[at.center] = [solid.to_f32(), DEPTH_BIAS / SHADOW_NEAR_PLANE, SLOPE_BIAS_TEXELS / side.to_f32(), 0.0]
+        rows[at.map_size] = spot
+        rows[at.face_params] = [side.to_f32(), light_shadow.spread / LightShadowView.new(shadow, seen).spread, side.to_f32() * 0.5 - TILE_BORDER_TEXELS, 0.0]
+        rows[at.clip_rect] = corners(rect)
+        rows[at.scroll] = [0.0, 0.0, 1.0, 0.0]
+        if !w.draw_colored_shadows(0, rect, beam, numbers, .CubeFace(light_shadow, k), mut out) { continue }
+        faces |= 1 << k.to_u32()
+        w.colored_shadows.dirty_tiles.push((inner_tile(into), beam))
+    }
+    w.colored_shadows.local_lights[place].cube_faces = faces
+    faces
+}
+
+fn corners(tile: aion.scene.Tile) -> [f32; 4] { [tile.x.to_f32(), tile.y.to_f32(), (tile.x + tile.width).to_f32(), (tile.y + tile.height).to_f32()] }
+
+fn colored_shadow_rect(k: u32) -> aion.scene.Tile {
+    let tile = aion.world.light.colored_shadow_tile(k)
+    aion.scene.Tile { x: tile.lane(0).to_u32(), y: tile.lane(1).to_u32(), width: tile.lane(2).to_u32(), height: tile.lane(2).to_u32() }
+}
+
+fn hash_visible(mark: u32, seen: u32) -> u32 {
+    let visible = aion.scene.VisibleList { hash: mark }
+    visible.stamp(seen)
+    visible.hash | 1
+}
+
+fn cull_animated_light(c: aion.scene.AnimatedMeshInstances, view: ColoredShadowView, mut room: [u32]) -> u64 {
+    let (count, at) = (0u64, 0u64)
+    while at < c.instances.len() {
+        let near = within(view.sees(bounds_at(c, at, view.eye())), c.instances.len() - at)
+        while near != 0 {
+            room[count] = c.instances[at + near.trailing_zeros().to_u64()]
+            count += 1
+            near &= near - 1
+        }
+        at += SIMD_WIDTH
+    }
+    count
+}

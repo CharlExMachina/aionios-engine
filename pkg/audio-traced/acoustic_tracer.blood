@@ -1,0 +1,114 @@
+namespace aion.audio.traced
+
+const REFLECTION_RAYS: u32 = 2_048
+const MAX_REFLECTION_ORDER: u32 = 3
+const REVERB_RAYS: u32 = 128
+const REMEMBERS: f32 = 0.8
+const FAINT: f32 = 1.0e-9
+const THIN: f32 = 0.001
+
+pub struct AcousticTracer {
+    room: Room
+    seconds: [f32; 6]
+    level: [f32; 6]
+    reverb_samples: Vec<ReverbSample>
+    seed: u32
+    known: u32
+}
+
+pub fn AcousticTracer.new() -> AcousticTracer { AcousticTracer { room: Room.new(), seconds: [0.0; 6], level: [0.0; 6], reverb_samples: [], seed: 0, known: 0 } }
+
+pub fn AcousticTracer.add_mesh(mut s: AcousticTracer, mesh_parts: [MeshPart], materials: [AcousticMaterial]) { s.room.add_mesh(mesh_parts, materials) }
+
+pub fn AcousticTracer.raise(mut s: AcousticTracer, points: [aion.scene.Vertex], indices: [u32], material: AcousticMaterial) {
+    if indices.is_empty() { s.add_mesh([], []) } else { s.add_mesh([MeshPart { points, indices }], [material]) }
+}
+
+pub fn AcousticTracer.fit(mut s: AcousticTracer, mesh: u64, mesh_data: aion.scene.MeshData, material: AcousticMaterial) { s.room.set_mesh(mesh, [MeshPart { points: mesh_data.vertices, indices: mesh_data.indices }], material) }
+
+fn apply_air_absorption(band_gains: [f32; 6], meters: f32) -> [f32; 6] {
+    let left = band_gains
+    for band in 0u32..6 { left[band.to_u64()] *= aion.libm.exp(0.0 - (air_absorption(band) * meters).to_f64() * 2.302585092994046 / 10.0).to_f32() }
+    left
+}
+
+fn Reflection.path(e: Reflection) -> aion.scene.Path { aion.scene.Path { direction: e.toward, distance: e.meters, band_gains: apply_air_absorption(e.band_gains, e.meters) } }
+
+fn middle(band_gains: [f32; 6]) -> f32 {
+    let sum: f32 = 0.0
+    for keep in band_gains { sum += keep }
+    sum / 6.0
+}
+
+fn louder_of(one: Option<Reflection>, other: Option<Reflection>) -> Option<Reflection> {
+    match (one, other) {
+        (.Some(a), .Some(b)) => .Some(if a.loud() >= b.loud() { a } else { b }),
+        (.None, only) => only,
+        (only, .None) => only,
+    }
+}
+
+fn Room.trace_paths(mut r: Room, mut image_source_tree: ImageSourceTree, diffraction_edges: [DiffractionEdge], reverb_samples: [ReverbSample], level: f32, voice: u32, at: [f32; 3], listener: [f32; 3]) -> aion.scene.TracedPaths {
+    let from = r.sounds_from(at, listener)
+    let off = add_scaled(from, listener, -1.0)
+    let clear = r.clear(listener, from)
+    let near_miss = if clear { r.near_edges(diffraction_edges, from, listener) } else { NearMiss.none() }
+    let straight = Reflection { toward: normalize(off), meters: length(off), band_gains: if clear { r.grazing_gains(near_miss, from, listener, [0.0, 0.0]) } else { r.transmission_gains(from, listener) }, bounces: 0 }
+    let ways: Vec<aion.scene.Path> = [straight.path()]
+    if !clear && louder_of(r.diffracted(diffraction_edges, from, listener), r.detour_path(from, listener)) is .Some(diffracted) { ways.push(diffracted.path()) }
+    let line = ways.len()
+    for reflection in image_source_tree.reflections(r, near_miss, from, listener, MAX_REFLECTION_ORDER) { if ways.len() <= MAX_PATHS { ways.push(reflection.path()) } }
+    let feeds = if level > FAINT { unresolved_level(r.spread(reverb_samples, from, if clear { 0.0 } else { middle(straight.band_gains) }), ways[line..], level) } else { 0.0 };
+    .Ways { voice, ways, line, feeds }
+}
+
+fn Room.diffraction_edges(r: Room) -> Vec<DiffractionEdge> {
+    let all: Vec<DiffractionEdge> = []
+    for i in 0..r.ray_scene.previous_instances.len() {
+        let previous_instances = r.ray_scene.previous_instances[i]
+        let rotation_scale = previous_instances.transform.rotation_scale()
+        for edge in r.acoustic_bodies[previous_instances.mesh.to_u64()].edges { all.push(edge.previous_instances(previous_instances.transform.position, rotation_scale).to_diffraction_edge(i.to_u32())) }
+    }
+    all
+}
+
+fn Edge.previous_instances(e: Edge, at: [f32; 3], rotation_scale: aion.scene.RotationScale) -> Edge {
+    Edge { a: add_scaled(at, rotation_scale.put(e.a), 1.0), b: add_scaled(at, rotation_scale.put(e.b), 1.0), left: normalize(rotation_scale.facing(e.left)), right: normalize(rotation_scale.facing(e.right)) }
+}
+
+fn smoothed(was: f32, is: f32, remembers: f32) -> f32 { if was == 0.0 { is } else { was * remembers + is * (1.0 - remembers) } }
+
+fn AcousticTracer.listen(mut s: AcousticTracer, listener: [f32; 3]) {
+    let reverb_time = s.room.reverb_time(listener, REVERB_RAYS, s.seed)
+    let remembers = (s.known.to_f32() / (s.known + 1).to_f32()).min(REMEMBERS)
+    for k in 0u64..6 {
+        if s.known == 0 || reverb_time.seconds[k] > 0.0 { s.seconds[k] = smoothed(s.seconds[k], reverb_time.seconds[k], remembers) }
+        s.level[k] = smoothed(s.level[k], reverb_time.level[k], remembers)
+    }
+    s.reverb_samples = reverb_time.reverb_samples
+    s.seed += 1
+    s.known += 1
+}
+
+fn to_meters(at: aion.scene.Point, unit: f32) -> [f32; 3] { [at.x * unit, at.y * unit, at.z * unit] }
+
+fn transform_in_meters(transform: aion.scene.Transform, unit: f32) -> aion.scene.Transform {
+    let rotation_scale = transform.rotation_scale()
+    let sizes = rotation_scale.sizes
+    for size in mut sizes { size = (size * unit).max(THIN) }
+    aion.scene.Transform.nonuniform(scale(transform.position, unit), rotation_scale.turn(), sizes, transform.tint)
+}
+
+pub fn AcousticTracer.answer(mut s: AcousticTracer, acoustic_query: aion.scene.AcousticQuery) -> Vec<aion.scene.TracedPaths> {
+    let unit = 1.0 / acoustic_query.listener.scale()
+    let listener = to_meters(acoustic_query.listener.position, unit)
+    s.room.ray_scene.stand([aion.scene.AcousticInstance { mesh: previous_instances.mesh, transform: transform_in_meters(previous_instances.transform, unit) } for previous_instances in acoustic_query.instances if previous_instances.transform.rotation_scale().size() > 0.0])
+    if acoustic_query.is_restart { s.known = 0 }
+    s.room.own.clear()
+    s.listen(listener)
+    let image_source_tree = s.room.rows(listener, REFLECTION_RAYS, MAX_REFLECTION_ORDER)
+    let corners = s.room.diffraction_edges()
+    let orders: Vec<aion.scene.TracedPaths> = [.Rings { seconds: s.seconds, level: s.level }]
+    for (voice, from) in acoustic_query.sounds { orders.push(s.room.trace_paths(mut image_source_tree, corners, s.reverb_samples, middle(s.level), voice, to_meters(from, unit), listener)) }
+    orders
+}

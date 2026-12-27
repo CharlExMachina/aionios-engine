@@ -1,0 +1,149 @@
+namespace aion.world
+
+priv const BOUNDS_EPSILON: f32 = 1.001
+
+enum InstanceMovement {
+    Still
+    InstanceShader(InstanceShaderPipelines)
+    Cloth(Vec<u32>)
+    Terrain(TerrainRenderer)
+}
+
+pub struct InstanceShader {
+    pub function: str
+    pub parameter_count: u32
+    pub casts_shadows: bool = false
+    pub reads_terrain: bool = false
+}
+
+@derive(Copy)
+struct InstanceShaderPipelines {
+    parameters: u32
+    shadow_pipeline: bool
+    pipelines: SurfacePipelines
+}
+
+fn InstanceShader.signature(m: InstanceShader) -> str { if aion.world.shader_features.CREATE_TERRAIN && m.reads_terrain { "${m.parameter_count}$TERRAIN_SUFFIX" } else { "${m.parameter_count}" } }
+
+fn InstanceShader.with_vertex_shader(m: InstanceShader, pipeline: aion.scene.Pipeline) -> aion.scene.Pipeline {
+    let blocks = pipeline.uniforms.clone()
+    if m.parameter_count > 0 { blocks.push(uniform_block("instance_params", BufferSlot.InstanceParams.slot(), aion.scene.parts(m.parameter_count, 4))) }
+    let (space, corner) = if pipeline.pass == SCENE_PASS { ("world", "lit") } else if pipeline.fragment == "" { ("world", "shadow") } else if pipeline.pass == COLORED_SHADOW_PASS { ("colored_shadow", "shadow") } else { ("alpha_mask", "shadow") }
+    aion.scene.Pipeline {
+        vertex: "${m.function}.${space}_${m.signature()}.${corner}_vertex"
+        uniforms: blocks
+        vertex_input: .Some(aion.scene.VertexInput { vertices: BufferSlot.Vertices.slot() })
+        ..pipeline.clone()
+    }
+}
+
+fn instance_shader_pipelines(meshes: Vec<Mesh>, mut all: Vec<aion.scene.Pipeline>) -> Vec<InstanceMovement> {
+    if !aion.world.shader_features.HAS_INSTANCE_SHADERS { return [] }
+    let instance_movements: Vec<InstanceMovement> = []
+    let material_layers = meshes_with_material_layers(meshes)
+    for i in 0..meshes.len() {
+        let mesh = meshes[i]
+        let .Some(instance_shader) = mesh.instance_shader else {
+            instance_movements.push(.Still)
+            continue
+        }
+        if aion.world.shader_features.CREATE_TERRAIN && instance_shader.function == TERRAIN_SHADER {
+            instance_movements.push(.Terrain(TerrainRenderer.new(mesh, material_layers[i], mut all)))
+            continue
+        }
+        let first = all.len()
+        let alpha_masked: Option<u32> = if mesh.is_alpha_masked() { .Some(first.to_u32()) } else { .None }
+        if mesh.is_alpha_masked() { all.push(instance_shader.with_vertex_shader(alpha_mask_pipeline())) }
+        let pipeline_index = all.len().to_u32()
+        for fill in surface_pipelines(mesh.shader, mesh.is_alpha_masked(), mesh.visible_sides()) {
+            let pipeline = instance_shader.with_vertex_shader(fill)
+            if mesh.material_maps() != .None { add_material_maps(mut pipeline, mesh.material_maps(), mesh.has_iridescence()) }
+            all.push(pipeline)
+        }
+        let thrown = all.len().to_u32() - CLOSEST_SHADOW_PASS
+        let shadow = instance_shader.casts_shadows && !mesh.transparent
+        if shadow { for map in CLOSEST_SHADOW_PASS..STATIC_LIGHT_SHADOW_PASS { all.push(instance_shader.with_vertex_shader(if mesh.alpha_mask { alpha_masked_caster(shadow_caster(map)) } else { shadow_caster(map) })) } }
+        set_culling(mut all, first, mesh.shows_back_faces())
+        instance_movements.push(.InstanceShader(InstanceShaderPipelines { parameters: instance_shader.parameter_count, shadow_pipeline: shadow, pipelines: SurfacePipelines { pipeline: pipeline_index, has_custom_shader: mesh.shader != "", shadow_caster: thrown, alpha_mask_pipeline: alpha_masked, visible_sides: mesh.visible_sides(), texture_maps: mesh.material_maps(), features: mesh.uses(), reflective_roughness: mesh.reflective_roughness(), material_layers: material_layers[i] } }))
+    }
+    instance_movements
+}
+
+fn InstanceShaderPipelines.row(w: InstanceShaderPipelines, numbers: u32, shader_instances: aion.scene.InstanceShaderInstances) -> Option<u32> { if w.parameters > 0 { .Some(numbers + shader_instances.first_row) } else { .None } }
+
+fn World.is_moved_by(w: World, mesh_index: u32, numbers: u64) -> bool {
+    if mesh_index.to_u64() >= w.instance_movements.len() { return false }
+    match w.instance_movements[mesh_index.to_u64()] {
+        .InstanceShader(pipelines) => pipelines.parameters.to_u64() == numbers
+        .Still | .Cloth(_) | .Terrain(_) => false
+    }
+}
+
+pub fn World.draw_animated_instances(
+    mut w: World,
+    mesh: u32,
+    count: u64,
+    parameters: [f32],
+    bounds: [f32; 4],
+) {
+    if !w.is_moved_by(mesh, parameters.len()) { return w.set_error("Mesh $mesh was drawn with ${parameters.len()} parameters. Its instance shader has to take as many") }
+    if !(bounds[3] >= 0.0) { return w.set_error("Mesh $mesh was drawn with bounds of the radius ${bounds[3]}") }
+    if count == 0 { return }
+    w.shader_instances.push(aion.scene.InstanceShaderInstances { mesh: mesh, count, first_row: w.instance_parameters.len().to_u32(), sphere: bounds })
+    for i in 0..parameters.len() {
+        if i % 4 == 0 { w.instance_parameters.push([0.0; 4]) }
+        let last = w.instance_parameters.len() - 1
+        w.instance_parameters[last][i % 4] = parameters[i]
+    }
+}
+
+pub fn Mesh.bounding_sphere(f: Mesh, count: u32, function: (u32) -> aion.shaders.scene.Transform) -> [f32; 4] requires count > 0 {
+    let own = aion.scene.sphere(f.vertices.view_of())
+    let spheres: Vec<[f32; 4]> = []
+    let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for i in 0..count {
+        let sphere = aion.shaders.scene.world_sphere(std.simd.f32x4.from_array(own), function(i)).to_array()
+        for k in 0u64..3 {
+            low[k] = low[k].min(sphere[k] - sphere[3])
+            high[k] = high[k].max(sphere[k] + sphere[3])
+        }
+        spheres.push(sphere)
+    }
+    let (middle, reach) = (add_scaled(add_scaled([0.0; 3], low, 0.5), high, 0.5), 0.0f32)
+    for sphere in spheres {
+        let off = add_scaled([sphere[0], sphere[1], sphere[2]], middle, -1.0)
+        reach = reach.max(dot(off, off).sqrt() + sphere[3])
+    }
+    with_w(middle, reach * BOUNDS_EPSILON)
+}
+
+fn single_sphere(sphere: [f32; 4], eye: [f32; 3]) -> Spheres { Spheres { x: all(sphere[0] - eye[0]), y: all(sphere[1] - eye[1]), z: all(sphere[2] - eye[2]), size: all(sphere[3]) } }
+
+fn World.draw_instance_shader_casters(w: World, on: ShadowView, numbers: u32, frustum: CasterFrustum, mut out: aion.scene.Frame) -> bool {
+    if !aion.world.shader_features.HAS_INSTANCE_SHADERS { return false }
+    let any = false
+    for shader_instances in w.shader_instances {
+        let .InstanceShader(pipelines) = w.instance_movements[shader_instances.mesh.to_u64()] else { continue }
+        if !pipelines.shadow_pipeline || w.full_detail_pieces.each[shader_instances.mesh.to_u64()].sphere[3] < on.cascade.small() || !on.cascade.near(on.light, shader_instances.sphere) || frustum.reaches(single_sphere(shader_instances.sphere, frustum.camera_position)) == 0 { continue }
+        let geometry = aion.scene.DrawGeometry.InstanceShader { mesh: shader_instances.mesh, count: shader_instances.count }
+        if pipelines.row(numbers, shader_instances) is .Some(own) { draw_shadow_caster(on, pipelines.pipelines.shadow_caster, [on.block, own], geometry, mut out) } else { draw_shadow_caster(on, pipelines.pipelines.shadow_caster, [on.block], geometry, mut out) }
+        any = true
+    }
+    any
+}
+
+fn World.queue_instance_shader_draws(mut w: World, culling_view: CullingView, numbers: u32, materials: u32, tracks: bool) {
+    for i in 0..w.shader_instances.len() {
+        let one = single_sphere(w.shader_instances[i].sphere, culling_view.eye)
+        let seen = culling_view.sees(one) & 1
+        if seen != 0 && culling_view.hidden(one, seen) == 0 { w.depth_sort_queue.push_visible(i.to_u32(), seen, one.off(culling_view.forward)) }
+    }
+    w.depth_sort_queue.prefix_sum()
+    for i in w.depth_sort_queue.order {
+        let shader_instances = w.shader_instances[i.to_u64()]
+        let .InstanceShader(pipelines) = w.instance_movements[shader_instances.mesh.to_u64()] else { continue }
+        if tracks && pipelines.pipelines.visible_sides == 0 { w.history.moved_transparents.push(i) }
+        let geometry = aion.scene.DrawGeometry.InstanceShader { mesh: shader_instances.mesh, count: shader_instances.count }
+        w.add_draw_item(DrawItem { pipelines: pipelines.pipelines, materials: materials + shader_instances.mesh * aion.world.light.MATERIALS_PER_MESH, instance_params: pipelines.row(numbers, shader_instances), geometry, depth: culling_view.far(shader_instances.sphere) })
+    }
+}

@@ -1,0 +1,195 @@
+namespace aion.world
+
+priv const SPECTRUM_SHADER: str = "aion.world.spectrum"
+priv const WAVE_MIP_LEVELS: u32 = 10
+priv const FIRST_MIP_COMPUTE: u32 = 3
+priv const BAND_COMPUTE_SHADERS: u32 = FIRST_MIP_COMPUTE + WAVE_MIP_LEVELS
+priv const GRID_WIDTH: u32 = 320
+priv const GRID_HEIGHT: u32 = 480
+priv const WAVE_BUFFER_SIZE: u64 = 1048576
+priv const STREAMS_PER_BAND: u32 = 3
+priv const LAKE_CASCADES: u32 = if aion.world.shader_features.LAKE_TYPE { 1 } else { 0 }
+priv const SEA_CASCADES: u32 = if aion.world.shader_features.SEA_TYPE { 1 } else { 0 }
+const WAVE_CASCADES: u32 = LAKE_CASCADES + 2 * SEA_CASCADES
+priv const WATER_KINDS: u32 = LAKE_CASCADES + SEA_CASCADES
+const WATER_SIMULATIONS: u32 = if aion.world.shader_features.DRAW_WATER { WATER_KINDS + WAVE_CASCADES * BAND_COMPUTE_SHADERS } else { 0 }
+
+struct WaterSimulation {
+    mesh: u32 = 0
+    pipelines: [u32; 2] = [0; 2]
+    first: u32 = 0
+    streams: u32 = 0
+    wind: [f32; 2] = [0.0; 2]
+    uploaded: [Option<[f32; 2]>; 2] = [.None; 2]
+    components: Vec<(WaterBody, Water)> = []
+    drawn_tick: u64 = 0
+}
+
+struct WaterGrid {
+    vertices: Vec<aion.scene.Vertex> = []
+    indices: Vec<u32> = []
+}
+
+fn WaterGrid.build(mut g: WaterGrid) {
+    g.vertices.reserve((GRID_WIDTH + 1).to_u64() * (GRID_HEIGHT + 1).to_u64())
+    g.indices.reserve(GRID_WIDTH.to_u64() * GRID_HEIGHT.to_u64() * 6)
+    for j in 0u32..GRID_HEIGHT + 1 {
+        let t = j.to_f32() / GRID_HEIGHT.to_f32()
+        for i in 0u32..GRID_WIDTH + 1 {
+            let u = i.to_f32() / GRID_WIDTH.to_f32()
+            g.vertices.push(aion.scene.Vertex { position: [u, 0.0, t], normal: [0.0, 1.0, 0.0], uv: [u, t], color: [255; 4] })
+            if j == GRID_HEIGHT || i == GRID_WIDTH { continue }
+            let v = j * (GRID_WIDTH + 1) + i
+            let next = v + GRID_WIDTH + 1
+            for k in [v, next, v + 1, v + 1, next, next + 1] { g.indices.push(k) }
+        }
+    }
+}
+
+fn WaterGrid.mesh(g: WaterGrid) -> aion.scene.Mesh from { g } {
+    aion.scene.Mesh { texture: .None, vertices: g.vertices.view_of(), indices: g.indices.view_of(), skin: .None, double_sided: true, full: true }
+}
+
+priv fn source_rows_binding(buffer_index: u32) -> aion.scene.StorageBinding {
+    aion.scene.StorageBinding { name: "source_rows", slot: aion.world.spectrum.SpectrumBuffers.SourceRows.slot(), buffer: buffer_index }
+}
+
+priv fn band_compute(name: str, from_row: u32, target: u32) -> aion.scene.ComputeShader {
+    aion.scene.ComputeShader {
+        before_pass: 0
+        shaders: SPECTRUM_SHADER
+        name: name.clone()
+        uniforms: [table<aion.world.spectrum.SpectrumParams>("control", aion.world.spectrum.SpectrumBuffers.Control.slot())]
+        reads: [source_rows_binding(from_row)]
+        writes: [aion.scene.StorageBinding { name: "destination", slot: aion.world.spectrum.SpectrumBuffers.Destination.slot(), buffer: target }]
+    }
+}
+
+priv fn wave_passes(buffer_index: u32, maps: u32, mut compute_shaders: Vec<aion.scene.ComputeShader>) {
+    let scratch = buffer_index + 1
+    let result = buffer_index + 2
+    compute_shaders.push(band_compute("phases_compute", buffer_index, result))
+    compute_shaders.push(band_compute("rows_compute", result, scratch))
+    compute_shaders.push(band_compute("rows_compute", scratch, result))
+    for level in 0u32..WAVE_MIP_LEVELS {
+        let side = std.num.min(8u32, WAVE_TEXTURE_SIZE >> level)
+        let step = aion.scene.ComputeShader {
+            before_pass: 0
+            shaders: SPECTRUM_SHADER
+            name: if level == 0 { "slopes_compute" } else { "downsample_compute" }
+            workgroup_size: [side, side]
+            storage_textures: [
+                aion.scene.StorageTexture { name: "slopes", slot: aion.world.spectrum.SpectrumTextures.Slopes.slot(), target: aion.scene.level_of(maps, level) }
+                aion.scene.StorageTexture { name: "spread", slot: aion.world.spectrum.SpectrumTextures.Spread.slot(), target: aion.scene.level_of(maps + 1, level) }
+            ]
+        }
+        if level == 0 { step.reads.push(source_rows_binding(result)) }
+        else {
+            step.textures = [
+                read("prior", aion.world.spectrum.SpectrumTextures.Prior.slot(), aion.scene.level_of(maps, level - 1))
+                read("squares", aion.world.spectrum.SpectrumTextures.Squares.slot(), aion.scene.level_of(maps + 1, level - 1))
+            ]
+        }
+        compute_shaders.push(move step)
+    }
+}
+
+fn WaterSimulation.of(s: Assets, graph: aion.scene.RenderGraph) -> WaterSimulation {
+    let faces = if aion.world.shader_features.BLEND_SHAPES { s.blend_shapes.blend_shapes[0].changes.len().to_u32() } else { 0 }
+    let measured = if aion.world.shader_features.LOAD_IES && !s.profiles.rows.is_empty() { if aion.world.shader_features.HAS_REFLECTIONS { 2 } else { 1 } } else { 0 }
+    let land: u32 = if aion.world.shader_features.CREATE_TERRAIN && !s.blend_shapes.create_terrain[0].heights.is_empty() { 1 } else { 0 }
+    let marks: u32 = if aion.world.shader_features.ADD_DECAL && !s.decal_atlases.is_empty() { 1 } else { 0 }
+    let first = graph.pipelines.len().to_u32() + SPARK_PIPELINES
+    let joined = if graph.parts is .Some(parts) { parts.pipelines.len().to_u32() + SPARK_PIPELINES } else { first }
+    WaterSimulation { mesh: s.meshes.len().to_u32(), pipelines: [first, joined], first: faces, streams: WEIGHT_ROWS + marks + measured + land + if faces == 0 { 0 } else { faces + 2 } }
+}
+
+priv fn fft_column_pass(shadow_view: u32, column: u32) -> aion.scene.ComputeShader {
+    aion.scene.ComputeShader {
+        before_pass: 0
+        shaders: SPECTRUM_SHADER
+        name: "column_compute"
+        uniforms: [table<aion.world.spectrum.SpectrumParams>("control", aion.world.spectrum.SpectrumBuffers.Control.slot())]
+        textures: [aion.scene.TextureBinding { name: "suns", slot: aion.world.spectrum.SpectrumTextures.Suns.slot(), from: .DataTexture(shadow_view), sample_type: .Unfiltered }]
+        storage_textures: [aion.scene.StorageTexture { name: "column", slot: aion.world.spectrum.SpectrumTextures.Column.slot(), target: column }]
+    }
+}
+
+fn has_water(sea: bool) -> bool { if sea { aion.world.shader_features.SEA_TYPE } else { aion.world.shader_features.LAKE_TYPE } }
+
+fn start_band(sea: bool) -> u32 { if sea { LAKE_CASCADES } else { 0 } }
+
+fn WaterSimulation.prepare(t: WaterSimulation, shadow_view: u32, mut targets: Vec<aion.scene.RenderTarget>, mut compute_shaders: Vec<aion.scene.ComputeShader>, mut pipelines: Vec<aion.scene.Pipeline>) {
+    let columns = targets.len().to_u32()
+    let early: Vec<aion.scene.ComputeShader> = []
+    for i in 0u32..WATER_KINDS {
+        early.push(fft_column_pass(shadow_view, targets.len().to_u32()))
+        targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Fixed { width: 16, height: 64 } })
+    }
+    let base = targets.len().to_u32()
+    for band in 0u32..WAVE_CASCADES {
+        for _ in 0..2 { targets.push(aion.scene.RenderTarget { format: .Rgba16Float, size: .Fixed { width: WAVE_TEXTURE_SIZE, height: WAVE_TEXTURE_SIZE }, extra_mip_levels: WAVE_MIP_LEVELS - 1 }) }
+        wave_passes(t.streams + band * STREAMS_PER_BAND, base + band * 2, mut early)
+    }
+    let pass = pipelines[SKY_PIPELINE.to_u64()].pass
+    for sea in [false, true] {
+        if !has_water(sea) { continue }
+        let band = start_band(sea)
+        let first = t.streams + band * STREAMS_PER_BAND + 2
+        let at = base + band * 2
+        let second = if sea { at + 2 } else { at }
+        let pipeline = lit_pipeline("aion.world.water", "waves_fragment", false)
+        pipeline.pass = pass
+        pipeline.vertex = "waves_vertex"
+        pipeline.cull_back = false
+        pipeline.vertex_input = .Some(aion.scene.VertexInput { vertices: BufferSlot.Vertices.slot() })
+        pipeline.buffers = [
+            aion.scene.BufferBinding { slot: BufferSlot.Weights.slot(), buffer: first }
+            aion.scene.BufferBinding { slot: BufferSlot.DeformedVertices.slot(), buffer: if sea { first + STREAMS_PER_BAND } else { first } }
+        ]
+        pipeline.uniforms = [frame(), table<aion.world.water.WaterParams>("batch", BufferSlot.Batch.slot())]
+        pipeline.textures[0] = waves_texture("base_color_map", TextureSlot.BaseColorMap.slot(), at)
+        pipeline.textures.push(waves_texture("variance", aion.world.water.WaterTextureSlot.Variance.slot(), at + 1))
+        pipeline.textures.push(waves_texture("ripples", aion.world.water.WaterTextureSlot.Ripples.slot(), second))
+        pipeline.textures.push(waves_texture("creases", aion.world.water.WaterTextureSlot.Creases.slot(), second + 1))
+        pipeline.textures.push(read("bottom", aion.world.water.WaterTextureSlot.Bottom.slot(), OVERHEAD_DEPTH_PASS))
+        pipeline.textures.push(seen("column", aion.world.water.WaterTextureSlot.Column.slot(), columns + band, SamplerSlot.Bilinear.slot(), false))
+        pipeline.textures.push(aion.scene.TextureBinding {
+            name: "response"
+            slot: aion.world.water.WaterTextureSlot.Response.slot()
+            from: .DataTexture(shadow_view + 1)
+            sample_type: .Unfiltered
+            sampler: .Some(aion.scene.Sampler { slot: SamplerSlot.Bilinear.slot() })
+        })
+        pipeline.textures.push(aion.scene.TextureBinding {
+            name: "detail"
+            slot: aion.world.water.WaterTextureSlot.Detail.slot()
+            from: .DataTexture(shadow_view + 2 + band)
+            sample_type: .Unfiltered
+            sampler: .Some(anisotropic_sampler())
+        })
+        pipelines.push(move pipeline)
+    }
+    let late: Vec<aion.scene.ComputeShader> = []
+    for compute_shader in move std.mem.take(mut compute_shaders) { if compute_shader.before_pass == 0 { compute_shaders.push(move compute_shader) } else { late.push(move compute_shader) } }
+    compute_shaders.append_move(early)
+    compute_shaders.append_move(late)
+}
+
+priv fn waves_texture(name: str, slot: u64, target_index: u32) -> aion.scene.TextureBinding {
+    aion.scene.TextureBinding { name: name.clone(), slot, from: .RenderTarget(target_index), sampler: .Some(anisotropic_sampler()) }
+}
+
+fn WaterSimulation.run(t: WaterSimulation, band: u32, tick: u64, hz: u32, mut out: aion.scene.Frame) {
+    let slot = t.streams + band * STREAMS_PER_BAND
+    out.growing_buffers.push((slot, WAVE_ROWS * 4))
+    out.growing_buffers.push((slot + 1, WAVE_BUFFER_SIZE))
+    out.growing_buffers.push((slot + 2, WAVE_BUFFER_SIZE))
+    let compute_shader = t.first + WATER_KINDS + band * BAND_COMPUTE_SHADERS
+    for i in 0u32..FIRST_MIP_COMPUTE {
+        let phase = if i == 0 { tick.to_f32() * (60.0 / hz.to_f32()) } else if i == 1 { 8.0 } else { 64.0 }
+        let data = out.uniform_block([[phase, 0.0, 0.0, 0.0]])
+        out.run(compute_shader + i, [data], .Groups { wide: WAVE_TEXTURE_SIZE, high: 64 })
+    }
+    for i in 0u32..WAVE_MIP_LEVELS { out.run(compute_shader + FIRST_MIP_COMPUTE + i, [], .Groups { wide: WAVE_TEXTURE_SIZE >> i, high: WAVE_TEXTURE_SIZE >> i }) }
+}

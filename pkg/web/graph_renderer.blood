@@ -1,0 +1,314 @@
+namespace aion.web
+
+struct DrawPipeline { pass: u64, graph_pipeline: GraphPipeline, pipeline_pair: PipelinePair, descriptor: PipelineDescriptor, rows: Vec<u32>, textures: Vec<TextureSource>, idle: bool, closed: bool }
+
+@derive(Copy)
+struct ScreenPass { pipeline_index: u64, faces: [u64; 4] }
+
+struct GraphRenderer {
+    layout: aion.scene.GraphLayout
+    passes: Vec<aion.scene.RenderPass>
+    targets: Vec<aion.scene.RenderTarget>
+    pipelines: Vec<DrawPipeline>
+    screen_passes: Vec<ScreenPass>
+    variants: aion.scene.PipelineVariants
+    exact: Vec<PipelinePair>
+    asked: Vec<aion.scene.VariantKey>
+    is_drawn: bool
+    sprite_indices: aion.wasm.Ref
+    index_buffers: Vec<u32>
+    has_skinning: bool
+    uses_history: Vec<bool>
+    compute_nodes: Vec<ComputeNode>
+}
+
+fn texture_source(from: aion.scene.TextureSource, pictures: [aion.scene.RenderTarget]) -> TextureSource {
+    match from {
+        .Texture(i) => .Texture(i)
+        .DataTexture(i) => .FrameBindGroup(i)
+        .RenderTarget(i) => if pictures[i.to_u64()].keeps_previous { .Now(i) } else { .Picture(i) }
+        .PreviousFrame(i) => .Before(i)
+        .Mesh => .Mesh
+        .Material(i) => .Worn(i)
+    }
+}
+
+fn buffer_sources(graph: aion.scene.RenderGraph, pipeline: aion.scene.Pipeline, streams: bool) -> Vec<(u32, BufferSource)> {
+    let gives: Vec<(u32, BufferSource)> = if streams { [(buffer_binding.slot.to_u32(), if !buffer_binding.table { BufferSource.Stream(buffer_binding.buffer) } else if graph.buffers[buffer_binding.buffer.to_u64()].dynamic { .FragmentData(buffer_binding.buffer) } else { .MaterialTable(buffer_binding.buffer) }) for buffer_binding in pipeline.buffers] } else { [] }
+    let .Some(vertex_input) = pipeline.vertex_input else { return gives }
+    gives.push((vertex_input.vertices.to_u32(), .Vertices))
+    if vertex_input.instances is .Some(slot) { gives.push((slot.to_u32(), match vertex_input.source { .None => .Instances, .Some(.Skinned { .. }) => .SkinnedInstances, .Some(.Animated { .. }) | .Some(.StaticBatch { .. }) => .VisibleInstances })) }
+    match vertex_input.source {
+        .Some(.Skinned { influences, bones }) => for each in [(influences.to_u32(), BufferSource.SkinWeights), (bones.to_u32(), .Bones)] { gives.push(each) }
+        .Some(.Animated { influences, animated_instances, clips }) => for each in [(influences.to_u32(), BufferSource.SkinWeights), (animated_instances.to_u32(), .AnimatedInstances), (clips.to_u32(), .Clips)] { gives.push(each) }
+        .Some(.StaticBatch { shelf }) => gives.push((shelf.to_u32(), .StaticBatch))
+        .None => {}
+    }
+    gives
+}
+
+fn sample_count(passes: [aion.scene.RenderPass], target_index: u32, samples: u32) -> u32 { if passes.any({ pass => pass.multisampled && pass.depth_target == .Some(target_index) }) { samples } else { 1 } }
+
+fn GpuContext.texture_entries(mut d: GpuContext, graph: aion.scene.RenderGraph, passes: [aion.scene.RenderPass], all: [aion.scene.TextureBinding]) -> (Vec<BindingEntry>, Vec<aion.shade.TextureConversion>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (binding_entries, texture_conversions): (Vec<BindingEntry>, Vec<aion.shade.TextureConversion>) = ([], [])
+    for texture_binding in all {
+        let sample_type: TextureSampleType = if texture_binding.sampler is .Some(sampler) { sample_type(sampler) } else if texture_binding.is_integer(graph) { .Uint } else { .Exact }
+        if texture_binding.from is .RenderTarget(i) && sample_count(passes, i, d.targets.samples) > 1 {
+            texture_conversions.push(.Samples(texture_binding.name.clone()))
+            sample_type = .Many
+        }
+        let sampler_binding: Option<SamplerBinding> = if texture_binding.sampler is .Some(wanted) { .Some(d.bind_groups.sampler(mut d.resources, wanted, d.pipelines.bare)?) } else { .None }
+        binding_entries.push(BindingEntry { slot: texture_binding.slot.to_u32(), from: texture_source(texture_binding.from, graph.render_targets), sample_type, sampler_binding, light: texture_binding.sample_type == .Float })
+    }
+    (binding_entries, texture_conversions)
+}
+
+fn DrawPipeline.new(mut d: GpuContext, graph: aion.scene.RenderGraph, passes: [aion.scene.RenderPass], pipeline: aion.scene.Pipeline, streams: bool) -> DrawPipeline needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let pass = passes[pipeline.pass.to_u64()]
+    let (binding_entries, texture_conversions) = d.texture_entries(graph, passes, pipeline.textures)?
+    let slots: Vec<UniformSlot> = []
+    for k in 0..pipeline.uniforms.len() { slots.push(UniformSlot { slot: pipeline.uniforms[k].slot.to_u32(), rows: pipeline.uniforms[k].rows, at: .Some(k) }) }
+    if pipeline.display is .Some(display) {
+        slots.push(UniformSlot { slot: display.signal.to_u32(), rows: 1, at: .None })
+        if display.overlay is .Some(slot) { binding_entries.push(read(slot, .Overlay)) }
+    }
+    let cast = is_shadow_pass(pass, graph.render_targets)
+    let nearer: CompareFunction = if pass.reversed_z { .GreaterEqual } else { .LessEqual }
+    let into: Option<TextureKind> = if cast { .None } else { .Some(match pass.target { .Screen => .Light, .Overlay => .Color, .RenderTarget(i) => texture_kind(graph.render_targets[i.to_u64()].format) }) }
+    let texture = [binding_entry.from for binding_entry in binding_entries]
+    let glass = pipeline.surface.is_transparent()
+    let halves = glass && !d.gpu.supports_dual_source
+    if halves { texture_conversions.push(.Tint) }
+    let rule: CompareFunction = if pipeline.surface == .Prepass { .Equal } else if pipeline.surface == .ClearDepth { .Always } else if pipeline.depth { nearer } else { .Always }
+    let (vertex, fragment) = aion.web.page.entries(pipeline)
+    let (descriptor, graph_pipeline) = d.graph_pipeline(PipelineDescriptor {
+        vertex
+        fragment
+        into
+        blend: if halves { .Tint } else if glass { .Glass } else if pipeline.surface == .ColoredShadow { .Stain } else if pipeline.blend { .Premultiplied } else { .Off }
+        depth_stencil_state: if pass.depth { .Some(DepthStencilState { kind: if cast { .DepthTexture } else { .Depth }, compare: rule, writes: pipeline.depth && pipeline.surface != .Prepass && !glass, depth_clamp: pass.depth_clamp }) } else { .None }
+        samples: if pass.multisampled { d.targets.samples } else { 1 }
+        cull: if pipeline.surface == .TransparentBack { .ScreenPass } else if pipeline.surface == .TransparentFront || pipeline.cull_back { .Back } else { .Neither }
+        cuts: pipeline.surface == .AlphaMasked
+        mask: pipeline.surface == .DepthMask
+        still: pipeline.is_still()
+        texture_conversions
+        uses: pipeline.all_features()
+    }, move binding_entries, move slots, buffer_sources(graph, pipeline, streams))?
+    DrawPipeline { pass: pipeline.pass.to_u64(), graph_pipeline, pipeline_pair: d.pipelines.request_pair(descriptor), descriptor, rows: [block.rows for block in pipeline.uniforms], textures: texture, idle: pipeline.disabled, closed: pipeline.is_closed }
+}
+
+fn GpuContext.index_buffer(mut d: GpuContext, index_buffers: [[u32]]) -> (aion.wasm.Ref, Vec<u32>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (offsets, whole): (Vec<u32>, u64) = ([], 0)
+    for net in index_buffers {
+        offsets.push(whole.to_u32())
+        whole += net.len()
+    }
+    if whole == 0 { return (aion.wasm.NOTHING, offsets) }
+    let range = d.resources.open(whole * 4, INDICES)?
+    for i in 0..index_buffers.len() { range.write(offsets[i].to_u64() * 4, .Words(index_buffers[i]))? }
+    (range.close()?, offsets)
+}
+
+fn GpuContext.add_data_texture(mut d: GpuContext, texture: aion.scene.DataTexture, colors: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (shrinks, size) = (texture.texels is .Color(_), (texture.width, texture.height))
+    let image = d.resources.image(if shrinks { .Color } else { .Cover }, size, if shrinks { mips(size) } else { 1 }, 1, COPY_TARGET_TEXTURE + TEXTURE_BINDING + if shrinks { RENDER_ATTACHMENT } else { 0.0 }, colors)?
+    d.frame_bind_groups.push(RenderTargetImage { image, view: d.resources.view(image)?, light: if colors { d.resources.color_view(image)? } else { aion.wasm.NOTHING }, size, shrinks })
+    d.write_data_texture(d.frame_bind_groups.len() - 1, texture.bytes())?
+}
+
+fn GpuContext.write_data_texture(mut d: GpuContext, at: u64, texels: [u8]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let sheet = d.frame_bind_groups[at]
+    d.gpu.ui(sheet.image, sheet.size, texels)?
+    if sheet.shrinks { d.mips.request(sheet.image, sheet.size, Kind { colors: !sheet.light.is_none(), holes: false }) }
+}
+
+fn GraphRenderer.new(mut d: GpuContext, graph: aion.scene.RenderGraph, textures: u64, numbers: [bool], joints: [u32]) -> GraphRenderer needs { aion.wasm.Browser, aion.scene.ComputeSupport, Streams } fails { aion.wasm.Thrown } {
+    let layout = graph.outline(textures, joints, uses_storage_buffers()) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    let passes = graph.sampled(d.targets.samples)
+    let (pipelines, screen_pass): (Vec<DrawPipeline>, Vec<ScreenPass>) = ([], [])
+    let turning = Vec.filled(passes.len() + 1, false)
+    for i in 0..graph.pipelines.len() {
+        let pipeline = DrawPipeline.new(mut d, graph, passes, graph.pipelines[i], uses_storage_buffers())?
+        if graph.pipelines[i].display.is_some() { screen_pass.push(ScreenPass { pipeline_index: i, faces: d.output_pipelines(pipeline.descriptor) }) }
+        if graph.uses_previous_frame(graph.pipelines[i].textures) { turning[if graph.pipelines[i].display.is_some() { passes.len() } else { pipeline.pass }] = true }
+        pipelines.push(pipeline)
+    }
+    for i in 0..graph.data_textures.len() { d.add_data_texture(graph.data_textures[i], graph.data_textures[i].texels is .Color(_) && !numbers[textures + i])? }
+    d.storage_buffers.open(mut d.resources, graph, uses_storage_buffers())?
+    let (net, index_buffers) = d.index_buffer(graph.index_buffers)?
+    let compute_nodes: Vec<ComputeNode> = []
+    if graph.traces_rays() {
+        let limit = d.gpu.limit(.maxStorageBuffersPerShaderStage)?.to_u64()
+        d.storage_buffers.missing = graph.compute_shaders.any({ k => k.ray_tracing && k.reads.len() + k.writes.len() + aion.rays.RAY_TRACING_SLOTS.len > limit })
+        if !d.storage_buffers.missing {
+            d.storage_buffers.bvh_scenes.push(aion.rays.BvhScene.new(graph))
+            d.storage_buffers.bvh_buffers = [GrowingBuffer.new(STORAGE_USAGE) for _ in 0..aion.rays.RAY_TRACING_SLOTS.len]
+        }
+    }
+    if aion.scene.ComputeSupport.are_kept() { for i in 0..graph.compute_shaders.len() { compute_nodes.push(d.compute_node(graph, passes, compute_nodes, i)?) } }
+    let variants = aion.scene.PipelineVariants.new(graph)
+    let exact: Vec<PipelinePair> = [PipelinePair { faces: [0; 2] } for _ in pipelines.len()..variants.slots()]
+    GraphRenderer { layout, passes, targets: graph.render_targets.clone(), pipelines, screen_passes: screen_pass, variants, exact, asked: [], is_drawn: false, sprite_indices: net, index_buffers, has_skinning: graph.pipelines.any({ pipeline => pipeline.vertex_input is .Some(aion.scene.VertexInput { source: .Some(_), .. }) }), uses_history: turning, compute_nodes }
+}
+
+fn GraphRenderer.has_history(l: GraphRenderer) -> bool { l.targets.any({ target => target.keeps_previous }) }
+
+fn GraphRenderer.key(l: GraphRenderer, d: GpuContext, run: u64) -> u64 { if l.uses_history[run] && d.targets.history_index == 1 { l.uses_history.len() + FIXED_PASSES + run } else { run } }
+
+fn GraphRenderer.has_overlay(l: GraphRenderer) -> bool { l.passes.any({ pass => pass.target is .Overlay }) }
+
+fn GraphRenderer.is_read(l: GraphRenderer, frame: aion.scene.Frame, target_index: u32) -> bool needs { aion.scene.ComputeSupport } {
+    if aion.scene.ComputeSupport.are_kept() && frame.dispatches.any({ dispatch_node => l.compute_nodes[dispatch_node.compute_shader.to_u64()].compute_shader.samples_target(target_index) }) { return true }
+    frame.draws.any({ draw => l.pipelines[l.variants.paint(draw)].textures.any({ from => from == .Picture(target_index) }) })
+}
+
+fn GraphRenderer.is_screen_pass(l: GraphRenderer, pass: u64) -> bool { l.screen_passes.any({ screen_pass => l.pipelines[screen_pass.pipeline_index].pass == pass }) }
+
+fn GraphRenderer.pass_end(l: GraphRenderer, frame: aion.scene.Frame, pass: u64, first: u64) -> u64 {
+    let end = first
+    while end < frame.draws.len() && l.pipelines[frame.draws[end].pipeline.to_u64()].pass == pass { end += 1 }
+    end
+}
+
+fn OutputPassOptions.front_kind(w: OutputPassOptions) -> TextureKind { if w.lit { .Light } else if w.fxaa { w.output_mode.fxaa_color_kind() } else { w.output_mode.canvas_kind() } }
+
+fn GraphRenderer.pipeline_pair(l: GraphRenderer, seat: u64) -> PipelinePair { if seat < l.pipelines.len() { l.pipelines[seat].pipeline_pair } else { l.exact[seat - l.pipelines.len()] } }
+
+fn GraphRenderer.pipelines_of(l: GraphRenderer, d: GpuContext, options: OutputPassOptions, seats: Vec<u64>) -> Vec<u64> {
+    let needs: Vec<u64> = []
+    for seat in seats {
+        let pipeline = l.pipelines[l.variants.owner(seat)]
+        if pipeline.idle { continue }
+        if l.screen_passes.find({ screen_pass => screen_pass.pipeline_index == seat }) is .Some(screen_pass) { needs.push(screen_pass.faces[format_index(options.front_kind())]) }
+        if l.is_screen_pass(pipeline.pass) { continue }
+        let pipeline_pair = l.pipeline_pair(seat)
+        needs.push(pipeline_pair.faces[0])
+        if pipeline_pair.then is .Some(then) { needs.push(then) }
+        if !pipeline.closed && d.meshes.has_double_sided() { needs.push(pipeline_pair.faces[1]) }
+    }
+    needs
+}
+
+fn GraphRenderer.needed_pipelines(l: GraphRenderer, d: GpuContext, options: OutputPassOptions) -> Vec<u64> needs { aion.scene.ComputeSupport } {
+    let wanted = l.requested_pipelines(d, options)
+    wanted.append_move(l.pipelines_of(d, options, [seat for seat in 0..l.variants.slots() if l.variants.is_made(seat)]))
+    if aion.scene.ComputeSupport.are_kept() { for compute_node in l.compute_nodes { wanted.push(compute_node.graph_pipeline.pipelines[0]) } }
+    wanted
+}
+
+fn GraphRenderer.requested_pipelines(l: GraphRenderer, d: GpuContext, options: OutputPassOptions) -> Vec<u64> { l.pipelines_of(d, options, [variant.slot for variant in l.asked]) }
+
+fn GraphRenderer.is_compiling(l: GraphRenderer) -> bool { !l.asked.is_empty() }
+
+fn GraphRenderer.ask(mut l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame) -> bool {
+    if l.is_compiling() { return false }
+    l.asked = if l.is_drawn { l.variants.next_variants(frame) } else { l.variants.now(frame, false) }
+    for variant in l.asked {
+        if variant.slot < l.pipelines.len() { continue }
+        l.exact[variant.slot - l.pipelines.len()] = d.pipelines.request_pair(PipelineDescriptor { uses: variant.features, ..l.pipelines[variant.pipeline].descriptor.clone() })
+    }
+    l.is_compiling()
+}
+
+fn GraphRenderer.request_pipelines(mut l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame, options: OutputPassOptions) -> bool {
+    let fresh = l.ask(mut d, frame)
+    if !l.is_drawn || !d.pipelines.is_missing_any(l.requested_pipelines(d, options)) {
+        l.variants.mark_ready(l.asked)
+        l.asked.clear()
+    }
+    fresh
+}
+
+fn GraphRenderer.pipeline_index(l: GraphRenderer, meshes: MeshStore, draw: aion.scene.DrawCall, front: TextureKind) -> u64 {
+    if l.screen_passes.find_index({ screen_pass => screen_pass.pipeline_index == l.variants.paint(draw) }) is .Some(at) { return l.screen_passes[at].faces[format_index(front)] }
+    let open = match draw.geometry {
+        .Vertices { .. } | .Indexed { .. } => false
+        .InstanceShader { mesh, .. } | .Instances { mesh, .. } | .Skinned { mesh, .. } | .Animated { mesh, .. } | .StaticBatch { mesh, .. } => meshes.ranges[mesh.to_u64()].double_sided
+    }
+    l.pipeline_pair(l.variants.seat(draw)).faces[if open { 1u64 } else { 0 }]
+}
+
+fn GraphRenderer.allocate_targets(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame) needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    if l.has_history() { d.targets.swap_history() }
+    let (changed, end) = (false, 0u64)
+    for i in 0..l.passes.len() {
+        let first = end
+        end = l.pass_end(frame, i, first)
+        let pass = l.passes[i]
+        if pass.target is .RenderTarget(p) && d.targets.allocate_target(l, p, 1, pass.keep && first == end, frame.double_resolution)? { changed = true }
+        if pass.depth_target is .Some(p) && d.targets.allocate_target(l, p, sample_count(l.passes, p, d.targets.samples), false, frame.double_resolution)? { changed = true }
+    }
+    if aion.scene.ComputeSupport.are_kept() && l.allocate_storage_textures(mut d, frame)? { changed = true }
+    if changed { d.drop_textures() }
+}
+
+fn GraphRenderer.compile_output_formats(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame) needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    for update in frame.texture_updates { d.write_data_texture(update.texture.to_u64(), update.texels.of(frame.texels))? }
+    for draw in frame.draws {
+        let rows = l.pipelines[draw.pipeline.to_u64()].rows.view_of()
+        for k in 0..draw.uniforms.count { d.commands.add_instances(frame, frame.blocks[draw.uniforms.start + k].to_u64(), rows[k]) }
+    }
+    if aion.scene.ComputeSupport.are_kept() { l.plan_dispatches(mut d, frame) }
+}
+
+fn GraphRenderer.draw_command(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame, draw: aion.scene.DrawCall, front: TextureKind, encoding: OutputEncoding) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let graph_pipeline = l.pipelines[l.variants.paint(draw)].graph_pipeline
+    graph_pipeline.then = l.pipeline_pair(l.variants.seat(draw)).then
+    let bound_state = BoundState { encoding, tile: if draw.tile is .Some(tile) { tile_rect(tile) } else { [0; 4] } }
+    for k in 0..draw.uniforms.count { bound_state.offsets[k] = d.commands.instances[frame.blocks[draw.uniforms.start + k].to_u64()].0 }
+    let work = l.pipeline_index(d.meshes, draw, front)
+    let (mesh, from, times) = match draw.geometry {
+        .Vertices { first, count } => return d.draw_command(graph_pipeline, work, bound_state, DrawCommand { pipeline: aion.wasm.NOTHING, first, count })?
+        .Indexed { index_buffer, first, count } => return d.draw_command(graph_pipeline, work, bound_state, DrawCommand { pipeline: aion.wasm.NOTHING, indices: l.sprite_indices, first: l.index_buffers[index_buffer.to_u64()] + first, count })?
+        .InstanceShader { mesh, count } => (mesh.to_u64(), 0u64, count)
+        .StaticBatch { mesh, buffer: size_class, instances: selected } => {
+            bound_state.shelf = size_class.to_u64()
+            (mesh.to_u64(), selected.start, selected.count)
+        }
+        .Instances { mesh, instances: span } | .Skinned { mesh, instances: span } | .Animated { mesh, instances: span } => (mesh.to_u64(), span.start, span.count)
+    }
+    d.draw_instances(graph_pipeline, work, bound_state, mesh, .None, from, times)?
+}
+
+fn GraphRenderer.pass_layout(l: GraphRenderer, pass: aion.scene.RenderPass, samples: u32) -> PassLayout {
+    let cast = is_shadow_pass(pass, l.targets)
+    PassLayout {
+        into: if cast { .None } else { .Some(match pass.target { .Screen => .Light, .Overlay => .Color, .RenderTarget(i) => texture_kind(l.targets[i.to_u64()].format) }) }
+        deep: if !pass.depth { .None } else if cast { .Some(.DepthTexture) } else { .Some(.Depth) }
+        samples: if pass.multisampled { samples } else { 1 }
+    }
+}
+
+fn GraphRenderer.draw_frame(l: GraphRenderer, mut d: GpuContext, frame: aion.scene.Frame, options: OutputPassOptions, canvas: aion.wasm.Ref) needs { aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    let end: u64 = 0
+    for i in 0..l.passes.len() {
+        let first = end
+        end = l.pass_end(frame, i, first)
+        let pass = l.passes[i]
+        if aion.scene.ComputeSupport.are_kept() { l.dispatch_node(mut d, frame, i)? }
+        if l.is_screen_pass(i) { continue }
+        let start = d.commands.draw_commands.len()
+        if pass.keep && first == end {
+            if d.targets.is_drawn(pass.target) { continue }
+            d.run(l.key(d, i), d.targets.clear_pass(l, i)?, PassLayout { into: .None }, start)
+        } else {
+            for draw in frame.draws.view_of()[first..end] { l.draw_command(mut d, frame, draw, options.front_kind(), .Coded)? }
+            let second = if pass.load_action.keeps_contents() { d.targets.is_drawn(pass.target) } else { pass.depth_target is .Some(p) && l.is_read(frame, p) }
+            d.run(l.key(d, i), d.targets.pass_descriptor(l, i, second)?, l.pass_layout(pass, d.targets.samples), start)
+            d.pipeline_runs[d.pipeline_runs.len() - 1].loads_region = pass.load_action == .LoadRegion
+        }
+        let .RenderTarget(p) = pass.target else { continue }
+        let pipeline = d.targets.current(p)
+        d.targets.target_textures[pipeline].drawn = true
+        if aion.scene.ComputeSupport.are_kept() && l.has_compute_mips(p) { continue }
+        d.pipeline_runs[d.pipeline_runs.len() - 1].shrinks = .Some(pipeline)
+    }
+    if l.screen_passes.is_empty() { return }
+    let start = d.commands.draw_commands.len()
+    let encoding = if options.lit { OutputEncoding.Light } else if options.fxaa { options.output_mode.fxaa_color() } else { options.output_mode.encoding() }
+    for draw in frame.draws {
+        if l.screen_passes.any({ screen_pass => screen_pass.pipeline_index == l.variants.paint(draw) }) { l.draw_command(mut d, frame, draw, options.front_kind(), encoding)? }
+    }
+    d.run(l.key(d, l.passes.len()), if options.lit { d.targets.light.clean } else if options.fxaa { d.targets.codes.clean } else { canvas }, PassLayout { into: .Some(options.front_kind()) }, start)
+}

@@ -1,0 +1,240 @@
+namespace aion.player
+
+const DIGEST_SCHEME: str = "aion-scene/linear-709/1"
+const HASH_BLOCK_SHIFT: u64 = 6
+const HASH_BLOCK_BYTES: u64 = std.hash.BLAKE3_CHUNK_LEN << HASH_BLOCK_SHIFT
+const HASH_RECORD_BYTES: u64 = 128
+
+@derive(std.Json)
+struct Label {
+    label: str
+    code: str
+    keys: Vec<str>
+    touch: bool
+    role: Option<aion.scene.Role>
+}
+
+struct AssetHasher {
+    hash: std.hash.Blake3
+    blocks: u64
+    held: Vec<u8>
+    at: u64
+}
+
+fn AssetHasher.new() -> AssetHasher { AssetHasher { hash: std.hash.Blake3.new(), blocks: 0, held: Vec.filled(HASH_BLOCK_BYTES + HASH_RECORD_BYTES, 0u8), at: 0 } }
+
+fn AssetHasher.whole(mut s: AssetHasher, block: [u8]) {
+    s.hash.push_subtree_cv(std.hash.blake3_subtree_cv(block, s.blocks << HASH_BLOCK_SHIFT), HASH_BLOCK_SHIFT)
+    s.blocks += 1
+}
+
+fn AssetHasher.turn(mut s: AssetHasher) {
+    s.whole(s.held[0..HASH_BLOCK_BYTES])
+    s.at -= HASH_BLOCK_BYTES
+    std.slice.copy_within(mut s.held, 0, HASH_BLOCK_BYTES, s.at)
+}
+
+@inline(always)
+fn AssetHasher.room(mut s: AssetHasher) { if s.at > HASH_BLOCK_BYTES { s.turn() } }
+
+fn AssetHasher.finish(move s: AssetHasher) -> aion.core.Digest {
+    s.room()
+    s.hash.update(s.held[0..s.at])
+    aion.core.Digest.from_bytes(s.hash.finish())
+}
+
+fn AssetHasher.field(mut s: AssetHasher, bytes: [u8]) {
+    s.length(bytes.len())
+    s.bytes(bytes)
+}
+
+fn AssetHasher.bytes(mut s: AssetHasher, bytes: [u8]) {
+    s.room()
+    let free = HASH_BLOCK_BYTES - s.at
+    let from = if bytes.len() < free { bytes.len() } else { free }
+    std.slice.copy_bytes(mut s.held[s.at..s.at + from], bytes[0..from])
+    s.at += from
+    if from == bytes.len() { return }
+    s.whole(s.held[0..HASH_BLOCK_BYTES])
+    while bytes.len() - from > HASH_BLOCK_BYTES {
+        s.whole(bytes[from..from + HASH_BLOCK_BYTES])
+        from += HASH_BLOCK_BYTES
+    }
+    s.at = std.slice.copy_bytes(mut s.held, bytes[from..bytes.len()])
+}
+
+@inline(always)
+fn AssetHasher.word(mut s: AssetHasher, value: u32) {
+    std.bytes.store_u32_le_slice(mut s.held, s.at, value)
+    s.at += 4
+}
+
+@inline(always)
+fn AssetHasher.length(mut s: AssetHasher, bytes: u64) {
+    s.word(bytes.to_u32())
+    s.word((bytes >> 32).to_u32())
+}
+
+@inline(always)
+fn AssetHasher.short(mut s: AssetHasher, value: u32) {
+    s.length(4)
+    s.word(value)
+}
+
+fn AssetHasher.count(mut s: AssetHasher, value: u64) {
+    s.room()
+    s.length(8)
+    s.length(value)
+}
+
+@inline(always)
+fn AssetHasher.floats(mut s: AssetHasher, values: [f32]) { for value in values { s.short(value.to_bits()) } }
+
+@inline(always)
+fn AssetHasher.quad(mut s: AssetHasher, bytes: [u8; 4]) { s.short(std.bytes.load_u32_le(bytes, 0)) }
+
+fn AssetHasher.mesh(mut s: AssetHasher, mesh: aion.scene.Mesh) {
+    s.count(match mesh.texture { .Some(index) => index.to_u64() + 1, .None => 0 })
+    s.count(mesh.vertices.len())
+    for vertex in mesh.vertices {
+        s.room()
+        s.floats(vertex.position)
+        s.floats(vertex.normal)
+        s.floats(vertex.uv)
+        s.quad(vertex.color)
+    }
+    s.count(mesh.indices.len())
+    s.shorts(mesh.indices)
+    if mesh.skin is .Some(skin) {
+        s.count(skin.joints.to_u64())
+        for influence in skin.influences {
+            s.room()
+            s.quad(influence.joints)
+            s.floats(influence.weights)
+        }
+    }
+    if mesh.double_sided { s.field("double_sided") }
+    if mesh.dynamic { s.field("dynamic") }
+    if mesh.thins { s.field("thins") }
+    if mesh.full { s.field("full") }
+    if mesh.alpha_mask { s.field("alpha_mask") }
+    if mesh.emission_mask > 0 { s.field("emission_mask ${mesh.emission_mask}") }
+    for texture in mesh.material_textures { if texture is .Some(at) { s.field("material_texture $at") } }
+    if mesh.packed_mesh is .Some(packed_mesh) { s.field("packed_mesh ${packed_mesh.content_hash}") }
+}
+
+fn AssetHasher.texture(mut s: AssetHasher, texture: aion.scene.Texture) {
+    match texture {
+        .Png(data) | .Jpeg(data) | .Webp(data) => s.field(data)
+        .Plain(pixels) => {
+            s.field("${pixels.width} ${pixels.height}")
+            s.field(pixels.texels)
+        }
+        .Radiance(sky) => s.field(sky.blocks)
+        .Stored(kept) => s.field("packed_texture ${kept.content_hash}")
+    }
+}
+
+fn AssetHasher.shorts(mut s: AssetHasher, values: [u32]) {
+    for value in values {
+        s.room()
+        s.short(value)
+    }
+}
+
+@inline(always)
+fn AssetHasher.numbers(mut s: AssetHasher, values: [f32]) {
+    s.room()
+    for value in values { s.word(value.to_bits()) }
+}
+
+fn AssetHasher.stream(mut s: AssetHasher, buffer: aion.scene.Buffer) {
+    s.field("${buffer.layout} ${buffer.dynamic}")
+    s.length(buffer.data.bytes())
+    match buffer.data {
+        .U8(bytes) => s.bytes(bytes),
+        .F32x2(each) => { for values in each { s.numbers(values) } }
+        .F32x3(each) => { for values in each { s.numbers(values) } }
+        .F32x4(each) => { for values in each { s.numbers(values) } }
+        .U8x4(each) => {
+            for bytes in each {
+                s.room()
+                s.word(std.bytes.load_u32_le(bytes, 0))
+            }
+        }
+    }
+    if buffer.upload_bytes > 0 { s.field("upload_bytes ${buffer.upload_bytes}") }
+}
+
+fn AssetHasher.pass(mut s: AssetHasher, pass: aion.scene.RenderPass) {
+    let clear = std.text.join(["$value" for value in pass.clear], ", ")
+    s.field("Pass { target: ${pass.target}, clear: [$clear], multisampled: ${pass.multisampled}, depth: ${pass.depth}, reversed_z: ${pass.reversed_z}, keep: ${pass.keep} }")
+    if pass.depth_target is .Some(texture_index) { s.field("depth_target $texture_index") }
+    if pass.covers_every_pixel { s.field("covers_every_pixel") }
+    if pass.depth_clamp { s.field("depth_clamp") }
+}
+
+fn AssetHasher.paint(mut s: AssetHasher, pipeline: aion.scene.Pipeline) {
+    s.field("${pipeline.pass} ${pipeline.shaders} ${pipeline.vertex} ${pipeline.fragment} ${pipeline.depth} ${pipeline.blend} ${pipeline.cull_back}")
+    s.count(pipeline.buffers.len())
+    for buffer_binding in pipeline.buffers { s.field("$buffer_binding") }
+    s.count(pipeline.uniforms.len())
+    for block in pipeline.uniforms { s.field("${block.name} ${block.slot} ${block.rows}") }
+    s.count(pipeline.textures.len())
+    for texture in pipeline.textures { s.field("${texture.name} ${texture.slot} ${texture.from} ${texture.sampler}") }
+    if pipeline.surface != .Opaque { s.field("${pipeline.surface}") }
+    if pipeline.vertex_input is .Some(vertex_input) {
+        let places = match vertex_input.instances { .Some(slot) => "$slot", .None => "none" }
+        s.field("VertexInput { vertices: ${vertex_input.vertices}, instances: $places, source: ${vertex_input.source} }")
+    }
+    if pipeline.display is .Some(display) { s.field("display ${display.overlay} ${display.signal}") }
+    if pipeline.fallback is .Some(other) { s.field("fallback $other") }
+    if pipeline.features != 0 { s.field("features ${pipeline.features}") }
+}
+
+fn AssetHasher.look(mut s: AssetHasher, graph: aion.scene.RenderGraph) {
+    for texture in graph.data_textures {
+        s.field("${texture.width} ${texture.height} ${texture.lanes()}")
+        s.field(texture.bytes())
+    }
+    for target in graph.render_targets { s.field("$target") }
+    for pass in graph.passes { s.pass(pass) }
+    for pipeline in graph.pipelines { s.paint(pipeline) }
+    for buffer in graph.buffers { s.stream(buffer) }
+    for net in graph.index_buffers {
+        s.count(net.len())
+        s.shorts(net)
+    }
+    for clip in graph.clips {
+        s.count(clip.joints.to_u64())
+        s.count(clip.bones.len())
+        for bone in clip.bones { for row in bone.rows { s.numbers(row) } }
+    }
+}
+
+fn labels(controls: [aion.scene.Control]) -> str {
+    std.json.encode([Label {
+        label: control.label.clone(),
+        code: control.code().to_owned(),
+        keys: control.keys().to_vec(),
+        touch: control.touch,
+        role: control.role,
+    } for control in controls])
+}
+
+fn AssetHasher.of(title: str, controls: [aion.scene.Control], assets: aion.scene.RenderAssets) -> AssetHasher {
+    let s = AssetHasher.new()
+    s.field(DIGEST_SCHEME)
+    s.field(title)
+    s.field(labels(controls))
+    for texture in assets.textures { s.texture(texture) }
+    for mesh in assets.meshes { s.mesh(mesh) }
+    for mover in assets.instance_shaders { s.field(mover) }
+    s
+}
+
+pub fn bank(title: str, controls: [aion.scene.Control], assets: aion.scene.RenderAssets) -> aion.core.Digest {
+    let s = AssetHasher.of(title, controls, assets)
+    if assets.render_graph is .Some(graph) { s.look(graph) }
+    s.finish()
+}

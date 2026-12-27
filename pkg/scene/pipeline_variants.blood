@@ -1,0 +1,149 @@
+namespace aion.scene
+
+pub const ALL_FEATURES: u32 = std.u32.MAX >> 1
+priv const IDLE_FRAMES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct VariantKey { pub slot: u64, pub pipeline: u64, pub features: u32 }
+
+@derive(Copy, Eq)
+priv enum VariantState { Empty, Compiling, Ready }
+
+@derive(Copy)
+priv struct VariantSlot { pipeline: u64, features: u32, state: VariantState, last_used_frame: u64 }
+
+@derive(Copy)
+priv struct VariantRule { pass: u32, features: u32, fixed_features: u32, one_of_features: u32, fallback: Option<u32>, disabled: bool, first: u64, end: u64 }
+
+priv fn VariantRule.select_features(w: VariantRule, uses: u32) -> u32 { (uses | w.fixed_features) & w.features }
+
+pub struct PipelineVariants {
+    priv rules: Vec<VariantRule>
+    priv slots: Vec<VariantSlot>
+    priv frame_count: u64
+}
+
+pub fn PipelineVariants.new(graph: RenderGraph) -> PipelineVariants {
+    let (rules, variant_slots): (Vec<VariantRule>, Vec<VariantSlot>) = ([], [])
+    for i in 0..graph.pipelines.len() {
+        let pipeline = graph.pipelines[i]
+        rules.push(VariantRule { pass: pipeline.pass, features: pipeline.features, fixed_features: pipeline.fixed_features, one_of_features: pipeline.one_of_features, fallback: pipeline.fallback, disabled: pipeline.disabled, first: 0, end: 0 })
+        variant_slots.push(VariantSlot { pipeline: i, features: pipeline.features, state: if pipeline.fallback.is_none() { .Ready } else { .Empty }, last_used_frame: 0 })
+    }
+    for i in 0..rules.len() {
+        if rules[i].features == 0 || rules[i].disabled { continue }
+        rules[i].first = variant_slots.len()
+        for _ in 0..graph.pipelines[i].variant_limit { variant_slots.push(VariantSlot { pipeline: i, features: 0, state: .Empty, last_used_frame: 0 }) }
+        rules[i].end = variant_slots.len()
+    }
+    PipelineVariants { rules, slots: variant_slots, frame_count: 0 }
+}
+
+pub fn PipelineVariants.slots(f: PipelineVariants) -> u64 { f.slots.len() }
+
+pub fn PipelineVariants.owner(f: PipelineVariants, seat: u64) -> u64 { f.slots[seat].pipeline }
+
+pub fn PipelineVariants.is_made(f: PipelineVariants, seat: u64) -> bool { f.slots[seat].state == .Ready }
+
+pub fn PipelineVariants.paint(f: PipelineVariants, draw: DrawCall) -> u64 { f.slots[f.seat(draw)].pipeline }
+
+pub fn PipelineVariants.seat(f: PipelineVariants, draw: DrawCall) -> u64 {
+    let at = draw.pipeline.to_u64()
+    if f.held(at, draw.features) is .Some(seat) && f.slots[seat].state == .Ready { return seat }
+    if f.slots[at].state == .Ready { at } else { f.nearest(at, draw.features) ?? (f.rules[at].fallback ?? draw.pipeline).to_u64() }
+}
+
+priv fn PipelineVariants.nearest(f: PipelineVariants, pipeline_index: u64, uses: u32) -> Option<u64> {
+    let (wanted, found, lacks) = (f.rules[pipeline_index].select_features(uses), Option<u64>.None, std.u32.MAX)
+    for seat in f.rules[pipeline_index].first..f.rules[pipeline_index].end {
+        let less = (wanted & ~f.slots[seat].features).popcount()
+        if f.slots[seat].state != .Ready || less >= lacks { continue }
+        found = .Some(seat)
+        lacks = less
+    }
+    found
+}
+
+priv fn PipelineVariants.held(f: PipelineVariants, pipeline_index: u64, uses: u32) -> Option<u64> {
+    let rule = f.rules[pipeline_index]
+    let wanted = rule.select_features(uses)
+    if wanted == rule.features { return if f.slots[pipeline_index].state == .Empty { .None } else { .Some(pipeline_index) } }
+    for seat in rule.first..rule.end { if f.slots[seat].state != .Empty && f.slots[seat].features == wanted { return .Some(seat) } }
+    .None
+}
+
+priv fn PipelineVariants.place(mut f: PipelineVariants, pipeline_index: u64, uses: u32, mut out: Vec<VariantKey>) -> bool {
+    if f.held(pipeline_index, uses).is_some() { return true }
+    let rule = f.rules[pipeline_index]
+    let wanted = rule.select_features(uses)
+    let seat = if wanted == rule.features { pipeline_index } else { f.free(rule) ?? return false }
+    f.slots[seat] = VariantSlot { pipeline: pipeline_index, features: wanted, state: .Compiling, last_used_frame: f.frame_count }
+    out.push(VariantKey { slot: seat, pipeline: pipeline_index, features: wanted })
+    true
+}
+
+priv fn PipelineVariants.free(f: PipelineVariants, rule: VariantRule) -> Option<u64> {
+    let found: Option<u64> = .None
+    for seat in rule.first..rule.end {
+        let each = f.slots[seat]
+        if each.state == .Empty { return .Some(seat) }
+        if each.state == .Compiling || f.frame_count - each.last_used_frame < IDLE_FRAMES { continue }
+        if found is .Some(other) && f.slots[other].last_used_frame <= each.last_used_frame { continue }
+        found = .Some(seat)
+    }
+    found
+}
+
+pub fn PipelineVariants.now(mut f: PipelineVariants, frame: Frame, exact: bool) -> Vec<VariantKey> {
+    let out: Vec<VariantKey> = []
+    for each in frame.draws {
+        let at = each.pipeline.to_u64()
+        let draw = if exact { each } else { DrawCall { features: each.features | f.rules[at].one_of_features, ..each } }
+        if f.slots[at].state != .Empty { if exact { let _ = f.place(at, draw.features, mut out) } } else {
+            for i in f.beside(at) { if !f.place(i, draw.features, mut out) { let _ = f.place(i, ALL_FEATURES, mut out) } }
+        }
+    }
+    out
+}
+
+pub fn PipelineVariants.next_variants(mut f: PipelineVariants, frame: Frame) -> Vec<VariantKey> {
+    let out: Vec<VariantKey> = []
+    for draw in frame.draws { f.request_fallbacks(draw.pipeline, mut out) }
+    for pipeline_index in frame.wishes { f.request_fallbacks(pipeline_index, mut out) }
+    if out.is_empty() { for draw in frame.draws { let _ = f.place(draw.pipeline.to_u64(), draw.features, mut out) } }
+    if out.is_empty() && frame.soon is .Some(soon) { for draw in frame.draws { f.request_upcoming(draw, soon, mut out) } }
+    out
+}
+
+priv fn PipelineVariants.request_upcoming(mut f: PipelineVariants, draw: DrawCall, soon: u32, mut out: Vec<VariantKey>) {
+    let (at, either) = (draw.pipeline.to_u64(), f.rules[draw.pipeline.to_u64()].one_of_features)
+    let uses = draw.features & ~either | soon & either
+    if f.held(at, uses) is .Some(seat) { f.slots[seat].last_used_frame = f.frame_count } else { let _ = f.place(at, uses, mut out) }
+}
+
+priv fn PipelineVariants.request_fallbacks(mut f: PipelineVariants, pipeline_index: u32, mut out: Vec<VariantKey>) {
+    if f.slots[pipeline_index.to_u64()].state != .Empty { return }
+    for i in f.beside(pipeline_index.to_u64()) { let _ = f.place(i, ALL_FEATURES, mut out) }
+}
+
+priv fn PipelineVariants.beside(f: PipelineVariants, pipeline_index: u64) -> Vec<u64> {
+    let pass = f.rules[pipeline_index].pass
+    [i for i in 0..f.rules.len() if f.rules[i].pass == pass && f.rules[i].fallback.is_some() && !f.rules[i].disabled]
+}
+
+pub fn PipelineVariants.mark_ready(mut f: PipelineVariants, made: [VariantKey]) { for variant in made { f.slots[variant.slot].state = .Ready } }
+
+pub fn PipelineVariants.pending_pipelines(f: PipelineVariants) -> Vec<u32> {
+    if f.frame_count == 0 { return [] }
+    [i.to_u32() for i in 0..f.rules.len() if f.rules[i].fallback.is_some() && !f.rules[i].disabled && f.slots[i].state != .Ready]
+}
+
+pub fn PipelineVariants.awaits(f: PipelineVariants) -> bool { f.slots.any({ variant_slot => variant_slot.state == .Compiling }) }
+
+pub fn PipelineVariants.drawn(mut f: PipelineVariants, frame: Frame) {
+    f.frame_count += 1
+    for draw in frame.draws {
+        let seat = f.seat(draw)
+        f.slots[seat].last_used_frame = f.frame_count
+    }
+}

@@ -1,0 +1,165 @@
+namespace aion.audio.traced
+
+const DIRECTIONS: u64 = 8
+const INTEGRATION_STEPS: u64 = 64
+const TONES: u64 = 3
+const DOUBLINGS: u32 = 7
+const HALVINGS: u32 = 8
+const LEAST: f32 = 0.05
+const SKIMS: f32 = 0.4156
+const TRIES: [f32; 7] = [0.7, 1.0, 1.25, 1.6, 2.2, 3.2, 5.0]
+
+@derive(Copy)
+struct EdgeSide { middle: [f32; 3], aside: [f32; 3], before: f32, after: f32, most: f32 }
+
+@derive(Copy)
+struct DiffractionLoss { detour: f32, share: f32 }
+
+fn DiffractionLoss.of(close: f32, deep: f32, meters: f32, share: f32) -> DiffractionLoss {
+    let high = 1.0 / close
+    let path_length = (deep * deep + high * high).sqrt() + ((meters - deep) * (meters - deep) + high * high).sqrt()
+    DiffractionLoss { detour: path_length - meters, share: share * meters / path_length }
+}
+
+fn directional_level(all: [f32; 8], k: u64) -> f32 {
+    let (i, part) = (k * DIRECTIONS / INTEGRATION_STEPS, (k * DIRECTIONS % INTEGRATION_STEPS).to_f32() / INTEGRATION_STEPS.to_f32())
+    all[i] * (1.0 - part) + all[(i + 1) % DIRECTIONS] * part
+}
+
+fn Room.is_detour_clear(r: Room, from: [f32; 3], listener: [f32; 3], past: [f32; 3]) -> bool { r.clear(from, past) && r.clear(past, listener) }
+
+fn Room.shortest_detour(r: Room, from: [f32; 3], listener: [f32; 3], middle: [f32; 3], aside: [f32; 3], blocked: f32, start: f32) -> f32 {
+    let (low, high, doubled) = (blocked, start, 0u32)
+    while !r.is_detour_clear(from, listener, add_scaled(middle, aside, high)) {
+        if doubled == DOUBLINGS { return 0.0 }
+        doubled += 1
+        low = high
+        high *= 2.0
+    }
+    for _ in 0..HALVINGS {
+        let half = 0.5 * (low + high)
+        if r.is_detour_clear(from, listener, add_scaled(middle, aside, half)) { high = half } else { low = half }
+    }
+    1.0 / high
+}
+
+fn Room.blocker_range(r: Room, from: [f32; 3], listener: [f32; 3]) -> Option<(f32, f32)> {
+    let direction = add_scaled(listener, from, -1.0)
+    let toward = normalize(direction)
+    let last = length(direction) - RAY_OFFSET
+    let (near, first, is_smooth) = (RAY_OFFSET, last, false)
+    for _ in 0..MAX_WALL_FACES {
+        let .Some(triangle_hit) = r.ray_scene.first(from, toward, near, last) else { break }
+        near = triangle_hit.far + RAY_OFFSET
+        if r.own.contains(triangle_hit.instance) { continue }
+        first = first.min(triangle_hit.far)
+        is_smooth = is_smooth || r.body_of(triangle_hit.instance).is_smooth
+    }
+    if is_smooth { .Some((first, near)) } else { .None }
+}
+
+fn diffraction_gain(around: [DiffractionLoss], hertz: f32) -> f32 {
+    let sum: f64 = 0.0
+    for tone in 0..TONES {
+        let turns = hertz.to_f64() * aion.libm.pow(2.0, (tone.to_f64() + 0.5) / TONES.to_f64() - 0.5) * std.f64.TAU / SPEED_OF_SOUND.to_f64()
+        let (across, along) = (0.0f64, 0.0f64)
+        for direction in around {
+            let (s, c) = aion.libm.sin_cos(turns * direction.detour.to_f64())
+            across += c * direction.share.to_f64()
+            along += s * direction.share.to_f64()
+        }
+        sum += across * across + along * along
+    }
+    (sum / (TONES * INTEGRATION_STEPS * INTEGRATION_STEPS).to_f64()).to_f32()
+}
+
+pub fn Room.detour_path(r: Room, from: [f32; 3], listener: [f32; 3]) -> Option<Reflection> {
+    let .Some((first, last)) = r.blocker_range(from, listener) else { return .None }
+    let straight = add_scaled(listener, from, -1.0)
+    let (toward, meters, deep) = (normalize(straight), length(straight), 0.5 * (first + last))
+    let middle = add_scaled(from, toward, deep)
+    let x = normalize(cross(toward, if toward[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }))
+    let y = cross(x, toward)
+    let near: [f32; 8] = [0.0; 8]
+    let (lean, whole): ([f32; 3], f32) = ([0.0; 3], 0.0)
+    for i in 0..DIRECTIONS {
+        let (s, c) = aion.libm.sin_cos(i.to_f64() * std.f64.TAU / DIRECTIONS.to_f64())
+        let aside = add_scaled(scale(x, c.to_f32()), y, s.to_f32())
+        near[i] = r.shortest_detour(from, listener, middle, aside, 0.0, (0.5 * (last - first)).max(LEAST))
+        lean = add_scaled(lean, aside, near[i])
+        whole += near[i] * near[i]
+    }
+    if whole == 0.0 { return .None }
+    let (around, least): (Vec<DiffractionLoss>, f32) = ([], FAR)
+    for k in 0..INTEGRATION_STEPS {
+        let close = directional_level(near, k)
+        if close == 0.0 { continue }
+        let direction = DiffractionLoss.of(close, deep, meters, 1.0)
+        around.push(direction)
+        least = least.min(meters + direction.detour)
+    }
+    let band_gains: [f32; 6] = [0.0; 6]
+    for b in 0u64..6 { band_gains[b] = diffraction_gain(around, BAND_FREQUENCIES[b]) * least * least / (meters * meters) }
+    .Some(Reflection { toward: normalize(add_scaled(add_scaled(middle, lean, 1.0 / whole), listener, -1.0)), meters: least, band_gains, bounces: 0 })
+}
+
+fn Room.hits_instance(r: Room, instance: u32, from: [f32; 3], to: [f32; 3]) -> bool {
+    let direction = add_scaled(to, from, -1.0)
+    r.ray_scene.first(from, normalize(direction), RAY_OFFSET, length(direction) - RAY_OFFSET) is .Some(triangle_hit) && triangle_hit.instance == instance
+}
+
+fn Room.detour_size(r: Room, instance: u32, from: [f32; 3], listener: [f32; 3], middle: [f32; 3], aside: [f32; 3], tries: [f32]) -> f32 {
+    let (low, high) = (0.0f32, 0.0f32)
+    for far in tries {
+        let emitter = add_scaled(middle, aside, far)
+        if r.hits_instance(instance, from, emitter) || r.hits_instance(instance, emitter, listener) {
+            high = far
+            break
+        }
+        low = far
+    }
+    if high == 0.0 { return 0.0 }
+    for _ in 0..HALVINGS {
+        let half = 0.5 * (low + high)
+        let emitter = add_scaled(middle, aside, half)
+        if r.hits_instance(instance, from, emitter) || r.hits_instance(instance, emitter, listener) { high = half } else { low = half }
+    }
+    1.0 / high
+}
+
+fn Room.side(r: Room, instance: u32, from: [f32; 3], listener: [f32; 3], more: [f32; 2]) -> Option<EdgeSide> {
+    let (acoustic_body, transform, straight) = (r.body_of(instance), r.ray_scene.previous_instances[instance.to_u64()].transform, add_scaled(listener, from, -1.0))
+    let rotation_scale = transform.rotation_scale()
+    let (center, wide) = (add_scaled(transform.position, rotation_scale.put(acoustic_body.middle), 1.0), (acoustic_body.wide * rotation_scale.size()).min(0.5 * length(r.sides(instance))))
+    let deep = dot(add_scaled(center, from, -1.0), normalize(straight))
+    let middle = add_scaled(from, normalize(straight), deep)
+    let (before, after) = (deep + more[0], length(straight) - deep + more[1])
+    let aside = add_scaled(center, middle, -1.0)
+    let most = (2.0 * SKIMS * before * after / (before + after)).max(0.0).sqrt()
+    if deep <= 0.0 || deep >= length(straight) || length(aside) - wide > most || length(add_scaled(center, from, -1.0)) < wide || length(add_scaled(center, listener, -1.0)) < wide { return .None }
+    .Some(EdgeSide { middle, aside, before, after, most })
+}
+
+fn Room.apply_edge_loss(r: Room, instance: u32, from: [f32; 3], listener: [f32; 3], more: [f32; 2], mut band_gains: [f32; 6]) {
+    let .Some(EdgeSide { middle, aside, before, after, most }) = r.side(instance, from, listener, more) else { return }
+    let x = normalize(aside)
+    let y = cross(x, normalize(add_scaled(listener, from, -1.0)))
+    let first = r.detour_size(instance, from, listener, middle, x, [length(aside)])
+    if first * most < 1.0 { return }
+    let around: Vec<DiffractionLoss> = [DiffractionLoss { detour: 0.0, share: INTEGRATION_STEPS.to_f32() }]
+    let (near, past): ([f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8])
+    near[0] = first
+    for i in 0..DIRECTIONS {
+        let (s, c) = aion.libm.sin_cos(i.to_f64() * std.f64.TAU / DIRECTIONS.to_f64())
+        let toward = add_scaled(scale(x, c.to_f32()), y, s.to_f32())
+        if i > 0 { near[i] = r.detour_size(instance, from, listener, middle, toward, [part / first for part in TRIES]) }
+        if near[i] > 0.0 { past[i] = r.shortest_detour(from, listener, middle, toward, 1.0 / near[i], 1.0 / near[i] + LEAST) }
+    }
+    for k in 0..INTEGRATION_STEPS {
+        for (all, sign) in [(near, -1.0f32), (past, 1.0)] {
+            let close = directional_level(all, k)
+            if close > 0.0 { around.push(DiffractionLoss.of(close, before, before + after, sign)) }
+        }
+    }
+    for b in 0u64..6 { band_gains[b] = band_gains[b].min(diffraction_gain(around, BAND_FREQUENCIES[b])) }
+}

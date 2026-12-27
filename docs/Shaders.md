@@ -2,7 +2,7 @@
 
 The translator refuses what a graphics chip cannot run and names the line. It lets these pass.
 
-- `shade.soft` holds values up to about 100. Give a normal the length 1 before it goes into a `soft` field, or a very small or very large model leaves its range.
+- `shade.half` holds values up to about 100. Give a normal the length 1 before it goes into a `soft` field, or a very small or very large model leaves its range.
 - Return from a vertex function only what the pixels read. A Mac keeps it in memory for every vertex of the frame.
 - Give a loop constant bounds and at most 8 turns. A browser gets such a loop written out. Every loop that stays costs extra in Safari.
 - Read textures in a small function and work out the rest before the call. Vulkan and the browser get such a function once for each texture.

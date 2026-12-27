@@ -1,0 +1,355 @@
+namespace aion.world.shadow_edge
+
+pub const BROADEST: f32 = 6.0
+const MOST: f32 = 4.0
+const CLEAN: f32 = 2.0
+const HALFWAY: f32 = 2.8
+const RAMP_ONCE: f32 = 0.8
+const NARROW: f32 = 1.2
+const LONG: f32 = 4.0
+const ROUND: f32 = 2.5
+const APART: f32 = 0.75
+const SMALL: f32 = 0.36
+const FINE: u32 = aion.world.light.STATIC_SHADOW_TEXELS
+const BROAD: u32 = aion.world.light.STATIC_SHADOW_FAR_TEXELS
+const LOOSE: u32 = aion.world.light.DYNAMIC_SHADOW_FAR_TEXELS
+const WIDE: u32 = aion.world.light.DYNAMIC_SHADOW_ATLAS_WIDTH
+const NEAR: u32 = 0
+const MID: u32 = 1
+const FAR: u32 = 2
+const FARTHEST: u32 = 3
+const CLOSE: u32 = 4
+const STRAYS: u32 = 5
+
+@derive(Copy)
+struct PixelFootprint { across: simd<f32, 2>, down: simd<f32, 2> }
+
+@derive(Copy)
+struct FilterFootprint { base: simd<f32, 2>, offset: simd<f32, 2>, slope: simd<f32, 2>, receiver_depths: simd<f32, 4>, center_depth: f32, nearest_depth: simd<f32, 4> }
+
+@derive(Copy)
+struct TexelRow { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, y: f32 }
+
+@derive(Copy)
+struct SixTexels { left: simd<f32, 4>, right: simd<f32, 2> }
+
+@derive(Copy)
+struct EdgeLine { along: simd<f32, 4>, across: simd<f32, 4>, rotation: simd<f32, 2>, falloff: f32 }
+
+fn pixel_footprint(p: aion.world.light.ShadingPoint, frame: aion.world.light.FrameUniforms) -> PixelFootprint {
+    let face = shade.xyz(p.face_normal)
+    let view = shade.xyz(p.view) / shade.dot(face, shade.xyz(p.view)).max(0.01)
+    let x = shade.xyz(frame.shadow_right) / p.pixel.lane(3)
+    let y = shade.xyz(frame.shadow_up) / p.pixel.lane(3)
+    let across = shade.xyz(frame.camera_ray_right) - view * shade.dot(face, shade.xyz(frame.camera_ray_right))
+    let down = shade.xyz(frame.camera_ray_down) - view * shade.dot(face, shade.xyz(frame.camera_ray_down))
+    PixelFootprint {
+        across: shade.vec2(shade.dot(across, x), -shade.dot(across, y))
+        down: shade.vec2(shade.dot(down, x), -shade.dot(down, y))
+    }
+}
+
+fn filter_footprint(t: aion.world.light.ShadowSample) -> FilterFootprint {
+    let base = shade.vec2(t.uv.lane(0).floor(), t.uv.lane(1).floor())
+    let off = t.uv - base
+    let x = t.slope.lane(0) * 0.5
+    let y = t.slope.lane(1) * 0.5
+    FilterFootprint {
+        base
+        offset: off
+        slope: t.slope
+        receiver_depths: shade.vec4(t.depth - x + y, t.depth + x + y, t.depth + x - y, t.depth - x - y)
+        center_depth: shade.dot2(t.slope, shade.vec2(0.5, 0.5) - off)
+        nearest_depth: shade.vec4(t.depth, t.depth, t.depth, t.depth)
+    }
+}
+
+fn receiver_depth(n: FilterFootprint, x: f32, y: f32) -> simd<f32, 4> { (n.receiver_depths + (n.center_depth + n.slope.lane(0) * x + n.slope.lane(1) * y).max(0.0)).max(n.nearest_depth) }
+
+fn compare_depths(surface: simd<f32, 4>, depths: simd<f32, 4>) -> simd<f32, 4> { (surface - depths * aion.world.light.DEPTH_STEPS).clamp(0.0, 1.0) }
+
+fn pcf_3x3(n: FilterFootprint, y: f32, left: simd<f32, 4>, right: simd<f32, 4>) -> f32 {
+    let x = n.offset.lane(0)
+    let first = y * n.offset.lane(1) + 1.0
+    let high = left.lane(3) * (1.0 - x) + left.lane(2) * (2.0 - x) + right.lane(3) * (1.0 + x) + right.lane(2) * x
+    let low = left.lane(0) * (1.0 - x) + left.lane(1) * (2.0 - x) + right.lane(0) * (1.0 + x) + right.lane(1) * x
+    high * first + low * (first - y)
+}
+
+fn screen_change(slope: simd<f32, 2>, f: PixelFootprint) -> f32 { shade.dot2(slope, f.across).abs() + shade.dot2(slope, f.down).abs() }
+
+fn sharpen(light: f32, change: f32, steep: f32) -> f32 { shade.saturate1((light - 0.5) * (steep.min(1.0 / change.max(0.0001))).max(1.0) + 0.5) }
+
+fn gather_depths(map: shade.Texture, point: shade.Sampler, x: simd<f32, 4>, y: simd<f32, 4>) -> aion.world.light.GatheredDepths {
+    aion.world.light.GatheredDepths {
+        a: map.gather(point, shade.vec2(x.lane(0), y.lane(0)))
+        b: map.gather(point, shade.vec2(x.lane(1), y.lane(1)))
+        c: map.gather(point, shade.vec2(x.lane(2), y.lane(2)))
+        d: map.gather(point, shade.vec2(x.lane(3), y.lane(3)))
+    }
+}
+
+fn gather_dynamic_depths(bindings: aion.world.light.Bindings, x: simd<f32, 4>, y: simd<f32, 4>, cells: u32, from: u32) -> aion.world.light.GatheredDepths {
+    let wide = WIDE.to_f32()
+    gather_depths(bindings.dynamic_shadow_near, bindings.point, x * (cells.to_f32() / wide) + from.to_f32() / wide, y * (cells.to_f32() / FINE.to_f32()))
+}
+
+fn gather_scrolled(map: shade.Texture, point: shade.Sampler, x: simd<f32, 4>, y: simd<f32, 4>, slid: simd<f32, 2>, cells: u32) -> aion.world.light.GatheredDepths {
+    gather_depths(map, point, x + slid.lane(0) / cells.to_f32(), y + slid.lane(1) / cells.to_f32())
+}
+
+fn gather_cascade(bindings: aion.world.light.Bindings, map: u32, stirred: bool, x: simd<f32, 4>, y: simd<f32, 4>) -> aion.world.light.GatheredDepths {
+    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let depths = aion.world.light.GatheredDepths { a: none, b: none, c: none, d: none }
+    if map == NEAR {
+        depths = gather_scrolled(bindings.static_shadow_near, bindings.point, x, y, shade.xy(bindings.frame.cascade_scroll_near), FINE)
+        if stirred { depths = depths.nearer(gather_depths(bindings.dynamic_shadow_closest, bindings.point, x, y)) }
+    } else {
+        if map == MID {
+            depths = gather_scrolled(bindings.static_shadow_mid, bindings.point, x, y, shade.zw(bindings.frame.cascade_scroll_near), FINE)
+            if stirred { depths = depths.nearer(gather_dynamic_depths(bindings, x, y, FINE, 0)) }
+        } else {
+            if map == FAR { depths = gather_scrolled(bindings.static_shadow_far, bindings.point, x, y, shade.xy(bindings.frame.cascade_scroll_far), BROAD) }
+            if map == FARTHEST { depths = gather_scrolled(bindings.static_shadow_farthest, bindings.point, x, y, shade.zw(bindings.frame.cascade_scroll_far), BROAD) }
+            if map == CLOSE { depths = gather_depths(bindings.closest_shadow, bindings.point, x, y) }
+            if map == STRAYS { depths = gather_dynamic_depths(bindings, x, y, LOOSE, FINE) }
+        }
+    }
+    depths
+}
+
+fn fold_sign(t: aion.world.light.ShadowSample) -> f32 { if t.slope_scale > 0.0 { 1.0 } else { -1.0 } }
+
+fn folded_depth(t: aion.world.light.ShadowSample, off: f32, open: f32) -> f32 { if off * t.slope_scale > 0.0 { t.depth + off * t.slope_scale * open } else { 0.0 } }
+
+fn lerp_row(n: FilterFootprint, row: f32, each: simd<f32, 4>) -> f32 {
+    if row > 0.0 { shade.mix1(each.lane(0), each.lane(1), n.offset.lane(0)) } else { shade.mix1(each.lane(3), each.lane(2), n.offset.lane(0)) }
+}
+
+fn edge_crossing(n: FilterFootprint, t: aion.world.light.ShadowSample, depths: simd<f32, 4>, steep: f32, share: f32, f: PixelFootprint) -> f32 {
+    let surface = receiver_depth(n, 0.0, 0.0)
+    let part = compare_depths(surface, depths)
+    let open = (lerp_row(n, -fold_sign(t), part) * 4.0 - 3.0).max(0.0)
+    let high = folded_depth(t, -n.offset.lane(1), open)
+    let low = folded_depth(t, 1.0 - n.offset.lane(1), open)
+    part = compare_depths(surface.max(shade.vec4(low, low, high, high)), depths)
+    let slope = shade.vec2(
+        shade.mix1(part.lane(2) - part.lane(3), part.lane(1) - part.lane(0), n.offset.lane(1))
+        shade.mix1(part.lane(0) - part.lane(3), part.lane(1) - part.lane(2), n.offset.lane(0))
+    )
+    sharpen(shade.mix1(lerp_row(n, -1.0, part), lerp_row(n, 1.0, part), n.offset.lane(1)), screen_change(slope * share, f), steep)
+}
+
+fn gather_around(bindings: aion.world.light.Bindings, map: u32, stirred: bool, n: FilterFootprint, x: simd<f32, 4>, y: simd<f32, 4>, cells: f32) -> aion.world.light.GatheredDepths {
+    gather_cascade(bindings, map, stirred, (x + n.base.lane(0)) / cells, (y + n.base.lane(1)) / cells)
+}
+
+fn component_sum(v: simd<f32, 4>) -> f32 { v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3) }
+
+fn min_depths(n: FilterFootprint, t: aion.world.light.ShadowSample, y: f32, open: f32) -> simd<f32, 4> {
+    let high = folded_depth(t, y - n.offset.lane(1), open)
+    let low = folded_depth(t, y + 1.0 - n.offset.lane(1), open)
+    shade.vec4(low, low, high, high)
+}
+
+fn compare_row(n: FilterFootprint, x: f32, y: f32, least: simd<f32, 4>, depths: simd<f32, 4>) -> simd<f32, 4> { compare_depths(receiver_depth(n, x, y).max(least), depths) }
+
+fn gradient_x(n: FilterFootprint, r: TexelRow) -> f32 {
+    let first = r.y * n.offset.lane(1) + 1.0
+    (r.c.lane(3) + r.c.lane(2) - r.b.lane(3) - r.b.lane(2)) * first + (r.c.lane(0) + r.c.lane(1) - r.b.lane(0) - r.b.lane(1)) * (first - r.y)
+}
+
+fn gradient_y(n: FilterFootprint, r: TexelRow) -> f32 {
+    let x = n.offset.lane(0)
+    ((r.b.lane(3) + r.b.lane(0)) * (1.0 - x) + (r.b.lane(2) + r.b.lane(1)) * (2.0 - x) + (r.c.lane(3) + r.c.lane(0)) * (1.0 + x) + (r.c.lane(2) + r.c.lane(1)) * x) * r.y
+}
+
+fn extend_row(b: simd<f32, 4>, c: simd<f32, 4>, y: f32) -> TexelRow {
+    TexelRow { a: shade.vec4(b.lane(0), b.lane(0), b.lane(3), b.lane(3)), b, c, d: shade.vec4(c.lane(1), c.lane(1), c.lane(2), c.lane(2)), y }
+}
+
+fn tent_weight(at: f32, reach: f32, flat: f32) -> f32 { (reach - at.abs()).clamp(0.0, reach * flat) }
+
+fn quad_moments(part: simd<f32, 4>, x: f32, y: f32, up: f32, down: f32, first: f32, last: f32) -> simd<f32, 4> {
+    let left = part.lane(3) * up + part.lane(0) * down
+    let right = part.lane(2) * up + part.lane(1) * down
+    shade.vec4(
+        left * first + right * last
+        x * (left + right)
+        y * ((part.lane(3) + part.lane(0)) * first + (part.lane(2) + part.lane(1)) * last)
+        (first + last) * (up + down)
+    )
+}
+
+fn center_moments(r: TexelRow, off: simd<f32, 2>, reach: simd<f32, 2>, flat: f32) -> simd<f32, 4> {
+    let up = tent_weight(r.y - off.lane(1), reach.lane(1), flat)
+    let down = tent_weight(r.y + 1.0 - off.lane(1), reach.lane(1), flat)
+    let x = off.lane(0)
+    let wide = reach.lane(0)
+    quad_moments(r.b, -1.0, r.y, up, down, tent_weight(-1.0 - x, wide, flat), tent_weight(0.0 - x, wide, flat)) + quad_moments(r.c, 1.0, r.y, up, down, tent_weight(1.0 - x, wide, flat), tent_weight(2.0 - x, wide, flat))
+}
+
+fn side_moments(r: TexelRow, off: simd<f32, 2>, reach: simd<f32, 2>, flat: f32) -> simd<f32, 4> {
+    let up = tent_weight(r.y - off.lane(1), reach.lane(1), flat)
+    let down = tent_weight(r.y + 1.0 - off.lane(1), reach.lane(1), flat)
+    let x = off.lane(0)
+    let wide = reach.lane(0)
+    quad_moments(r.a, -3.0, r.y, up, down, tent_weight(-3.0 - x, wide, flat), tent_weight(-2.0 - x, wide, flat)) + quad_moments(r.d, 3.0, r.y, up, down, tent_weight(3.0 - x, wide, flat), tent_weight(4.0 - x, wide, flat))
+}
+
+fn smooth_falloff(far: simd<f32, 4>) -> simd<f32, 4> {
+    let near = (far * -1.0 + 1.0).clamp(0.0, 1.0)
+    near * near * (near * -2.0 + 3.0)
+}
+
+fn upper_texels(r: TexelRow) -> SixTexels { SixTexels { left: shade.vec4(r.a.lane(2), r.b.lane(3), r.b.lane(2), r.c.lane(3)), right: shade.vec2(r.c.lane(2), r.d.lane(3)) } }
+
+fn lower_texels(r: TexelRow) -> SixTexels { SixTexels { left: shade.vec4(r.a.lane(1), r.b.lane(0), r.b.lane(1), r.c.lane(0)), right: shade.vec2(r.c.lane(1), r.d.lane(0)) } }
+
+fn row_gradient(one: SixTexels, two: SixTexels, columns: simd<f32, 4>, last: f32, weight: f32) -> simd<f32, 4> {
+    let level = one.left + two.left
+    let end = one.right + two.right
+    let down = two.left - one.left
+    let fall = two.right - one.right
+    let x = shade.vec4(level.lane(1), level.lane(2), level.lane(3), end.lane(0)) - level
+    let y = shade.vec4(down.lane(1), down.lane(2), down.lane(3), fall.lane(0)) + down
+    let step = end.lane(1) - end.lane(0)
+    let drop = fall.lane(0) + fall.lane(1)
+    shade.vec3(component_sum(columns * x * x) + last * step * step, component_sum(columns * y * y) + last * drop * drop, component_sum(columns * x * y) + last * step * drop) * weight
+}
+
+fn edge_direction(first: TexelRow, second: TexelRow, third: TexelRow, fourth: TexelRow, off: simd<f32, 2>) -> simd<f32, 2> {
+    let from = shade.vec4(-1.5, -0.5, 0.5, 1.5)
+    let columns = smooth_falloff((from - off.lane(0)).abs() / ROUND)
+    let rows = smooth_falloff((from - off.lane(1)).abs() / ROUND)
+    let ends = smooth_falloff((shade.vec4(2.5, 2.5, 2.5, 2.5) - shade.vec4(off.lane(0), off.lane(1), 0.0, 0.0)).abs() / ROUND)
+    let lean = row_gradient(lower_texels(first), upper_texels(second), columns, ends.lane(0), rows.lane(0)) + row_gradient(upper_texels(second), lower_texels(second), columns, ends.lane(0), rows.lane(1))
+        + row_gradient(lower_texels(second), upper_texels(third), columns, ends.lane(0), rows.lane(2)) + row_gradient(upper_texels(third), lower_texels(third), columns, ends.lane(0), rows.lane(3))
+        + row_gradient(lower_texels(third), upper_texels(fourth), columns, ends.lane(0), ends.lane(1))
+    let apart = lean.lane(0) - lean.lane(1)
+    let twice = lean.lane(2) * 2.0
+    let whole = (apart * apart + twice * twice).sqrt()
+    let over = if apart > 0.0 { shade.vec2(apart + whole, twice) } else { shade.vec2(twice, whole - apart) }
+    over / shade.dot2(over, over).max(0.0001).sqrt()
+}
+
+fn edge_line(off: simd<f32, 2>, turn: simd<f32, 2>, wide: f32) -> EdgeLine {
+    let sides = shade.vec4(0.0, 1.0, 1.0, 0.0) - off.lane(0)
+    let rows = shade.vec4(1.0, 1.0, 0.0, 0.0) - off.lane(1)
+    EdgeLine { along: rows * turn.lane(0) - sides * turn.lane(1), across: sides * turn.lane(0) + rows * turn.lane(1), rotation: turn, falloff: -1.0 / (wide * wide) }
+}
+
+fn edge_weight(part: simd<f32, 4>, x: f32, y: f32, l: EdgeLine) -> simd<f32, 2> {
+    let along = l.along + (y * l.rotation.lane(0) - x * l.rotation.lane(1))
+    let over = l.across + (x * l.rotation.lane(0) + y * l.rotation.lane(1))
+    let near = (along * along * (-1.0 / (LONG * LONG)) + 1.0).clamp(0.0, 1.0) * (over * over * l.falloff + 1.0).clamp(0.0, 1.0)
+    let weights = near * near
+    shade.vec2(component_sum(part * weights), component_sum(weights))
+}
+
+fn filter_edge(bindings: aion.world.light.Bindings, map: u32, stirred: bool, s: aion.world.light.ShadowReceiver, level: simd<f32, 4>, cells: f32, wide: f32, f: PixelFootprint) -> f32 {
+    let share = cells * 0.5 * level.lane(3)
+    let asked = wide * share
+    let raised = aion.world.light.ShadowReceiver { position: s.position, slope: s.slope, bias: if shade.is_low_end() { s.bias } else { s.bias * (MOST / CLEAN) }, slope_scale: s.slope_scale, rotation: s.rotation, radius: s.radius, depth_scale: s.depth_scale }
+    let seat = aion.world.light.shadow_sample_in(raised, bindings.frame, if map == STRAYS { FAR } else { map }, level, cells, if map == CLOSE { aion.world.light.CLOSEST_CASCADE_DEPTH } else { aion.world.light.CASCADE_DEPTH })
+    let past = (seat.uv - (cells * 0.5 + 0.5)).abs()
+    if past.lane(0).max(past.lane(1)) > cells * 0.5 - MOST { return 1.0 }
+    let depth = seat.depth.max(1.0 + (seat.slope.lane(0).abs() + seat.slope.lane(1).abs()) * 0.5)
+    let t = aion.world.light.ShadowSample { uv: seat.uv, depth, slope: seat.slope, slope_scale: seat.slope_scale, rotation: seat.rotation, depth_scale: seat.depth_scale, cube_face: 0 }
+    let thin = 1.0 / asked.max(0.0001)
+    let n = filter_footprint(t)
+    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if shade.is_low_end() { return edge_crossing(n, t, gather_around(bindings, map, stirred, n, none, none, cells).a, RAMP_ONCE * thin, share, f) }
+    let to = fold_sign(t)
+    let far = to * 3.0
+    let columns = shade.vec4(-1.0, 1.0, -1.0, 1.0)
+    let rows = shade.vec4(-to, -to, to, to)
+    let inner = gather_around(bindings, map, stirred, n, columns, rows, cells)
+    let here = TexelRow { a: none, b: compare_row(n, -1.0, -to, none, inner.a), c: compare_row(n, 1.0, -to, none, inner.b), d: none, y: -to }
+    let near = pcf_3x3(n, -to, here.b, here.c)
+    let open = (near * 0.5 + (to * (n.offset.lane(1) * 4.0 - 2.0) - 3.0)).clamp(0.0, 1.0)
+    let floor = min_depths(n, t, to, open)
+    let there = TexelRow { a: none, b: compare_row(n, -1.0, to, floor, inner.c), c: compare_row(n, 1.0, to, floor, inner.d), d: none, y: to }
+    let light = component_sum(here.b) + component_sum(here.c) + component_sum(there.b) + component_sum(there.c)
+    let is_clean = asked <= CLEAN
+    if is_clean {
+        if light <= 0.0 || light >= 16.0 { return light / 16.0 }
+        let rough = (near + pcf_3x3(n, to, there.b, there.c)) / 16.0
+        let apart = APART + asked * 0.5
+        if (rough - 0.5).abs() >= apart * 0.5 - apart * apart * 0.125 { return if rough > 0.5 { 1.0 } else { 0.0 } }
+        let change = screen_change(shade.vec2(gradient_x(n, here) + gradient_x(n, there), gradient_y(n, here) + gradient_y(n, there)) * (share / 16.0), f)
+        if change >= SMALL { return sharpen(rough, change, CLEAN * thin) }
+    } else if asked <= HALFWAY {
+        let x = if n.offset.lane(0) < 0.5 { -3.0 } else { 3.0 }
+        let y = if n.offset.lane(1) < 0.5 { -3.0 } else { 3.0 }
+        let edge = min_depths(n, t, y, open)
+        let nearer = gather_around(bindings, map, stirred, n, shade.vec4(x, x, -1.0, 1.0), shade.vec4(-to, to, y, y), cells)
+        let more = light + component_sum(compare_row(n, x, -to, none, nearer.a)) + component_sum(compare_row(n, x, to, floor, nearer.b)) + component_sum(compare_row(n, -1.0, y, edge, nearer.c)) + component_sum(compare_row(n, 1.0, y, edge, nearer.d))
+        if more <= 0.0 || more >= 32.0 { return more / 32.0 }
+    }
+    let flanks = gather_around(bindings, map, stirred, n, columns * 3.0, rows, cells)
+    let ends = gather_around(bindings, map, stirred, n, columns, rows * 3.0, cells)
+    let edge = min_depths(n, t, far, open)
+    let first = extend_row(compare_row(n, -1.0, -far, none, ends.a), compare_row(n, 1.0, -far, none, ends.b), -far)
+    let second = TexelRow { a: compare_row(n, -3.0, -to, none, flanks.a), b: here.b, c: here.c, d: compare_row(n, 3.0, -to, none, flanks.b), y: -to }
+    let third = TexelRow { a: compare_row(n, -3.0, to, floor, flanks.c), b: there.b, c: there.c, d: compare_row(n, 3.0, to, floor, flanks.d), y: to }
+    let last = extend_row(compare_row(n, -1.0, far, edge, ends.c), compare_row(n, 1.0, far, edge, ends.d), far)
+    if is_clean {
+        let broad = asked.max(NARROW)
+        let turn = if to > 0.0 { edge_direction(first, second, third, last, n.offset) } else { edge_direction(last, third, second, first, n.offset) }
+        let on = edge_line(n.offset, turn, broad)
+        let sun = edge_weight(first.b, -1.0, -far, on) + edge_weight(first.c, 1.0, -far, on) + edge_weight(last.b, -1.0, far, on) + edge_weight(last.c, 1.0, far, on)
+            + edge_weight(second.a, -3.0, -to, on) + edge_weight(second.b, -1.0, -to, on) + edge_weight(second.c, 1.0, -to, on) + edge_weight(second.d, 3.0, -to, on)
+            + edge_weight(third.a, -3.0, to, on) + edge_weight(third.b, -1.0, to, on) + edge_weight(third.c, 1.0, to, on) + edge_weight(third.d, 3.0, to, on)
+        return sharpen(sun.lane(0) / sun.lane(1), screen_change(turn * (share / broad), f), broad * thin)
+    }
+    light += component_sum(second.a) + component_sum(second.d) + component_sum(third.a) + component_sum(third.d) + component_sum(first.b) + component_sum(first.c) + component_sum(last.b) + component_sum(last.c)
+    if light <= 0.0 || light >= 48.0 { return light / 48.0 }
+    let steep = s.slope * s.slope
+    let slant = 1.0 / (1.0 + steep.lane(0) + steep.lane(1))
+    let reach = shade.vec2(((1.0 - steep.lane(0) * slant).sqrt() * MOST).max(CLEAN), ((1.0 - steep.lane(1) * slant).sqrt() * MOST).max(CLEAN))
+    let flat = 1.0 - ((asked - MOST) / MOST).clamp(0.0, BROADEST / MOST - 1.0)
+    let all = center_moments(first, n.offset, reach, flat) + center_moments(second, n.offset, reach, flat) + side_moments(second, n.offset, reach, flat) + center_moments(third, n.offset, reach, flat) + side_moments(third, n.offset, reach, flat) + center_moments(last, n.offset, reach, flat)
+    sharpen(all.lane(0) / all.lane(3), screen_change(shade.vec2(all.lane(1), all.lane(2)) * (share / all.lane(3)), f), MOST * thin)
+}
+
+pub fn sun_shadow(p: aion.world.light.ShadingPoint, s: aion.world.light.ShadowReceiver, bindings: aion.world.light.Bindings) -> f32 {
+    let f = pixel_footprint(p, bindings.frame)
+    let first = bindings.environment.shadow_tint.lane(3)
+    let map = FARTHEST
+    let level = bindings.frame.cascade_farthest
+    let cells = BROAD.to_f32()
+    let stirred = false
+    if first == 0.0 && s.depth_scale * bindings.frame.cascade_closest.lane(3) < aion.world.light.CASCADE_USED_RANGE {
+        map = CLOSE
+        level = bindings.frame.cascade_closest
+        cells = FINE.to_f32()
+    } else {
+        if first < 2.0 && s.depth_scale * bindings.frame.cascade_near.lane(3) < aion.world.light.CASCADE_USED_RANGE {
+            map = NEAR
+            level = bindings.frame.cascade_near
+            cells = FINE.to_f32()
+            stirred = bindings.frame.camera_ray_corner.lane(3) > 0.0
+        } else {
+            if s.depth_scale * bindings.frame.cascade_mid.lane(3) < aion.world.light.CASCADE_USED_RANGE {
+                map = MID
+                level = bindings.frame.cascade_mid
+                cells = FINE.to_f32()
+                stirred = bindings.frame.camera_ray_right.lane(3) > 0.0
+            } else {
+                if s.depth_scale * bindings.frame.cascade_far.lane(3) < aion.world.light.CASCADE_USED_RANGE {
+                    map = FAR
+                    level = bindings.frame.cascade_far
+                }
+            }
+        }
+    }
+    let sun: f32 = 1.0
+    for _ in 0u32..2 {
+        sun = sun.min(filter_edge(bindings, map, stirred, s, level, cells, bindings.environment.camera_light_direction.lane(3), f))
+        if map != FAR || bindings.frame.camera_ray_down.lane(3) <= 0.0 || sun <= 0.0 { return sun }
+        map = STRAYS
+        cells = LOOSE.to_f32()
+    }
+    sun
+}

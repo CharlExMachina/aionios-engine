@@ -1,0 +1,87 @@
+namespace aion.web
+
+priv const UI_BINDLESS_VERTEX: str = "aion.shaders.ui_bindless.ui_vertex"
+priv const UI_PRIMITIVE_BYTES: u64 = 48
+priv const ROW_BYTES: u64 = 16
+priv const QUAD_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3]
+const UI_COPIES: u64 = 5
+
+struct UiRenderer { graph_pipelines: [GraphPipeline; 2], index_buffer: aion.wasm.Ref, upload_state: aion.scene.UiUploadState, textures: u64, ui_upload: aion.scene.UiUpload, params_row: u32 }
+
+fn has_marks() -> bool needs { aion.shade.Shaders } { (try aion.shade.Shaders.text(.Wgsl, UI_BINDLESS_VERTEX)).is_ok() }
+
+fn UiRenderer.new(mut d: GpuContext, textures: u64) -> UiRenderer needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let sampler_binding = d.bind_groups.sampler(mut d.resources, aion.scene.Sampler { slot: aion.shaders.ui_bindless.LINEAR }, d.pipelines.bare)?
+    let texture_entry = BindingEntry { slot: aion.shaders.ui_bindless.TEXTURE.to_u32(), from: .Mesh, sample_type: .Smooth, sampler_binding: .Some(sampler_binding) }
+    let sheet = UniformSlot { slot: aion.shaders.ui_bindless.PARAMS.to_u32(), rows: 1, at: .Some(0) }
+    let marks = (aion.shaders.ui_bindless.MARKS.to_u32(), BufferSource.UiPrimitives)
+    let cells = (aion.shaders.ui_bindless.CELLS.to_u32(), BufferSource.Cells)
+    let curved: Vec<(u32, BufferSource)> = [marks, (aion.shaders.ui_bindless.ENDS.to_u32(), .CurveEnds), (aion.shaders.ui_bindless.BANDS.to_u32(), .GlyphBands), (aion.shaders.ui_bindless.MIDS.to_u32(), .CurveControls), cells]
+    let graph_pipelines = [d.ui_pipeline("aion.shaders.ui_bindless.ui_fragment", texture_entry, sheet, move curved)?, d.ui_pipeline("aion.shaders.ui_bindless.flat_fragment", texture_entry, sheet, [marks, cells])?]
+    let vertices = d.resources.open(QUAD_INDICES.len * 2, INDICES)?
+    vertices.write(0, .Shorts(QUAD_INDICES))?
+    let none = all(0)
+    UiRenderer { graph_pipelines, index_buffer: vertices.close()?, upload_state: aion.scene.UiUploadState.new(), textures, ui_upload: aion.scene.UiUpload { primitives: none, curves: none, curve_bands: none, glyph_cells: none }, params_row: 0 }
+}
+
+fn GpuContext.ui_pipeline(mut d: GpuContext, fragment: str, texture_entry: BindingEntry, sheet: UniformSlot, move gives: Vec<(u32, BufferSource)>) -> GraphPipeline needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (descriptor, graph_pipeline) = d.graph_pipeline(PipelineDescriptor { vertex: UI_BINDLESS_VERTEX, fragment: fragment.clone(), blend: .Premultiplied }, [texture_entry], [sheet], move gives)?
+    graph_pipeline.pipelines = d.output_pipelines(descriptor)
+    graph_pipeline
+}
+
+fn all(count: u64) -> aion.scene.Span { aion.scene.Span { start: 0, count } }
+
+fn UiRenderer.upload(mut q: UiRenderer, mut d: GpuContext, draw_list: aion.scene.UiDrawList, size: (u32, u32)) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let ui_upload = q.upload_state.take(draw_list, q.textures) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    let grown = d.storage_buffers.grow_pool(mut d.resources, .UiPrimitives, draw_list.primitives.len() * UI_PRIMITIVE_BYTES)?
+    if grown { ui_upload.primitives = all(draw_list.primitives.len()) }
+    for source in [BufferSource.CurveEnds, .CurveControls] {
+        if d.storage_buffers.grow_pool(mut d.resources, source, draw_list.curve_ends.len() * ROW_BYTES)? {
+            ui_upload.curves = all(draw_list.curve_ends.len())
+            grown = true
+        }
+    }
+    if d.storage_buffers.grow_pool(mut d.resources, .GlyphBands, draw_list.curve_bands.len() * ROW_BYTES)? {
+        ui_upload.curve_bands = all(draw_list.curve_bands.len())
+        grown = true
+    }
+    if d.storage_buffers.grow_pool(mut d.resources, .Cells, draw_list.glyph_cells.len() * ROW_BYTES)? {
+        ui_upload.glyph_cells = all(draw_list.glyph_cells.len())
+        grown = true
+    }
+    if grown { d.drop_buffers() }
+    q.params_row = d.commands.add_rows([[2.0 / size.0.to_f32(), 2.0 / size.1.to_f32(), 0.0, 1.0]], 1)
+    q.ui_upload = ui_upload
+    ui_upload.primitives.count * UI_PRIMITIVE_BYTES + (ui_upload.curves.count * 2 + ui_upload.curve_bands.count + ui_upload.glyph_cells.count) * ROW_BYTES
+}
+
+fn UiRenderer.write(q: UiRenderer, mut d: GpuContext, draw_list: aion.scene.UiDrawList) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let aion.scene.UiUpload { primitives, curves, curve_bands, glyph_cells } = q.ui_upload
+    d.uploader.write(d.storage_buffers.find(.UiPrimitives), primitives.start * UI_PRIMITIVE_BYTES, .Marks(primitives.of(draw_list.primitives)), primitives.count * UI_PRIMITIVE_BYTES)?
+    d.uploader.write(d.storage_buffers.find(.CurveEnds), curves.start * ROW_BYTES, .Rows(curves.of(draw_list.curve_ends)), curves.count * ROW_BYTES)?
+    d.uploader.write(d.storage_buffers.find(.CurveControls), curves.start * ROW_BYTES, .Rows(curves.of(draw_list.curve_controls)), curves.count * ROW_BYTES)?
+    d.uploader.write(d.storage_buffers.find(.GlyphBands), curve_bands.start * ROW_BYTES, .Fours(curve_bands.of(draw_list.curve_bands)), curve_bands.count * ROW_BYTES)?
+    d.uploader.write(d.storage_buffers.find(.Cells), glyph_cells.start * ROW_BYTES, .Fours(glyph_cells.of(draw_list.glyph_cells)), glyph_cells.count * ROW_BYTES)?
+}
+
+fn GpuContext.upload_ui(mut d: GpuContext, ui_renderer: [UiRenderer], draw_list: aion.scene.UiDrawList, output_mode: OutputMode) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for q in ui_renderer {
+        let bound_state = BoundState {}
+        bound_state.offsets[0] = q.params_row
+        for batch in draw_list.batches {
+            if batch.primitives.count == 0 { continue }
+            bound_state.texture = if batch.texture is .Some(t) { t.to_u64() + 1 } else { 0 }
+            let graph_pipeline = q.graph_pipelines[if batch.curved { 0u64 } else { 1 }]
+            d.draw_command(graph_pipeline, graph_pipeline.pipelines[format_index(output_mode.canvas_kind())], bound_state, DrawCommand {
+                pipeline: aion.wasm.NOTHING
+                indices: q.index_buffer
+                short: true
+                count: QUAD_INDICES.len.to_u32()
+                instance_count: batch.primitives.count.to_u32()
+                from: batch.primitives.start.to_u32()
+            })?
+        }
+        d.pipeline_runs[d.pipeline_runs.len() - 1].end = d.commands.draw_commands.len()
+    }
+}

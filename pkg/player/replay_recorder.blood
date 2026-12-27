@@ -1,0 +1,113 @@
+namespace aion.player
+
+struct RecordingMark {
+    bytes: u64
+    first: u64
+    outcome: aion.core.Outcome
+    segments: Vec<aion.capture.Segment>
+}
+
+pub struct RecordingPart {
+    priv segment: Option<(aion.capture.Segment, aion.core.Outcome)>
+    priv bytes: u64
+}
+
+pub struct ReplayRecorder {
+    priv renderer: str
+    priv build: str
+    priv recording_mark: Option<RecordingMark>
+}
+
+pub fn ReplayRecorder.new(renderer: str, build: str) -> ReplayRecorder { ReplayRecorder { renderer: renderer.clone(), build: build.clone(), recording_mark: .None } }
+
+pub fn ReplayRecorder.recording(r: ReplayRecorder) -> bool { r.recording_mark is .Some(_) }
+
+pub fn ReplayRecorder.cancel(mut r: ReplayRecorder) { r.recording_mark = .None }
+
+pub fn ReplayRecorder.begin<X, R: Running + RecordedRun<X>>(mut r: ReplayRecorder, _stage: X, mut run: R) fails { aion.scene.Error } {
+    require(!r.recording(), "recording already active")?
+    if RecordedRun.truncated(run) { RecordedRun.begin(mut run)? }
+    r.recording_mark = .Some(RecordingMark { bytes: 0, first: Running.tick(run) + 1, outcome: Running.outcome(run), segments: [] })
+}
+
+priv fn ReplayRecorder.current<X, R: Running + RecordedRun<X>, T: SceneSet<X, R>>(
+    r: ReplayRecorder,
+    recording_mark: RecordingMark,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.Digest,
+    run: R,
+) -> Option<aion.capture.Segment> fails { aion.scene.Error } {
+    let tick = Running.tick(run)
+    if tick < recording_mark.first { return .None }
+    let appearance = aion.capture.Appearance {
+        digest: SceneSet.appearance(scenes, at, stage, bank),
+        renderer: r.renderer.clone(),
+        build: r.build.clone(),
+    }
+    let whole = RecordedRun.seal(run, move appearance)?
+    .Some(whole.cut(recording_mark.first, tick + 1) catch { problem => fail refuse(problem.reason) })
+}
+
+pub fn ReplayRecorder.part<X, R: Running + RecordedRun<X>, T: SceneSet<X, R>>(
+    r: ReplayRecorder,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.Digest,
+    run: R,
+) -> RecordingPart fails { aion.scene.Error } {
+    let .Some(recording_mark) = r.recording_mark else { return RecordingPart { segment: .None, bytes: 0 } }
+    let segment = r.current(recording_mark, scenes, at, stage, bank, run)?
+    let bytes = recording_mark.bytes
+    if segment is .Some(kept) {
+        bytes += kept.encoded_size() ?? aion.capture.MAX_PAYLOAD
+        require(
+            bytes < aion.capture.MAX_PAYLOAD && recording_mark.segments.len() + 1 < aion.capture.MAX_SEGMENTS,
+            "take is full. Save it before switching scenes",
+        )?
+    }
+    RecordingPart { segment: segment.map({ move kept => (kept, Running.outcome(run)) }), bytes }
+}
+
+pub fn ReplayRecorder.follow<R: Running>(mut r: ReplayRecorder, move recording_part: RecordingPart, next: R) {
+    let .Some(recording_mark) = r.recording_mark.take() else { return }
+    let RecordingPart { segment, bytes } = recording_part
+    if move segment is .Some((kept, outcome)) {
+        recording_mark.segments.push(kept)
+        recording_mark.outcome = outcome
+    }
+    recording_mark.first = Running.tick(next) + 1
+    recording_mark.bytes = bytes
+    r.recording_mark = .Some(recording_mark)
+}
+
+pub fn ReplayRecorder.finish<X, R: Running + RecordedRun<X>, T: SceneSet<X, R>, V>(
+    mut r: ReplayRecorder,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.Digest,
+    run: R,
+    publish: |aion.capture.Take, aion.core.Outcome| -> Result<V, aion.scene.Error> from {},
+) -> V from {} fails { aion.scene.Error } {
+    let .Some(recording_mark) = r.recording_mark.take() else { fail refuse("no recording in progress") }
+    require(!RecordedRun.truncated(run), "recording exceeded the history limit. Start a new take")?
+    let kept = recording_mark.segments.len()
+    let result: Result<V, aion.scene.Error> = try {
+        let outcome = if r.current(recording_mark, scenes, at, stage, bank, run)? is .Some(segment) {
+            recording_mark.segments.push(segment)
+            Running.outcome(run)
+        } else { recording_mark.outcome }
+        let take = aion.capture.Take.new(mut recording_mark.segments) catch { problem => fail refuse(problem.reason) }
+        let shown = publish(take, outcome)
+        recording_mark.segments = take.into_segments()
+        shown?
+    }
+    if result is .Err(_) {
+        recording_mark.segments.truncate(kept)
+        r.recording_mark = .Some(recording_mark)
+    }
+    result?
+}

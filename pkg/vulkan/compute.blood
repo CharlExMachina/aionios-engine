@@ -1,0 +1,417 @@
+namespace aion.vulkan
+
+const COMPUTE: aion.vk.PipelineBindPoint = aion.vk.PipelineBindPoint.COMPUTE
+const COMPUTE_STAGE: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.COMPUTE_SHADER
+const SHADER_WRITE: aion.vk.AccessFlags = aion.vk.AccessFlags.SHADER_READ.with(aion.vk.AccessFlags.SHADER_WRITE)
+const STORAGE_IMAGE: ImageState = ImageState {
+    layout: aion.vk.ImageLayout.GENERAL
+    stages: COMPUTE_STAGE
+    access: aion.vk.AccessFlags.SHADER_WRITE
+}
+
+struct CompiledCompute {
+    layout: aion.vk.PipelineLayout
+    words: Vec<u32>
+    group: [u32; 2]
+}
+
+linear struct ComputePipeline {
+    descriptor_sets: SetLayout
+    set_layout: SetLayout
+    layout: Layout
+    pipeline: Pipeline
+}
+
+linear struct ComputeNode {
+    compute_shader: aion.scene.ComputeShader
+    uniform_slots: Vec<u64>
+    texture_bindings: Vec<TextureBinding>
+    compute_pipeline: u64
+    pool: DescriptorPool
+    descriptor_sets: Vec<aion.vk.DescriptorSet>
+    table: aion.vk.DescriptorSet
+}
+
+struct BarrierBatch {
+    from: aion.vk.PipelineStageFlags
+    to: aion.vk.PipelineStageFlags
+    wrote: aion.vk.AccessFlags
+    reads: aion.vk.AccessFlags
+    turns: Vec<aion.vk.ImageMemoryBarrier>
+}
+
+fn CompiledCompute.compile(compiled_compute: CompiledCompute, device: aion.vk.Device) -> aion.vk.Pipeline needs { Live } fails { aion.vk.Refused } {
+    let stack = aion.vk.Stack.new(STACK_BYTES)
+    defer stack.free()
+    let program = shader(device, compiled_compute.words)?
+    defer device.destroy_shader_module(program)
+    let entries = [aion.vk.SpecializationMapEntry { constant_id: aion.shade.FIRST_WORKGROUP_ID + i, offset: i * 4, size: 4 } for i in 0u32..2]
+    let sizes = aion.vk.SpecializationInfo.place([aion.vk.SpecializationInfo {
+        map_entry_count: 2
+        map_entries: aion.vk.SpecializationMapEntry.place(entries, mut stack)
+        data_size: 8
+        data: stack.words(compiled_compute.group)
+    }], mut stack)
+    device.create_compute_pipelines(aion.vk.PipelineCache {}, [aion.vk.ComputePipelineCreateInfo {
+        stage: aion.vk.PipelineShaderStageCreateInfo {
+            stage: aion.vk.ShaderStageFlags.COMPUTE
+            module: program
+            name: stack.text("main")
+            specialization_info: sizes
+        }
+        layout: compiled_compute.layout
+    }])?[0]
+}
+
+fn create_pipelines(device: aion.vk.Device, recipes: [PipelineDescriptor], stamps: [CompiledCompute]) -> Vec<aion.vk.Pipeline> needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let made = compiled(device, recipes)?
+    if !aion.scene.ComputeSupport.are_kept() { return made }
+    errdefer { for raw in made { device.destroy_pipeline(raw) } }
+    made.append_move(collect_pipelines(device, std.tasks.par_map_dynamic(stamps, 1) { compiled_compute => try compiled_compute.compile(device) })?)
+    made
+}
+
+fn checked(compute_shader: aion.scene.ComputeShader, tree: bool) -> Vec<u32> needs { aion.shade.Shaders } fails { Error } {
+    let words = module(if tree { compute_shader.tree_path() } else { compute_shader.path() })?
+    let interface = aion.shade.Interface.of(words)
+    let listed = interface.blocks.all({ slot => compute_shader.uniforms.any({ block => block.slot == slot.to_u64() }) })
+        && interface.texture_ids.all({ slot => compute_shader.sampled_targets().any({ texture_binding => texture_binding.slot == slot.to_u64() }) })
+        && interface.storage_textures.all({ slot => compute_shader.storage_textures.any({ storage_texture => storage_texture.slot == slot.to_u64() }) })
+        && interface.lists.all({ slot => tree && aion.rays.owns(slot.to_u64()) || compute_shader.reads.any({ list => list.slot == slot.to_u64() }) })
+        && interface.written.all({ slot => compute_shader.writes.any({ list => list.slot == slot.to_u64() }) })
+    if !listed { fail Error.Asset("Compute shader `${compute_shader.name}` of the render graph lists other slots than its shader takes, or lists in `reads` what the shader writes") }
+    words
+}
+
+fn storage_bindings(compute_shader: aion.scene.ComputeShader) -> Vec<aion.scene.StorageBinding> {
+    let lists = compute_shader.reads.clone()
+    lists.append_move(compute_shader.writes.clone())
+    lists
+}
+
+fn Gpu.ray_tracing_slots(gpu: Gpu, compute_shader: aion.scene.ComputeShader) -> Vec<u64> needs { aion.scene.ComputeSupport } { if aion.scene.ComputeSupport.traces() && compute_shader.ray_tracing && gpu.limits.supports_ray_tracing { aion.rays.RAY_TRACING_SLOTS.to_vec() } else { [] } }
+
+fn Gpu.compute_pipeline(mut gpu: Gpu, compute_shader: aion.scene.ComputeShader, mut compiled: Vec<CompiledCompute>) -> ComputePipeline needs { Live, aion.shade.Shaders, aion.scene.ComputeSupport } fails { aion.vk.Refused, Error } {
+    let branches = gpu.ray_tracing_slots(compute_shader)
+    let words = checked(compute_shader, !branches.is_empty())?
+    let stage = aion.vk.ShaderStageFlags.COMPUTE
+    let shown = bindings([texture_binding.slot for texture_binding in compute_shader.sampled_targets()], aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, stage)
+    shown.append_copy(bindings([storage_texture.slot for storage_texture in compute_shader.storage_textures], aion.vk.DescriptorType.STORAGE_IMAGE, stage))
+    let descriptor_sets = gpu.set_layout(shown)?
+    errdefer descriptor_sets.release(gpu)
+    let numbered = bindings([block.slot for block in compute_shader.uniforms], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, stage)
+    numbered.append_copy(bindings([list.slot for list in storage_bindings(compute_shader)], aion.vk.DescriptorType.STORAGE_BUFFER, stage))
+    numbered.append_copy(bindings(branches, aion.vk.DescriptorType.STORAGE_BUFFER, stage))
+    let set_layout = gpu.set_layout(numbered)?
+    errdefer set_layout.release(gpu)
+    let layout = gpu.layout([descriptor_sets.raw, set_layout.raw], aion.vk.PushConstantRange { stage_flags: stage, size: 8 })?
+    compiled.push(CompiledCompute { layout: layout.raw, words, group: compute_shader.workgroup_size })
+    ComputePipeline { pipeline: layout.blank(), descriptor_sets, set_layout, layout }
+}
+
+fn ComputePipeline.release(move compute_pipeline: ComputePipeline, gpu: Gpu) needs { Live } {
+    let ComputePipeline { descriptor_sets, set_layout, layout, pipeline } = compute_pipeline
+    pipeline.release(gpu)
+    layout.release(gpu)
+    descriptor_sets.release(gpu)
+    set_layout.release(gpu)
+}
+
+fn Gpu.compute_node(
+    mut gpu: Gpu,
+    graph: aion.scene.RenderGraph,
+    compute_shader: aion.scene.ComputeShader,
+    mut samplers: SamplerCache,
+    compute_pipeline: ComputePipeline,
+    at: u64,
+) -> ComputeNode needs { Live, aion.scene.ComputeSupport } fails { aion.vk.Refused } {
+    let texture_bindings = compute_shader.sampled_targets()
+    let all_bindings = texture_bindings.clone()
+    for storage_texture in compute_shader.storage_textures { all_bindings.push(aion.scene.TextureBinding { name: "", slot: storage_texture.slot, from: .RenderTarget(storage_texture.base()) }) }
+    let sides: u32 = if graph.uses_previous_frame(all_bindings) { 2 } else { 1 }
+    let sizes: Vec<aion.vk.DescriptorPoolSize> = []
+    for (kind, count) in [
+        (aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, texture_bindings.len().to_u32() * sides),
+        (aion.vk.DescriptorType.STORAGE_IMAGE, compute_shader.storage_textures.len().to_u32() * sides),
+        (aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, compute_shader.uniforms.len().to_u32()),
+        (aion.vk.DescriptorType.STORAGE_BUFFER, (storage_bindings(compute_shader).len() + gpu.ray_tracing_slots(compute_shader).len()).to_u32()),
+    ] { if count > 0 { sizes.push(aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: count }) } }
+    let pool = gpu.pool(sides + 1, sizes)?
+    errdefer pool.release(gpu)
+    let sets: Vec<aion.vk.DescriptorSet> = []
+    for _ in 0..sides { sets.push(pool.set(mut gpu, compute_pipeline.descriptor_sets)?) }
+    let blocks = [i for i in 0..compute_shader.uniforms.len()]
+    blocks.sort_by({ a, b => compute_shader.uniforms[a].slot.cmp(compute_shader.uniforms[b].slot) })
+    let bound: Vec<TextureBinding> = []
+    for texture_binding in texture_bindings { bound.push(TextureBinding { slot: texture_binding.slot, from: texture_binding.from, sampler: samplers.find(gpu, texture_binding.sampler)?, light: texture_binding.sample_type == .Float }) }
+    ComputeNode {
+        table: pool.set(mut gpu, compute_pipeline.set_layout)?
+        compute_shader: compute_shader.clone()
+        uniform_slots: blocks
+        texture_bindings: bound
+        compute_pipeline: at
+        pool
+        descriptor_sets: sets
+    }
+}
+
+fn ComputeNode.release(move compute_node: ComputeNode, gpu: Gpu) needs { Live } {
+    let ComputeNode { pool, .. } = compute_node
+    pool.release(gpu)
+}
+
+fn GraphRenderer.is_used_by_compute(renderer: GraphRenderer, target_index: u32) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return false }
+    for compute_node in renderer.compute_nodes.view_linear() { if compute_node.compute_shader.samples_target(target_index) || compute_node.compute_shader.writes_target(target_index) || compute_node.texture_bindings.any({ texture_binding => texture_binding.from == .PreviousFrame(target_index) }) { return true } }
+    false
+}
+
+fn GraphRenderer.has_compute_mips_of(renderer: GraphRenderer, target_index: u32) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return false }
+    for compute_node in renderer.compute_nodes.view_linear() { if compute_node.compute_shader.reads_previous_mip(target_index) { return true } }
+    renderer.has_mips[target_index.to_u64()]
+}
+
+fn GraphRenderer.is_compute_written(renderer: GraphRenderer, target_index: u32) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return false }
+    for compute_node in renderer.compute_nodes.view_linear() { if compute_node.compute_shader.writes_target(target_index) { return true } }
+    false
+}
+
+fn GraphRenderer.sampled_state(renderer: GraphRenderer, target_index: u32) -> ImageState needs { aion.scene.ComputeSupport } {
+    if renderer.is_used_by_compute(target_index) { ImageState { stages: SHADER_READ.stages.with(COMPUTE_STAGE), ..SHADER_READ } } else { SHADER_READ }
+}
+
+fn GraphRenderer.target_state(renderer: GraphRenderer, into: aion.scene.Target) -> ImageState needs { aion.scene.ComputeSupport } { if into is .RenderTarget(k) { renderer.sampled_state(k) } else { SHADER_READ } }
+
+fn GraphRenderer.canvas(renderer: GraphRenderer, target_index: u32, options: ImageOptions) -> ImageOptions needs { aion.scene.ComputeSupport } {
+    if renderer.is_compute_written(target_index) { ImageOptions { usage: options.usage.with(aion.vk.ImageUsageFlags.STORAGE), ..options } } else { options }
+}
+
+fn GraphRenderer.set_compute_pipelines(mut renderer: GraphRenderer, made: [aion.vk.Pipeline]) needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    for i in 0..renderer.compute_pipelines.len_linear() { renderer.compute_pipelines[i].pipeline.raw = made[i] }
+}
+
+fn align_up(at: u64) -> u64 { (at + EVEN - 1) / EVEN * EVEN }
+
+fn GraphRenderer.has_cleared_storage(renderer: GraphRenderer) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return true }
+    for k in 0u32..renderer.target_descriptors.len().to_u32() {
+        if renderer.is_compute_written(k) && !renderer.target_views(k, renderer.late).seen { return false }
+    }
+    true
+}
+
+fn GraphRenderer.clear_storage(mut renderer: GraphRenderer, mut gpu: Gpu, move work: CommandRecorder) -> CommandRecorder needs { Live } {
+    if !aion.scene.ComputeSupport.are_kept() { return work }
+    for k in 0u32..renderer.target_descriptors.len().to_u32() {
+        if !renderer.is_compute_written(k) { continue }
+        for late in [false, true] { if !renderer.target_views(k, late).seen { work = renderer.empty(mut gpu, work, k, late) } }
+    }
+    work
+}
+
+fn GraphRenderer.prepare_dispatches(mut renderer: GraphRenderer, frame: aion.scene.Frame) needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    renderer.dispatches.clear()
+    renderer.storage_targets.clear()
+    for dispatch_node in frame.dispatches { for storage_texture in renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()].compute_shader.storage_textures.clone() { renderer.storage_targets.push(storage_texture.base()) } }
+    let end: u64 = 0
+    for i in 0..renderer.passes.len() {
+        let start = end
+        while end < frame.dispatches.len() && renderer.compute_nodes.view_linear()[frame.dispatches[end].compute_shader.to_u64()].compute_shader.before_pass.to_u64() == i { end += 1 }
+        renderer.dispatches.push(aion.scene.Span { start, count: end - start })
+    }
+}
+
+fn GraphRenderer.allocate_storage_textures(mut renderer: GraphRenderer, mut gpu: Gpu, screen: (u32, u32)) needs { Live } fails { aion.vk.Refused, Error } {
+    for k in 0u32..renderer.target_descriptors.len().to_u32() { if renderer.is_compute_written(k) { renderer.resize_target(mut gpu, k, renderer.storage_targets.contains(k), screen)? } }
+}
+
+fn GraphRenderer.is_computed_from(renderer: GraphRenderer, frame: aion.scene.Frame, target_index: u32) -> bool needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return false }
+    for dispatch_node in frame.dispatches { if renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()].compute_shader.samples_target(target_index) { return true } }
+    false
+}
+
+fn GraphRenderer.plan_dispatches(mut renderer: GraphRenderer, frame: aion.scene.Frame) needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    for dispatch_node in frame.dispatches {
+        let blocks = renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()].compute_shader.uniforms.clone()
+        for k in 0..blocks.len() {
+            let first = frame.blocks[dispatch_node.blocks.start + k].to_u64()
+            renderer.buffer_ranges[first].rows = std.num.max(renderer.buffer_ranges[first].rows, blocks[k].rows.to_u64())
+        }
+    }
+}
+
+fn GraphRenderer.widest_dispatch_uniform(renderer: GraphRenderer, most: u64) -> u64 needs { aion.scene.ComputeSupport } {
+    if !aion.scene.ComputeSupport.are_kept() { return most }
+    let widest = most
+    for compute_node in renderer.compute_nodes.view_linear() { for block in compute_node.compute_shader.uniforms { widest = std.num.max(widest, block.rows.to_u64() * ROW_BYTES) } }
+    widest
+}
+
+fn GraphRenderer.bind_compute_uniforms(renderer: GraphRenderer, mut gpu: Gpu, frame_data: MappedBuffer) needs { Live } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    for compute_node in renderer.compute_nodes.view_linear() {
+        for block in compute_node.compute_shader.uniforms { gpu.bind_dynamic_uniforms(compute_node.table, block.slot, frame_data, block.rows.to_u64() * ROW_BYTES) }
+    }
+}
+
+fn GraphRenderer.bind_buffer(renderer: GraphRenderer, mut gpu: Gpu, buffer: GpuBuffer, set: aion.vk.DescriptorSet, slot: u64, buffer_index: u32) needs { Live } {
+    let vertex_slot = renderer.graph_buffers.vertex_slots[buffer_index.to_u64()]
+    if vertex_slot.growing_index is .Some(i) {
+        gpu.bind_storage_buffer(set, slot, renderer.growing_buffers.view_linear()[i].raw, 0)
+    } else { gpu.bind_storage_buffer(set, slot, if vertex_slot.live { renderer.live.raw } else { buffer.buffer.raw }, vertex_slot.at, vertex_slot.bytes) }
+}
+
+fn GraphRenderer.bind_compute_buffers(renderer: GraphRenderer, mut gpu: Gpu, buffer: GpuBuffer) needs { Live } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    for compute_node in renderer.compute_nodes.view_linear() {
+        for list in storage_bindings(compute_node.compute_shader) {
+            renderer.bind_buffer(mut gpu, buffer, compute_node.table, list.slot, list.buffer)
+        }
+    }
+}
+
+fn GraphRenderer.bind_compute_textures(renderer: GraphRenderer, mut gpu: Gpu, images: Vec<Image>) needs { Live } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    for compute_node in renderer.compute_nodes.view_linear() {
+        let steps = compute_node.compute_shader.steps()
+        for k in 0..compute_node.descriptor_sets.len() {
+            for i in 0..compute_node.texture_bindings.len() {
+                let texture_binding = compute_node.texture_bindings[i]
+                gpu.bind_image(compute_node.descriptor_sets[k], texture_binding.slot, texture_binding.sampler, if steps[i] is .Some((target_index, level)) { renderer.mip_view(target_index, level, k == 1) } else { renderer.texture_view(images, texture_binding, 0, k == 1) })
+            }
+            for storage_texture in compute_node.compute_shader.storage_textures { gpu.bind_storage_image(compute_node.descriptor_sets[k], storage_texture.slot, renderer.mip_view(storage_texture.base(), storage_texture.level(), k == 1)) }
+        }
+    }
+}
+
+fn Gpu.bind_storage_image(mut gpu: Gpu, set: aion.vk.DescriptorSet, slot: u64, view: aion.vk.ImageView) needs { Live } {
+    gpu.stack.clear()
+    gpu.device.update_descriptor_sets([aion.vk.WriteDescriptorSet {
+        dst_set: set
+        dst_binding: slot.to_u32()
+        descriptor_count: 1
+        descriptor_type: aion.vk.DescriptorType.STORAGE_IMAGE
+        image_info: aion.vk.DescriptorImageInfo.place([aion.vk.DescriptorImageInfo { image_view: view, image_layout: STORAGE_IMAGE.layout }], mut gpu.stack)
+    }], [])
+}
+
+fn GraphRenderer.is_used_before(renderer: GraphRenderer, frame: aion.scene.Frame, at: u64, before: u64, target_index: u32) -> bool {
+    for i in 0..before { if renderer.passes[i].target == .RenderTarget(target_index) || renderer.samples_target(i, target_index) { return true } }
+    for dispatch_node in frame.dispatches[0..at] {
+        let compute_node = renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()]
+        if compute_node.compute_shader.samples_target(target_index) || compute_node.compute_shader.writes_target(target_index) { return true }
+    }
+    false
+}
+
+fn GraphRenderer.is_buffer_read_before(renderer: GraphRenderer, buffer_index: u32, before: u64) -> bool {
+    renderer.graph_pipelines.any({ graph_pipeline => graph_pipeline.pass < before && graph_pipeline.buffer_slots.contains(buffer_index.to_u64()) })
+}
+
+fn GraphRenderer.is_buffer_dispatched_before(renderer: GraphRenderer, frame: aion.scene.Frame, at: u64, buffer_index: u32) -> bool {
+    for dispatch_node in frame.dispatches[0..at] { if renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()].compute_shader.uses_buffer(buffer_index) { return true } }
+    false
+}
+
+fn BarrierBatch.new() -> BarrierBatch { BarrierBatch { from: aion.vk.PipelineStageFlags {}, to: aion.vk.PipelineStageFlags {}, wrote: aion.vk.AccessFlags.NONE, reads: aion.vk.AccessFlags.NONE, turns: [] } }
+
+fn BarrierBatch.wait(mut barriers: BarrierBatch, from: aion.vk.PipelineStageFlags, to: aion.vk.PipelineStageFlags) {
+    barriers.from = barriers.from.with(from)
+    barriers.to = barriers.to.with(to)
+}
+
+fn BarrierBatch.transition(mut barriers: BarrierBatch, image: aion.vk.Image, level: u32, from: ImageState, to: ImageState) {
+    barriers.wait(from.stages, to.stages)
+    if barriers.turns.find_index({ each => each.image == image && each.subresource_range.base_mip_level == level }) is .Some(at) {
+        barriers.turns[at].dst_access_mask = to.access
+        barriers.turns[at].new_layout = to.layout
+        return
+    }
+    barriers.turns.push(aion.vk.ImageMemoryBarrier {
+        src_access_mask: from.access
+        dst_access_mask: to.access
+        old_layout: from.layout
+        new_layout: to.layout
+        src_queue_family_index: aion.vk.QUEUE_FAMILY_IGNORED
+        dst_queue_family_index: aion.vk.QUEUE_FAMILY_IGNORED
+        image
+        subresource_range: one(level)
+    })
+}
+
+fn BarrierBatch.record(mut barriers: BarrierBatch, work: CommandRecorder) needs { Live } {
+    if barriers.from.raw == 0 { return }
+    let whole: [aion.vk.MemoryBarrier; 1] = [aion.vk.MemoryBarrier { src_access_mask: barriers.wrote, dst_access_mask: barriers.reads }]
+    work.raw.pipeline_barrier(barriers.from, barriers.to, aion.vk.DependencyFlags {}, whole[0..if barriers.wrote.raw == 0 { 0u64 } else { 1 }], [], barriers.turns)
+    let turns = std.mem.take(mut barriers.turns)
+    turns.clear()
+    barriers = BarrierBatch { turns, ..BarrierBatch.new() }
+}
+
+fn GraphRenderer.dispatch_node(mut renderer: GraphRenderer, work: CommandRecorder, frame: aion.scene.Frame, pass: u64, cold: bool) needs { Live } {
+    if !aion.scene.ComputeSupport.are_kept() { return }
+    let (run, barriers) = (renderer.dispatches[pass], BarrierBatch.new())
+    let bound_pipeline: Option<u64> = .None
+    for at in run.start..run.start + run.count {
+        let dispatch_node = frame.dispatches[at]
+        let threads = renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()].compute_shader.thread_count(dispatch_node.grid, renderer.target_descriptors, renderer.size)
+        if threads.0 == 0 || threads.1 == 0 { continue }
+        renderer.wait_for_inputs(mut barriers, frame, at, pass, cold)
+        barriers.record(work)
+        renderer.dispatch(work, frame, dispatch_node, threads, mut bound_pipeline)
+        renderer.mark_outputs(mut barriers, dispatch_node.compute_shader.to_u64())
+    }
+    barriers.record(work)
+}
+
+fn GraphRenderer.wait_for_inputs(renderer: GraphRenderer, mut barriers: BarrierBatch, frame: aion.scene.Frame, at: u64, pass: u64, cold: bool) needs { aion.scene.ComputeSupport } {
+    let compute_node = renderer.compute_nodes.view_linear()[frame.dispatches[at].compute_shader.to_u64()]
+    for storage_texture in compute_node.compute_shader.storage_textures {
+        let shown = renderer.sampled_state(storage_texture.base())
+        let stages = if cold || renderer.is_used_before(frame, at, pass, storage_texture.base()) { shown.stages } else { UNDEFINED_IMAGE.stages }
+        barriers.transition(renderer.target_views(storage_texture.base(), renderer.late).views.0, storage_texture.level(), ImageState { stages, access: aion.vk.AccessFlags.NONE, ..shown }, STORAGE_IMAGE)
+    }
+    for list in compute_node.compute_shader.writes {
+        if renderer.is_buffer_read_before(list.buffer, pass) { barriers.wait(aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.VERTEX_SHADER), COMPUTE_STAGE) }
+        if renderer.is_buffer_dispatched_before(frame, at, list.buffer) { barriers.wait(COMPUTE_STAGE, COMPUTE_STAGE) }
+    }
+}
+
+fn GraphRenderer.dispatch(renderer: GraphRenderer, work: CommandRecorder, frame: aion.scene.Frame, dispatch_node: aion.scene.Dispatch, threads: (u32, u32), mut bound_pipeline: Option<u64>) needs { Live } {
+    let compute_node = renderer.compute_nodes.view_linear()[dispatch_node.compute_shader.to_u64()]
+    let compute_pipeline = renderer.compute_pipelines.view_linear()[compute_node.compute_pipeline]
+    let groups = compute_node.compute_shader.groups(threads)
+    let offsets = [renderer.buffer_ranges[frame.blocks[dispatch_node.blocks.start + k].to_u64()].at.to_u32() for k in compute_node.uniform_slots]
+    if bound_pipeline != .Some(compute_node.compute_pipeline) { work.raw.bind_pipeline(COMPUTE, compute_pipeline.pipeline.raw) }
+    bound_pipeline = .Some(compute_node.compute_pipeline)
+    work.raw.bind_descriptor_sets(COMPUTE, compute_pipeline.layout.raw, 0, [compute_node.descriptor_sets[if renderer.late { compute_node.descriptor_sets.len() - 1 } else { 0 }], compute_node.table], offsets)
+    work.raw.push_constants(compute_pipeline.layout.raw, aion.vk.ShaderStageFlags.COMPUTE, 0, [threads.0, threads.1])
+    work.raw.dispatch(groups.0, groups.1, 1)
+}
+
+fn GraphRenderer.mark_outputs(mut renderer: GraphRenderer, mut barriers: BarrierBatch, at: u64) needs { aion.scene.ComputeSupport } {
+    let (storage_textures, writes) = (renderer.compute_nodes.view_linear()[at].compute_shader.storage_textures.clone(), renderer.compute_nodes.view_linear()[at].compute_shader.writes.clone())
+    for storage_texture in storage_textures {
+        barriers.transition(renderer.target_views(storage_texture.base(), renderer.late).views.0, storage_texture.level(), STORAGE_IMAGE, renderer.sampled_state(storage_texture.base()))
+        renderer.mark_seen(storage_texture.base(), renderer.late)
+    }
+    if writes.is_empty() { return }
+    barriers.wait(COMPUTE_STAGE, COMPUTE_STAGE)
+    barriers.wrote = barriers.wrote.with(STORAGE_IMAGE.access)
+    barriers.reads = barriers.reads.with(SHADER_WRITE)
+    if writes.any({ list => renderer.is_buffer_read_before(list.buffer, renderer.passes.len()) }) {
+        barriers.to = barriers.to.with(aion.vk.PipelineStageFlags.VERTEX_INPUT).with(aion.vk.PipelineStageFlags.VERTEX_SHADER)
+        barriers.reads = barriers.reads.with(aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
+    }
+}
+
+fn GraphRenderer.data_texture_barrier(renderer: GraphRenderer, work: CommandRecorder) needs { Live } {
+    if !aion.scene.ComputeSupport.are_kept() || renderer.compute_nodes.len_linear() == 0 { return }
+    work.raw.pipeline_barrier(SHADER_READ.stages, COMPUTE_STAGE, aion.vk.DependencyFlags {}, [aion.vk.MemoryBarrier { dst_access_mask: SHADER_READ.access }], [], [])
+}

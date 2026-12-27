@@ -1,0 +1,234 @@
+namespace aion.audio.traced
+
+const FEW: u64 = 16
+const OFF: f32 = 0.005
+const PLANE_EPSILON: f32 = 0.0001
+const PARALLEL_COSINE: f32 = 0.9999
+
+@derive(Copy)
+struct DiffractionEdge { at: [f32; 3], direction: [f32; 3], long: f32, inward: [f32; 3], left: [f32; 3], far: [f32; 2], instance: u32 }
+
+@derive(Copy)
+struct ClosestPoint { x: f32, y: f32, z: f32, out: f32 }
+
+struct DiffractionPath { diffraction_edges: [DiffractionEdge; 2], feet: [[ClosestPoint; 2]; 2], spots: [[f32; 3]; 2], count: u64, meters: f32, plain: f32, past: [f32; 2] }
+
+@derive(Copy)
+struct DiffractedSound { path: u64, band_gains: [f32; 6], loud: f32 }
+
+fn fresnel_integral(x: f64) -> [f64; 2] {
+    let square = x * x
+    if square > 12.0 {
+        let sum: [f64; 2] = [1.0, 0.0]
+        let size: f64 = 1.0
+        for m in 1u64..=12 {
+            size *= (2 * m - 1).to_f64() / (2.0 * square)
+            let turn = m % 4
+            if turn % 2 == 1 { sum[1] += if turn == 1 { size } else { -size } } else { sum[0] += if turn == 0 { size } else { -size } }
+        }
+        return [sum[0] / x, sum[1] / x]
+    }
+    let half = 0.6266570686577501f64
+    let (re, im, size, m) = (half, -half, x, 0u64)
+    while size > 1.0e-18 {
+        let part = size / (2 * m + 1).to_f64()
+        match m % 4 {
+            0 => { re -= part }
+            1 => { im += part }
+            2 => { re += part }
+            _ => { im -= part }
+        }
+        m += 1
+        size *= square / m.to_f64()
+    }
+    let (s, c) = aion.libm.sin_cos(square);
+    [-2.0 * (re * s + im * c), 2.0 * (re * c - im * s)]
+}
+
+fn wedge_diffraction(open: f64, from: f64, to: f64, reach: f64) -> f64 {
+    let n = open / std.f64.PI
+    let scale = (2.0 * reach).sqrt()
+    let sum: [f64; 2] = [0.0, 0.0]
+    for lean in [std.f64.PI + (to - from), std.f64.PI - (to - from), std.f64.PI + (to + from), std.f64.PI - (to + from)] {
+        let past = lean - 2.0 * open * (lean / (2.0 * open)).round()
+        let high = aion.libm.sin(0.5 * past).abs()
+        let (s, c) = aion.libm.sin_cos(0.5 * past / n)
+        let share = scale * if past == 0.0 { -n } else { c * high / s }
+        let wave = fresnel_integral(scale * high)
+        sum[0] += share * wave[0]
+        sum[1] += share * wave[1]
+    }
+    (sum[0] * sum[0] + sum[1] * sum[1]) / (8.0 * std.f64.PI * n * n * reach)
+}
+
+fn Edge.to_diffraction_edge(e: Edge, instance: u32) -> DiffractionEdge {
+    let whole = add_scaled(e.b, e.a, -1.0)
+    let direction = normalize(whole)
+    let right = if e.left == e.right { scale(e.right, -1.0) } else { e.right }
+    let (inward, other) = (cross(e.left, direction), cross(direction, right))
+    DiffractionEdge { instance, at: e.a, direction, long: length(whole), inward, left: e.left, far: [dot(other, inward), dot(other, e.left)] }
+}
+
+fn DiffractionEdge.closest_point(l: DiffractionEdge, p: [f32; 3]) -> ClosestPoint {
+    let to = add_scaled(p, l.at, -1.0)
+    let (x, y) = (dot(to, l.inward), dot(to, l.left))
+    let out = (x * x + y * y).sqrt().max(0.001)
+    ClosestPoint { x: x / out, y: y / out, z: dot(to, l.direction), out }
+}
+
+fn DiffractionEdge.inside(l: DiffractionEdge, p: ClosestPoint) -> bool { l.far[0] * p.y - l.far[1] * p.x > PLANE_EPSILON && -p.y > PLANE_EPSILON }
+
+fn DiffractionEdge.hides(l: DiffractionEdge, p: ClosestPoint, q: ClosestPoint) -> bool {
+    let turn = p.x * q.y - p.y * q.x
+    let side = if turn < 0.0 { -1.0f32 } else { 1.0 }
+    let far = l.far
+    side * -p.y >= -PLANE_EPSILON && side * q.y >= -PLANE_EPSILON && side * (p.x * far[1] - p.y * far[0]) >= -PLANE_EPSILON && side * (far[0] * q.y - far[1] * q.x) >= -PLANE_EPSILON
+}
+
+fn DiffractionEdge.emitter(l: DiffractionEdge, z: f32) -> [f32; 3] { add_scaled(l.at, l.direction, z.max(0.0).min(l.long)) }
+
+fn DiffractionEdge.off(l: DiffractionEdge, emitter: [f32; 3]) -> [f32; 3] {
+    let deep = add_scaled(scale(l.inward, 1.0 + l.far[0]), l.left, l.far[1])
+    add_scaled(emitter, normalize(deep), -OFF)
+}
+
+fn DiffractionEdge.open(l: DiffractionEdge) -> f64 {
+    let turn = aion.libm.atan2(l.far[1].to_f64(), l.far[0].to_f64())
+    if turn < 0.01 { turn + 2.0 * std.f64.PI } else { turn }
+}
+
+fn DiffractionEdge.angle(l: DiffractionEdge, p: ClosestPoint) -> f64 {
+    let turn = aion.libm.atan2(p.y.to_f64(), p.x.to_f64())
+    let (full, open) = (if turn < 0.0 { turn + 2.0 * std.f64.PI } else { turn }, l.open())
+    if full <= open { return full }
+    if full - open < 2.0 * std.f64.PI - full { open } else { 0.0 }
+}
+
+fn DiffractionEdge.past(l: DiffractionEdge, z: f32, before: f32, after: f32, plain: f32) -> f32 {
+    let sine = (before + after) / plain
+    (z - z.max(0.0).min(l.long)).abs() * (std.f64.PI.to_f32() / SPEED_OF_SOUND * sine * sine * sine * (1.0 / before + 1.0 / after)).sqrt()
+}
+
+fn DiffractionEdge.over(l: DiffractionEdge, p: ClosestPoint, q: ClosestPoint, from: [f32; 3], listener: [f32; 3]) -> DiffractionPath {
+    let (toward, whole) = (q.z - p.z, p.out + q.out)
+    let (z, plain) = (p.z + toward * p.out / whole, (whole * whole + toward * toward).sqrt())
+    let emitter = l.emitter(z)
+    let meters = length(add_scaled(emitter, from, -1.0)) + length(add_scaled(listener, emitter, -1.0))
+    DiffractionPath { diffraction_edges: [l; 2], feet: [[p, q]; 2], spots: [emitter; 2], count: 1, meters, plain, past: [l.past(z, p.out, q.out, plain), 0.0] }
+}
+
+fn keep_shortest(mut few: Vec<DiffractionPath>, path: DiffractionPath) {
+    if few.len() == FEW && few[FEW - 1].meters <= path.meters { return }
+    few.insert_top_k(path.clone(), FEW) { a, b => a.meters < b.meters }
+}
+
+fn double_diffraction(a: DiffractionPath, b: DiffractionPath, from: [f32; 3], listener: [f32; 3]) -> Option<DiffractionPath> {
+    let (first, last) = (a.diffraction_edges[0], b.diffraction_edges[0])
+    if dot(first.direction, last.direction).abs() < PARALLEL_COSINE { return .None }
+    let (start, stop) = (a.feet[0][0], b.feet[0][1])
+    let between = first.closest_point(last.at)
+    let whole = start.out + between.out + stop.out
+    let toward = first.closest_point(listener).z - start.z
+    let plain = (whole * whole + toward * toward).sqrt()
+    let y = start.z + toward * start.out / whole
+    let z = last.closest_point(add_scaled(from, first.direction, toward * (start.out + between.out) / whole)).z
+    let (one, two) = (first.emitter(y), last.emitter(z))
+    let (q, p) = (first.closest_point(two), last.closest_point(one))
+    if q.out < 2.0 * OFF || !first.hides(start, q) || !last.hides(p, stop) { return .None }
+    let meters = length(add_scaled(one, from, -1.0)) + length(add_scaled(two, one, -1.0)) + length(add_scaled(listener, two, -1.0))
+    let past = [first.past(y, start.out, between.out + stop.out, plain), last.past(z, start.out + between.out, stop.out, plain)]
+    .Some(DiffractionPath { diffraction_edges: [first, last], feet: [[start, q], [p, stop]], spots: [one, two], count: 2, meters, plain, past })
+}
+
+fn DiffractionEdge.band_gains(l: DiffractionEdge, p: ClosestPoint, q: ClosestPoint, more: [f32; 2], meters: f32) -> [f32; 6] {
+    let (open, from, to) = (l.open(), l.angle(p), l.angle(q))
+    let reach = (p.out + more[0]) * (q.out + more[1]) / meters * 2.0 * std.f64.PI.to_f32() / SPEED_OF_SOUND
+    let out: [f32; 6] = [0.0; 6]
+    for b in 0u64..6 { out[b] = wedge_diffraction(open, from, to, (reach * BAND_FREQUENCIES[b]).to_f64()).to_f32() }
+    out
+}
+
+fn ending(past: f32) -> f32 {
+    let wave = fresnel_integral(past.to_f64());
+    ((wave[0] * wave[0] + wave[1] * wave[1]) / std.f64.PI).to_f32()
+}
+
+fn DiffractionEdge.shadow_depth(l: DiffractionEdge, p: ClosestPoint, q: ClosestPoint) -> f64 {
+    let past = 0.5 * (l.turned(p, q) - std.f64.PI)
+    let high = aion.libm.sin(past)
+    high * high
+}
+
+fn is_on_wedge(l: DiffractionEdge, p: ClosestPoint) -> bool { p.y.abs() < 0.001 && p.x > 0.0 || (p.x * l.far[1] - p.y * l.far[0]).abs() < 0.001 && p.x * l.far[0] + p.y * l.far[1] > 0.0 }
+
+fn DiffractionEdge.turned(l: DiffractionEdge, p: ClosestPoint, q: ClosestPoint) -> f64 { (l.angle(p) - l.angle(q)).abs() }
+
+fn DiffractionPath.pair(w: DiffractionPath) -> [f32; 6] {
+    let (one, two) = (w.diffraction_edges[0], w.diffraction_edges[1])
+    let (s, q, p, e) = (w.feet[0][0], w.feet[0][1], w.feet[1][0], w.feet[1][1])
+    let whole = s.out + q.out + e.out
+    let early = one.shadow_depth(s, q) * (s.out * (q.out + e.out)).to_f64() >= two.shadow_depth(p, e) * ((s.out + p.out) * e.out).to_f64()
+    let short = if early { w.plain * (p.out + e.out) / whole } else { w.plain * (s.out + q.out) / whole }
+    let first = one.band_gains(s, q, [0.0, if early { e.out } else { 0.0 }], if early { w.plain } else { short })
+    let last = two.band_gains(p, e, [if early { 0.0 } else { s.out }, 0.0], if early { short } else { w.plain })
+    let band_gains: [f32; 6] = [0.0; 6]
+    for b in 0u64..6 { band_gains[b] = first[b] * last[b] }
+    if !(is_on_wedge(one, q) && is_on_wedge(two, p)) { return band_gains }
+    let from = one.open() - one.turned(s, q)
+    let to = (from + one.turned(s, q) + two.turned(p, e) - std.f64.PI).min(2.0 * std.f64.PI)
+    let reach = (s.out + 0.5 * q.out) * (e.out + 0.5 * q.out) / w.plain * 2.0 * std.f64.PI.to_f32() / SPEED_OF_SOUND
+    for b in 0u64..6 { band_gains[b] = (0.25 * band_gains[b]).min(wedge_diffraction(2.0 * std.f64.PI, from, to, (reach * BAND_FREQUENCIES[b]).to_f64()).to_f32()) }
+    band_gains
+}
+
+fn DiffractionPath.diffracted(w: DiffractionPath, name: u64) -> DiffractedSound {
+    let band_gains = if w.count == 1 { w.diffraction_edges[0].band_gains(w.feet[0][0], w.feet[0][1], [0.0, 0.0], w.plain) } else { w.pair() }
+    let loud: f32 = 0.0
+    for b in 0u64..6 {
+        let root = BAND_FREQUENCIES[b].sqrt()
+        let level = band_gains[b] * ending(w.past[0] * root) * ending(w.past[1] * root) / (w.plain * w.plain)
+        loud += level
+        band_gains[b] = level * w.meters * w.meters
+    }
+    DiffractedSound { path: name, band_gains, loud }
+}
+
+fn Room.is_path_clear(r: Room, w: DiffractionPath, from: [f32; 3], listener: [f32; 3]) -> bool {
+    let (one, two) = (w.diffraction_edges[0].off(w.spots[0]), w.diffraction_edges[1].off(w.spots[1]))
+    r.clear(from, one) && r.clear(two, listener) && (w.count == 1 || r.clear(one, two))
+}
+
+pub fn Room.diffracted_path(r: Room, edges: [Edge], from: [f32; 3], listener: [f32; 3]) -> Option<Reflection> { r.diffracted([edge.to_diffraction_edge(NO_VERTEX) for edge in edges], from, listener) }
+
+fn Room.diffracted(r: Room, diffraction_edges: [DiffractionEdge], from: [f32; 3], listener: [f32; 3]) -> Option<Reflection> {
+    if r.clear(from, listener) { return .None }
+    let ways: Vec<DiffractionPath> = []
+    let firsts: Vec<DiffractionPath> = []
+    let lasts: Vec<DiffractionPath> = []
+    for diffraction_edge in diffraction_edges {
+        if r.own.contains(diffraction_edge.instance) { continue }
+        let (p, q) = (diffraction_edge.closest_point(from), diffraction_edge.closest_point(listener))
+        let (deep, low, hidden) = (diffraction_edge.inside(p), diffraction_edge.inside(q), diffraction_edge.hides(p, q))
+        if !(hidden || deep != low) { continue }
+        let path = diffraction_edge.over(p, q, from, listener)
+        if hidden { keep_shortest(mut ways, path) }
+        if !deep { keep_shortest(mut firsts, path) }
+        if !low { keep_shortest(mut lasts, path) }
+    }
+    let pairs: Vec<DiffractionPath> = []
+    for a in firsts { for b in lasts { if double_diffraction(a, b, from, listener) is .Some(path) { keep_shortest(mut pairs, path) } } }
+    ways.append_move(move pairs)
+    let all: Vec<DiffractedSound> = []
+    for i in 0..ways.len() { all.push(ways[i].diffracted(i)) }
+    all.sort_by { a, b => if a.loud > b.loud { std.Ordering.Less } else if a.loud < b.loud { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let best: Option<Reflection> = .None
+    for b in all {
+        let path = ways[b.path]
+        if best is .Some(reflection) && reflection.loud() >= b.loud { break }
+        if !r.is_path_clear(path, from, listener) { continue }
+        let band_gains = r.double_grazing_gains(path, firsts, lasts, from, listener)
+        for k in 0u64..6 { band_gains[k] *= b.band_gains[k] }
+        best = louder_of(best, .Some(Reflection { toward: normalize(add_scaled(path.spots[path.count - 1], listener, -1.0)), meters: path.meters, band_gains, bounces: 0 }))
+    }
+    best
+}

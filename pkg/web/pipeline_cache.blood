@@ -1,0 +1,250 @@
+namespace aion.web
+
+priv const MAX_FOREGROUND_COMPILES: u64 = 8
+priv const MAX_BACKGROUND_COMPILES: u64 = 2
+
+@derive(Copy, Eq)
+enum TextureSampleType { Smooth, Exact, Many, Uint, DepthTexture }
+
+@derive(Copy, Eq)
+enum ShaderVisibility { Vertices, Pixels, Both }
+
+@derive(Copy, Eq)
+enum BindingLayout {
+    Texture { slot: u32, sample_type: TextureSampleType }
+    SamplerBinding { slot: u32, sample_type: TextureSampleType }
+    UniformBlock { slot: u32, rows: u32 }
+    StorageBuffer { slot: u32, visibility: ShaderVisibility }
+    UniformTable { slot: u32 }
+    WritableStorageBuffer { slot: u32 }
+}
+
+struct Layouts {
+    kinds: Vec<Vec<BindingLayout>>
+    made: Vec<aion.wasm.Ref>
+    joined: Vec<([u64; 4], aion.wasm.Ref)>
+}
+
+fn Layouts.new() -> Layouts { Layouts { kinds: [[]], made: [aion.wasm.NOTHING], joined: [] } }
+
+fn TextureSampleType.texture(s: TextureSampleType) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let type = text(match s { .Smooth => "float", .Exact | .Many => "unfilterable-float", .Uint => "uint", .DepthTexture => "depth" })
+    object_of([(.sampleType, type), (.multisampled, flag(s == .Many))])?
+}
+
+fn TextureSampleType.sampler(s: TextureSampleType) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    object_of([(.type, text(match s { .Smooth => "filtering", .Exact | .Many | .Uint => "non-filtering", .DepthTexture => "comparison" }))])?
+}
+
+fn uniform(rows: u32) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    object_of([(.type, .Word(.uniform)), (.hasDynamicOffset, flag(true)), (.minBindingSize, .Num(rows.to_f64() * 16.0))])?
+}
+
+fn BindingLayout.entry(p: BindingLayout) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (binding, seen, name, kind) = match p {
+        .Texture { slot, sample_type } => (slot, FRAGMENT_VISIBILITY, aion.wasm.Name.texture, sample_type.texture()?)
+        .SamplerBinding { slot, sample_type } => (aion.shade.FIRST_SAMPLER + slot, FRAGMENT_VISIBILITY, aion.wasm.Name.sampler, sample_type.sampler()?)
+        .UniformBlock { slot, rows } => (slot, VERTEX_VISIBILITY + FRAGMENT_VISIBILITY, aion.wasm.Name.buffer, uniform(rows)?)
+        .UniformTable { slot } => (slot, FRAGMENT_VISIBILITY, aion.wasm.Name.buffer, object_of([(.type, .Word(.uniform))])?)
+        .StorageBuffer { slot, visibility } => {
+            let seen = match visibility { .Vertices => VERTEX_VISIBILITY, .Pixels => FRAGMENT_VISIBILITY, .Both => VERTEX_VISIBILITY + FRAGMENT_VISIBILITY }
+            (slot, seen, aion.wasm.Name.buffer, object_of([(.type, text("read-only-storage"))])?)
+        }
+        .WritableStorageBuffer { slot } => (slot, FRAGMENT_VISIBILITY, aion.wasm.Name.buffer, object_of([(.type, text("storage"))])?)
+    }
+    object_of([(.binding, .Num(binding.to_f64())), (.visibility, .Num(seen)), (name, kind)])?
+}
+
+fn Layouts.find(mut l: Layouts, mut resources: GpuResources, move wanted: Vec<BindingLayout>) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if l.kinds.find_index({ kind => kind == wanted }) is .Some(i) { return i }
+    let entries: Vec<aion.wasm.Arg> = [each.entry()? for each in wanted]
+    l.made.push(resources.retain(resources.gpu.device.call(.createBindGroupLayout, [object_of([(.entries, array_of(entries)?)])?])?))
+    l.kinds.push(move wanted)
+    l.kinds.len() - 1
+}
+
+fn Layouts.join(mut l: Layouts, mut resources: GpuResources, groups: [u64; 4]) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if l.joined.find_index({ each => each.0 == groups }) is .Some(i) { return l.joined[i].1 }
+    let used = 1u64
+    for i in 1..groups.len { if groups[i] != 0 { used = i + 1 } }
+    let each: Vec<aion.wasm.Arg> = [.Of(l.made[group]) for group in groups[0..used]]
+    let made = resources.retain(resources.gpu.device.call(.createPipelineLayout, [object_of([(.bindGroupLayouts, array_of(each)?)])?])?)
+    l.joined.push((groups, made))
+    made
+}
+
+@derive(Copy, Eq)
+enum CompareFunction { Less, LessEqual, GreaterEqual, Equal, Always }
+
+@derive(Copy, Eq)
+struct DepthStencilState { kind: TextureKind, compare: CompareFunction, writes: bool = true, depth_clamp: bool = false }
+
+@derive(Copy, Eq)
+enum Cull { Neither, Back, ScreenPass }
+
+@derive(Eq)
+struct PipelineDescriptor {
+    vertex: str
+    fragment: str = ""
+    into: Option<TextureKind> = .None
+    blend: Blend = .Off
+    depth_stencil_state: Option<DepthStencilState> = .None
+    samples: u32 = 1
+    cull: Cull = .Neither
+    strip: bool = false
+    cuts: bool = false
+    mask: bool = false
+    still: bool = false
+    groups: [u64; 4] = [0; 4]
+    group: Option<[u32; 2]> = .None
+    texture_conversions: Vec<aion.shade.TextureConversion> = []
+    uses: u32 = aion.scene.ALL_FEATURES
+}
+
+fn PipelineDescriptor.has_same_shaders(a: PipelineDescriptor, b: PipelineDescriptor) -> bool { a.vertex == b.vertex && a.fragment == b.fragment && a.still == b.still && a.texture_conversions == b.texture_conversions && a.uses == b.uses && a.groups == b.groups }
+
+@derive(Copy)
+struct PipelinePair { faces: [u64; 2], then: Option<u64> = .None }
+
+@derive(Copy)
+enum PipelineCompile { Absent, Coming, Made(aion.wasm.Ref) }
+
+struct Module { path: str, texture_conversions: Vec<aion.shade.TextureConversion>, still: bool, held: bool, uses: u32, uses_features: bool, made: aion.wasm.Ref, bare: bool, bind_groups: Vec<[u64; 4]> }
+
+struct PipelineCache {
+    layouts: Layouts
+    descriptors: Vec<PipelineDescriptor>
+    pipelines: Vec<PipelineCompile>
+    modules: Vec<Module>
+    bare: bool
+    switches: bool
+    due: Vec<u64>
+    rest: Vec<u64>
+    coming: u64
+    holds: bool
+}
+
+fn PipelineCache.new(bare: bool) -> PipelineCache { PipelineCache { layouts: Layouts.new(), descriptors: [], pipelines: [], modules: [], bare, switches: false, due: [], rest: [], coming: 0, holds: false } }
+
+fn PipelineCache.request(mut w: PipelineCache, move descriptor: PipelineDescriptor) -> u64 {
+    if w.descriptors.find_index({ known => known == descriptor }) is .Some(i) { return i }
+    w.descriptors.push(move descriptor)
+    w.pipelines.push(.Absent)
+    w.pipelines.len() - 1
+}
+
+fn PipelineCache.request_pair(mut w: PipelineCache, descriptor: PipelineDescriptor) -> PipelinePair {
+    let (first, other) = (w.request(descriptor.clone()), descriptor.clone())
+    if descriptor.blend == .Tint {
+        other.blend = .Light
+        other.texture_conversions[other.texture_conversions.len() - 1] = .Light
+        return PipelinePair { faces: [first; 2], then: .Some(w.request(move other)) }
+    }
+    if descriptor.blend != .Glass { other.cull = .Neither }
+    PipelinePair { faces: [first, w.request(move other)] }
+}
+
+fn PipelineCache.shader_module(mut w: PipelineCache, gpu: Gpu, path: str, changes: [aion.shade.TextureConversion], still: bool, held: bool, uses: u32, groups: [u64; 4]) -> aion.wasm.Ref needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let at = w.modules.find_index({ known => known.path == path && known.texture_conversions == changes && known.still == still && known.held == held && (!known.uses_features || known.uses == uses) && !known.bind_groups.contains(groups) }) ?? {
+        let code = aion.shade.Shaders.text(.Wgsl, path) catch { e => fail aion.wasm.thrown(e.text()) }
+        let switches = code.contains(aion.shade.LOW_END_OVERRIDE)
+        w.switches = w.switches || switches
+        let bare = w.bare && switches
+        for texture_conversion in changes { code = aion.shade.changed(code, texture_conversion) }
+        if held { code = aion.shade.held_wgsl(code) }
+        if still { code = aion.shade.still_wgsl(code) }
+        let made = retain(gpu.device.call(.createShaderModule, [object_of([(.code, text(aion.shade.using(code, uses)))])?])?)
+        w.modules.push(Module { path: path.clone(), texture_conversions: changes.to_vec(), still, held, uses, uses_features: aion.shade.asks(code), made, bare, bind_groups: [] })
+        w.modules.len() - 1
+    }
+    w.modules[at].bind_groups.push(groups)
+    let stage = aion.wasm.record([(.module, .Of(w.modules[at].made)), (.entryPoint, text(path[(path.rfind(".") ?? 0) + 1..]))])?
+    if w.modules[at].bare { stage.set(.constants, object_of([(.BARE, .Num(1.0))])?)? }
+    stage
+}
+
+fn blend_state(blend: Blend) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (one, rest, none): (aion.wasm.Arg, aion.wasm.Arg, aion.wasm.Arg) = (.Word(.one), text("one-minus-src-alpha"), text("zero"))
+    let (over, under, own, held) = match blend {
+        .Straight => (text("src-alpha"), rest, one, rest)
+        .Off | .Premultiplied => (one, rest, one, rest)
+        .Glass => (one, text("src1"), none, one)
+        .Tint => (none, text("src"), none, one)
+        .Light => (one, one, none, one)
+        .Stain => (none, text("src"), one, one)
+    }
+    let alpha = object_of([(.operation, text(if blend is .Stain { "max" } else { "add" })), (.srcFactor, own), (.dstFactor, held)])?
+    object_of([(.color, object_of([(.srcFactor, over), (.dstFactor, under)])?), (.alpha, alpha)])?
+}
+
+fn CompareFunction.name(t: CompareFunction) -> str { match t { .Less => "less", .LessEqual => "less-equal", .GreaterEqual => "greater-equal", .Equal => "equal", .Always => "always" } }
+
+fn PipelineCache.start(mut w: PipelineCache, mut resources: GpuResources, at: u64, era: u32) needs { aion.shade.Shaders, aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    if !(w.pipelines[at] is .Absent) { return }
+    w.pipelines[at] = .Coming
+    w.coming += 1
+    let descriptor = w.descriptors[at].clone()
+    let gpu = resources.gpu
+    let layout = w.layouts.join(mut resources, descriptor.groups)?
+    if aion.scene.ComputeSupport.are_kept() && descriptor.group is .Some(group) {
+        return listen_promise(w.start_compute(gpu, layout, descriptor, group)?, .Pipeline, .Refused, era << COMPILE_BITS | at.to_u32())?
+    }
+    let clamps = descriptor.depth_stencil_state is .Some(DepthStencilState { depth_clamp: true, .. })
+    let options = aion.wasm.record([
+        (.layout, .Of(layout)),
+        (.vertex, .Of(w.shader_module(gpu, descriptor.vertex, [], descriptor.still, clamps && !gpu.supports_depth_clamp, descriptor.uses, descriptor.groups)?)),
+        (.primitive, object_of([(.topology, text(if descriptor.strip { "triangle-strip" } else { "triangle-list" })), (.cullMode, match descriptor.cull { .Neither => .Word(.none), .Back => .Word(.back), .ScreenPass => text("front") }), (.unclippedDepth, flag(clamps && gpu.supports_depth_clamp))])?),
+        (.multisample, object_of([(.count, .Num(descriptor.samples.to_f64())), (.alphaToCoverageEnabled, flag(descriptor.cuts && descriptor.samples > 1))])?),
+    ])?
+    if descriptor.depth_stencil_state is .Some(depth_stencil_state) {
+        options.set(.depthStencil, object_of([(.format, gpu.texture_format(depth_stencil_state.kind)), (.depthWriteEnabled, flag(depth_stencil_state.writes)), (.depthCompare, text(depth_stencil_state.compare.name()))])?)?
+    }
+    let targets: Vec<aion.wasm.Arg> = []
+    if descriptor.into is .Some(kind) {
+        let target = aion.wasm.record([(.format, gpu.texture_format(kind))])?
+        if descriptor.blend != .Off { target.set(.blend, blend_state(descriptor.blend)?)? }
+        if descriptor.cuts || descriptor.mask { target.set(.writeMask, .Num(0.0))? } else if kind.is_canvas() { target.set(.writeMask, .Num(COLOR_WRITE_MASK))? }
+        targets.push(.Of(target))
+    }
+    let stage = w.shader_module(gpu, descriptor.fragment, descriptor.texture_conversions, false, false, descriptor.uses, descriptor.groups)?
+    stage.set(.targets, array_of(targets)?)?
+    options.set(.fragment, .Of(stage))?
+    listen_promise(gpu.device.call(.createRenderPipelineAsync, [.Of(options)])?, .Pipeline, .Refused, era << COMPILE_BITS | at.to_u32())?
+}
+
+const COMPILE_BITS: u32 = 12
+
+fn PipelineCache.finish(mut w: PipelineCache, mut resources: GpuResources, at: u64, made: aion.wasm.Ref) needs { aion.wasm.Browser } {
+    w.pipelines[at] = .Made(resources.retain(made))
+    w.coming -= 1
+}
+
+fn PipelineCache.is_made(w: PipelineCache, at: u64) -> bool { w.pipelines[at] is .Made(_) }
+
+fn PipelineCache.is_duplicate(w: PipelineCache, at: u64) -> bool {
+    if !(w.pipelines[at] is .Absent) { return false }
+    for i in 0..w.pipelines.len() { if !(w.pipelines[i] is .Absent) && w.descriptors[i].has_same_shaders(w.descriptors[at]) { return true } }
+    false
+}
+
+fn PipelineCache.create_now(mut w: PipelineCache, mut resources: GpuResources, wanted: [u64], era: u32) -> bool needs { aion.shade.Shaders, aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    w.rest = wanted.to_vec()
+    w.go(mut resources, era)?
+    !w.is_missing_any(w.rest)
+}
+
+fn PipelineCache.is_missing_any(w: PipelineCache, wanted: [u64]) -> bool { wanted.any({ at => !w.is_made(at) }) }
+
+fn PipelineCache.go(mut w: PipelineCache, mut resources: GpuResources, era: u32) needs { aion.shade.Shaders, aion.wasm.Browser, aion.scene.ComputeSupport } fails { aion.wasm.Thrown } {
+    w.holds = w.is_missing_any(w.due)
+    let wanted = if w.holds { w.due.clone() } else { w.rest.clone() }
+    for twins in [false, true] { for at in wanted { if w.coming < if w.holds { MAX_FOREGROUND_COMPILES } else { MAX_BACKGROUND_COMPILES } && w.is_duplicate(at) == twins { w.start(mut resources, at, era)? } } }
+    if w.coming == 0 && !w.rest.is_empty() { w.drop_modules() }
+}
+
+fn PipelineCache.drop_modules(mut w: PipelineCache) needs { aion.wasm.Browser } {
+    for module in w.modules { aion.wasm.Browser.free(module.made) }
+    w.modules.clear()
+}
+
+fn PipelineCache.pipeline(w: PipelineCache, at: u64) -> aion.wasm.Ref { match w.pipelines[at] { .Made(made) => made, _ => aion.wasm.NOTHING } }

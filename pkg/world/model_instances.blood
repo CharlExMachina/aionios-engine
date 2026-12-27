@@ -1,0 +1,416 @@
+namespace aion.world
+
+priv const AXIS_ALIGNED_TOLERANCE: f32 = 0.001
+priv const MIN_INSTANCE_GAP: u32 = 64
+
+struct ModelTexture { path: str, image: aion.pack.Image }
+
+fn ModelTexture.texture(h: ModelTexture) -> aion.scene.Texture from { h } {
+    .Stored(aion.scene.StoredTexture { path: h.path, content_hash: h.image.content_hash, texture: h.image.pane(), parts: h.image.ranges })
+}
+
+@derive(Copy)
+struct ModelPart { mesh: u32, material: u64, position: [f32; 3], rotation: [f32; 4], influences: [[f32; 3]; 3] }
+
+@derive(Copy, Eq, Show)
+pub struct ModelMaterial {
+    pub roughness: f32
+    pub metallic: f32
+    pub emission_strength: f32
+    pub bump_scale: f32
+    pub base_color: [u8; 4]
+}
+
+struct NamedMaterial { name: str, material: ModelMaterial }
+
+@derive(Copy)
+struct SkinnedNode { mesh: u32, material: u64, rest_pose: aion.scene.Span, has_moved: aion.scene.Span }
+
+struct SkinnedNodes { nodes: Vec<SkinnedNode>, rest_poses: Vec<aion.scene.Matrix>, has_moved: Vec<bool> }
+
+@derive(Copy)
+pub struct ModelClip { pub seconds: f32, priv clip: u32, priv loops: bool }
+
+struct ModelClipName { name: str, seconds: f32 }
+
+@derive(Copy)
+pub struct Model {
+    priv parts: aion.scene.Span
+    priv skinned_nodes: aion.scene.Span
+    priv materials: aion.scene.Span
+    priv clips: aion.scene.Span
+    priv lights: aion.scene.Span
+    priv uniform_axes: [bool; 3]
+    priv name: u32
+}
+
+struct ModelData {
+    start: u64
+    clip_table: aion.pack.Table
+    shapes: Vec<(aion.scene.MeshData, Vec<aion.scene.Influence>)>
+    blend_shape_keys: aion.world.shader_features.LoadedFeatures
+    rest_poses: Vec<Vec<aion.scene.Bone>>
+    clip_bones: Vec<Vec<Vec<aion.scene.Bone>>>
+}
+
+fn unpack_range(bytes: [u8], start: u64, range: aion.scene.PackedRange) -> Vec<u8> fails { aion.scene.Error } { aion.pack.opened(bytes[start + range.at..start + range.at + range.held()], range)? }
+
+fn load_model(bytes: [u8]) -> ModelData fails { aion.scene.Error } {
+    let (start, table) = aion.pack.open(bytes)?
+    let model_data = ModelData { start, clip_table: table, shapes: [], blend_shape_keys: aion.world.shader_features.LoadedFeatures {}, rest_poses: [], clip_bones: [] }
+    for skinned_instance in model_data.clip_table.skinned_meshes {
+        let mesh_data = aion.pack.solid(unpack_range(bytes, start, skinned_instance.vertices)?, unpack_range(bytes, start, skinned_instance.indices)?)?
+        let bonds = unpack_range(bytes, start, skinned_instance.skin_weights)?
+        if aion.world.shader_features.BLEND_SHAPES && skinned_instance.keys(bonds, model_data.clip_table.clips.len())? is .Some(keys) {
+            model_data.blend_shape_keys.blend_shapes[0].times.push((model_data.shapes.len(), keys))
+        }
+        model_data.shapes.push((mesh_data, aion.pack.influences(bonds[..skinned_instance.bond_bytes()], model_data.clip_table.skeletons[skinned_instance.skeleton.to_u64()].joints)?))
+    }
+    for skinned_mesh in model_data.clip_table.skeletons {
+        model_data.rest_poses.push(if skinned_mesh.range is .Some(range) { aion.pack.bones(unpack_range(bytes, start, range)?) } else { [] })
+        let clip_bones: Vec<Vec<aion.scene.Bone>> = []
+        for clip in skinned_mesh.clips { clip_bones.push(aion.pack.bones(unpack_range(bytes, start, clip)?)) }
+        model_data.clip_bones.push(clip_bones)
+    }
+    model_data
+}
+
+fn matrix(bone: aion.scene.Bone) -> aion.scene.Matrix {
+    let all = aion.scene.Matrix { cells: [0.0; 16] }
+    for r in 0u64..3 { for c in 0u64..4 { all.cells[c * 4 + r] = bone.rows[r][c] } }
+    all.cells[15] = 1.0
+    all
+}
+
+fn byte(word: u32) -> u8 { (word & 255).to_u8() }
+
+fn opaque(word: u32) -> [u8; 4] { [byte(word), byte(word >> 8), byte(word >> 16), 255] }
+
+fn ModelMaterial.of(m: aion.pack.Material) -> ModelMaterial { ModelMaterial { roughness: m.roughness, metallic: m.metallic, emission_strength: m.emission, bump_scale: m.normal_scale, base_color: opaque(m.color) } }
+
+struct PackedMesh { content_hash: u64, sphere: [f32; 4], half_size: [f32; 3], path: str, streams: Vec<aion.scene.PackedRange> }
+
+fn Assets.solid(s: Assets, i: u64) -> Option<u64> {
+    let own = s.meshes.len() - s.packed_textures.len()
+    if i < own { .None } else { s.packed_textures[i - own] }
+}
+
+fn Assets.piece(s: Assets, i: u64) -> aion.scene.Piece { if s.solid(i) is .Some(at) { aion.scene.Piece.boxed(i.to_u32(), s.packed_meshes[at].sphere, s.packed_meshes[at].half_size) } else { s.meshes[i].piece(i.to_u32()) } }
+
+fn Assets.emissive_shell(s: Assets, i: u64) -> EmissiveShell {
+    let .Some(at) = s.solid(i) else { return s.meshes[i].emissive_shell() }
+    let sphere = s.packed_meshes[at].sphere
+    s.meshes[i].emissive_shell_in([sphere[0], sphere[1], sphere[2]], s.packed_meshes[at].half_size)
+}
+
+fn Assets.mesh(s: Assets, i: u64) -> aion.scene.Mesh from { s } {
+    let .Some(at) = s.solid(i) else { return s.meshes[i].mesh() }
+    let packed_mesh = aion.scene.PackedMesh { content_hash: s.packed_meshes[at].content_hash, sphere: s.packed_meshes[at].sphere, half_size: s.packed_meshes[at].half_size, path: s.packed_meshes[at].path, streams: s.packed_meshes[at].streams }
+    aion.scene.Mesh { thins: false, packed_mesh: .Some(packed_mesh), ..s.meshes[i].mesh() }
+}
+
+fn moved(range: aion.scene.PackedRange, by: u64) -> aion.scene.PackedRange { aion.scene.PackedRange { at: range.at + by, ..range.clone() } }
+
+fn mesh_from_pack(m: aion.pack.Material, texture_ids: [u32]) -> Mesh {
+    let material = Material { roughness: m.roughness, metallic: m.metallic, emission_strength: m.emission, shading: if m.unlit() { .Unlit } else { .Lit }, ..material_from_pack(m.layers, texture_ids) }
+    let (texture, shine) = (texture_at(texture_ids, m.base_color_map), texture_at(texture_ids, m.emission_map))
+    let surface: Option<MetallicRoughness> = if texture_at(texture_ids, m.metallic_roughness_map) is .Some(texture_index) { .Some(MetallicRoughness { texture: texture_index, height_scale: 0.0, roughness: m.roughness, metallic: m.metallic }) } else { .None }
+    let normal_map: Option<NormalMap> = if texture_at(texture_ids, m.normal_map) is .Some(texture_index) { .Some(NormalMap { texture: texture_index, scale: m.normal_scale }) } else { .None }
+    let emission: Option<EmissionMap> = if m.emission > 0.0 { .Some(EmissionMap { texture: shine, color: opaque(m.emission_color), strength: m.emission }) } else { .None }
+    let layout = aion.world.shader_features.UvTransforms {}
+    if aion.world.shader_features.MAPPING { layout.mapping[0].transforms = m.mappings.clone() }
+    Mesh { vertices: [], indices: [], base_color_map: texture, metallic_roughness_map: surface, normal_map: normal_map, emission_map: emission, uv_transforms: layout, wrap: if aion.world.shader_features.WRAP { m.wrap() } else { .Repeat }, materials: [material], double_sided: m.double_sided, alpha_mask: m.has_alpha_mask, transparent: m.transparent, static_batch: aion.world.shader_features.ADD_STATIC_MODEL }
+}
+
+fn Assets.add_image(mut s: Assets, image: aion.pack.Image, place: str, start: u64) {
+    if s.model_textures.any({ bound => bound.image.content_hash == image.content_hash }) { return }
+    let ranges = [moved(range, start) for range in image.ranges]
+    s.model_textures.push(ModelTexture { path: place.clone(), image: aion.pack.Image { ranges, ..image.clone() } })
+}
+
+fn Assets.missing_images(s: Assets, table: aion.pack.Table) -> Vec<u64> { [image.content_hash for image in table.images if !s.model_textures.any({ bound => bound.image.content_hash == image.content_hash })] }
+
+fn Assets.add_textures(mut s: Assets, files: aion.scene.Files, table: aion.pack.Table, place: str, start: u64) -> Vec<u32> fails { aion.scene.Error } {
+    for image in table.images { if !image.is_shared() { s.add_image(image, place, start) } }
+    for name in table.shared_packs {
+        let missing = s.missing_images(table)
+        if missing.is_empty() { break }
+        let (home, (at, shared_pack)) = files.open(name, { bytes => try aion.pack.open(bytes) })?
+        for image in shared_pack.images { if !image.is_shared() && missing.contains(image.content_hash) { s.add_image(image, home, at) } }
+    }
+    let texture_ids: Vec<u32> = []
+    for image in table.images {
+        let .Some(i) = s.model_textures.find_index({ bound => bound.image.content_hash == image.content_hash }) else { fail aion.pack.damaged("a texture is in none of the game's packs") }
+        texture_ids.push((s.textures.len() + i).to_u32())
+    }
+    texture_ids
+}
+
+pub fn Assets.load_model(mut s: Assets, mut files: aion.scene.Files, name: str) -> Model fails { aion.scene.Error } {
+    if !aion.pack.is_model(name) { fail aion.scene.Error { reason: "$name: expected a .glb or .gltf model" } }
+    let pack = aion.pack.shipped(name)
+    let (place, ModelData { start, clip_table, shapes, blend_shape_keys, rest_poses, clip_bones }) = files.open(pack, { bytes => try load_model(bytes) })?
+    for line in clip_table.said { files.note("$name. $line") }
+    let texture_ids = s.add_textures(files, clip_table, place, start)?
+    let bodies: Vec<aion.scene.Span> = []
+    for mesh in clip_table.meshes {
+        bodies.push(aion.scene.Span { start: s.meshes.len(), count: mesh.clusters.len() })
+        for mesh_cluster in mesh.clusters {
+            s.packed_textures.push(.Some(s.packed_meshes.len()))
+            s.packed_meshes.push(PackedMesh { content_hash: mesh_cluster.content_hash, sphere: mesh_cluster.sphere.lanes(), half_size: [mesh_cluster.half_size.0, mesh_cluster.half_size.1, mesh_cluster.half_size.2], path: place.clone(), streams: [moved(mesh_cluster.vertices, start), moved(mesh_cluster.indices, start)] })
+            s.meshes.push(mesh_from_pack(clip_table.materials[mesh.material.to_u64()], texture_ids))
+        }
+    }
+    let model = Model {
+        parts: aion.scene.Span { start: s.model_parts.len(), count: 0 }
+        skinned_nodes: aion.scene.Span { start: s.skinned_nodes.nodes.len(), count: clip_table.skinned_meshes.len() }
+        clips: aion.scene.Span { start: s.model_clips.len(), count: clip_table.clips.len() }
+        materials: aion.scene.Span { start: s.model_materials.len(), count: clip_table.materials.len() }
+        lights: aion.scene.Span { start: s.model_lights.len(), count: clip_table.lights.len() }
+        uniform_axes: [false; 3]
+        name: s.model_names.len().to_u32()
+    }
+    s.model_names.push(name.clone())
+    for instance in clip_table.instances {
+        let (body, (turn, size)) = (instance.mesh.to_u64(), normalize_rotation(instance.rotation.lanes()))
+        let finish = model.materials.start + clip_table.meshes[body].material.to_u64()
+        let shares = axis_influences(turn, size, mut model.uniform_axes)
+        for mesh_index in bodies[body].start..bodies[body].start + bodies[body].count {
+            s.model_parts.push(ModelPart { mesh: mesh_index.to_u32(), material: finish, position: [instance.position.0, instance.position.1, instance.position.2], rotation: turn, influences: shares })
+        }
+    }
+    s.model_lights.append_copy(clip_table.lights)
+    model.parts.count = s.model_parts.len() - model.parts.start
+    for animation_clip in clip_table.clips { s.model_clips.push(ModelClipName { name: animation_clip.name.clone(), seconds: animation_clip.seconds() }) }
+    s.register_model(clip_table, texture_ids, model.materials.start, shapes, blend_shape_keys, rest_poses, clip_bones)
+    for m in clip_table.materials { s.model_materials.push(NamedMaterial { name: m.name.clone(), material: ModelMaterial.of(m) }) }
+    model
+}
+
+fn Assets.register_model(
+    mut s: Assets,
+    table: aion.pack.Table,
+    texture_ids: [u32],
+    finishes: u64,
+    move shapes: Vec<(aion.scene.MeshData, Vec<aion.scene.Influence>)>,
+    keys: aion.world.shader_features.LoadedFeatures
+    rests: Vec<Vec<aion.scene.Bone>>,
+    move clip_bones: Vec<Vec<Vec<aion.scene.Bone>>>,
+) {
+    let spans: Vec<(aion.scene.Span, aion.scene.Span)> = []
+    for i in 0..table.skeletons.len() {
+        let rest = aion.scene.Span { start: s.skinned_nodes.rest_poses.len(), count: rests[i].len() }
+        spans.push((rest, aion.scene.Span { start: s.skinned_nodes.has_moved.len(), count: table.clips.len() }))
+        for bone in rests[i] { s.skinned_nodes.rest_poses.push(matrix(bone)) }
+        s.skinned_nodes.has_moved.append_copy(table.skeletons[i].moved)
+    }
+    let leads: Vec<Option<u32>> = Vec.filled(table.skeletons.len(), .None)
+    let next: u64 = 0
+    let key: u64 = 0
+    for (mesh_data, influences) in move shapes {
+        let skinned_instance = table.skinned_meshes[next]
+        let (skinned_mesh, mesh_index) = (skinned_instance.skeleton.to_u64(), s.meshes.len().to_u32())
+        let clips: Vec<Clip> = []
+        for k in 0..table.clips.len() {
+            let bones = if leads[skinned_mesh] is .None { std.mem.take(mut clip_bones[skinned_mesh][k]) } else { [] }
+            clips.push(Clip { seconds: table.clips[k].seconds(), loops: true, joints: table.skeletons[skinned_mesh].joints, bones, times: table.clips[k].times.clone(), like: leads[skinned_mesh], still: if aion.world.shader_features.ADD_DECAL { .Some((table.clips.len() - k).to_u32()) } else { .None } })
+        }
+        let shaped = aion.world.shader_features.BLEND_SHAPES && key < keys.blend_shapes[0].times.len() && keys.blend_shapes[0].times[key].0 == next
+        if aion.world.shader_features.ADD_DECAL || shaped { clips.push(rest_pose_clip(table.skeletons[skinned_mesh].joints, rests[skinned_mesh], leads[skinned_mesh])) }
+        if leads[skinned_mesh] is .None { leads[skinned_mesh] = .Some(mesh_index) }
+        if aion.world.shader_features.BLEND_SHAPES && shaped {
+            s.features.blend_shapes[0].instances.push(s.blend_shapes.blend_shapes[0].add_mesh(mesh_index, keys.blend_shapes[0].times[key].1, mesh_data.vertices))
+            key += 1
+        }
+        let own = mesh_from_pack(table.materials[skinned_instance.material.to_u64()], texture_ids)
+        own.vertices = mesh_data.vertices
+        own.indices = mesh_data.indices
+        own.skin = .Some(Skin { joints: table.skeletons[skinned_mesh].joints, influences, clips })
+        s.packed_textures.push(.None)
+        s.meshes.push(own)
+        s.skinned_nodes.nodes.push(SkinnedNode { mesh: mesh_index, material: finishes + skinned_instance.material.to_u64(), rest_pose: spans[skinned_mesh].0, has_moved: spans[skinned_mesh].1 })
+        next += 1
+    }
+}
+
+fn Assets.model_clips(s: Assets, model: Model, name: str, loops: bool) -> ModelClip fails { aion.scene.Error } {
+    let all = model.clips.of(s.model_clips)
+    let .Some(i) = all.find_index({ each => each.name == name }) else {
+        fail aion.scene.Error { reason: if all.len == 0 { "The model has no clip $name, and no other" } else { "The model has no clip $name. It has ${std.text.join([each.name.clone() for each in all], ", ")}" } }
+    }
+    ModelClip { seconds: all[i].seconds, clip: i.to_u32(), loops }
+}
+
+pub fn Assets.looping_clip(s: Assets, model: Model, name: str) -> ModelClip fails { aion.scene.Error } { s.model_clips(model, name, true)? }
+
+pub fn Assets.one_shot_clip(s: Assets, model: Model, name: str) -> ModelClip fails { aion.scene.Error } { s.model_clips(model, name, false)? }
+
+fn multiply_rotations(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn normalize_rotation(whole: [f32; 4]) -> ([f32; 4], f32) {
+    let size = whole[0] * whole[0] + whole[1] * whole[1] + whole[2] * whole[2] + whole[3] * whole[3]
+    let part = 1.0 / size.sqrt()
+    ([whole[0] * part, whole[1] * part, whole[2] * part, whole[3] * part], size)
+}
+
+fn axis_influences(turn: [f32; 4], size: f32, mut tied: [bool; 3]) -> [[f32; 3]; 3] {
+    let (rotation_scale, shares): (aion.scene.RotationScale, [[f32; 3]; 3]) = (aion.scene.Transform.new([0.0; 3], turn, 1.0, WHITE).rotation_scale(), [[0.0; 3]; 3])
+    for k in 0u64..3 {
+        let own: [f32; 3] = [0.0; 3]
+        own[k] = 1.0
+        let way = rotation_scale.turned(own)
+        for i in 0u64..3 {
+            shares[k][i] = way[i] * way[i] * size
+            if (way[i] * way[(i + 1) % 3]).abs() > AXIS_ALIGNED_TOLERANCE { tied[i] = true }
+        }
+    }
+    shares
+}
+
+fn Model.would_shear(m: Model, transform: aion.scene.Transform) -> bool {
+    let .Some(steps) = transform.steps() else { return false }
+    m.uniform_axes[0] && are_apart(steps[0], steps[1]) || m.uniform_axes[1] && are_apart(steps[1], steps[2]) || m.uniform_axes[2] && are_apart(steps[2], steps[0])
+}
+
+fn are_apart(a: u32, b: u32) -> bool { if a > b { a - b > MIN_INSTANCE_GAP } else { b - a > MIN_INSTANCE_GAP } }
+
+fn multiply_colors(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    let tint = a
+    for i in 0u64..3 { tint[i] = ((a[i].to_u32() * b[i].to_u32() + 127) / 255).to_u8() }
+    tint
+}
+
+fn World.model_name(w: World, model: Model) -> view str from { w } { w.model_names[model.name.to_u64()] }
+
+fn World.shear_error(w: World, model: Model) -> str { "${w.model_name(model)} has rotated parts, and this scale would shear them. Give one scale for all three axes, or the same scale on the two axes between which the parts are rotated" }
+
+fn World.part_transform(w: World, model_part: ModelPart, transform: aion.scene.Transform) -> aion.scene.Transform {
+    let (rotation_scale, sizes): (aion.scene.RotationScale, [f32; 3]) = (transform.rotation_scale(), [0.0; 3])
+    for k in 0u64..3 { sizes[k] = dot(model_part.influences[k], rotation_scale.sizes) }
+    aion.scene.Transform.nonuniform(add_scaled(transform.position, rotation_scale.put(model_part.position), 1.0), multiply_rotations(rotation_scale.turn(), model_part.rotation), sizes, multiply_colors(transform.tint, w.model_materials[model_part.material].material.base_color))
+}
+
+fn World.draw_parts(mut w: World, model: Model, transform: aion.scene.Transform, receiver: u8 = 0) {
+    for i in model.parts.start..model.parts.start + model.parts.count { w.put_mesh(w.model_parts[i].mesh, w.part_transform(w.model_parts[i], transform), receiver) }
+}
+
+pub fn World.add_static_model(mut w: World, model: Model, transforms: [aion.scene.Transform]) -> StaticBatch fails { aion.scene.Error } {
+    if model.skinned_nodes.count > 0 { fail aion.scene.Error { reason: "${w.model_name(model)} has bones or blend shapes, and a static batch does not move. Draw it with `draw_model` or `draw_animated_model`, or export it without them" } }
+    if transforms.any({ transform => model.would_shear(transform) }) { fail aion.scene.Error { reason: w.shear_error(model) } }
+    let parts = model.parts.of(w.model_parts)
+    let (first, last) = (std.u32.MAX, 0u32)
+    for model_part in parts {
+        first = std.num.min(first, model_part.mesh)
+        last = std.num.max(last, model_part.mesh)
+    }
+    let own: Vec<Vec<aion.scene.Transform>> = if parts.len == 0 { [] } else { [[] for _ in first..last + 1] }
+    for model_part in parts { for transform in transforms { own[(model_part.mesh - first).to_u64()].push(w.part_transform(model_part, transform)) } }
+    let models = [(first + i.to_u32(), own[i].view_of()) for i in 0..own.len() if !own[i].is_empty()]
+    if !w.has_no_batch_of(models) { fail aion.scene.Error { reason: ALREADY_STATIC_ERROR.clone() } }
+    if !w.has_room() { fail aion.scene.Error { reason: too_many_batches() } }
+    let static_batch = StaticBatchData.new(std.num.max(parts.len, 1))
+    for (mesh_index, static) in models { static_batch.sort_instances(mesh_index, static) }
+    w.add_batch(static_batch, BatchKey.of(models))
+}
+
+fn World.tinted_transform(w: World, node: SkinnedNode, transform: aion.scene.Transform) -> aion.scene.Transform { aion.scene.Transform { tint: multiply_colors(transform.tint, w.model_materials[node.material].material.base_color), ..transform } }
+
+fn World.draw_skinned_node(mut w: World, node: SkinnedNode, transform: aion.scene.Transform, receiver: u8) {
+    let own = w.tinted_transform(node, transform)
+    if node.rest_pose.count == 0 {
+        w.put_mesh(node.mesh, own, receiver)
+        return
+    }
+    if aion.world.shader_features.ADD_DECAL && receiver != 0 {
+        let (sphere, animated_instance) = w.animated_instance(own, w.instances[node.mesh.to_u64()].playbacks[node.has_moved.count], 0.0)
+        return w.add_animated_instance(node.mesh, sphere, animated_instance, receiver)
+    }
+    let rests = std.mem.take(mut w.skinned_nodes.rest_poses)
+    w.draw_posed(node.mesh, own, node.rest_pose.of(rests))
+    w.skinned_nodes.rest_poses = rests
+}
+
+pub fn World.draw_model(mut w: World, model: Model, transform: aion.scene.Transform, blend_shapes: BlendShapeWeights = BlendShapeWeights {}, receiver: u8 = 0) requires receiver == 0 || !w.decals.is_empty() {
+    if model.would_shear(transform) { return w.set_error(w.shear_error(model)) }
+    if !model.accepts(blend_shapes.weights) { return w.set_error("${w.model_name(model)} needs finite weights and blend shapes of this model. Ask `Assets.blend_shape` for them") }
+    if aion.world.shader_features.ADD_DECAL && receiver != 0 { w.attach_decals(receiver, transform) }
+    w.draw_parts(model, transform, receiver)
+    for i in model.skinned_nodes.start..model.skinned_nodes.start + model.skinned_nodes.count {
+        let node = w.skinned_nodes.nodes[i]
+        if aion.world.shader_features.BLEND_SHAPES && w.draw_blend_shapes(node, transform, [], 1.0, blend_shapes.weights, receiver) { continue }
+        w.draw_skinned_node(node, transform, receiver)
+    }
+}
+
+fn World.clip_playback(w: World, mesh_index: u32, motion: ModelClip) -> aion.scene.ClipPlayback { aion.scene.ClipPlayback { loops: motion.loops, ..w.instances[mesh_index.to_u64()].playbacks[motion.clip.to_u64()] } }
+
+fn Model.has_clips(m: Model, clips: [(ModelClip, f32)]) -> bool {
+    for each in clips { if each.0.clip.to_u64() >= m.clips.count { return false } }
+    true
+}
+
+pub fn World.draw_animated_model(
+    mut w: World,
+    model: Model,
+    transform: aion.scene.Transform,
+    clips: [(ModelClip, f32)],
+    weight: f32 = 1.0,
+    blend_shapes: BlendShapeWeights = BlendShapeWeights {},
+    receiver: u8 = 0,
+) requires receiver == 0 || !w.decals.is_empty() {
+    if model.would_shear(transform) { return w.set_error(w.shear_error(model)) }
+    if !model.has_clips(clips) { return w.set_error("${w.model_name(model)} was given a clip of another model. Ask `Assets.looping_clip` or `Assets.one_shot_clip` for a clip of this one") }
+    if clips.any({ each => !each.1.is_finite() }) { return w.set_error("${w.model_name(model)} was given a clip at a time that is no number") }
+    if !(weight >= 1.0 || weight.is_finite() && clips.len > 1) { return w.set_error("${w.model_name(model)} was given the weight $weight and ${clips.len} clips. A weight below 1 blends the last two") }
+    if !model.accepts(blend_shapes.weights) { return w.set_error("${w.model_name(model)} needs finite weights and blend shapes of this model. Ask `Assets.blend_shape` for them") }
+    if aion.world.shader_features.ADD_DECAL && receiver != 0 { w.attach_decals(receiver, transform) }
+    w.draw_parts(model, transform, receiver)
+    for i in model.skinned_nodes.start..model.skinned_nodes.start + model.skinned_nodes.count {
+        let node = w.skinned_nodes.nodes[i]
+        if aion.world.shader_features.BLEND_SHAPES && w.draw_blend_shapes(node, transform, clips, weight, blend_shapes.weights, receiver) { continue }
+        let (chosen, under): (Option<u64>, u64) = (.None, 0)
+        for k in 0..clips.len {
+            if !w.skinned_nodes.has_moved[node.has_moved.start + clips[k].0.clip.to_u64()] { continue }
+            under = chosen ?? 0
+            chosen = .Some(k)
+        }
+        let .Some(k) = chosen else {
+            w.draw_skinned_node(node, transform, receiver)
+            continue
+        }
+        let (own, to, from) = (w.tinted_transform(node, transform), clips[k], clips[under])
+        let (sphere, animated_instance) = if weight < 1.0 && k + 1 == clips.len {
+            w.blend_clips(own, w.clip_playback(node.mesh, from.0), from.1, w.clip_playback(node.mesh, to.0), to.1, weight)
+        } else { w.animated_instance(own, w.clip_playback(node.mesh, to.0), to.1) }
+        w.add_animated_instance(node.mesh, sphere, animated_instance, receiver)
+    }
+}
+
+pub fn World.edit_material(mut w: World, model: Model, name: str, change: (mut ModelMaterial) -> ()) fails { aion.scene.Error } {
+    let all = model.materials.of(w.model_materials)
+    let .Some(i) = all.find_index({ each => each.name == name }) else {
+        fail aion.scene.Error { reason: "The model has no material $name. It has ${std.text.join([each.name.clone() for each in all], ", ")}" }
+    }
+    let own = model.materials.start + i
+    let finish = w.model_materials[own].material
+    change(mut finish)
+    let mesh_indices = [model_part.mesh for model_part in model.parts.of(w.model_parts) if model_part.material == own]
+    if finish.base_color != w.model_materials[own].material.base_color && w.has_static_meshes(mesh_indices) {
+        fail aion.scene.Error { reason: "The material $name is in a static batch, which holds the color it was added with. Change the color before `add_static_model`, or call `remove_static` and add the model again" }
+    }
+    w.model_materials[own].material = finish
+    for node in model.skinned_nodes.of(w.skinned_nodes.nodes) { if node.material == own { mesh_indices.push(node.mesh) } }
+    for mesh_index in mesh_indices {
+        let row = mesh_index.to_u64() * aion.world.light.MATERIALS_PER_MESH.to_u64()
+        w.edit_material[row] = [finish.roughness, finish.metallic, finish.emission_strength, w.edit_material[row][3]]
+        w.edit_material[row + 1][0] = finish.bump_scale
+        w.update_reflection_material(mesh_index)
+    }
+}
