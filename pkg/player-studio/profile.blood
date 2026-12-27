@@ -19,6 +19,8 @@ struct Trial {
 struct Readings {
     asked: Vec<u64>
     graphics: Vec<Option<u64>>
+    overlaps: Vec<u64> = []
+    durations: Vec<u64> = []
     causes: Vec<str>
     work: Vec<u64>
     gaps: Vec<u64>
@@ -28,7 +30,22 @@ struct Readings {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+struct SubmissionTimes {
+    render: Vec<Vec<u32>>
+    samples: u64
+    gpu_p50_ms: Option<f64>
+    gpu_p95_ms: Option<f64>
+    before_overlap_p50_ms: Option<f64>
+    overlap_p50_ms: Option<f64>
+    overlap_p95_ms: Option<f64>
+    overlapping: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 struct Pace {
+    playback: SubmissionTimes
+    synchronized: Option<SubmissionTimes>
     interval_p50_ms: Option<f64>
     interval_p95_ms: Option<f64>
     reasons: Vec<str>
@@ -81,20 +98,40 @@ priv fn Readings.hear(mut r: Readings, times: [aion.present.FrameTime]) {
     for time in times {
         let .Some(at) = r.asked.find_index({ id => id == time.frame }) else { continue }
         r.graphics[at] = time.worked_ns
+        if time.overlap_ns is .Some(overlap) && time.worked_ns is .Some(worked) {
+            r.overlaps.push(overlap)
+            r.durations.push(worked + overlap)
+        }
         if time.error is .Some(error) && !r.causes.contains(error.name()) { r.causes.push(error.name().clone()) }
     }
 }
 
 priv fn milliseconds(samples: [u64], percent: u64) -> Option<f64> {
-    if samples.is_empty() { return .None }
     let sorted = samples.to_vec()
     sorted.sort()
-    .Some(sorted[(sorted.len() - 1) * percent / 100].to_f64() / 1e6)
+    aion.profile.percentile_ms(sorted, percent.to_f64() / 100.0)
 }
 
-priv fn Readings.section(move r: Readings, name: str, draws: u64, timed: bool) -> aion.profile.Section fails { aion.scene.Error } {
+priv fn Readings.timing(r: Readings) -> SubmissionTimes {
+    let ns: Vec<u64> = []
+    for slot in r.graphics { if slot is .Some(time) { ns.push(time) } }
+    SubmissionTimes {
+        render: r.sizes.clone()
+        samples: ns.len()
+        gpu_p50_ms: milliseconds(ns, 50)
+        gpu_p95_ms: milliseconds(ns, 95)
+        before_overlap_p50_ms: milliseconds(r.durations, 50)
+        overlap_p50_ms: milliseconds(r.overlaps, 50)
+        overlap_p95_ms: milliseconds(r.overlaps, 95)
+        overlapping: r.overlaps.count({ ns => ns > 0 })
+    }
+}
+
+priv fn Readings.section(move r: Readings, name: str, draws: u64, timed: bool, move synchronized: Option<SubmissionTimes>) -> aion.profile.Section fails { aion.scene.Error } {
     let unresolved = r.graphics.count({ time => time.is_none() })
     let context = canonical(Pace {
+        playback: r.timing(),
+        synchronized,
         interval_p50_ms: milliseconds(r.gaps, 50),
         interval_p95_ms: milliseconds(r.gaps, 95),
         reasons: r.causes,
@@ -111,6 +148,7 @@ priv fn film<X, R: aion.player.Running + aion.player.Shown<X> + aion.player.Kept
     thinner: aion.player.screen.Thinner,
     label: str,
     trial: Trial,
+    diagnose: bool,
 ) -> Readings needs { Stage } fails { aion.scene.Error } {
     let readings = Readings { asked: [], graphics: [], causes: [], work: [], gaps: [], sizes: [] }
     let events: Vec<aion.present.WindowEvent> = []
@@ -126,7 +164,7 @@ priv fn film<X, R: aion.player.Running + aion.player.Shown<X> + aion.player.Kept
         let from = std.sys.Clock.now()
         if !stepped { aion.player.Kept.step(mut show.play.run, stage, [])? }
         let measured = drawn >= trial.warm_up && drawn < end
-        if trial.workload && measured { aion.player.screen.Watch.start_workload() }
+        if diagnose && measured { aion.player.screen.Watch.start_workload() }
         stepped = show.paint(stage, thinner, label)?.is_none()
         if stepped || trial.warm_up != 0 && show.awaits_shapes() { continue }
         if measured {
@@ -134,7 +172,7 @@ priv fn film<X, R: aion.player.Running + aion.player.Shown<X> + aion.player.Kept
             if drawn > 0 { readings.gaps.push(from - before) }
             let id = aion.player.screen.Watch.last_submission() ?? 0
             readings.asked.push(id)
-            if trial.workload { show.workload(id, mut readings.workload)? }
+            if diagnose { show.workload(id, mut readings.workload)? }
             readings.graphics.push(.None)
             let (width, height) = aion.player.screen.Windows.size()
             let size: Vec<u32> = [width, height]
@@ -175,9 +213,20 @@ fn profile<X, R: aion.player.Running + aion.player.Playing<X> + aion.player.Show
         show.enter(move run, at)?
         let name = aion.player.Running.identity(show.play.run).scene.text().to_owned()
         std.sys.Stdio.eprintln("Timing ${trial.frames} frames of $name.")
-        if trial.workload { std.sys.Stdio.eprintln("Reading GPU arguments after each submission. Use a separate run without --workload to measure normal frame pacing.") }
-        let readings = film(mut show, stage, aion.player.screen.Thinner { orders, loads }, signed(build).0, trial)?
+        let thinner = aion.player.screen.Thinner { orders, loads }
+        let label = signed(build).0
+        let readings = film(mut show, stage, thinner, label, trial, false)?
         let gear = aion.player.screen.Watch.gear()
+        let synchronized: Option<SubmissionTimes> = .None
+        if trial.workload {
+            std.sys.Stdio.eprintln("Replaying $name with GPU counters. Only the first run counts toward the budget.")
+            show.prepare(scenes, stage, at)?
+            let replay: R = aion.player.Roster.open(scenes, at, stage, if trial.demo { .Demo } else { .Live })?
+            show.enter(move replay, at)?
+            let traced = film(mut show, stage, thinner, label, trial, true)?
+            synchronized = .Some(traced.timing())
+            readings.workload = traced.workload
+        }
         let (device, device_kind, timed) = if gear is .Some(g) { (gpu(g.machine), g.make.name().clone(), g.timed) } else { ("unknown", "unknown", false) }
         let details = canonical(Setting {
             build: build.clone(),
@@ -194,7 +243,7 @@ fn profile<X, R: aion.player.Running + aion.player.Playing<X> + aion.player.Show
             device_kind,
             timer: if timed { "timestamp" } else { "none" },
             scope: if timed { "frame" } else { "none" },
-            sections: [readings.section(name, trial.warm_up + trial.frames, timed)?],
+            sections: [readings.section(name, trial.warm_up + trial.frames, timed, move synchronized)?],
             details,
         }
         let path = std.path.join(trial.folder, MEASUREMENT)
