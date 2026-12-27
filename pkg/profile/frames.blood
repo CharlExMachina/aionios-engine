@@ -1,0 +1,120 @@
+namespace aion.profile
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TimedPass {
+    pass: u64
+    kernel: Option<str>
+    kernel_index: Option<u64>
+    duration_ns: u64
+    before_vertex_ns: Option<u64>
+    sample: std.json.Value
+}
+
+@derive(std.Json)
+struct Face {
+    lamp: u64
+    face: u64
+    pass: u64
+    side: u64
+    sample: std.json.Value
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Selected {
+    run: str
+    peaks: Vec<str>
+    frame: std.json.Value
+    previous: Option<std.json.Value>
+    intervals: Vec<TimedPass> = []
+    lamp_faces: Vec<Face> = []
+}
+
+priv fn number(item: std.json.Value, key: str) -> Option<u64> {
+    if item.get_view(key) is .Some(field) { field.as_u64() } else { .None }
+}
+
+priv fn samples(work: std.json.Value, key: str, submission: u64, take: (std.json.Value, std.json.Value) -> ()) {
+    let .Some(rows) = work.get_view(key) else { return }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(history) = row.get_view("history") else { continue }
+        for j in 0..history.len() {
+            let .Some(sample) = history.at_view(j) else { continue }
+            if number(sample, "submission") == .Some(submission) { take(row, sample) }
+        }
+    }
+}
+
+fn Selected.detail(mut f: Selected, work: std.json.Value, submission: u64) {
+    samples(work, "intervals", submission) { row, sample =>
+        if number(row, "pass") is .Some(pass) && number(sample, "startNs") is .Some(start) && number(sample, "endNs") is .Some(end) && end >= start {
+            let vertex: Option<u64> = if sample.get_view("vertex") is .Some(span) { number(span, "startNs") } else { .None }
+            f.intervals.push(TimedPass {
+                pass
+                kernel: if row.get_view("kernel") is .Some(name) { name.as_str() } else { .None }
+                kernel_index: number(row, "kernelIndex")
+                duration_ns: end - start
+                before_vertex_ns: if vertex is .Some(at) { .Some(std.num.max(at, start) - start) } else { .None }
+                sample: sample.clone()
+            })
+        }
+    }
+    f.intervals.sort_by({ a, b => std.Ord.cmp(b.duration_ns, a.duration_ns) })
+    samples(work, "lampFaces", submission) { row, sample =>
+        if number(row, "lamp") is .Some(lamp) && number(row, "face") is .Some(face) && number(row, "pass") is .Some(pass) && number(row, "side") is .Some(side) {
+            f.lamp_faces.push(Face { lamp, face, pass, side, sample: sample.clone() })
+        }
+    }
+}
+
+priv const PEAKS: [str; 3] = ["gpuNs", "cpuNs", "intervalNs"]
+
+priv fn peaks(frames: std.json.Value) -> [Option<u64>; 3] {
+    let (at, high) = ([Option<u64>.None; 3], [0u64; 3])
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at_view(i) else { continue }
+        for k in 0..PEAKS.len {
+            if number(frame, PEAKS[k]) is .Some(n) && (at[k].is_none() || n > high[k]) {
+                high[k] = n
+                at[k] = .Some(i)
+            }
+        }
+    }
+    at
+}
+
+priv fn select_frames(context: std.json.Value, tick: Option<u64>) -> Vec<Selected> {
+    let result: Vec<Selected> = []
+    for run in ["playback", "isolated", "synchronized"] {
+        let .Some(series) = context.get_view(run) else { continue }
+        let .Some(frames) = series.get_view("submissions") else { continue }
+        let positions = peaks(frames)
+        for i in 0..frames.len() {
+            let .Some(frame) = frames.at_view(i) else { continue }
+            let .Some(submission) = number(frame, "submission") else { continue }
+            let which = [PEAKS[k].clone() for k in 0..PEAKS.len if positions[k] == .Some(i)]
+            if tick.is_some() && number(frame, "tick") != tick || tick.is_none() && which.is_empty() { continue }
+            let previous: Option<std.json.Value> = if i > 0 && frames.at_view(i - 1) is .Some(last) { .Some(last.to_owned()) } else { .None }
+            let pick = Selected { run: run.clone(), peaks: which, frame: frame.to_owned(), previous }
+            if run == "synchronized" && context.get_view("synchronizedWorkload") is .Some(work) { pick.detail(work, submission) }
+            result.push(move pick)
+        }
+    }
+    result
+}
+
+fn Report.focus(mut report: Report, tick: Option<u64>) fails { aion.project.Refused } {
+    let any = false
+    for row in mut report.analysis.sections {
+        let .Some(context) = move std.mem.take(mut row.context) else { continue }
+        let found = select_frames(context.value, tick)
+        if !found.is_empty() { any = true }
+        row.context = .Some(aion.json.Canonical.of(found) catch { bad => fail refuse("$bad") })
+    }
+    if !any {
+        if tick is .Some(n) { fail refuse("No measured submission at tick $n. Check the warm-up and measured frames.") }
+        fail refuse("No per-frame timings. Capture with --workload or --trace-first.")
+    }
+}
