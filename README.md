@@ -40,7 +40,7 @@ Try `aionios new my-game marble`.
 
 | Word | Shows |
 | --- | --- |
-| [marble](pkg/world-sample/sample.blood) | A world with sun, lamps, glass, grass, sound, a best that stays and a shader of its own |
+| [marble](pkg/world-sample/sample.blood) | A world with sun, lamps, glass, grass, sparks, sound, a best that stays, a save and a shader of its own |
 | [sample](pkg/game-sample/sample.blood) | Two plain scenes with sprites and models |
 | [swarm](pkg/swarm/sample.blood) | A flock that the graphics chip moves |
 
