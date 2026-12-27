@@ -927,6 +927,11 @@ fn seen_in(at: simd<f32, 4>, frame: FrameUniforms, map: u32) -> simd<f32, 4> {
     shade.vec3(shade.dot(at, shade.xyz(frame.axes[first])), shade.dot(at, shade.xyz(frame.axes[first + 1])), shade.dot(at, shade.xyz(frame.axes[first + 2])))
 }
 
+fn sun_in(frame: FrameUniforms, map: u32, lags: bool) -> simd<f32, 4> {
+    let first = map * 3
+    if lags { shade.vec3(frame.older[0].lane(2), frame.older[1].lane(2), frame.older[2].lane(2)) } else { shade.vec3(frame.axes[first].lane(2), frame.axes[first + 1].lane(2), frame.axes[first + 2].lane(2)) }
+}
+
 fn is_swept(frame: FrameUniforms, map: u32) -> bool { shade.uses(aion.world.Feature.Turning.bit()) && frame.front.lane(3) == map.to_f32() }
 
 pub fn lags(at: simd<f32, 4>, frame: FrameUniforms, map: u32) -> bool {
@@ -1414,8 +1419,10 @@ pub fn stain_tile(level: u32) -> simd<f32, 4> {
     shade.vec4(0.0, 3072.0, 1024.0, 0.0)
 }
 
+fn stain_there(at: simd<f32, 2>, room: Bindings) -> simd<f32, 4> { room.stains.sample_level(room.sharp, at / shade.vec2(STAIN_WIDE.to_f32(), STAIN_HIGH.to_f32()), 0.0) }
+
 fn stain(at: simd<f32, 2>, depth: f32, room: Bindings) -> simd<f32, 4> {
-    let own = room.stains.sample_level(room.sharp, at / shade.vec2(STAIN_WIDE.to_f32(), STAIN_HIGH.to_f32()), 0.0)
+    let own = stain_there(at, room)
     if own.lane(3) > depth { shade.xyz(own) } else { shade.splat3(1.0) }
 }
 
@@ -1464,11 +1471,18 @@ fn sun_stain(p: ShadingPoint, room: Bindings) -> simd<f32, 4> {
     if own == 0 { return shade.splat3(1.0) }
     let normal = shade.xyz(p.normal)
     let push = shade.vec2(shade.dot(normal, x), shade.dot(normal, y)) * (3.0 / STANDING_CELLS.to_f32())
-    let off = seen_by(at, room.frame, map, level, is_swept(room.frame, map)) * level.lane(3)
+    let swept = is_swept(room.frame, map)
+    let off = seen_by(at, room.frame, map, level, swept) * level.lane(3)
     let half = tile.lane(2) * 0.5
     let spot = shade.vec2(off.lane(0) + push.lane(0), -off.lane(1) - push.lane(1)) * half
     if spot.lane(0).abs().max(spot.lane(1).abs()) > half - MARGIN.to_f32() - 0.5 { return shade.splat3(1.0) }
-    stain(spot + half + shade.xy(tile), off.lane(2) / DEPTHS, room)
+    let place = spot + half + shade.xy(tile)
+    let depth = off.lane(2) / DEPTHS
+    let pane = stain_there(place, room)
+    if pane.lane(3) <= depth { return shade.splat3(1.0) }
+    if !shade.uses(aion.world.Feature.Turning.bit()) { return shade.xyz(pane) }
+    let sun = sun_in(room.frame, map, swept)
+    stain(place + shade.vec2(sun.lane(0), -sun.lane(1)) * ((pane.lane(3) - depth) * DEPTHS * half / sun.lane(2)), depth, room)
 }
 
 fn flatness(p: ShadingPoint, far: f32) -> f32 {
@@ -2518,7 +2532,7 @@ fn covered(world: simd<f32, 4>, d: simd<f32, 4>, under: f32, some: f32, other: f
 
 fn from_below(world: simd<f32, 4>, d: simd<f32, 4>, other: f32, above: shade.Relief, standing_near: shade.Relief, standing_mid: shade.Relief, standing_far: shade.Relief, nearer: shade.Sampler, frame: FrameUniforms) -> simd<f32, 2> {
     let q = world + d * (frame.nooks.lane(2) * (0.5 + 5.0 * other))
-    let dark = 1.0 - frame.nooks.lane(1) * shaded(q, standing_near, standing_mid, standing_far, nearer, frame)
+    let dark = 1.0 - frame.nooks.lane(1) * shaded(q, other, standing_near, standing_mid, standing_far, nearer, frame)
     let inside = over(q, above, nearer, frame)
     shade.vec2(1.0 - inside, (1.0 - LOST) * inside) * dark
 }
@@ -2644,18 +2658,23 @@ fn over(at: simd<f32, 4>, above: shade.Relief, nearer: shade.Sampler, frame: Fra
     1.0 - above.lit(nearer, round_to(shade.xy(roof), shade.xy(frame.turned_above), ABOVE_CELLS.to_f32()), roof.lane(2))
 }
 
-fn shaded(at: simd<f32, 4>, standing_near: shade.Relief, standing_mid: shade.Relief, standing_far: shade.Relief, nearer: shade.Sampler, frame: FrameUniforms) -> f32 {
+fn shaded(at: simd<f32, 4>, share: f32, standing_near: shade.Relief, standing_mid: shade.Relief, standing_far: shade.Relief, nearer: shade.Sampler, frame: FrameUniforms) -> f32 {
     let last = frame.finish.lane(3)
-    let level = if last > 1.0 { frame.far } else if last > 0.0 { frame.mid } else { frame.near }
+    let copy = if last > 0.0 { 1u32 } else { 0u32 }
+    let second = is_fading(frame) && last <= 1.0 && share < frame.fade.lane(0)
+    let level = if last > 1.0 { frame.far } else if second { frame.second[copy] } else if last > 0.0 { frame.mid } else { frame.near }
     let flat = 0.5 * level.lane(3)
     let shared = shade.vec3(shade.dot(at, shade.xyz(frame.across)), shade.dot(at, shade.xyz(frame.along)), shade.dot(at, shade.xyz(frame.sun_direction)))
-    let off = seen_by(shared, frame, if last > 1.0 { 2 } else if last > 0.0 { 1 } else { 0 }, level, last > 1.0 && lags(shared, frame, 2))
+    let off = seen_by(shared, frame, if last > 1.0 { 2 } else if second { SECOND + copy } else { copy }, level, last > 1.0 && lags(shared, frame, 2))
     if off.lane(0).abs().max(off.lane(1).abs()) * level.lane(3) > 1.0 { return 0.0 }
     let uv = shade.vec2(0.5 + off.lane(0) * flat, 0.5 - off.lane(1) * flat)
     let deep = 0.5 + off.lane(2) * level.lane(3) / DEPTHS
+    let part = STANDING_CELLS.to_f32() / near_side(frame)
+    let straight = shade.vec2(0.0, 0.0)
     if last > 1.0 { return 1.0 - standing_far.lit(nearer, round_to(uv, shade.xy(frame.turned_far), STANDING_FAR_CELLS.to_f32()), deep) }
+    if second { return 1.0 - standing_near.lit(nearer, (round_to(uv, straight, STANDING_CELLS.to_f32()) + shade.vec2((1 - copy).to_f32(), copy.to_f32())) * part, deep) }
     if last > 0.0 { return 1.0 - standing_mid.lit(nearer, round_to(uv, shade.zw(frame.turned_near), STANDING_CELLS.to_f32()), deep) }
-    1.0 - standing_near.lit(nearer, round_to(uv, shade.xy(frame.turned_near), STANDING_CELLS.to_f32()) * (STANDING_CELLS.to_f32() / frame.fade.lane(1)), deep)
+    1.0 - standing_near.lit(nearer, round_to(uv, shade.xy(frame.turned_near), STANDING_CELLS.to_f32()) * part, deep)
 }
 
 pub const CORE: u64 = 3
