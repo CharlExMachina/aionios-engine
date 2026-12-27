@@ -1,11 +1,22 @@
 namespace aion.world
 
 priv const SQUARES: u64 = 32
+priv const SLACK: f32 = 1.0001
+priv const PANE: u64 = (1 << 30) - 1
+priv const FAR: u64 = 1 << 30
+priv const NEAR: u64 = 2 << 30
 
 @derive(Copy)
 struct Pane {
     of: u64
     place: aion.scene.Transform
+    off: [f32; 3]
+    away: f32
+    radius: f32
+    half: [f32; 3]
+    is_hollow: bool
+    encloses: bool
+    around: Option<u64>
     across: (u64, u64)
     down: (u64, u64)
 }
@@ -18,39 +29,107 @@ struct Glazier {
 
 fn Glazier.new() -> Glazier { Glazier { each: [], order: [], tops: [] } }
 
-fn Glazier.take(mut g: Glazier, of: u64, place: aion.scene.Transform, ball: [f32; 4], eye: [f32; 3], gaze: Gaze) {
+fn Glazier.take(mut g: Glazier, of: u64, place: aion.scene.Transform, piece: aion.scene.Piece, is_rigid: bool, eye: [f32; 3], gaze: Gaze) {
+    let ball = bounds(piece.ball, place)
     let off = sum([ball[0], ball[1], ball[2]], eye, -1.0)
     let deep = dot(off, cross(gaze.up, gaze.right))
     let .Some(across) = strips(dot(off, gaze.right), deep, ball[3], gaze.wide, gaze.aside[0]) else { return }
     let .Some(down) = strips(-dot(off, gaze.up), deep, ball[3], gaze.high, -gaze.aside[1]) else { return }
     g.order.push(((std.u32.MAX - dot(off, off).to_bits()).to_u64() << 32) | g.each.len())
-    g.each.push(Pane { of, place, across: (across.0 * SQUARES / STRIPS, across.1 * SQUARES / STRIPS), down: (down.0 * SQUARES / STRIPS, down.1 * SQUARES / STRIPS) })
+    let sizes = place.rotation_scale().sizes
+    let half = [piece.half[0] * sizes[0], piece.half[1] * sizes[1], piece.half[2] * sizes[2]]
+    g.each.push(Pane { of, place, off, away: dot(off, off).sqrt(), radius: ball[3], half, is_hollow: is_rigid && half[0].min(half[1]).min(half[2]) > 0.0, encloses: false, around: .None, across: (across.0 * SQUARES / STRIPS, across.1 * SQUARES / STRIPS), down: (down.0 * SQUARES / STRIPS, down.1 * SQUARES / STRIPS) })
+}
+
+fn Pane.holds(p: Pane, other: Pane) -> bool {
+    if other.radius >= p.radius { return false }
+    let off = sum(other.off, p.off, -1.0)
+    if dot(off, off) > p.radius * p.radius { return false }
+    let (own, turned) = (p.place.rotation_scale(), other.place.rotation_scale())
+    let (middle, reach): ([f32; 3], [f32; 3]) = (own.unturned(off), [0.0; 3])
+    for k in 0u64..3 {
+        let edge: [f32; 3] = [0.0; 3]
+        edge[k] = other.half[k]
+        let across = own.unturned(turned.turned(edge))
+        for i in 0u64..3 { reach[i] += across[i].abs() }
+    }
+    for k in 0u64..3 { if middle[k].abs() + reach[k] > p.half[k] * SLACK { return false } }
+    true
+}
+
+fn Glazier.at(g: Glazier, i: u64) -> u64 { g.order[i] & PANE }
+
+fn Glazier.first(g: Glazier, i: u64) -> u64 {
+    let (from, most) = (i, g.each[g.at(i)].away + g.each[g.at(i)].radius)
+    while from > 0 && g.each[g.at(from - 1)].away <= most { from -= 1 }
+    from
+}
+
+fn Glazier.nest(mut g: Glazier) -> bool {
+    let is_nested = false
+    for i in 0..g.order.len() {
+        let own = g.at(i)
+        if !g.each[own].is_hollow { continue }
+        let (next, least) = (g.first(i), g.each[own].away - g.each[own].radius)
+        while next < g.order.len() && g.each[g.at(next)].away >= least {
+            let other = g.at(next)
+            next += 1
+            if g.each[own].holds(g.each[other]) && (g.each[other].around is .None || g.each[own].radius < g.each[g.each[other].around ?? 0].radius) {
+                g.each[other].around = .Some(own)
+                is_nested = true
+            }
+        }
+    }
+    for i in 0..g.each.len() { if g.each[i].around is .Some(outer) { g.each[outer].encloses = true } }
+    is_nested
+}
+
+fn Glazier.unfold(g: Glazier) -> Vec<u64> {
+    let walls: Vec<u64> = Vec.with_capacity(g.order.len() * 2)
+    for i in 0..g.order.len() { if g.each[g.at(i)].around is .None { g.lay(i, mut walls) } }
+    walls
+}
+
+fn Glazier.lay(g: Glazier, i: u64, mut walls: Vec<u64>) {
+    let own = g.at(i)
+    if !g.each[own].encloses {
+        walls.push(own)
+        return
+    }
+    let (next, least) = (g.first(i), g.each[own].away - g.each[own].radius)
+    walls.push(FAR | own)
+    while next < g.order.len() && g.each[g.at(next)].away >= least {
+        if g.each[g.at(next)].around == .Some(own) { g.lay(next, mut walls) }
+        next += 1
+    }
+    walls.push(NEAR | own)
 }
 
 fn Glazier.stack(mut g: Glazier) {
     if g.tops.is_empty() { g.tops = Vec.filled(SQUARES * SQUARES, 0) }
     for top in mut g.tops { top = 0 }
     g.order.sort()
+    if g.nest() { g.order = g.unfold() }
     for one in mut g.order {
-        let at = one & std.u32.MAX.to_u64()
-        let (pane, layer) = (g.each[at], 0u64)
+        let (pane, layer) = (g.each[one & PANE], 0u64)
         for row in pane.down.0..pane.down.1 + 1 { for square in pane.across.0..pane.across.1 + 1 { layer = std.num.max(layer, g.tops[row * SQUARES + square]) } }
         for row in pane.down.0..pane.down.1 + 1 { for square in pane.across.0..pane.across.1 + 1 { g.tops[row * SQUARES + square] = layer + 1 } }
-        one = layer << 48 | pane.of << 32 | at
+        one = layer << 48 | pane.of << 32 | one & std.u32.MAX.to_u64()
     }
     g.order.sort()
 }
 
 fn Glazier.group(g: Glazier, start: u64) -> u64 {
     let end = start + 1
-    while end < g.order.len() && g.order[end] >> 32 == g.order[start] >> 32 { end += 1 }
+    while end < g.order.len() && g.order[end] >> 30 == g.order[start] >> 30 { end += 1 }
     end
 }
 
 fn World.glaze(mut w: World, gaze: Gaze, air: u32, lamps: Option<u32>, mut out: aion.scene.Frame) {
     for of in 0..w.panes.len() {
         if w.panes[of].part is .Many { mesh, places } {
-            for i in places.start..places.start + places.count { w.glazier.take(of, out.places()[i], bounds(w.whole.each[mesh.to_u64()].ball, out.places()[i]), w.eye, gaze) }
+            let is_rigid = w.panes[of].numbers is .None && !w.shapes.any({ shape => shape.form == mesh })
+            for i in places.start..places.start + places.count { w.glazier.take(of, out.places()[i], w.whole.each[mesh.to_u64()], is_rigid, w.eye, gaze) }
         }
     }
     if !w.glazier.each.is_empty() { w.glazier.stack() }
@@ -61,22 +140,22 @@ fn World.glaze(mut w: World, gaze: Gaze, air: u32, lamps: Option<u32>, mut out: 
         let places = out.pick(end - start) { mut room =>
             let pick = aion.scene.Pick {}
             for i in start..end {
-                room[pick.count] = w.glazier.each[w.glazier.order[i] & std.u32.MAX.to_u64()].place
+                room[pick.count] = w.glazier.each[w.glazier.at(i)].place
                 pick.count += 1
             }
             pick
         }
-        if d.part is .Many { mesh, .. } { w.pane(Dressed { part: .Many { mesh, places }, ..d }, air, lamps, mut out) }
+        if d.part is .Many { mesh, .. } { w.pane(Dressed { part: .Many { mesh, places }, ..d }, w.glazier.order[start], air, lamps, mut out) }
         start = end
     }
-    for d in w.panes { if d.part is .Many { .. } { continue } else { w.pane(d, air, lamps, mut out) } }
+    for d in w.panes { if d.part is .Many { .. } { continue } else { w.pane(d, 0, air, lamps, mut out) } }
     w.glazier.each.clear()
     w.glazier.order.clear()
     w.panes.clear()
 }
 
-fn World.pane(w: World, d: Dressed, air: u32, lamps: Option<u32>, mut out: aion.scene.Frame) {
+fn World.pane(w: World, d: Dressed, walls: u64, air: u32, lamps: Option<u32>, mut out: aion.scene.Frame) {
     let coat = d.coat
-    if coat.sides == 2 { w.paint(Dressed { coat: Coat { paint: coat.paint + if coat.own { 1 } else { 2 }, ..coat }, ..d }, air, lamps, mut out) }
-    w.paint(d, air, lamps, mut out)
+    if coat.sides == 2 && walls & NEAR == 0 { w.paint(Dressed { coat: Coat { paint: coat.paint + if coat.own { 1 } else { 2 }, ..coat }, ..d }, air, lamps, mut out) }
+    if walls & FAR == 0 { w.paint(d, air, lamps, mut out) }
 }
