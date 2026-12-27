@@ -43,7 +43,8 @@ pub const BURN_WORDS: u32 = 16
 pub const SHAPES_FROM: u32 = LIGHTS_ASK + PATCHES_ASK
 pub const BUCKETS: u32 = SHAPES_FROM + SHAPES_ASK
 priv const QUEUED: u32 = BUCKETS + LIGHTS_ASK
-pub const QUEUE_WORDS: u32 = QUEUED * 2
+priv const FRESH: u32 = QUEUED * 2 + BUCKETS * CANDIDATES
+pub const QUEUE_WORDS: u32 = FRESH + LIGHTS_ASK
 pub const LINKED: u32 = 64
 pub const GRAINS: u32 = 16
 pub const PATCH_RAYS: u32 = LIGHTS_ASK * LINKED
@@ -214,30 +215,29 @@ fn aimed(d: simd<f32, 4>) -> u32 {
 
 fn way(word: u32) -> simd<f32, 4> { aion.world.probes.unfolded(shade.vec2((word & 4095).to_f32() / (WAYS * 0.5) - 1.0, (word >> 12 & 4095).to_f32() / (WAYS * 0.5) - 1.0)) }
 
-pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, names: [u32], rows: [simd<u32, 4>], ages: [u32], open: [u32], viewed: [u32], mut asked: [u32], mut queue: [u32]) {
-    let bucket = (thread.lane(1) + turn.part.lane(0)) * 32 + thread.lane(0)
+pub const CANDIDATES: u32 = 8
+priv const ENTRIES: u32 = QUEUED * 2
+priv const NEEDED: u32 = 0x80000000
+
+fn looking(bucket: u32, now: u32) -> u32 {
+    let small = bucket >= LIGHTS_ASK && bucket < SHAPES_FROM
+    let all = if bucket < LIGHTS_ASK { LIGHTS_ASK } else if small { PATCHES_ASK } else { SHAPES_ASK }
+    let own = if bucket < LIGHTS_ASK { bucket } else if small { bucket - LIGHTS_ASK } else { bucket - SHAPES_FROM }
+    let first = if small { aion.world.probes.SLOTS } else { 0 }
+    let count = aion.world.probes.SLOTS / all
+    first + own * count + now % (count / LOOKS) * LOOKS
+}
+
+pub fn rank_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, names: [u32], rows: [simd<u32, 4>], ages: [u32], open: [u32], viewed: [u32], asked: [u32], mut queue: [u32]) {
+    let part = (thread.lane(1) + turn.part.lane(0)) * 32 + thread.lane(0)
+    let bucket = part / CANDIDATES
     let small = bucket >= LIGHTS_ASK && bucket < SHAPES_FROM
     let now = turn.sun.lane(3)
-    let all = SHAPES_ASK
-    let own = bucket - SHAPES_FROM
-    let first = 0u32
-    let wanted = aion.world.probes.WANTS_SHAPE
-    if bucket < LIGHTS_ASK {
-        all = LIGHTS_ASK
-        own = bucket
-        wanted = aion.world.probes.WANTS_LIGHT
-    } else if small {
-        all = PATCHES_ASK
-        own = bucket - LIGHTS_ASK
-        first = aion.world.probes.SLOTS
-    }
-    let count = aion.world.probes.SLOTS / all
-    first += own * count + now % (count / LOOKS) * LOOKS
+    let first = looking(bucket, now)
+    let wanted = if bucket < LIGHTS_ASK { aion.world.probes.WANTS_LIGHT } else { aion.world.probes.WANTS_SHAPE }
     let best = 0u32
-    let least = WAITS
-    let largest = 0u32
-    let oldest = turn.sun.lane(0)
-    for i in 0u32..LOOKS {
+    for k in 0u32..LOOKS / CANDIDATES {
+        let i = k * CANDIDATES + part % CANDIDATES
         let slot = first + i
         let age = ages[slot]
         if names[slot] > aion.world.probes.GONE && (small || slot < aion.world.probes.FIRST_MOVER && (age & 15) > 0) {
@@ -250,16 +250,29 @@ pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, tu
             if rank < WAITS && now - asked[slot] < TRIES_AGAIN { rank += TRIED }
             if bucket < LIGHTS_ASK && now - asked[slot] < 2 { rank = WAITS }
             let score = if small { 0u32 } else { (if aion.world.probes.answers(age) { 0 } else { 65536 }) + (viewed[slot] >> 16) * 32 / (1 + rank) }
-            if rank < WAITS && (score > largest || score == largest && rank < least) {
-                largest = score
-                least = rank
-                best = slot + 1
-            } else if bucket < SHAPES_FROM && least == WAITS && state == aion.world.probes.DONE && asked[slot] < oldest {
-                oldest = asked[slot]
-                best = slot + 1 | SUN_ONLY
+            let code = 0u32
+            if rank < WAITS {
+                code = NEEDED | (score * WAITS + WAITS - 1 - rank) * LOOKS | (LOOKS - 1 - i)
+            } else if bucket < SHAPES_FROM && state == aion.world.probes.DONE && asked[slot] < turn.sun.lane(0) {
+                let ago = turn.sun.lane(0) - asked[slot]
+                code = (if ago < NEEDED / LOOKS { ago } else { NEEDED / LOOKS - 1 }) * LOOKS | (LOOKS - 1 - i)
             }
+            if code > best { best = code }
         }
     }
+    queue[ENTRIES + part] = best
+}
+
+pub fn pick_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, names: [u32], ages: [u32], mut asked: [u32], mut queue: [u32]) {
+    let bucket = (thread.lane(1) + turn.part.lane(0)) * 32 + thread.lane(0)
+    let now = turn.sun.lane(3)
+    let high = 0u32
+    for k in 0u32..CANDIDATES {
+        let score = queue[ENTRIES + bucket * CANDIDATES + k]
+        if score > high { high = score }
+    }
+    let best = 0u32
+    if high > 0 { best = looking(bucket, now) + LOOKS - high % LOOKS | (if (high & NEEDED) == 0 { SUN_ONLY } else { 0 }) }
     if bucket < aion.world.probes.MOST_MOVERS * 4 && (bucket & 3) == 3 {
         let slot = aion.world.probes.FIRST_MOVER + bucket - 3
         if names[slot] > aion.world.probes.GONE && aion.world.probes.state(ages[slot]) == aion.world.probes.WANTS_LIGHT { best = slot + 1 }
@@ -849,7 +862,7 @@ pub fn file_kernel(
     air: aion.world.light.FrameUniforms,
     turn: aion.world.probes.Turn,
     names: [u32],
-    queue: [u32],
+    mut queue: [u32],
     rows: [simd<u32, 4>],
     hits: [simd<u32, 4>],
     mut ages: [u32],
@@ -858,6 +871,7 @@ pub fn file_kernel(
 ) {
     let bucket = thread.lane(1) * 16 + thread.lane(0)
     let taken = taken_at(BUCKETS + bucket, queue, names)
+    queue[FRESH + bucket] = 0
     if taken != 0 && aion.world.probes.state(ages[(taken & CHOSEN) - 1]) != aion.world.probes.WANTS_SHAPE {
         let slot = (taken & CHOSEN) - 1
         let walls = wall_at(bucket, turn.sun.lane(3))
@@ -887,6 +901,7 @@ pub fn file_kernel(
             }
         }
         if state == aion.world.probes.DONE {
+            queue[FRESH + bucket] = slot
             for j in 0u32..LINKED { links[slot * LINKED + j] = fresh[j] }
             if (taken & SUN_ONLY) == 0 {
                 let fence = 0u32
@@ -1258,6 +1273,15 @@ pub fn mover_kernel(
     } else { rows[slot + 1] = shade.to_bits(shade.vec4(ball.lane(3), told.lane(1), 0.0, 0.0)) }
 }
 
+fn due(thread: simd<u32, 4>, turn: aion.world.probes.Turn, queue: [u32]) -> u32 {
+    let i = aion.world.probes.slot_in(thread, turn)
+    let size = aion.world.probes.SLOTS / SLICES
+    let first = turn.now.lane(1) * size
+    if i < size { return first + i }
+    let arrived = queue[FRESH + i - size]
+    if arrived >= first && arrived < first + size { 0 } else { arrived }
+}
+
 pub fn glean_kernel(
     thread: simd<u32, 4>,
     heaven: aion.world.probes.Heaven,
@@ -1265,63 +1289,65 @@ pub fn glean_kernel(
     turn: aion.world.probes.Turn,
     names: [u32],
     rows: [simd<u32, 4>],
-    ages: [u32],
+    ages: [u32], queue: [u32],
     links: [u32],
     lent: [u32],
     mut young: [u32],
     mut viewed: shade.Atomics,
 ) {
-    let slot = turn.now.lane(1) * (aion.world.probes.SLOTS / SLICES) + aion.world.probes.slot_in(thread, turn)
-    let word = shade.uvec4(0, 0, 0, 0)
-    if aion.world.probes.answers(ages[slot]) {
-        let is_telling = (turn.now.lane(0) / SLICES + slot) % TELLS == 0
-        let sum = Sum { light: shade.vec4(0.0, 0.0, 0.0, 0.0), same: shade.vec4(0.0, 0.0, 0.0, 0.0) }
-        let row = rows[slot]
-        let name = names[slot]
-        let clear: f32 = 0.0
-        let free = shade.splat3(0.0)
-        let every = shade.splat3(0.0)
-        let normal = aion.world.probes.front(row.lane(3) >> 16)
-        let one = aion.world.probes.tangent(normal)
-        let two = aion.world.probes.other_tangent(normal, one)
-        let along_one = shade.splat3(0.0)
-        let along_two = shade.splat3(0.0)
-        let total = shade.splat3(0.0)
-        let waits = 0u32
-        let is_young = (ages[slot] >> 4 & 15) == 0
-        for j in 0u32..LINKED {
-            let tie = links[slot * LINKED + j]
-            let d = seen_way(row, name, j)
-            let ahead = aion.world.probes.sky_toward(d, PLACE_WIDE, heaven, air)
-            let was = shade.xyz(sum.light)
-            every = every + ahead
-            if (tie & 0xffff) == 0 {
-                free = free + ahead
-                clear += 1.0
+    let slot = due(thread, turn, queue)
+    if slot != 0 {
+        let word = shade.uvec4(0, 0, 0, 0)
+        if aion.world.probes.answers(ages[slot]) {
+            let is_telling = (turn.now.lane(0) / SLICES + slot) % TELLS == 0
+            let sum = Sum { light: shade.vec4(0.0, 0.0, 0.0, 0.0), same: shade.vec4(0.0, 0.0, 0.0, 0.0) }
+            let row = rows[slot]
+            let name = names[slot]
+            let clear: f32 = 0.0
+            let free = shade.splat3(0.0)
+            let every = shade.splat3(0.0)
+            let normal = aion.world.probes.front(row.lane(3) >> 16)
+            let one = aion.world.probes.tangent(normal)
+            let two = aion.world.probes.other_tangent(normal, one)
+            let along_one = shade.splat3(0.0)
+            let along_two = shade.splat3(0.0)
+            let total = shade.splat3(0.0)
+            let waits = 0u32
+            let is_young = (ages[slot] >> 4 & 15) == 0
+            for j in 0u32..LINKED {
+                let tie = links[slot * LINKED + j]
+                let d = seen_way(row, name, j)
+                let ahead = aion.world.probes.sky_toward(d, PLACE_WIDE, heaven, air)
+                let was = shade.xyz(sum.light)
+                every = every + ahead
+                if (tie & 0xffff) == 0 {
+                    free = free + ahead
+                    clear += 1.0
+                }
+                sum = thrown(sum, tie, turn.now.lane(2), lent, air)
+                let own = shade.xyz(sum.light) - was
+                if (tie & 0xffff) == 0 { own = own + ahead }
+                let far = own / shade.dot(d, normal).max(GRAZES)
+                total = total + own
+                along_one = along_one + far * shade.dot(d, one)
+                along_two = along_two + far * shade.dot(d, two)
+                if is_young && (tie & 0xffff) != 0 && (tie & 0xffff) != HERE {
+                    let age = ages[aion.world.probes.SLOTS + (tie & 0xffff)]
+                    if !aion.world.probes.answers(age) && aion.world.probes.state(age) != aion.world.probes.VOID { waits += 1 }
+                }
+                if is_telling { if (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), turn.now.lane(0)) } }
             }
-            sum = thrown(sum, tie, turn.now.lane(2), lent, air)
-            let own = shade.xyz(sum.light) - was
-            if (tie & 0xffff) == 0 { own = own + ahead }
-            let far = own / shade.dot(d, normal).max(GRAZES)
-            total = total + own
-            along_one = along_one + far * shade.dot(d, one)
-            along_two = along_two + far * shade.dot(d, two)
-            if is_young && (tie & 0xffff) != 0 && (tie & 0xffff) != HERE {
-                let age = ages[aion.world.probes.SLOTS + (tie & 0xffff)]
-                if !aion.world.probes.answers(age) && aion.world.probes.state(age) != aion.world.probes.VOID { waits += 1 }
-            }
-            if is_telling { if (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), turn.now.lane(0)) } }
+            if (row.lane(3) & 7) != aion.world.probes.LOOSE { free = free * (aion.world.probes.sky_upon(aion.world.probes.front(row.lane(3) >> 16), heaven, air) * LINKED.to_f32() / every.max(shade.splat3(TINY))) }
+            word = aion.world.probes.packed(whole(plus(sum, free, shade.splat3(0.0)), LINKED.to_f32()))
+            word = shade.uvec4(word.lane(0), aion.world.probes.with_clear(word, clear / LINKED.to_f32()), 0, 0)
+            let is_loose = (row.lane(3) & 7) == aion.world.probes.LOOSE
+            let unsure = if waits > LINKED / 4 { aion.world.probes.UNSURE } else { 0 }
+            young[aion.world.probes.turns_at(slot)] = unsure | if is_loose { 0 } else { aion.world.probes.turn_word(along_one / total.max(shade.splat3(TINY))) }
+            young[aion.world.probes.turns_at(slot) + 1] = if is_loose { 0 } else { aion.world.probes.turn_word(along_two / total.max(shade.splat3(TINY))) }
         }
-        if (row.lane(3) & 7) != aion.world.probes.LOOSE { free = free * (aion.world.probes.sky_upon(aion.world.probes.front(row.lane(3) >> 16), heaven, air) * LINKED.to_f32() / every.max(shade.splat3(TINY))) }
-        word = aion.world.probes.packed(whole(plus(sum, free, shade.splat3(0.0)), LINKED.to_f32()))
-        word = shade.uvec4(word.lane(0), aion.world.probes.with_clear(word, clear / LINKED.to_f32()), 0, 0)
-        let is_loose = (row.lane(3) & 7) == aion.world.probes.LOOSE
-        let unsure = if waits > LINKED / 4 { aion.world.probes.UNSURE } else { 0 }
-        young[aion.world.probes.turns_at(slot)] = unsure | if is_loose { 0 } else { aion.world.probes.turn_word(along_one / total.max(shade.splat3(TINY))) }
-        young[aion.world.probes.turns_at(slot) + 1] = if is_loose { 0 } else { aion.world.probes.turn_word(along_two / total.max(shade.splat3(TINY))) }
+        young[slot * 2] = word.lane(0)
+        young[slot * 2 + 1] = word.lane(1)
     }
-    young[slot * 2] = word.lane(0)
-    young[slot * 2 + 1] = word.lane(1)
 }
 
 pub fn beside(kind: u32, i: u32) -> u32 {
@@ -1431,60 +1457,62 @@ pub fn near_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, tu
     }
 }
 
-pub fn even_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, rows: [simd<u32, 4>], ages: [u32], open: [u32], young: [u32], near: [u32], mut calm: [u32]) {
-    let slot = turn.now.lane(1) * (aion.world.probes.SLOTS / SLICES) + aion.world.probes.slot_in(thread, turn)
-    let word = shade.uvec4(0, 0, 0, 0)
-    if aion.world.probes.answers(ages[slot]) && young[slot * 2 + 1] != 0 {
-        let row = rows[slot]
-        let kind = row.lane(3) & 0xffff
-        let at = shade.xyz(shade.from_bits(row))
-        let normal = aion.world.probes.front(row.lane(3) >> 16)
-        let all = shade.with_w(aion.world.probes.unpacked(young[slot * 2], young[slot * 2 + 1]), 1.0) * 9.0
-        let clear = aion.world.probes.clear_in(young[slot * 2 + 1]) * 9.0
-        let full = aion.world.probes.FULL
-        let room = open[slot * aion.world.probes.OPEN_WORDS + 1] >> FENCES
-        let one = aion.world.probes.tangent(normal)
-        let two = aion.world.probes.other_tangent(normal, one)
-        let along_one = shade.xyz(all) * aion.world.probes.turn_in(young[aion.world.probes.turns_at(slot)])
-        let along_two = shade.xyz(all) * aion.world.probes.turn_in(young[aion.world.probes.turns_at(slot) + 1])
-        let unsure = young[aion.world.probes.turns_at(slot)] & aion.world.probes.UNSURE
-        let late: f32 = 0.0
-        let absent: f32 = 0.0
-        if (kind & 7) != aion.world.probes.LOOSE {
-            for j in 0u32..FENCES {
-                let next = near[slot * aion.world.probes.NEAR_WORDS + j / 2] >> (j & 1) * 16 & 0xffff
-                if next != 0 {
-                    let k = if j < 12 { j } else { j + 1 }
-                    let spread = (3.0 - ((k % 5).to_f32() - 2.0).abs()) * (3.0 - ((k / 5).to_f32() - 2.0).abs()) * (ages[next] & 15).to_f32() / full.to_f32()
-                    if young[next * 2 + 1] == 0 { if aion.world.probes.state(ages[next]) != aion.world.probes.VOID { absent += spread } } else {
-                        let other = rows[next]
-                        let off = (shade.xyz(shade.from_bits(other)) - at) / aion.world.probes.width(kind, air)
-                        let alike = shade.dot(aion.world.probes.front(other.lane(3) >> 16), normal).max(0.0)
-                        let share = spread * shade.saturate1(1.5 - 5.0 * shade.dot(off, normal).abs()) * alike * alike
-                        let wide = (if room < open[next * aion.world.probes.OPEN_WORDS + 1] >> FENCES { room } else { open[next * aion.world.probes.OPEN_WORDS + 1] >> FENCES }).to_f32() / ROOMY
-                        share *= shade.saturate1(1.0 - aion.world.probes.long(off) / wide.max(TINY))
-                        if shade.dot(off, off) < aion.world.probes.ASTRAY {
-                            let light = aion.world.probes.unpacked(young[next * 2], young[next * 2 + 1]) * share
-                            let from = aion.world.probes.front(other.lane(3) >> 16)
-                            let first = young[aion.world.probes.turns_at(next)]
-                            let second = young[aion.world.probes.turns_at(next) + 1]
-                            if (first & aion.world.probes.UNSURE) != 0 { late += share }
-                            all = all + shade.with_w(shade.xyz(light) * aion.world.probes.turning(first, second, from, normal), share)
-                            along_one = along_one + shade.xyz(light) * aion.world.probes.gradient(first, second, from, one)
-                            along_two = along_two + shade.xyz(light) * aion.world.probes.gradient(first, second, from, two)
-                            clear += aion.world.probes.clear_in(young[next * 2 + 1]) * share
+pub fn even_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, turn: aion.world.probes.Turn, rows: [simd<u32, 4>], ages: [u32], queue: [u32], open: [u32], young: [u32], near: [u32], mut calm: [u32]) {
+    let slot = due(thread, turn, queue)
+    if slot != 0 {
+        let word = shade.uvec4(0, 0, 0, 0)
+        if aion.world.probes.answers(ages[slot]) && young[slot * 2 + 1] != 0 {
+            let row = rows[slot]
+            let kind = row.lane(3) & 0xffff
+            let at = shade.xyz(shade.from_bits(row))
+            let normal = aion.world.probes.front(row.lane(3) >> 16)
+            let all = shade.with_w(aion.world.probes.unpacked(young[slot * 2], young[slot * 2 + 1]), 1.0) * 9.0
+            let clear = aion.world.probes.clear_in(young[slot * 2 + 1]) * 9.0
+            let full = aion.world.probes.FULL
+            let room = open[slot * aion.world.probes.OPEN_WORDS + 1] >> FENCES
+            let one = aion.world.probes.tangent(normal)
+            let two = aion.world.probes.other_tangent(normal, one)
+            let along_one = shade.xyz(all) * aion.world.probes.turn_in(young[aion.world.probes.turns_at(slot)])
+            let along_two = shade.xyz(all) * aion.world.probes.turn_in(young[aion.world.probes.turns_at(slot) + 1])
+            let unsure = young[aion.world.probes.turns_at(slot)] & aion.world.probes.UNSURE
+            let late: f32 = 0.0
+            let absent: f32 = 0.0
+            if (kind & 7) != aion.world.probes.LOOSE {
+                for j in 0u32..FENCES {
+                    let next = near[slot * aion.world.probes.NEAR_WORDS + j / 2] >> (j & 1) * 16 & 0xffff
+                    if next != 0 {
+                        let k = if j < 12 { j } else { j + 1 }
+                        let spread = (3.0 - ((k % 5).to_f32() - 2.0).abs()) * (3.0 - ((k / 5).to_f32() - 2.0).abs()) * (ages[next] & 15).to_f32() / full.to_f32()
+                        if young[next * 2 + 1] == 0 { if aion.world.probes.state(ages[next]) != aion.world.probes.VOID { absent += spread } } else {
+                            let other = rows[next]
+                            let off = (shade.xyz(shade.from_bits(other)) - at) / aion.world.probes.width(kind, air)
+                            let alike = shade.dot(aion.world.probes.front(other.lane(3) >> 16), normal).max(0.0)
+                            let share = spread * shade.saturate1(1.5 - 5.0 * shade.dot(off, normal).abs()) * alike * alike
+                            let wide = (if room < open[next * aion.world.probes.OPEN_WORDS + 1] >> FENCES { room } else { open[next * aion.world.probes.OPEN_WORDS + 1] >> FENCES }).to_f32() / ROOMY
+                            share *= shade.saturate1(1.0 - aion.world.probes.long(off) / wide.max(TINY))
+                            if shade.dot(off, off) < aion.world.probes.ASTRAY {
+                                let light = aion.world.probes.unpacked(young[next * 2], young[next * 2 + 1]) * share
+                                let from = aion.world.probes.front(other.lane(3) >> 16)
+                                let first = young[aion.world.probes.turns_at(next)]
+                                let second = young[aion.world.probes.turns_at(next) + 1]
+                                if (first & aion.world.probes.UNSURE) != 0 { late += share }
+                                all = all + shade.with_w(shade.xyz(light) * aion.world.probes.turning(first, second, from, normal), share)
+                                along_one = along_one + shade.xyz(light) * aion.world.probes.gradient(first, second, from, one)
+                                along_two = along_two + shade.xyz(light) * aion.world.probes.gradient(first, second, from, two)
+                                clear += aion.world.probes.clear_in(young[next * 2 + 1]) * share
+                            }
                         }
                     }
                 }
             }
+            word = aion.world.probes.packed(shade.xyz(all) / all.lane(3))
+            word = shade.uvec4(word.lane(0), aion.world.probes.with_clear(word, clear / all.lane(3)), 0, 0)
+            let is_loose = (kind & 7) == aion.world.probes.LOOSE
+            if late + absent > UNTOLD * (all.lane(3) + absent) { unsure = aion.world.probes.UNSURE }
+            calm[aion.world.probes.turns_at(slot)] = unsure | if is_loose { 0 } else { aion.world.probes.turn_word(along_one / shade.xyz(all).max(shade.splat3(TINY))) }
+            calm[aion.world.probes.turns_at(slot) + 1] = if is_loose { 0 } else { aion.world.probes.turn_word(along_two / shade.xyz(all).max(shade.splat3(TINY))) }
         }
-        word = aion.world.probes.packed(shade.xyz(all) / all.lane(3))
-        word = shade.uvec4(word.lane(0), aion.world.probes.with_clear(word, clear / all.lane(3)), 0, 0)
-        let is_loose = (kind & 7) == aion.world.probes.LOOSE
-        if late + absent > UNTOLD * (all.lane(3) + absent) { unsure = aion.world.probes.UNSURE }
-        calm[aion.world.probes.turns_at(slot)] = unsure | if is_loose { 0 } else { aion.world.probes.turn_word(along_one / shade.xyz(all).max(shade.splat3(TINY))) }
-        calm[aion.world.probes.turns_at(slot) + 1] = if is_loose { 0 } else { aion.world.probes.turn_word(along_two / shade.xyz(all).max(shade.splat3(TINY))) }
+        calm[slot * 2] = word.lane(0)
+        calm[slot * 2 + 1] = word.lane(1)
     }
-    calm[slot * 2] = word.lane(0)
-    calm[slot * 2 + 1] = word.lane(1)
 }
