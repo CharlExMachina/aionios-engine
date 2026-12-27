@@ -59,6 +59,10 @@ pub const ALL_RAYS: u32 = TRACED + ALL_WALLS
 pub const PATCH_LINKS: u32 = aion.world.probes.SLOTS * LINKED
 pub const MEMBERS: u32 = PATCH_LINKS + aion.world.probes.SLOTS * GRAINS
 pub const ALL_LINKS: u32 = MEMBERS + aion.world.probes.SLOTS
+priv const PATCH_GLOW: u32 = ALL_LINKS + aion.world.probes.SLOTS
+priv const MOVING_GLOW: u32 = PATCH_GLOW + aion.world.probes.SLOTS
+pub const WITH_GLOW: u32 = MOVING_GLOW + aion.world.probes.MOST_MOVERS * LINKED
+priv const EMITTED: u32 = 9
 pub const SLICES: u32 = 8
 priv const TELLS: u32 = 4
 priv const HOP: u32 = 16
@@ -111,6 +115,9 @@ priv const STEP: f32 = 15.0
 pub const IS_OPEN: u32 = 0x10000
 pub const IS_CARD: u32 = 0x20000
 pub const ROUGHLY: u32 = 0x40000
+pub const ONE_KIND: u32 = 0x100
+pub const HAS_MAP: u32 = 0x200
+pub const MAPPED: u32 = 0x400
 pub const GLOWS: u32 = 0x400000
 pub const GIRTH: u32 = 0x1000000
 pub const GIRTH_STEPS: f32 = 8.0
@@ -131,6 +138,7 @@ pub const SHIFT: u32 = 2
 pub const REPLACED: u32 = 3
 pub const BRUSHED: u32 = 4
 pub const KINDS: u32 = 16
+pub const MATERIAL_WORDS: u32 = KINDS * 2 + 16
 priv const FOOTPRINT: f32 = 0.25
 priv const SUN_ONLY: u32 = 0x80000000
 priv const CHOSEN: u32 = 0x7fffffff
@@ -177,11 +185,40 @@ pub fn gleam(rough: f32) -> f32 { 0.099 - 0.083 * rough }
 
 fn dyed(word: u32) -> simd<f32, 4> { shade.vec3((word & 31).to_f32() / 31.0, (word >> 5 & 63).to_f32() / 63.0, (word >> 11 & 31).to_f32() / 31.0) }
 
-fn dyed_at(world: aion.rays.ask.World, met: aion.rays.ask.Met, matter: u32) -> u32 {
-    if (matter & GLOWS) != 0 { return 0 }
-    let wide = if (matter & IS_CARD) == 0 { met.away * FOOTPRINT } else { 0.0 }
-    let shine = gleam((matter / ROUGHLY & 15).to_f32() / 15.0) * (1.0 - (matter & 255).to_f32() / 255.0)
-    aion.world.probes.dye(shade.xyz(met.color) * shade.xyz(aion.rays.ask.picture(world, met, aion.rays.ask.COLOR, wide)) * (1.0 - shine) + shine)
+fn shining(c: simd<f32, 4>) -> u32 {
+    let peak = aion.world.light.highest(c)
+    if peak <= 0.0000001 { return 0 }
+    let whole = shade.to_bits(shade.splat3(peak.min(65504.0))).lane(0) >> 23
+    let part = shade.xyz(c) / shade.from_bits(shade.uvec4((whole - 5) << 23, 0, 0, 0)).lane(0)
+    (part.lane(0) + 0.5).clamp(0.0, 63.0).to_u32() | (part.lane(1) + 0.5).clamp(0.0, 63.0).to_u32() << 6 | (part.lane(2) * 0.5 + 0.5).clamp(0.0, 31.0).to_u32() << 12 | (whole - 103) << 17
+}
+
+fn emitted(word: u32) -> simd<f32, 4> {
+    let scale = shade.from_bits(shade.uvec4(((word >> 17 & 63) + 98) << 23, 0, 0, 0)).lane(0)
+    shade.vec3((word & 63).to_f32(), (word >> 6 & 63).to_f32(), (word >> 11 & 62).to_f32()) * scale
+}
+
+fn mapped(world: aion.rays.ask.World, met: aion.rays.ask.Met, matters: [u32], matter: u32, which: u32, wide: f32) -> simd<f32, 4> {
+    let uv = met.uv
+    if (matter & MAPPED) != 0 {
+        let offset = met.model * MATERIAL_WORDS + 2 * KINDS + (if which == aion.rays.ask.COLOR { 4u32 } else { 10u32 })
+        let basis = shade.from_bits(shade.uvec4(matters[offset], matters[offset + 1], matters[offset + 2], matters[offset + 3]))
+        let shift = shade.from_bits(shade.uvec4(matters[offset + 4], matters[offset + 5], 0, 0))
+        uv = shade.vec2(shade.dot2(shade.xy(basis), uv), shade.dot2(shade.zw(basis), uv)) + shade.xy(shift)
+    }
+    shade.xyz(aion.rays.ask.picture_at(world, met, which, uv, wide))
+}
+
+fn material_at(met: aion.rays.ask.Met) -> u32 { met.model * MATERIAL_WORDS + (if met.kind < KINDS { met.kind } else { 0 }) }
+
+fn light_of(world: aion.rays.ask.World, met: aion.rays.ask.Met, matters: [u32], matter: u32, paint: simd<f32, 4>, wide: f32) -> u32 {
+    let start = met.model * MATERIAL_WORDS
+    let at = (if (matter & ONE_KIND) != 0 { start } else { material_at(met) }) + KINDS
+    let strength = shade.from_bits(shade.uvec4(matters[at], 0, 0, 0)).lane(0)
+    if (matter & HAS_MAP) == 0 { return shining(paint * strength) }
+    let tint = start + 2 * KINDS
+    let color = shade.from_bits(shade.uvec4(matters[tint], matters[tint + 1], matters[tint + 2], 0))
+    shining(mapped(world, met, matters, matter, aion.rays.ask.SHINE, wide) * shade.xyz(color) * strength)
 }
 
 fn swung_to(normal: simd<f32, 4>, a: f32, b: f32) -> simd<f32, 4> {
@@ -575,8 +612,21 @@ fn met_by(world: aion.rays.ask.World, ray: simd<u32, 4>, matters: [u32], air: ai
     let front = shade.xyz(met.side)
     let is_behind = shade.dot(front, d) > 0.0
     if is_behind { front = -front }
-    let matter = matters[met.model * KINDS + if met.kind < KINDS { met.kind } else { 0 }]
-    shade.uvec4(shade.to_bits(shade.splat3(met.away)).lane(0), aion.world.probes.told(front) | dyed_at(world, met, matter) << 16, MET | (if (matter & IS_CARD) == 0 { 0 } else { CARD }) | (if !is_behind { 0 } else if (matter & IS_OPEN) == 0 { BEHIND } else { BENEATH }) | (matter / ROUGHLY & 15) << ROUGH_AT, 0)
+    let matter = matters[material_at(met)]
+    let flags = MET | (if (matter & IS_CARD) == 0 { 0 } else { CARD }) | (if !is_behind { 0 } else if (matter & IS_OPEN) == 0 { BEHIND } else { BENEATH }) | (matter / ROUGHLY & 15) << ROUGH_AT
+    let surface = aion.world.probes.told(front)
+    if (ray.lane(3) & SHAPING) == 0 {
+        let beam = if (matter & IS_CARD) == 0 { met.away * FOOTPRINT } else { 0.0 }
+        let paint = shade.xyz(met.color) * mapped(world, met, matters, matter, aion.rays.ask.COLOR, beam)
+        let shine = gleam((matter / ROUGHLY & 15).to_f32() / 15.0) * (1.0 - (matter & 255).to_f32() / 255.0)
+        surface = surface | aion.world.probes.dye(paint * (1.0 - shine) + shine) << 16
+        if (matter & GLOWS) != 0 && (flags & BEHIND) == 0 {
+            let cone = if (ray.lane(3) & FROM_PATCH) != 0 { PATCH_WIDE } else { FOOTPRINT }
+            let spread = (met.away * cone + 0.5 * wide) / shade.dot(front, -d).max(0.25)
+            flags = flags | light_of(world, met, matters, matter, paint, spread) << EMITTED
+        }
+    }
+    shade.uvec4(shade.to_bits(shade.splat3(met.away)).lane(0), surface, flags, 0)
 }
 
 pub const ALTERNATIVES: u32 = 12
@@ -643,7 +693,7 @@ fn below_floor(world: aion.rays.ask.World, ray: simd<u32, 4>, hit: simd<u32, 4>,
     let reach = ray_width(ray, air) * 2.0
     let met = aion.rays.ask.ask(world, shade.with_w(from, 0.0), shade.with_w(up / length, reach), aion.rays.ask.SOLID)
     if met.away >= reach || shade.dot(shade.xyz(met.side), up) <= 0.0 { return false }
-    (matters[met.model * KINDS + if met.kind < KINDS { met.kind } else { 0 }] & IS_CARD) == 0
+    (matters[material_at(met)] & IS_CARD) == 0
 }
 
 pub fn ask_kernel(
@@ -919,11 +969,18 @@ pub fn file_kernel(
         let width = aion.world.probes.width(kind, air)
         let backs = 0u32
         let close: f32 = 0.0
+        let glow = shade.splat3(0.0)
+        let peak: f32 = 0.0
         for j in 0u32..LINKED {
             let hit = hits[first + j]
             if (hit.lane(2) & MISSING) != 0 { missing = true }
             if (hit.lane(2) & MET) != 0 { close += 1.0 / shade.from_bits(hit).lane(0).max(TINY) }
             if behind(hit, width) { backs += 1 }
+            if hit.lane(2) >> EMITTED != 0 {
+                let light = emitted(hit.lane(2) >> EMITTED)
+                glow += light
+                peak = peak.max(aion.world.light.bright(light))
+            }
             fresh[j] = hit.lane(3)
         }
         let into = slot * aion.world.probes.OPEN_WORDS
@@ -939,6 +996,15 @@ pub fn file_kernel(
         if state == aion.world.probes.DONE {
             queue[FRESH + bucket] = slot
             for j in 0u32..LINKED { links[slot * LINKED + j] = fresh[j] }
+            if air.gi.lane(1) > 0.0 {
+                if slot >= aion.world.probes.FIRST_MOVER {
+                    let who = (slot - aion.world.probes.FIRST_MOVER) / 4
+                    for j in 0u32..LINKED { links[MOVING_GLOW + who * LINKED + j] = hits[first + j].lane(2) >> EMITTED }
+                } else {
+                    let sparse = peak * 4.0 > aion.world.light.bright(glow)
+                    links[ALL_LINKS + slot] = shining(glow) | (if sparse { NOISY } else { 0 })
+                }
+            }
             if (taken & SUN_ONLY) == 0 {
                 let fence = 0u32
                 if hits[walls + FENCES + own].lane(0) == 1 { for j in 0u32..FENCES { if hits[walls + j].lane(0) == 1 { fence = fence | 1 << j } } }
@@ -1014,6 +1080,14 @@ pub fn tie_kernel(
                 for j in 0u32..GRAINS { if (j == main_of(kind) || hits[SPLITS + bucket * GRAINS + j].lane(0) == 1) && (hits[first + j].lane(2) & BEHIND) == 0 { members = members | 1 << j } }
                 links[MEMBERS + who] = members
                 if members == 0 { state = aion.world.probes.VOID }
+            }
+            if air.gi.lane(1) > 0.0 && state == aion.world.probes.DONE {
+                let members = links[MEMBERS + who]
+                let glow = shade.splat3(0.0)
+                for j in 0u32..GRAINS {
+                    if (members >> j & 1) != 0 { glow += emitted(hits[first + j].lane(2) >> EMITTED) }
+                }
+                links[PATCH_GLOW + who] = shining(glow)
             }
             ages[slot] = aion.world.probes.turned_to(ages[slot], state)
         }
@@ -1156,7 +1230,7 @@ fn wisher(wish: u32, bucket: u32, bulbs: Bulbs) -> u32 { (wish >> 7 & PART) * bu
 fn reaches(world: aion.rays.ask.World, matters: [u32], from: simd<f32, 4>, d: simd<f32, 4>, far: f32, air: aion.world.light.FrameUniforms) -> bool {
     let met = aion.rays.ask.ask(world, shade.with_w(from, 0.0), shade.with_w(d, far), aion.rays.ask.SHADING)
     if met.away >= far { return true }
-    let matter = matters[met.model * KINDS + if met.kind < KINDS { met.kind } else { 0 }]
+    let matter = matters[material_at(met)]
     let meter = aion.world.probes.meter(air)
     far - met.away < LANTERN * meter && ((matter / GIRTH).to_f32() / GIRTH_STEPS - GIRTH_FROM).exp2() <= SLIM * meter
 }
@@ -1273,6 +1347,7 @@ pub fn lend_kernel(thread: simd<u32, 4>, heaven: aion.world.probes.Heaven, air: 
                 count += 1.0
             }
         }
+        if air.gi.lane(1) > 0.0 { sum = plus(sum, emitted(links[PATCH_GLOW + who]), shade.splat3(0.0)) }
         let all = whole(burning(sum, who, burn, turn), count)
         let direct = 1.0 - aion.world.light.bright(whole(sum, count)) / aion.world.light.bright(all).max(TINY)
         let told = aion.world.probes.packed(all)
@@ -1345,6 +1420,7 @@ pub fn mover_kernel(
                 free = free + ahead
                 clear += share
             }
+            if air.gi.lane(1) > 0.0 { light += emitted(links[MOVING_GLOW + who * LINKED + j]) * share }
             light = light + shade.xyz(one.light) * share
             same = same + shade.xyz(one.same) * share
             if part == 0 { if (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), turn.now.lane(0)) } }
@@ -1430,12 +1506,20 @@ pub fn glean_kernel(
                 if is_telling { if (tie & 0xffff) != HERE && (tie & 0xffff) != 0 { viewed.max(aion.world.probes.SLOTS + (tie & 0xffff), turn.now.lane(0)) } }
             }
             if (row.lane(3) & 7) != aion.world.probes.LOOSE { free = free * (aion.world.probes.sky_upon(aion.world.probes.front(row.lane(3) >> 16), heaven, air) * LINKED.to_f32() / every.max(shade.splat3(TINY))) }
+            let sparse = false
+            if air.gi.lane(1) > 0.0 {
+                let source = links[ALL_LINKS + slot]
+                let glow = emitted(source)
+                sum = plus(sum, glow, shade.splat3(0.0))
+                sparse = (source & NOISY) != 0 && aion.world.light.bright(glow) > aion.world.light.bright(total)
+                total += glow
+            }
             word = aion.world.probes.packed(whole(plus(sum, free, shade.splat3(0.0)), LINKED.to_f32()))
             word = shade.uvec4(word.lane(0), aion.world.probes.with_clear(word, clear / LINKED.to_f32()), 0, 0)
             let is_loose = (row.lane(3) & 7) == aion.world.probes.LOOSE
             let unsure = if waits > LINKED / 4 { aion.world.probes.UNSURE } else { 0 }
             young[aion.world.probes.turns_at(slot)] = unsure | if is_loose { 0 } else { aion.world.probes.turn_word(along_one / total.max(shade.splat3(TINY))) }
-            let noise = if clear == 0.0 && peak * 4.0 > aion.world.light.bright(total) { NOISY } else { 0 }
+            let noise = if sparse || clear == 0.0 && peak * 4.0 > aion.world.light.bright(total) { NOISY } else { 0 }
             young[aion.world.probes.turns_at(slot) + 1] = if is_loose { 0 } else { noise | aion.world.probes.turn_word(along_two / total.max(shade.splat3(TINY))) }
         }
         young[slot * 2] = word.lane(0)
@@ -1583,7 +1667,7 @@ pub fn even_kernel(thread: simd<u32, 4>, air: aion.world.light.FrameUniforms, tu
                             let alike = shade.dot(aion.world.probes.front(other.lane(3) >> 16), normal).max(0.0)
                             let share = spread * shade.saturate1(1.5 - 3.0 * shade.dot(off, normal).abs()) * alike * alike
                             let wide = (if room < open[next * aion.world.probes.OPEN_WORDS + 1] >> FENCES { room } else { open[next * aion.world.probes.OPEN_WORDS + 1] >> FENCES }).to_f32() / ROOMY
-                            let noisy = (second_turn & NOISY) != 0 && young[next * 2 + 1] >> 24 == 0
+                            let noisy = if air.gi.lane(1) > 0.0 { ((second_turn | young[aion.world.probes.turns_at(next) + 1]) & NOISY) != 0 } else { (second_turn & NOISY) != 0 && young[next * 2 + 1] >> 24 == 0 }
                             share *= shade.saturate1(1.0 - aion.world.probes.long(off) / wide.max(if noisy { 9.0 } else { 2.5 }))
                             if noisy { share *= 1.75 }
                             if shade.dot(off, off) < aion.world.probes.ASTRAY {
