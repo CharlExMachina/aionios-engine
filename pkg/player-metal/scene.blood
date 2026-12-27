@@ -21,14 +21,14 @@ struct Mesh {
 }
 
 linear struct Store {
-    points: aion.metal.Buffer<aion.shaders.scene.Point>
+    points: aion.metal.Buffer<aion.shaders.scene.Vertex>
     weights: aion.metal.Buffer<aion.shaders.scene.Weight>
 }
 
 linear struct Meshes {
     each: Vec<Option<Mesh>>
     stores: Vec<Store>
-    live: Vec<aion.metal.Buffer<aion.shaders.scene.Point>>
+    live: Vec<aion.metal.Buffer<aion.shaders.scene.Vertex>>
     indices: Vec<aion.metal.Indices>
     blank: u64
 }
@@ -64,7 +64,7 @@ linear struct Canvas {
 
 pub linear struct SceneResources {
     priv geometry: aion.scene.Geometry
-    priv poses: Vec<aion.metal.Buffer<aion.shaders.scene.Point>>
+    priv poses: Vec<aion.metal.Buffer<aion.shaders.scene.Vertex>>
     priv sprites: aion.metal.Buffer<aion.shaders.scene.Sprite>
     priv joints: aion.metal.Buffer<shade.Mat4>
     priv models: aion.metal.Buffer<aion.shaders.scene.Model>
@@ -84,16 +84,16 @@ pub linear struct SceneResources {
 fn Store.new(mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh]) -> Store needs { aion.metal.Live } fails { aion.metal.Error } {
     let (vertices, influences) = (0u64, 0u64)
     for mesh in meshes {
-        if !mesh.live { vertices += mesh.vertices.len() }
+        if !mesh.dynamic { vertices += mesh.vertices.len() }
         if mesh.skin is .Some(skin) { influences += skin.influences.len() }
     }
-    let points = gpu.zeroed<aion.shaders.scene.Point>(std.num.max(vertices, 1))?
+    let points = gpu.zeroed<aion.shaders.scene.Vertex>(std.num.max(vertices, 1))?
     errdefer points.release()
     let weights = gpu.zeroed<aion.shaders.scene.Weight>(std.num.max(influences, 1))?
     errdefer weights.release()
     let (point, weight) = (0u64, 0u64)
     for mesh in meshes {
-        if !mesh.live {
+        if !mesh.dynamic {
             points.write(mut gpu, point, mesh.vertices)?
             point += mesh.vertices.len()
         }
@@ -112,7 +112,7 @@ fn Store.release(move store: Store) needs { aion.metal.Live } {
 
 fn Meshes.pictures(m: Meshes, mesh: aion.scene.Mesh) -> [u64; 4] {
     let worn: [u64; 4] = [m.blank; 4]
-    for i in 0..worn.len { if mesh.worn[i] is .Some(t) { worn[i] = t.to_u64() } }
+    for i in 0..worn.len { if mesh.material_textures[i] is .Some(t) { worn[i] = t.to_u64() } }
     worn
 }
 
@@ -123,24 +123,24 @@ fn Meshes.add(mut m: Meshes, mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh])
     let (vertices, influences) = (0u64, 0u64)
     for mesh in meshes {
         if mesh.indices.is_empty() { m.each.push(.None) } else {
-            if mesh.live { m.live.push_linear(gpu.buffer_of<aion.shaders.scene.Point, aion.scene.Vertex>(mesh.vertices)?) }
+            if mesh.dynamic { m.live.push_linear(gpu.buffer_of<aion.shaders.scene.Vertex, aion.scene.Vertex>(mesh.vertices)?) }
             m.indices.push_linear(gpu.indices(mesh.indices, mesh.vertices.len().to_u32())?)
             m.each.push(.Some(Mesh {
                 store: m.stores.len_linear() - 1
-                live: if mesh.live { .Some(m.live.len_linear() - 1) } else { .None }
-                points: if mesh.live { 0 } else { vertices }
+                live: if mesh.dynamic { .Some(m.live.len_linear() - 1) } else { .None }
+                points: if mesh.dynamic { 0 } else { vertices }
                 count: mesh.vertices.len()
                 weights: if mesh.skin is .Some(_) { .Some(influences) } else { .None }
                 indices: m.indices.len_linear() - 1
                 texture: match mesh.texture { .Some(t) => t.to_u64(), .None => m.blank }
                 worn: m.pictures(mesh)
                 plain: mesh.texture.is_none()
-                open: mesh.open
-                holes: mesh.holes
+                open: mesh.double_sided
+                holes: mesh.alpha_mask
                 ball: aion.scene.ball(mesh.vertices)
             }))
         }
-        if !mesh.live { vertices += mesh.vertices.len() }
+        if !mesh.dynamic { vertices += mesh.vertices.len() }
         if mesh.skin is .Some(skin) { influences += skin.influences.len() }
     }
 }
@@ -268,7 +268,7 @@ fn Canvas.release(move canvas: Canvas) needs { aion.metal.Live } {
 
 fn SceneResources.new(
     mut gpu: aion.metal.Gpu,
-    assets: aion.scene.Assets,
+    assets: aion.scene.RenderAssets,
     ready: aion.scene.texture.Feed,
     repeats: bool,
 ) -> SceneResources needs { aion.metal.Live, aion.scene.Kernels, aion.shade.Shaders } fails { aion.metal.Error, aion.scene.Error } {
@@ -287,7 +287,7 @@ fn SceneResources.new(
     errdefer joints.release()
     let models = gpu.zeroed<aion.shaders.scene.Model>(FIRST)?
     errdefer models.release()
-    let places = gpu.zeroed<aion.shaders.scene.Stored>(FIRST)?
+    let places = gpu.zeroed<aion.shaders.scene.PackedTransform>(FIRST)?
     errdefer places.release()
     let camera = gpu.zeroed<aion.shaders.scene.Camera>(1)?
     errdefer camera.release()
@@ -324,18 +324,18 @@ fn SceneResources.extend(
 fn SceneResources.wear(
     mut resources: SceneResources,
     mut gpu: aion.metal.Gpu,
-    assets: aion.scene.Assets,
+    assets: aion.scene.RenderAssets,
     canvas: Canvas,
     waits: bool,
 ) needs { aion.metal.Live, aion.scene.Kernels, aion.shade.Shaders } fails { aion.metal.Error, aion.scene.Error } {
     let homes: Vec<str> = []
-    for mover in assets.movers {
+    for mover in assets.instance_shaders {
         let (home, numbers) = aion.shade.moved_by(mover, { home => (try aion.shade.Shaders.text(.Metal, home)).is_ok() }) catch { problem => fail aion.metal.Error { text: problem.text() } }
         resources.geometry.moves(mover, numbers)
         homes.push(home)
     }
     if has_marks() { resources.stock.quill.push_linear(Quill.new(gpu, assets)?) }
-    if assets.look is .Some(look) {
+    if assets.render_graph is .Some(look) {
         if look.asks_rays() && gpu.traces() { resources.stock.rays.push_linear(Rays.new(mut resources.stock.forge, gpu, look)?) }
         resources.look.push_linear(Look.new(mut gpu, mut resources.stock.forge, look, assets.textures.len(), assets.joints(), canvas, waits)?)
         return
@@ -346,14 +346,14 @@ fn SceneResources.wear(
     std.mem.replace(mut resources.packer, Packer.new(wants(homes, canvas.samples), resources.stock.forge.repeats)).release()
 }
 
-fn Forge.read(mut f: Forge, gpu: aion.metal.Gpu, assets: aion.scene.Assets) needs { aion.metal.Live, aion.scene.Kernels, aion.shade.Shaders } fails { aion.metal.Error } {
+fn Forge.read(mut f: Forge, gpu: aion.metal.Gpu, assets: aion.scene.RenderAssets) needs { aion.metal.Live, aion.scene.Kernels, aion.shade.Shaders } fails { aion.metal.Error } {
     if has_marks() { let _ = f.text(gpu, INK, aion.scene.EVERYTHING, false)? }
-    let .Some(look) = assets.look else {
+    let .Some(look) = assets.render_graph else {
         let _ = f.text(gpu, SCENE, aion.scene.EVERYTHING, false)?
         return
     }
     let still = is_still(look)
-    for paint in look.paints {
+    for paint in look.pipelines {
         if paint.idle || paint.meanwhile.is_some() { continue }
         let _ = f.text(gpu, paint.vertex_home().to_owned(), aion.scene.EVERYTHING, still)?
         if !paint.fragment.is_empty() { let _ = f.text(gpu, paint.shaders, aion.scene.EVERYTHING, still)? }
@@ -538,7 +538,7 @@ fn SceneResources.pose(
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
     let .Some(mesh) = resources.stock.meshes.each[model.mesh.to_u64()] else { return }
     if slot == resources.poses.len() {
-        resources.poses.push_linear(gpu.zeroed<aion.shaders.scene.Point>(mesh.count)?)
+        resources.poses.push_linear(gpu.zeroed<aion.shaders.scene.Vertex>(mesh.count)?)
     }
     let stores = resources.stock.meshes.stores.view_linear()
     if restart { resources.poses[slot].fill_from(mut gpu, 0, stores[mesh.store].points, mesh.points, mesh.count)? }
