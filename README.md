@@ -32,7 +32,7 @@ aionios run
 
 This is a ground, a block and a key, in [one file](pkg/world-empty/game.blood).
 
-Run `aionios` for all commands and `aionios profile --help` for GPU budgets and timing traces.
+Run `aionios` for all commands. Try `aionios profile gpu --explain` or `aionios profile --help`.
 
 ## Learn from the samples
 
