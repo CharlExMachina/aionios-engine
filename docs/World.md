@@ -5,8 +5,9 @@
 - Keep instance and lamp order stable to reuse shadows and avoid TAA smears.
 - Split floors and roofs every 60 meters to prevent light leaks. Keep everything above `ground` and parallel surfaces a millimeter apart.
 - Power-of-two textures load fastest. All cores can decode JPEGs made with `jpegtran -restart 1`.
-- Grow strands with `Material.fur`, set a groom with `Mesh.set_hair` or use `Assets.add_fur` on models with bones.
-- `World.occlusion_culling` defaults on for dense rigid meshes, including automatic detail levels. Hair culls separately.
+- Use `Material.fur`, set a groom with `Mesh.set_hair` or use `Assets.add_fur` on rigged models.
+- `World.occlusion_culling` defaults on for dense rigid meshes at all detail levels. Hair culls separately.
+- Set `Mesh.label` to find a mesh in `aionios profile gpu --explain -- --workload` on Metal.
 - Rebuild older packs for edition 16.
 
 ## Lighting
