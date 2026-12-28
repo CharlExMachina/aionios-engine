@@ -77,6 +77,7 @@ struct Locks {
     tresses: Vec<Vec<Tress>> = []
     bunches: Vec<Bunch> = []
     anchors: Vec<u8> = []
+    limbs: Vec<Limb> = []
     films: Vec<Reel> = []
     bends: bool = false
     first: u32 = 0
@@ -144,28 +145,28 @@ fn envelope(clip: [[f32; 4]], place: aion.scene.Transform, center: [f32; 3], hal
     let reach = 0.0f32
     for k in 0u64..3 {
         let axis = [0.0f32; 3]
-        axis[k] = half[k]
+        axis[k] = 1.0
         let side = turn.put(axis)
         for j in 0u64..4 {
             at[j] += clip[k][j] * pos[k]
             for h in 0u64..3 { edges[k][j] += side[h] * clip[h][j] }
         }
-        reach += edges[k][3].abs()
+        reach += edges[k][3].abs() * half[k]
     }
     Envelope { center, half, at, edges, near: at[3] - reach, rim: [0.0; 2] }
 }
 
-fn Envelope.enters(was: Envelope, now: Envelope, grew: [[f32; 2]; 2]) -> bool {
+fn Envelope.enters(was: Envelope, now: Envelope) -> bool {
     for k in 0u64..2 {
         let rim = 1.0 + was.rim[k]
         for sign in [1.0f32, -1.0] {
             let before = was.at[3] * rim + sign * was.at[k]
-            let edge_now = now.at[3] + sign * now.at[k] + grew[k][if sign > 0.0 { 0u64 } else { 1 }]
+            let edge_now = now.at[3] + sign * now.at[k]
             let moved = before - edge_now
             for i in 0u64..3 {
                 let edge = was.edges[i][3] * rim + sign * was.edges[i][k]
-                before -= edge.abs()
-                moved -= (edge - (now.edges[i][3] + sign * now.edges[i][k])).abs()
+                before -= edge.abs() * was.half[i]
+                moved -= (edge - (now.edges[i][3] + sign * now.edges[i][k])).abs() * was.half[i]
             }
             if before >= 0.0 || moved >= 0.0 { continue }
             let crosses = true
@@ -175,7 +176,7 @@ fn Envelope.enters(was: Envelope, now: Envelope, grew: [[f32; 2]; 2]) -> bool {
                 let factor = (was.edges[h][3] * rim + sign * was.edges[h][k]) / b
                 if factor <= 0.0 { continue }
                 let margin = was.at[3] * rim + sign * was.at[k] - edge_now * factor
-                for i in 0u64..3 { margin -= (was.edges[i][3] * rim + sign * was.edges[i][k] - factor * (now.edges[i][3] + sign * now.edges[i][k])).abs() }
+                for i in 0u64..3 { margin -= (was.edges[i][3] * rim + sign * was.edges[i][k] - factor * (now.edges[i][3] + sign * now.edges[i][k])).abs() * was.half[i] }
                 if margin >= 0.0 { crosses = false; break }
             }
             if crosses { return true }
@@ -199,58 +200,99 @@ fn Selection.movement(was: Selection, place: aion.scene.Transform, eye: [f32; 3]
     }
 }
 
-@derive(Copy)
-struct Bending { low: [f32; 3] = [0.0; 3], high: [f32; 3] = [0.0; 3], reach: f32 = 0.0 }
-
-fn Bending.margins(d: Bending, place: aion.scene.Transform, clip: [[f32; 4]]) -> [[f32; 2]; 2] {
-    let grew = [[0.0f32; 2]; 2]
-    if d.reach == 0.0 { return grew }
-    let turn = place.rotation_scale()
+fn Envelope.project(e: Envelope, p: [f32; 3]) -> [f32; 3] {
+    let result = [e.at[0], e.at[1], e.at[3]]
     for i in 0u64..3 {
-        let axis = [0.0f32; 3]
-        axis[i] = 1.0
-        let moved = turn.put(axis)
-        for k in 0u64..2 {
-            for h in 0u64..2 {
-                let sign = if h == 0 { 1.0f32 } else { -1.0 }
-                let rate = 0.0f32
-                for j in 0u64..3 { rate += (clip[j][3] + sign * clip[j][k]) * moved[j] }
-                grew[k][h] += rate * if rate > 0.0 { d.high[i] } else { d.low[i] }
-            }
-        }
+        let shift = p[i] - e.center[i]
+        result[0] += e.edges[i][0] * shift
+        result[1] += e.edges[i][1] * shift
+        result[2] += e.edges[i][3] * shift
     }
-    grew
+    result
 }
 
-fn Locks.extent(l: Locks, tress: Tress, first: u64, since: Option<u64>) -> Bending {
-    let ball = tress.whole.ball
-    let bounds = Bending { low: [std.f32.MAX; 3], high: [std.f32.MIN; 3] }
-    for joint in tress.whole.bones.of(l.anchors) {
-        let squared = 0.0f32
+@derive(Copy)
+struct RimLimits { low: [f32; 4] = [0.0; 4], high: [f32; 4] = [std.f32.MAX; 4] }
+
+fn RimLimits.admit(mut limits: RimLimits, a: [f32; 3], b: [f32; 3], rim: [f32; 2]) -> bool {
+    for k in 0u64..4 {
+        let axis = k / 2
+        let sign = if k % 2 == 0 { 1.0f32 } else { -1.0 }
+        let old = a[2] * (1.0 + rim[axis]) + sign * a[axis]
+        let new = b[2] + sign * b[axis]
+        if new > 0.0 {
+            if old < 0.0 { return false }
+            limits.high[k] = limits.high[k].min(old / new)
+        } else if old < 0.0 {
+            if new == 0.0 { return false }
+            limits.low[k] = limits.low[k].max(old / new)
+        }
+        if limits.low[k] > limits.high[k] { return false }
+    }
+    true
+}
+
+fn Limb.at(limb: Limb, lines: Vec<[f32; 4]>, base: u64, corner: u32) -> [f32; 3] {
+    let first = base + limb.joint.to_u64() * 3
+    let point = [0.0f32; 3]
+    for i in 0u64..3 {
+        let line = lines[first + i]
+        point[i] = line[3]
+        for k in 0u64..3 { point[i] += line[k] * if corner >> k.to_u32() & 1 == 0 { limb.low[k] } else { limb.high[k] } }
+    }
+    point
+}
+
+fn Locks.extent(l: Locks, tress: Tress, base: u64) -> ([f32; 3], [f32; 3]) {
+    let (low, high) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for limb in tress.limbs.of(l.limbs) {
+        let first = base + limb.joint.to_u64() * 3
         for i in 0u64..3 {
-            let row = joint.to_u64() * 3 + i
-            let line = l.joints[first + row]
-            if since is .Some(before) {
-                for k in 0u64..4 { line[k] -= l.picked[before + row][k] }
-            }
-            let at = line[3]
-            let side = 0.0f32
+            let line = l.joints[first + i]
+            let (a, b) = (line[3], line[3])
             for k in 0u64..3 {
-                at += line[k] * ball[k]
-                side += line[k].abs() * tress.half[k]
+                let (x, y) = (line[k] * limb.low[k], line[k] * limb.high[k])
+                a += x.min(y)
+                b += x.max(y)
             }
-            bounds.low[i] = bounds.low[i].min(at - side)
-            bounds.high[i] = bounds.high[i].max(at + side)
-            let far = at.abs() + side
-            squared += far * far
+            low[i] = low[i].min(a)
+            high[i] = high[i].max(b)
         }
-        bounds.reach = bounds.reach.max(squared)
     }
-    bounds.reach = bounds.reach.sqrt()
-    bounds
+    boxed(low, high)
 }
 
-fn Locks.choose_hair(l: Locks, tress: Tress, clip: [[f32; 4]], here: Selection, run: u64, wearers: u32, mut motion: Option<aion.scene.HairMotion>) -> aion.scene.HairChoice {
+@derive(Copy)
+struct Bending { reach: f32 = 0.0, joint: Option<u8> = .None, enters: bool = false }
+
+fn Locks.bending(l: Locks, tress: Tress, was: Envelope, now: Envelope, before: u64, after: u64) -> Bending {
+    let moved = Bending {}
+    let changed = false
+    for limb in tress.limbs.of(l.limbs) {
+        let k = limb.joint.to_u64() * 3
+        for i in k..k + 3 { if l.picked[before + i] != l.joints[after + i] { changed = true; break } }
+        if changed { break }
+    }
+    if !changed { return Bending { enters: was.enters(now) } }
+    let limits = RimLimits {}
+    for limb in tress.limbs.of(l.limbs) {
+        for corner in 0u32..8 {
+            let a = limb.at(l.picked, before, corner)
+            let b = limb.at(l.joints, after, corner)
+            let shift = sum(b, a, -1.0)
+            let squared = dot(shift, shift)
+            if squared > moved.reach {
+                moved.reach = squared
+                moved.joint = .Some(limb.joint)
+            }
+            if !moved.enters { moved.enters = !limits.admit(was.project(a), now.project(b), was.rim) }
+        }
+    }
+    moved.reach = moved.reach.sqrt()
+    moved
+}
+
+fn Locks.choose_hair(l: Locks, tress: Tress, here: Selection, run: u64, wearers: u32, mut motion: Option<aion.scene.HairMotion>) -> aion.scene.HairChoice {
     let (place, eye) = (here.anchor, here.eye)
     if run >= l.runs.len() { return .New }
     let was = l.runs[run].key
@@ -265,7 +307,9 @@ fn Locks.choose_hair(l: Locks, tress: Tress, clip: [[f32; 4]], here: Selection, 
     if !l.runs[run].saved { return .Cold }
     if was.joints.is_some() != here.joints.is_some() { return .Pose }
     let bend = Bending {}
-    if here.joints is .Some(after) { bend = l.extent(tress, after, was.joints) }
+    if was.joints is .Some(before) && here.joints is .Some(after) {
+        bend = l.bending(tress, was.frame, here.frame, before, after)
+    }
     let flex = bend.reach * place.rotation_scale().size()
     if flex == 0.0 && was.anchor == place && was.eye == eye && was.gaze == here.gaze { return .Reused }
     if was.frame.near <= 0.0 { return .Camera }
@@ -273,12 +317,12 @@ fn Locks.choose_hair(l: Locks, tress: Tress, clip: [[f32; 4]], here: Selection, 
     for k in 0..3 { if (then.sizes[k] - now.sizes[k]).abs() > 0.00001 * then.sizes[k] { return .Pose } }
     let .Some(view) = was.gaze else { return .Camera }
     let shift = was.movement(place, eye, view, flex, tress.whole.ball[3] * now.size())
+    shift.joint = bend.joint
     motion = .Some(shift)
     if shift.deformation >= shift.deformation_limit { return .Pose }
     if shift.depth >= shift.depth_limit { return .Depth }
     if shift.lateral >= shift.lateral_limit { return .Lateral }
-    let now = if here.joints.is_some() { envelope(clip, place, was.frame.center, was.frame.half) } else { here.frame }
-    if was.frame.enters(now, bend.margins(place, clip)) { return .Rim }
+    if bend.enters || here.joints.is_none() && was.frame.enters(here.frame) { return .Rim }
     .Reused
 }
 
@@ -546,7 +590,7 @@ fn Locks.stretch(l: Locks, wearer: Wearer, tress: Tress) -> f32 {
     let .Some(start) = wearer.joints else { return 1.0 }
     let base = (start.to_u64() - l.held.len()) / 3
     let scale = 1.0f32
-    for joint in tress.whole.bones.of(l.anchors) { scale = scale.max(l.scales[base + joint.to_u64()]) }
+    for limb in tress.limbs.of(l.limbs) { scale = scale.max(l.scales[base + limb.joint.to_u64()]) }
     scale
 }
 
@@ -1071,8 +1115,7 @@ fn World.lay_out(w: World, i: u64, own: Follower, draw: aion.scene.Draw, glance:
             let (center, half) = if some[0].joints is .Some(base) {
                 let first = base.to_u64() - prior.held.len()
                 joints = .Some(first)
-                let bounds = prior.extent(tress, first, .None)
-                boxed(bounds.low, bounds.high)
+                prior.extent(tress, first)
             } else { ([ball[0], ball[1], ball[2]], tress.half) }
             frame = envelope(glance.clip, some[0].place, center, half)
             frame.rim = rim
@@ -1113,7 +1156,7 @@ fn World.lay_out(w: World, i: u64, own: Follower, draw: aion.scene.Draw, glance:
         let choice: aion.scene.HairChoice = if !retain {
             if bends { aion.scene.HairChoice.Pose } else if some.len > 1 { .Crowd } else { .Light }
         } else {
-            prior.choose_hair(tress, glance.clip, key, old, some.len.to_u32(), mut motion)
+            prior.choose_hair(tress, key, old, some.len.to_u32(), mut motion)
         }
         let repeat = choice == .Reused
 
