@@ -6,6 +6,7 @@ struct TimedPass {
     pass: u64
     compute: bool
     kernel: Option<str>
+    kernel_path: Option<str>
     kernel_index: Option<u64>
     duration_ns: u64
     before_vertex_ns: Option<u64>
@@ -13,9 +14,12 @@ struct TimedPass {
 }
 
 @derive(std.Json)
+@std.Json(rename_all: "camelCase")
 struct Mesh {
     pass: u64
     shader: str
+    shader_path: Option<str>
+    source: Option<Source>
     mesh: u64
     instances: u64
     calls: u64
@@ -23,9 +27,12 @@ struct Mesh {
 }
 
 @derive(std.Json)
+@std.Json(rename_all: "camelCase")
 struct Generated {
     pass: u64
     shader: str
+    shader_path: Option<str>
+    source: Option<Source>
     requested: u64
     selection: Option<std.json.Value>
     sample: std.json.Value
@@ -71,6 +78,8 @@ struct Selected {
     gpu_window: Option<GpuWindow>
     intervals: Vec<TimedPass> = []
     meshes: Vec<Mesh> = []
+    indirect: Vec<Mesh> = []
+    bindings: Vec<Binding> = []
     generated: Vec<Generated> = []
     lamp_faces: Vec<Face> = []
 }
@@ -102,14 +111,15 @@ priv fn samples(work: std.json.Value, key: str, list: str, submission: u64, take
     }
 }
 
-fn Selected.detail(mut f: Selected, work: std.json.Value, submission: u64) {
+fn Selected.detail(mut f: Selected, work: std.json.Value, submission: u64, catalog: Catalog) {
     samples(work, "intervals", "history", submission) { row, sample =>
         if number(row, "pass") is .Some(pass) && number(sample, "startNs") is .Some(start) && number(sample, "endNs") is .Some(end) && end >= start {
             let vertex: Option<u64> = if sample.get_view("vertex") is .Some(span) { number(span, "startNs") } else { .None }
             f.intervals.push(TimedPass {
                 pass
                 compute: row.get_view("compute") is .Some(value) && value.as_bool() == .Some(true)
-                kernel: if row.get_view("kernel") is .Some(name) { name.as_str() } else { .None }
+                kernel: field(row, "kernel")
+                kernel_path: field(row, "kernelPath")
                 kernel_index: number(row, "kernelIndex")
                 duration_ns: end - start
                 before_vertex_ns: if vertex is .Some(at) { .Some(std.num.max(at, start) - start) } else { .None }
@@ -118,24 +128,34 @@ fn Selected.detail(mut f: Selected, work: std.json.Value, submission: u64) {
         }
     }
     f.intervals.sort_by({ a, b => std.Ord.cmp(b.duration_ns, a.duration_ns) })
-    samples(work, "work", "history", submission) { row, sample =>
-        let .Some(pass) = number(row, "pass") else { return }
-        let .Some(name) = row.get_view("shader") else { return }
-        let .Some(shader) = name.as_str() else { return }
-        let .Some(mesh) = number(sample, "mesh") else { return }
-        let .Some(instances) = number(sample, "instances") else { return }
-        let .Some(calls) = number(sample, "calls") else { return }
-        let .Some(triangles) = number(sample, "triangles") else { return }
-        f.meshes.push(Mesh { pass, shader, mesh, instances, calls, triangles })
+    for key in ["history", "indirect"] {
+        samples(work, "work", key, submission) { row, sample =>
+            let .Some(pass) = number(row, "pass") else { return }
+            let .Some(shader) = field(row, "shader") else { return }
+            let .Some(mesh) = number(sample, "mesh") else { return }
+            let .Some(instances) = number(sample, "instances") else { return }
+            let .Some(calls) = number(sample, "calls") else { return }
+            let .Some(triangles) = number(sample, "triangles") else { return }
+            let part = Mesh { pass, shader, shader_path: field(row, "shaderPath"), mesh, instances, calls, triangles, source: catalog.get(mesh) }
+            if key == "history" { f.meshes.push(move part) } else { f.indirect.push(move part) }
+        }
     }
     f.meshes.sort_by({ a, b => std.Ord.cmp(b.triangles, a.triangles) })
+    f.indirect.sort_by({ a, b => std.Ord.cmp(b.triangles, a.triangles) })
+    samples(work, "work", "bindings", submission) { row, sample =>
+        let .Some(pass) = number(row, "pass") else { return }
+        let .Some(kernel_index) = number(row, "kernelIndex") else { return }
+        let .Some(kernel) = field(row, "shaderPath") else { return }
+        let .Some(mesh) = number(sample, "mesh") else { return }
+        f.bindings.push(Binding { pass, kernel, kernel_index, mesh, source: catalog.get(mesh) })
+    }
     samples(work, "work", "generated", submission) { row, sample =>
         let .Some(pass) = number(row, "pass") else { return }
-        let .Some(name) = row.get_view("shader") else { return }
-        let .Some(shader) = name.as_str() else { return }
+        let .Some(shader) = field(row, "shader") else { return }
+        let source: Option<Source> = if number(sample, "mesh") is .Some(mesh) { catalog.get(mesh) } else { .None }
         let .Some(requested) = number(sample, "requested") else { return }
         let selection = selection_of(f.frame, sample)
-        f.generated.push(Generated { pass, shader, requested, selection, sample: sample.clone() })
+        f.generated.push(Generated { pass, shader, shader_path: field(row, "shaderPath"), source, requested, selection, sample: sample.clone() })
     }
     f.generated.sort_by({ a, b => std.Ord.cmp(b.requested, a.requested) })
     samples(work, "lampFaces", "history", submission) { row, sample =>
@@ -197,6 +217,7 @@ fn peaks(frames: std.json.Value) -> [Option<u64>; 7] {
 
 fn select_frames(context: std.json.Value, tick: Option<u64>) -> Vec<Selected> {
     let result: Vec<Selected> = []
+    let catalog = Catalog.of(context)
     for run in ["playback", "isolated", "synchronized"] {
         let .Some(series) = context.get_view(run) else { continue }
         let .Some(frames) = series.get_view("submissions") else { continue }
@@ -208,7 +229,7 @@ fn select_frames(context: std.json.Value, tick: Option<u64>) -> Vec<Selected> {
             if tick.is_some() && number(frame, "tick") != tick || tick.is_none() && which.is_empty() { continue }
             let previous: Option<std.json.Value> = if i > 0 && submission > 0 && frames.at_view(i - 1) is .Some(last) && number(last, "submission") == .Some(submission - 1) { .Some(last.to_owned()) } else { .None }
             let pick = Selected { run: run.clone(), peaks: which, frame: frame.to_owned(), previous, gpu_window: gpu_window(frames, i) }
-            if run == "synchronized" && context.get_view("synchronizedWorkload") is .Some(work) { pick.detail(work, submission) }
+            if run == "synchronized" && context.get_view("synchronizedWorkload") is .Some(work) { pick.detail(work, submission, catalog) }
             result.push(move pick)
         }
     }
