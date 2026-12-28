@@ -1,0 +1,130 @@
+namespace aion.profile
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Finishes {
+    vertex_end_offset_ns: i64
+    vertex_to_fragment_ns: u64
+    after_fragment_ns: u64
+}
+
+fn finishes(sample: std.json.Value, start: u64, end: u64) -> Option<Finishes> {
+    let .Some(v) = sample.get_view("vertex") else { return .None }
+    let .Some(f) = sample.get_view("fragment") else { return .None }
+    let .Some(one) = number(v, "endNs") else { return .None }
+    let .Some(two) = number(f, "endNs") else { return .None }
+    if one > two || two > end { return .None }
+    .Some(Finishes { vertex_end_offset_ns: one.to_i64() - start.to_i64(), vertex_to_fragment_ns: two - one, after_fragment_ns: end - two })
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Peers { count: u64, median_ns: u64 }
+
+priv fn counts(item: std.json.Value) -> Option<[u64; 5]> {
+    let .Some(calls) = number(item, "calls") else { return .None }
+    let .Some(threads) = number(item, "threads") else { return .None }
+    let .Some(direct) = number(item, "meshTriangles") else { return .None }
+    let .Some(culled) = number(item, "culledTriangles") else { return .None }
+    let .Some(indirect) = number(item, "indirectTrianglesAtEnd") else { return .None }
+    .Some([calls, threads, direct, culled, indirect])
+}
+
+fn peers(row: std.json.Value, sample: std.json.Value) -> Option<Peers> {
+    let .Some(here) = number(sample, "submission") else { return .None }
+    let .Some(key) = counts(sample) else { return .None }
+    let .Some(history) = row.get_view("history") else { return .None }
+    let times: Vec<u64> = []
+    for i in 0..history.len() {
+        let .Some(other) = history.at_view(i) else { continue }
+        let .Some(id) = number(other, "submission") else { continue }
+        if id == here || counts(other) != .Some(key) { continue }
+        let .Some(start) = number(other, "startNs") else { continue }
+        let .Some(end) = number(other, "endNs") else { continue }
+        if end >= start { times.push(end - start) }
+    }
+    if times.is_empty() { return .None }
+    .Some(Peers { count: times.len(), median_ns: median(mut times) })
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct MemorySample {
+    submission: u64
+    tick: u64
+    footprint_bytes: u64
+    allocated_bytes: Option<u64>
+    gpu_ns: Option<u64>
+}
+
+priv fn memory_sample(frame: std.json.Value) -> Option<MemorySample> {
+    let .Some(submission) = number(frame, "submission") else { return .None }
+    let .Some(tick) = number(frame, "tick") else { return .None }
+    let .Some(process) = frame.get_view("process") else { return .None }
+    let .Some(footprint_bytes) = number(process, "footprintBytes") else { return .None }
+    .Some(MemorySample { submission, tick, footprint_bytes, allocated_bytes: number(frame, "allocatedBytes"), gpu_ns: number(frame, "gpuNs") })
+}
+
+fn memory_window(frames: std.json.Value, i: u64) -> Vec<MemorySample> {
+    let samples: Vec<MemorySample> = []
+    let .Some(frame) = frames.at_view(i) else { return samples }
+    let .Some(here) = memory_sample(frame) else { return samples }
+    if i > 0 && here.submission > 0 && frames.at_view(i - 1) is .Some(prior) && memory_sample(prior) is .Some(before) && before.submission == here.submission - 1 { samples.push(before) }
+    samples.push(here)
+    for at in i + 1..std.num.min(i + 5, frames.len()) {
+        let .Some(f) = frames.at_view(at) else { break }
+        let .Some(next) = memory_sample(f) else { break }
+        if next.submission == 0 || next.submission - 1 != samples[samples.len() - 1].submission { break }
+        samples.push(next)
+    }
+    samples
+}
+
+fn footprint_change(frames: std.json.Value, i: u64, up: bool) -> Option<u64> {
+    if i == 0 { return .None }
+    let .Some(a) = frames.at_view(i - 1) else { return .None }
+    let .Some(b) = frames.at_view(i) else { return .None }
+    let .Some(first) = memory_sample(a) else { return .None }
+    let .Some(second) = memory_sample(b) else { return .None }
+    if second.submission == 0 || first.submission != second.submission - 1 { return .None }
+    let (x, y) = (first.footprint_bytes, second.footprint_bytes)
+    if up && y > x { .Some(y - x) } else if !up && x > y { .Some(x - y) } else { .None }
+}
+
+priv fn difference(x: u64, y: u64) -> str {
+    if y == x { "unchanged" } else if y > x { "+${grouped(y - x)} bytes" } else { "-${grouped(x - y)} bytes" }
+}
+
+fn Selected.memory(f: Selected, budget_ms: f64, mut lines: Vec<str>) {
+    let peak = f.peaks.contains("footprintRiseBytes") || f.peaks.contains("footprintFallBytes")
+    if !peak && !(number(f.frame, "gpuNs") is .Some(ns) && ns.to_f64() > budget_ms * NS_PER_MS) { return }
+    describe_memory(f.memory_window, peak, mut lines)
+}
+
+priv fn describe_memory(points: [MemorySample], peak: bool, mut lines: Vec<str>) {
+    if points.len() < 2 { return }
+    let a = points[0]
+    let to = 1u64
+    if !peak {
+        let far = 0u64
+        for i in 1..points.len() {
+            let b = points[i].footprint_bytes
+            let delta = if b > a.footprint_bytes { b - a.footprint_bytes } else { a.footprint_bytes - b }
+            if delta > far {
+                far = delta
+                to = i
+            }
+        }
+    }
+    let b = points[to]
+    if b.footprint_bytes == a.footprint_bytes { return }
+    let device = if a.allocated_bytes is .Some(one) && b.allocated_bytes is .Some(two) { "   device allocation ${difference(one, two)}" } else { "" }
+    lines.push("    Submissions ${a.submission} to ${b.submission}   process footprint ${difference(a.footprint_bytes, b.footprint_bytes)}$device")
+    lines.push("    Memory is sampled at submission. Growth or release can appear after the work that caused it.")
+}
+
+fn TimedPass.baseline(pass: TimedPass, mut lines: Vec<str>) {
+    let .Some(others) = pass.peers else { return }
+    let count = if others.count == 1 { "1 other submission" } else { "${grouped(others.count)} other submissions" }
+    lines.push("    Same pass and work counts   median ${elapsed(others.median_ns)} across $count")
+}
