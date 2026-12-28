@@ -61,11 +61,13 @@ pub struct VertexTextureBarrier {
     pub pass: u64
     pub draw: u64
     pub shader: str
+    pub shader_path: str
     pub slot: u64
     pub target: Option<u32>
     pub writer_pass: Option<u64>
     pub writer_kernel: Option<str>
     pub writer_kernel_index: Option<u32>
+    pub writer_kernel_path: Option<str>
     pub earlier_command: bool
 }
 
@@ -73,6 +75,7 @@ pub struct VertexTextureBarrier {
 @std.Json(rename_all: "camelCase")
 pub struct StreamBarrier {
     pub kernel: str
+    pub kernel_path: str
     pub kernel_index: u32
     pub stream: u32
     pub name: str
@@ -127,6 +130,9 @@ pub struct MeshDraws {
 }
 
 @derive(Copy, std.Json)
+pub struct BoundMesh { pub submission: u64, pub mesh: u32 }
+
+@derive(Copy, std.Json)
 pub struct Generated {
     pub submission: u64
     pub mesh: u32
@@ -143,8 +149,11 @@ pub struct Work {
     pub kernel_index: Option<u32> = .None
     pub pass: u64
     pub shader: str
+    pub shader_path: str
     pub history: Vec<MeshDraws> = []
     pub generated: Vec<Generated> = []
+    pub indirect: Vec<MeshDraws> = []
+    pub bindings: Vec<BoundMesh> = []
     pub active_frames: u64 = 0
     pub calls: u64 = 0
     pub threads: u64 = 0
@@ -221,6 +230,7 @@ pub struct Interval {
     pub pass: u64
     pub compute: bool
     pub kernel: Option<str> = .None
+    pub kernel_path: Option<str> = .None
     pub samples: u64 = 0
     pub total_ns: u64 = 0
     pub peak_ns: u64 = 0
@@ -236,6 +246,7 @@ pub struct Timed {
     pub pass: u64
     pub stage: str
     pub kernel: Option<str> = .None
+    pub kernel_path: Option<str> = .None
     pub start_ns: u64
     pub end_ns: u64
     pub alone_ns: Option<u64> = .None
@@ -282,6 +293,7 @@ pub struct TargetMemory {
     pub previous_frame_bytes: u64
     pub passes: Vec<u32>
     pub writers: Vec<str>
+    pub writer_paths: Vec<str>
 }
 
 @derive(std.Json)
@@ -332,6 +344,8 @@ pub struct LampFace {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Workload {
+    pub models: Vec<aion.scene.ModelSource> = []
+    pub versions: Vec<MeshVersion> = []
     pub lamp_faces: Vec<LampFace> = []
     pub peak_device_memory: Option<DeviceMemory> = .None
     pub longest: Option<Timeline> = .None
@@ -342,6 +356,28 @@ pub struct Workload {
     pub largest_fallback_triangles: u64 = 0
     pub fallback_submission: Option<u64> = .None
     pub work: Vec<Work> = []
+}
+
+@derive(Copy, std.Json)
+pub struct MeshVersion {
+    pub mesh: u32
+    pub original: u64
+    pub part: u64
+    pub level: u64
+}
+
+pub fn Workload.sources(mut w: Workload, assets: aion.scene.RenderAssets, pieces: aion.scene.Pieces) {
+    w.models = [model.clone() for model in assets.models]
+    for original in 0..pieces.of.len() {
+        let list = pieces.of[original].of(pieces.each)
+        for part in 0..list.len {
+            let piece = list[part]
+            for level in 0..piece.versions.to_u64() {
+                let mesh = piece.meshes[level]
+                if mesh.to_u64() != original { w.versions.push(MeshVersion { mesh, original, part, level }) }
+            }
+        }
+    }
 }
 
 fn Timeline.gap(mut t: Timeline, start: u64, end: u64) {
@@ -393,9 +429,9 @@ pub fn Timeline.in_order(mut t: Timeline) {
     t.overlapping_stages_ns = t.span_ns - t.outside_stages_ns - single
 }
 
-pub fn Workload.job(mut w: Workload, pass: u64, shader: str, kernel_index: Option<u32> = .None) -> u64 {
-    if w.work.find_index({ job => job.pass == pass && job.kernel_index == kernel_index && job.shader == shader }) is .Some(i) { return i }
-    w.work.push(Work { pass, kernel_index, shader: shader.clone() })
+pub fn Workload.job(mut w: Workload, pass: u64, shader: str, path: str, kernel_index: Option<u32> = .None) -> u64 {
+    if w.work.find_index({ job => job.pass == pass && job.kernel_index == kernel_index && job.shader_path == path }) is .Some(i) { return i }
+    w.work.push(Work { pass, kernel_index, shader: shader.clone(), shader_path: path.clone() })
     w.work.len() - 1
 }
 
@@ -453,7 +489,7 @@ fn Workload.lamp(mut w: Workload, face: LampFace) {
 pub fn Workload.add(mut w: Workload, now: Workload) {
     for face in now.lamp_faces { w.lamp(face) }
     for item in now.work {
-        let i = w.job(item.pass, item.shader, item.kernel_index)
+        let i = w.job(item.pass, item.shader, item.shader_path, item.kernel_index)
         w.work[i].active_frames += 1
         w.work[i].calls += item.calls
         w.work[i].threads += item.threads
@@ -466,6 +502,8 @@ pub fn Workload.add(mut w: Workload, now: Workload) {
         w.work[i].distinct_mesh_triangles += item.distinct_mesh_triangles
         w.work[i].history.append_copy(item.history)
         w.work[i].generated.append_copy(item.generated)
+        w.work[i].indirect.append_copy(item.indirect)
+        w.work[i].bindings.append_copy(item.bindings)
         if item.busiest_mesh is .Some(part) { largest(mut w.work[i].busiest_mesh, part) }
         w.work[i].indirect_triangles_at_end += item.indirect_triangles_at_end
         w.work[i].whole_mesh_draws += item.whole_mesh_draws
@@ -503,10 +541,10 @@ fn measured(mut stage: Option<StageTime>, id: u64, time: Option<GpuSpan>, peak: 
     stage = .Some(span)
 }
 
-pub fn Workload.record(mut w: Workload, pass: u64, compute: bool, kernel: Option<str>, kernel_index: Option<u32>, move sample: PassSample, work: [Work]) {
-    let at = w.intervals.find_index({ row => row.pass == pass && row.compute == compute && row.kernel_index == kernel_index && row.kernel == kernel }) ?? w.intervals.len()
+pub fn Workload.record(mut w: Workload, pass: u64, compute: bool, kernel: Option<str>, kernel_index: Option<u32>, move sample: PassSample, work: [Work], kernel_path: Option<str> = .None) {
+    let at = w.intervals.find_index({ row => row.pass == pass && row.compute == compute && row.kernel_index == kernel_index && row.kernel_path == kernel_path }) ?? w.intervals.len()
     let (id, ns) = (sample.submission, sample.end_ns - sample.start_ns)
-    if at == w.intervals.len() { w.intervals.push(Interval { pass, compute, kernel: kernel.clone(), kernel_index, peak_submission: id }) }
+    if at == w.intervals.len() { w.intervals.push(Interval { pass, compute, kernel: kernel.clone(), kernel_path: kernel_path.clone(), kernel_index, peak_submission: id }) }
     w.intervals[at].samples += 1
     w.intervals[at].total_ns += ns
     let peak = w.intervals[at].samples == 1 || ns > w.intervals[at].peak_ns

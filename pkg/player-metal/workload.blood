@@ -76,12 +76,22 @@ fn Look.timeline(look: Look, id: u64, times: [Option<aion.metal.Interval>], now:
             mark.stage = "kernel"
             mark.kernel_index = .Some((i - look.passes.len() * 2).to_u32())
             mark.kernel = .Some(kernel.name.clone())
+            mark.kernel_path = .Some(kernel.path())
         }
         if i < look.stage_times(0) / 2 { mark.completion_step = look.completion_step(times, i, time.end_ns) }
         trace.events.push(mark)
     }
     trace.in_order()
     all.longest = .Some(trace)
+}
+
+fn Mold.vertex_path(m: Mold) -> str { "${m.home}.${m.cut.vertex}" }
+
+fn Mold.fragment_path(m: Mold) -> str { "${m.fragments}.${m.cut.fragment}" }
+
+fn Mold.work(m: Mold, mut now: aion.player.screen.Workload, pass: u64) -> u64 {
+    if m.cut.fragment.is_empty() { return now.job(pass, m.cut.vertex, m.vertex_path()) }
+    now.job(pass, "${m.cut.vertex} ${m.cut.fragment}", "${m.vertex_path()} ${m.fragment_path()}")
 }
 
 fn Look.bindings(look: Look, stream: u32) -> Vec<str> {
@@ -99,6 +109,7 @@ fn Look.target_memory(look: Look, i: u64) -> aion.player.screen.TargetMemory nee
     let shape = texture.shape()
     let passes: Vec<u32> = []
     let writers: Vec<str> = []
+    let writer_paths: Vec<str> = []
     for k in 0..look.passes.len() {
         let pass = look.passes[k]
         if pass.into == .RenderTarget(target) || pass.depths == .Some(target) || pass.motion == .Some(target) { passes.push(k.to_u32()) }
@@ -108,12 +119,17 @@ fn Look.target_memory(look: Look, i: u64) -> aion.player.screen.TargetMemory nee
         let cut: view Cut = look.molds[k].cut
         let name: view str = if cut.fragment.is_empty() { cut.vertex } else { cut.fragment }
         if !writers.contains(name) { writers.push(name.to_owned()) }
+        let path = if cut.fragment.is_empty() { look.molds[k].vertex_path() } else { look.molds[k].fragment_path() }
+        if !writer_paths.contains(path) { writer_paths.push(path) }
     }
     for mill in look.mills {
-        if mill.kernel.canvases.any({ c => c.picture == target }) && !writers.contains(mill.kernel.name) { writers.push(mill.kernel.name.clone()) }
+        if !mill.kernel.canvases.any({ c => c.picture == target }) { continue }
+        if !writers.contains(mill.kernel.name) { writers.push(mill.kernel.name.clone()) }
+        let path = mill.kernel.path()
+        if !writer_paths.contains(path) { writer_paths.push(path) }
     }
     let previous = if look.pictures[i].keeps_previous { look.easel.before[look.behind(i)].allocated_bytes() } else { 0 }
-    aion.player.screen.TargetMemory { target, width: shape.width, height: shape.height, format: shape.format.name().clone(), mip_levels: shape.mips, allocated_bytes: texture.allocated_bytes(), previous_frame_bytes: previous, passes, writers }
+    aion.player.screen.TargetMemory { target, width: shape.width, height: shape.height, format: shape.format.name().clone(), mip_levels: shape.mips, allocated_bytes: texture.allocated_bytes(), previous_frame_bytes: previous, passes, writers, writer_paths }
 }
 
 fn Raised.allocated_bytes(raised: Raised) -> u64 needs { aion.metal.Live } {
@@ -188,7 +204,8 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
     let now = aion.player.screen.Workload {}
     for launch in frame.launches {
         let kernel: view aion.scene.Kernel = look.mills[launch.kernel.to_u64()].kernel
-        let job = now.job(kernel.before.to_u64(), kernel.name, .Some(launch.kernel))
+        let job = now.job(kernel.before.to_u64(), kernel.name, kernel.path(), .Some(launch.kernel))
+        if launch.mesh is .Some(mesh) { now.work[job].bindings.push(aion.player.screen.BoundMesh { submission: id, mesh }) }
         let (wide, high) = kernel.threads(launch.grid, look.pictures, look.easel.size)
         let count = wide.to_u64() * high.to_u64()
         if launch.grid is .Counted(a) {
@@ -225,12 +242,12 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
     let faces = Geometry {}
     let tiles: Set<(u64, aion.scene.Tile)> = Set.new()
     let geometry = Geometry {}
+    let indirect = Geometry {}
     let fallback = 0u64
     for draw in frame.draws {
         let paint = look.fits.paint(draw)
         let brush: view Brush = look.brushes[paint]
-        let cut: view Cut = look.molds[paint].cut
-        let job = if cut.fragment.is_empty() { now.job(brush.pass, cut.vertex) } else { now.job(brush.pass, "${cut.vertex} ${cut.fragment}") }
+        let job = look.molds[paint].work(mut now, brush.pass)
         let (calls, culled) = (1u64, 0u64)
         let own = direct(draw.part)
         let triangles = 0u64
@@ -287,11 +304,12 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
                     if capacity > 0 && requested >= capacity { now.work[job].generated_draws_at_capacity += 1 }
                 }
             },
-            .Counted { arguments, .. } | .Listed { arguments, .. } => {
+            .Counted { mesh, arguments, .. } | .Listed { mesh, arguments, .. } => {
                 let (indices, instances, _) = look.arguments(mut gpu, arguments.stream.to_u64(), arguments.at.to_u64())?
                 let triangles = indices / 3 * instances
                 now.work[job].indirect_triangles_at_end += triangles
                 if shadow is .Some(index) { now.lamp_faces[index].indirect_triangles_at_end += triangles }
+                if triangles > 0 { indirect.add(id, job, mesh, instances, 1, triangles) }
                 if draw.part is .Counted { .. } && triangles > 0 {
                     now.work[job].whole_mesh_draws += 1
                     fallback += triangles
@@ -306,6 +324,7 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
     for (key, group) in geometry.draws.entries() {
         now.work[key >> 32].count_mesh(group, meshes.cost(group.mesh))
     }
+    for (key, group) in indirect.draws.entries() { now.work[key >> 32].indirect.push(group) }
     look.timeline(id, spans.view_of(), now, mut w)
     let jobs = look.passes.len() * 2
     for k in 0..look.stage_times(0) / 2 {
@@ -322,7 +341,7 @@ fn SceneResources.workload(r: SceneResources, mut gpu: aion.metal.Gpu, frame: ai
             }
         } else {
             let kernel: view aion.scene.Kernel = look.mills[k - jobs].kernel
-            w.record(kernel.before.to_u64(), true, .Some(kernel.name.clone()), .Some((k - jobs).to_u32()), sample, now.work[..dispatches])
+            w.record(kernel.before.to_u64(), true, .Some(kernel.name.clone()), .Some((k - jobs).to_u32()), sample, now.work[..dispatches], .Some(kernel.path()))
         }
     }
     w.add(now)
@@ -352,7 +371,7 @@ fn SceneWindow.first_barrier(live: SceneWindow, id: u64, mut all: Vec<aion.playe
                 return
             }
         }
-        all.push(aion.player.screen.StreamBarrier { kernel: kernel.name.clone(), kernel_index: event.kernel, stream: lane.stream, name: lane.name.clone(), writes: event.writes, first_submission: id })
+        all.push(aion.player.screen.StreamBarrier { kernel: kernel.name.clone(), kernel_path: kernel.path(), kernel_index: event.kernel, stream: lane.stream, name: lane.name.clone(), writes: event.writes, first_submission: id })
         return
     }
 }
@@ -368,23 +387,27 @@ fn SceneWindow.describe_barriers(live: SceneWindow, frame: aion.scene.Frame, mut
         }
         let writer_pass: Option<u64> = .None
         let writer_kernel: Option<str> = .None
+        let writer_kernel_path: Option<str> = .None
         let writer_kernel_index: Option<u32> = .None
         if event.writer is .Some(.Draw(i)) { writer_pass = .Some(i) }
         if event.writer is .Some(.Kernel(i)) {
             let kernel: view aion.scene.Kernel = look.mills[i.to_u64()].kernel
             writer_pass = .Some(kernel.before.to_u64())
             writer_kernel = .Some(kernel.name.clone())
+            writer_kernel_path = .Some(kernel.path())
             writer_kernel_index = .Some(i)
         }
         all.push(aion.player.screen.VertexTextureBarrier {
             pass: brush.pass
             draw: event.draw
             shader: look.molds[paint].cut.vertex.clone()
+            shader_path: look.molds[paint].vertex_path()
             slot: event.slot
             target
             writer_pass
             writer_kernel
             writer_kernel_index
+            writer_kernel_path
             earlier_command: event.earlier_command
         })
     }
