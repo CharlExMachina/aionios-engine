@@ -1,0 +1,140 @@
+namespace aion.profile
+
+fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tail = "${n % 1000 + 1000}"
+    "${grouped(n / 1000)},${tail[1..]}"
+}
+
+fn peak_label(key: str) -> str {
+    match key {
+        "gpuNs" => "GPU",
+        "cpuNs" => "CPU",
+        "intervalNs" => "frame interval",
+        "instructions" => "CPU instructions",
+        "footprintBytes" => "memory",
+        "beforeOverlapNs" => "GPU including overlap",
+        "threeFrameGpuNs" => "three frames",
+        _ => key.clone(),
+    }
+}
+
+priv fn unique_gpu(series: std.json.Value, tick: u64) -> Option<u64> {
+    let .Some(frames) = series.get_view("submissions") else { return .None }
+    let only: Option<u64> = .None
+    for i in 0..frames.len() {
+        let .Some(f) = frames.at_view(i) else { continue }
+        if number(f, "tick") != .Some(tick) { continue }
+        if only.is_some() { return .None }
+        let .Some(ns) = number(f, "gpuNs") else { return .None }
+        only = .Some(ns)
+    }
+    only
+}
+
+fn compare_spike(context: std.json.Value, tick: u64, budget_ms: f64, mut lines: Vec<str>) {
+    let .Some(play) = context.get_view("playback") else { return }
+    let .Some(replay) = context.get_view("isolated") else { return }
+    let .Some(a) = unique_gpu(play, tick) else { return }
+    if a.to_f64() <= budget_ms * NS_PER_MS { return }
+    let .Some(b) = unique_gpu(replay, tick) else { return }
+    if b == 0 || a / 2 < b { return }
+    lines.push("  The GPU spike at tick $tick shrank on isolated replay (${elapsed(a)} to ${elapsed(b)}).")
+    lines.push("    Replay pass timings cannot explain the full spike. Capture the first run with -- --trace-first and end warm-up before tick $tick.")
+}
+
+priv fn path(f: std.json.Value) -> Option<str> {
+    if f.get_view("occlusion") is .Some(c) { field(c, "path") } else { .None }
+}
+
+fn Selected.changes(f: Selected, budget_ms: f64, mut lines: Vec<str>) {
+    if f.previous is .Some(before) && path(before) is .Some(old) && path(f.frame) is .Some(now) && old != now {
+        lines.push("    Occlusion changed from $old to $now.")
+    }
+    if f.frame.get_view("process") is .Some(process) {
+        let counts: Vec<str> = []
+        if number(process, "instructions") is .Some(n) { counts.push("${grouped(n)} CPU instructions") }
+        if number(process, "footprintBytes") is .Some(n) { counts.push("${grouped(n)} bytes in use") }
+        if !counts.is_empty() { lines.push("    Process   ${std.text.join(counts, "   ")}") }
+    }
+    if number(f.frame, "stepNs") is .Some(step) && step.to_f64() > budget_ms * NS_PER_MS {
+        lines.push("    The game step alone exceeded the frame budget. Profile game logic at this tick.")
+    }
+    if number(f.frame, "presentNs") is .Some(present) && present.to_f64() > budget_ms * NS_PER_MS {
+        lines.push("    Submission exceeded the frame budget. It includes encoding and waits. Compare the game step and the preceding GPU frame.")
+    }
+    for item in f.generated {
+        let .Some(emitted) = number(item.sample, "emitted") else { continue }
+        if emitted >= item.requested { continue }
+        lines.push("    Pass ${item.pass} dropped ${grouped(item.requested - emitted)} of ${grouped(item.requested)} generated triangles. Check the stream capacity for ${item.shader}.")
+        break
+    }
+}
+
+fn Selected.completions(f: Selected, pass: u64, mut lines: Vec<str>) {
+    let (longest, name, interval) = (0u64, "", 0u64)
+    for sample in f.intervals {
+        if sample.pass != pass { continue }
+        let .Some(kernel) = sample.kernel else { continue }
+        let .Some(step) = sample.sample.get_view("completionStep") else { continue }
+        let .Some(ns) = number(step, "elapsedNs") else { continue }
+        if ns <= longest { continue }
+        longest = ns
+        name = kernel.clone()
+        interval = sample.duration_ns
+    }
+    if longest > 0 {
+        lines.push("    Largest completion gap in this pass   ${elapsed(longest)} ending at $name   measured kernel interval ${elapsed(interval)}")
+        lines.push("    The gap can include other work and waits. Check adjacent completions before changing this kernel.")
+    }
+}
+
+priv fn clipped(sample: std.json.Value, key: str, start: u64, end: u64) -> Option<(u64, u64)> {
+    let .Some(t) = sample.get_view(key) else { return .None }
+    let .Some(a) = number(t, "startNs") else { return .None }
+    let .Some(b) = number(t, "endNs") else { return .None }
+    let (low, high) = (std.num.max(a, start), std.num.min(b, end))
+    if low > high { return .None }
+    .Some((low, high))
+}
+
+fn TimedPass.stages(pass: TimedPass, mut lines: Vec<str>) {
+    let .Some(a) = number(pass.sample, "startNs") else { return }
+    let .Some(b) = number(pass.sample, "endNs") else { return }
+    let .Some((v, w)) = clipped(pass.sample, "vertex", a, b) else { return }
+    let .Some((x, y)) = clipped(pass.sample, "fragment", a, b) else { return }
+    let shared = std.num.min(w, y)
+    let overlap = shared - std.num.min(shared, std.num.max(v, x))
+    let gap = pass.duration_ns - (w - v) - (y - x - overlap)
+    lines.push("    Within pass   vertex ${elapsed(w - v)}   fragment ${elapsed(y - x)}   overlap ${elapsed(overlap)}   outside both ${elapsed(gap)}")
+}
+
+fn Selected.dependencies(f: Selected, pass: u64, mut lines: Vec<str>) {
+    let .Some(reads) = f.frame.get_view("vertexTextureBarriers") else { return }
+    for i in 0..reads.len() {
+        let .Some(item) = reads.at_view(i) else { continue }
+        if number(item, "pass") != .Some(pass) { continue }
+        let .Some(shader) = field(item, "shader") else { continue }
+        let .Some(slot) = number(item, "slot") else { continue }
+        let .Some(writer) = number(item, "writerPass") else { continue }
+        let kernel = if field(item, "writerKernel") is .Some(name) { " ($name)" } else { "" }
+        lines.push("    Texture dependency   $shader slot $slot reads from pass $writer$kernel. The wait duration is unknown.")
+        break
+    }
+}
+
+fn Selected.hair(f: Selected, mut lines: Vec<str>) {
+    let .Some(count) = number(f.frame, "hairChecked") else { return }
+    if count == 0 { return }
+    let .Some(total) = number(f.frame, "hairCandidates") else { return }
+    let .Some(entries) = f.frame.get_view("hairSelection") else { return }
+    let reasons: Vec<str> = []
+    for i in 0..entries.len() {
+        let .Some(x) = entries.at_view(i) else { continue }
+        let .Some(reason) = field(x, "choice") else { continue }
+        if reason == "reused" || reason == "undercoat" || reasons.contains(reason) { continue }
+        reasons.push(reason.clone())
+    }
+    if reasons.is_empty() { return }
+    lines.push("    Strand slots checked   ${grouped(count)} of ${grouped(total)}   refresh reasons   ${std.text.join(reasons, ", ")}")
+}

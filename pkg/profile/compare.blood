@@ -1,0 +1,135 @@
+namespace aion.profile
+
+priv struct Culling {
+    active: Vec<u64> = []
+    off: Vec<u64> = []
+    groups: Map<u64, bool> = Map.new()
+    first: u64 = std.u64.MAX
+    last: u64 = 0
+    count: u64 = 0
+}
+
+fn median(mut times: Vec<u64>) -> u64 requires times.len() > 0 {
+    times.sort()
+    let low = times[(times.len() - 1) / 2]
+    low + (times[times.len() / 2] - low) / 2
+}
+
+priv fn culling(series: std.json.Value) -> Culling {
+    let out = Culling {}
+    let .Some(frames) = series.get_view("submissions") else { return out }
+    out.count = frames.len()
+    for i in 0..frames.len() {
+        let .Some(f) = frames.at_view(i) else { continue }
+        let .Some(entry) = f.get_view("occlusion") else { continue }
+        let .Some(path) = field(entry, "path") else { continue }
+        if path != "disabled" && path != "reuse" { continue }
+        let .Some(tick) = number(f, "tick") else { continue }
+        let .Some(id) = number(f, "submission") else { continue }
+        let .Some(ns) = number(f, "gpuNs") else { continue }
+        let off = path == "disabled"
+        out.groups.insert(id, off)
+        if off {
+            out.first = std.num.min(out.first, tick)
+            out.last = std.num.max(out.last, tick)
+            out.off.push(ns)
+        } else { out.active.push(ns) }
+    }
+    out
+}
+
+priv fn Culling.comparison(mut c: Culling) -> Option<(u64, u64)> {
+    if c.off.len() < FEWEST_SAMPLES || c.active.len() < FEWEST_SAMPLES { return .None }
+    let (off, active) = (median(mut c.off), median(mut c.active))
+    if off <= active { return .None }
+    .Some((off, active))
+}
+
+priv struct Drawing {
+    time: Vec<u64> = []
+    direct: Vec<u64> = []
+    indirect: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct Change {
+    pass: u64
+    off: u64
+    active: u64
+    direct: [u64; 2]
+    indirect: [u64; 2]
+}
+
+priv fn change(part: std.json.Value, groups: Map<u64, bool>, mut controls: Vec<u64>) -> Option<Change> {
+    let .Some(pass) = number(part, "pass") else { return .None }
+    let .Some(history) = part.get_view("history") else { return .None }
+    let (before, after) = (Drawing {}, Drawing {})
+    let fixed = true
+    let first: Option<[u64; 4]> = .None
+    for i in 0..history.len() {
+        let .Some(h) = history.at_view(i) else { continue }
+        let .Some(id) = number(h, "submission") else { continue }
+        let .Some(off) = groups.lookup(id) else { continue }
+        let .Some(start) = number(h, "startNs") else { continue }
+        let .Some(end) = number(h, "endNs") else { continue }
+        if start >= end { continue }
+        let .Some(mesh) = number(h, "meshTriangles") else { continue }
+        let .Some(indirect) = number(h, "indirectTrianglesAtEnd") else { continue }
+        let .Some(calls) = number(h, "calls") else { continue }
+        let .Some(threads) = number(h, "threads") else { continue }
+        let work = [mesh, indirect, calls, threads]
+        if first.is_none() { first = .Some(work) } else if first != .Some(work) { fixed = false }
+        if off {
+            before.time.push(end - start)
+            before.direct.push(mesh)
+            before.indirect.push(indirect)
+        } else {
+            after.time.push(end - start)
+            after.direct.push(mesh)
+            after.indirect.push(indirect)
+        }
+    }
+    if before.time.len() < FEWEST_SAMPLES || after.time.len() < FEWEST_SAMPLES { return .None }
+    let (off, active) = (median(mut before.time), median(mut after.time))
+    if fixed {
+        if active >= 50000 && off >= 50000 { controls.push((off.to_f64() * 1000.0 / active.to_f64()).round().to_u64()) }
+        return .None
+    }
+    if off <= active || !(part.get_view("compute") is .Some(v) && v.as_bool() == .Some(false)) { return .None }
+    let direct = [median(mut before.direct), median(mut after.direct)]
+    if direct[0] <= direct[1] { return .None }
+    let indirect = [median(mut before.indirect), median(mut after.indirect)]
+    .Some(Change { pass, off, active, direct, indirect })
+}
+
+fn compare_culling(context: std.json.Value, mut lines: Vec<str>) {
+    let .Some(play) = context.get_view("playback") else { return }
+    let a = culling(play)
+    let .Some((off, on)) = a.comparison() else { return }
+    let .Some(alone) = context.get_view("isolated") else { return }
+    let b = culling(alone)
+    if b.comparison().is_none() { return }
+    let .Some(replay) = context.get_view("synchronized") else { return }
+    let c = culling(replay)
+    if c.comparison().is_none() { return }
+    let .Some(w) = context.get_view("synchronizedWorkload") else { return }
+    let .Some(work) = w.get_view("intervals") else { return }
+    let controls: Vec<u64> = []
+    let best: Option<Change> = .None
+    for i in 0..work.len() {
+        let .Some(row) = work.at_view(i) else { continue }
+        let .Some(now) = change(row, c.groups, mut controls) else { continue }
+        if best is .Some(was) && now.off - now.active <= was.off - was.active { continue }
+        best = .Some(now)
+    }
+    let .Some(top) = best else { return }
+    lines.push("  Occlusion culling was off for ${a.off.len()} of ${a.count} submissions, first at tick ${a.first}, last at ${a.last}.")
+    lines.push("    Playback median   off ${elapsed(off)}   reusing visibility ${elapsed(on)}")
+    lines.push("    Replay draw pass ${top.pass}   ${elapsed(top.off)} vs ${elapsed(top.active)}")
+    lines.push("    Median direct triangles   ${grouped(top.direct[0])} vs ${grouped(top.direct[1])}   indirect   ${grouped(top.indirect[0])} vs ${grouped(top.indirect[1])}")
+    if controls.len() < 3 || top.off.to_f64() / top.active.to_f64() < 2.0 * median(mut controls).to_f64() / 1000.0 {
+        lines.push("    The pass timings cannot isolate the setting. Repeat with the same camera and change only culling.")
+        return
+    }
+    lines.push("    Try keeping world.occlusion_culling on. Profile the same camera path and compare this pass.")
+}
