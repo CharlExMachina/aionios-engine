@@ -81,6 +81,7 @@ pub struct World {
     priv shadows: Shadows
     priv stains: Stains
     priv turn: u32
+    priv close_cast: CloseCast = CloseCast {}
     priv levels: [Level; 7]
     priv spread: Spread
     priv lights: [Rays; 7]
@@ -571,6 +572,7 @@ fn Rays.of(toward: [f32; 3]) -> Rays {
 
 fn World.forget(mut w: World) {
     w.turn = CALM
+    w.close_cast.anchor = .None
     for count in mut w.held { count = 0 }
     w.runs.clear()
     w.crowd = Crowd.new(0, 0)
@@ -701,6 +703,7 @@ fn World.shade(mut w: World, now: Rays, gaze: Gaze, shown: Effects, survey: Surv
     w.mending.clear()
     if w.receives(CLOSEST) { w.levels[CLOSEST].stale = true }
     let stirred: [f32; 3] = [0.0; 3]
+    if !shown.shadows || !survey.is_close { w.close_cast.anchor = .None }
     if !shown.shadows { return stirred }
     if survey.is_close {
         let is_fresh = w.levels[CLOSEST].stale || due >> CLOSEST.to_u32() & 1 != 0
@@ -716,16 +719,76 @@ fn World.shade(mut w: World, now: Rays, gaze: Gaze, shown: Effects, survey: Surv
     stirred
 }
 
+@derive(Copy)
+struct Anchor {
+    place: aion.scene.Transform
+    middle: [f32; 3]
+    toward: [f32; 3]
+    half: f32
+}
+
+struct CloseCast {
+    anchor: Option<Anchor> = .None
+    parts: Vec<[u32; 2]> = []
+}
+
+fn CloseCast.follow(mut c: CloseCast, first: u64, light: Rays, eye: [f32; 3], mut level: Level, out: aion.scene.Frame) -> aion.scene.CloseSun {
+    let prior = c.anchor
+    c.anchor = .None
+    let draws = out.draws[first..]
+    let .Many { places, .. } = draws[0].part else { return .Animated }
+    let place = places.of(out.places())[0]
+    let same = c.parts.len() == draws.len() && out.reshapes.is_empty() && out.repaints.is_empty()
+    for i in 0..draws.len() {
+        let .Many { mesh, places } = draws[i].part else { return .Animated }
+        if places.count != 1 || places.of(out.places())[0] != place { return .Group }
+        let part = [mesh, draws[i].paint]
+        if i == c.parts.len() { c.parts.push(part) }
+        if c.parts[i] != part {
+            same = false
+            c.parts[i] = part
+        }
+    }
+    c.parts.truncate(draws.len())
+    c.anchor = .Some(Anchor { place, middle: level.middle, toward: light.toward, half: level.half })
+    let .Some(was) = prior else { return .New }
+    if !same { return .Edited }
+    if was.toward != light.toward || was.half != level.half { return .Light }
+    if was.place.stance != place.stance || was.place.tint != place.tint { return .Transform }
+    let delta = light.see(sum(place.position, was.place.position, -1.0))
+    let moved = Level { middle: sum(was.middle, delta, 1.0), ..level }
+    if moved.strayed(light, eye) > SPENT { return .Range }
+    level.middle = moved.middle
+    level.laid = [moved.middle[0], moved.middle[1]]
+    c.anchor = prior
+    .Carried
+}
+
 fn World.shade_closest(mut w: World, is_fresh: bool, gaze: Gaze, low: f32, numbers: u32, mut out: aion.scene.Frame) {
     let (level, light) = (w.levels[CLOSEST], w.lights[CLOSEST])
     let on = Sheet { block: out.block(level.sheet(light, aion.world.light.CLOSEST_DEPTHS)), ..Sheet.over(ShadowMap.whole(CLOSEUP), level, light) }
     let fall = w.fall(gaze, light, level, on.map.cells, 0.0, low)
+    let first = out.draws.len()
     level.stale = w.cast_stirring(on, fall, numbers, mut out)
+    let action = aion.scene.CloseSun.Held
     if is_fresh || level.stale {
         let casters = Casters.Standing(if level.stale { .Some(fall) } else { .None })
         let models = w.cast(on, casters, mut out)
-        if !w.cast_kept(on, casters, mut out) && !models && !level.stale { shed(on, 0, [on.block], NOTHING_CAST, mut out) }
+        let kept = w.cast_kept(on, casters, mut out)
+        if !level.stale || models || kept {
+            w.close_cast.anchor = .None
+            action = if level.stale { .Mixed } else { .Still }
+            if !kept && !models && !level.stale { shed(on, 0, [on.block], NOTHING_CAST, mut out) }
+        } else {
+            action = w.close_cast.follow(first, light, w.eye, mut level, out)
+            if action == .Carried {
+                out.blocks.truncate(out.draws[first].blocks.start)
+                out.draws.truncate(first)
+                out.rows.truncate(on.block.to_u64())
+            }
+        }
     }
+    if out.measuring { out.shadow_cache.close_sun = .Some(action) }
     w.levels[CLOSEST] = level
 }
 
