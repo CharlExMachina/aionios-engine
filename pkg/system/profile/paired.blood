@@ -1,0 +1,115 @@
+namespace aion.system.profile
+
+pub const PAIRS: str = "paired.json"
+
+@derive(std.Json)
+pub struct Pairs {
+    pub scene: str
+    pub tick: u64
+    pub device: str
+    pub driver: str
+    pub backend: str
+    pub without: str
+    pub draws: Vec<u64>
+    pub groups: Vec<Vec<u64>>
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Difference {
+    median_ns: i64
+    low_ns: i64
+    high_ns: i64
+    p10_ns: i64
+    p90_ns: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Comparison {
+    scene: str
+    tick: u64
+    device: str
+    driver: str
+    backend: str
+    without: str
+    draws: Vec<u64>
+    accepted: u64
+    rejected: u64
+    full_ns: u64
+    reduced_ns: u64
+    change: Difference
+    control: Difference
+    resolution_ns: i64
+    resolution_percent: f64
+    verdict: str
+    clock: str
+    evidence: str
+}
+
+priv fn paired_range(mut changes: Vec<i64>) -> Difference requires changes.len() >= 30 {
+    changes.sort()
+    let n = changes.len()
+    let low = n / 2 - n.to_f64().sqrt().ceil().to_u64()
+    Difference {
+        median_ns: (changes[(n - 1) / 2] + changes[n / 2]) / 2
+        low_ns: changes[low]
+        high_ns: changes[n - 1 - low]
+        p10_ns: changes[n / 10]
+        p90_ns: changes[n - 1 - n / 10]
+    }
+}
+
+priv fn stable(a: u64, b: u64) -> bool { std.num.max(a, b).to_f64() <= 1.05 * std.num.min(a, b).to_f64() }
+
+pub fn Pairs.result(p: Pairs, path: str = "") -> Comparison fails { aion.system.project.Refused } {
+    let (full, reduced): (Vec<u64>, Vec<u64>) = ([], [])
+    let (changes, controls): (Vec<i64>, Vec<i64>) = ([], [])
+    for i in 0..p.groups.len() {
+        let t = p.groups[i]
+        if t.len() != 8 || t.any({ ns => ns == 0 || ns > 60 * NS_PER_SECOND }) { fail refuse("invalid replay duration") }
+        let (a, c) = if i % 4 < 2 { (0u64, 4u64) } else { (4u64, 0u64) }
+        if ![a, c].all({ k => stable(t[k], t[k + 3]) && stable(t[k + 1], t[k + 2]) }) { continue }
+        let outer = (t[a] + t[a + 3]) / 2
+        let inner = (t[a + 1] + t[a + 2]) / 2
+        let normal = (t[c] + t[c + 3]) / 2
+        let repeat = (t[c + 1] + t[c + 2]) / 2
+        if !stable(normal, repeat) { continue }
+        let (before, after) = if i % 2 == 0 { (outer, inner) } else { (inner, outer) }
+        if !stable(before, normal) { continue }
+        full.push(before)
+        reduced.push(after)
+        changes.push(before.to_i64() - after.to_i64())
+        controls.push(if i % 2 == 0 { normal.to_i64() - repeat.to_i64() } else { repeat.to_i64() - normal.to_i64() })
+    }
+    let accepted = changes.len()
+    if accepted < 30 {
+        let evidence = if path.is_empty() { "" } else { " Samples at $path" }
+        fail refuse("Only $accepted stable groups of ${p.groups.len()}. Increase the number of groups.$evidence")
+    }
+    let (change, control) = (paired_range(mut changes), paired_range(mut controls))
+    let full_ns = median(mut full)
+    let limit = std.num.max(control.high_ns.abs(), control.low_ns.abs())
+    let verdict = if change.low_ns > limit { "faster without" } else if change.high_ns < -limit { "slower without" } else { "unresolved" }
+    Comparison {
+        scene: p.scene.clone(), tick: p.tick, backend: p.backend.clone(), device: p.device.clone(), driver: p.driver.clone(),
+        without: p.without.clone(), draws: p.draws.clone(), accepted, rejected: p.groups.len() - accepted,
+        full_ns, reduced_ns: median(mut reduced), change, control, resolution_ns: limit,
+        resolution_percent: limit.to_f64() * 100.0 / full_ns.to_f64(), verdict,
+        clock: "unknown", evidence: path.clone(),
+    }
+}
+
+fn Evidence.paired(e: Evidence, part: str, explain: bool) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let path = std.path.join(e.folder, PAIRS)
+    let bytes = std.sys.Fs.read_regular_bounded(path, LARGEST) catch { problem => fail refuse("cannot read paired replay $problem") }
+    let pairs: Pairs = aion.core.engine.json.decode(bytes) catch { bad => fail refuse("invalid paired replay ${aion.core.engine.json.flaw(bad, bytes)}") }
+    if pairs.without != part { fail refuse("adapter compared a different part") }
+    let r = pairs.result(path)?
+    if !explain { return aion.system.project.Answer.of(true, r)? }
+    let d = r.change
+    let percent = (r.resolution_percent * 100.0).ceil().to_u64()
+    let zeros = if percent % 100 < 10 { "0" } else { "" }
+    let text = "${r.device} · ${r.scene} tick ${r.tick} · 2560×1440 · GPU clock ${r.clock}\n${r.full_ns} ns full, ${r.reduced_ns} ns without $part. ${r.verdict}\nPaired saving ${d.median_ns} ns [${d.low_ns}, ${d.high_ns}], p10–p90 [${d.p10_ns}, ${d.p90_ns}]\nA/A ${r.control.median_ns} ns, resolution ${r.resolution_ns} ns (${percent / 100}.$zeros${percent % 100}%)\n${r.accepted} stable groups, ${r.rejected} rejected for >5% variation on repeats\n${r.evidence}"
+    aion.system.project.Answer { ok: true, text }
+}
