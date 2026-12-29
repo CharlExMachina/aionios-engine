@@ -3,6 +3,9 @@ namespace aion.studio.debug
 const RECORDING: str = "REC"
 
 struct Booth {
+    controls: Controls = Controls {}
+    panel: aion.studio.debug.inspect.Panel = aion.studio.debug.inspect.Panel.new()
+    sizes: Vec<u64> = []
     reel: aion.core.engine.Reel
     bank: aion.core.replay.Digest
     label: str
@@ -20,6 +23,8 @@ bundle Stage = {
 
 @derive(std.Json)
 struct Standing {
+    panel: bool
+    view: str
     ok: bool
     paused: bool
     scene: str
@@ -49,12 +54,13 @@ priv fn change<X, R: aion.core.engine.Running + aion.core.engine.Kept<X>, T: aio
     let left = show.play.at()
     let part = booth.reel.part(scenes, left, stage, booth.bank, show.play.run)?
     if at != left {
-        show.prepare(scenes, stage, at) catch { problem => {
-            show.prepare(scenes, stage, left)?
+        show.view(scenes, stage, at, booth.panel.view) catch { problem => {
+            show.view(scenes, stage, left, booth.panel.view)?
             fail problem
         } }
         booth.bank = aion.core.engine.Roster.bank(scenes, at, stage)
     }
+    booth.sizes.clear()
     booth.reel.follow(move part, next)
     show.enter(move next, at)?
 }
@@ -87,6 +93,40 @@ priv fn stop<X, R: aion.core.engine.Running + aion.core.engine.Kept<X>, T: aion.
     canonical(saved)?
 }
 
+priv fn handle<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.core.engine.Kept<X>, T: aion.core.engine.Roster<X, R>>(
+    mut show: aion.desktop.player.Show<R>, mut booth: Booth, scenes: T, stage: X, action: aion.studio.debug.inspect.Action,
+) needs { Stage } fails { aion.core.Error } {
+    let at = show.play.at()
+    match action {
+        .Pass | .Handled => return,
+        .Toggle => booth.panel.open = !booth.panel.open,
+        .Select(view) => {
+            if view == booth.panel.view { return }
+            show.view(scenes, stage, at, view) catch { problem => {
+                show.view(scenes, stage, at, booth.panel.view)?
+                fail problem
+            } }
+            booth.panel.view = view
+        }
+        .Pause | .Step | .Back => {
+            let tick = aion.core.engine.Running.tick(show.play.run)
+            if action is .Back {
+                require(!booth.reel.recording(), "Stop recording before seeking back")?
+                if tick == 0 { return }
+                let run: R = aion.core.engine.Roster.open(scenes, at, stage, .Kept(""))?
+                aion.core.engine.Kept.replay(show.play.run, mut run, stage, tick - 1)?
+                show.enter(move run, at)?
+            }
+            let now = show.now()
+            let pause = !(action is .Pause) || !show.play.status().paused
+            aion.core.engine.Kept.pause(mut show.play.run, pause, now)?
+            if action is .Step { aion.core.engine.Kept.step(mut show.play.run, stage, [])? }
+            follow(mut show, mut booth, scenes, stage, .Advance { now })?
+        }
+    }
+    show.play.request_redraw()
+}
+
 priv fn control<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.core.engine.Kept<X>, T: aion.core.engine.Roster<X, R>>(
     mut show: aion.desktop.player.Show<R>,
     mut booth: Booth,
@@ -96,6 +136,28 @@ priv fn control<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + a
 ) -> aion.core.engine.json.Canonical needs { Stage } fails { aion.core.Error } {
     let .Some(op) = text(request, "op") else { fail refuse("missing op") }
     match op {
+        "input" => {
+            let events = booth.controls.events(decoded<Input>(std.json.encode(request))?)?
+            let (width, height) = aion.desktop.screen.Windows.size()
+            let action = booth.panel.input(events[0], width, height)
+            if action is .Pass {
+                let now = show.now()
+                for input in events {
+                    let event = aion.input.engine.Stamped { time_us: now, input: input.clone() }
+                    follow(mut show, mut booth, scenes, stage, .Input { now, event })?
+                }
+            } else { handle(mut show, mut booth, scenes, stage, action)? }
+        }
+        "pause" => {
+            let paused = if request.get_view("paused").is_some() { part<bool>(request, "paused")? } else { true }
+            if paused != show.play.status().paused { handle(mut show, mut booth, scenes, stage, .Pause)? }
+        }
+        "step" => handle(mut show, mut booth, scenes, stage, .Step)?,
+        "back" => handle(mut show, mut booth, scenes, stage, .Back)?,
+        "view" => {
+            let view = chosen(request, "view", booth.panel.view)?
+            handle(mut show, mut booth, scenes, stage, .Select(view))?
+        }
         "start" => booth.reel.begin(stage, mut show.play.run)?,
         "stop" => return stop(show, mut booth, scenes, stage)?,
         "switch" | "restart" => {
@@ -107,6 +169,8 @@ priv fn control<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + a
         other => fail refuse("unknown window control $other"),
     }
     canonical(Standing {
+        panel: booth.panel.open,
+        view: booth.panel.view.name(),
         ok: true,
         paused: show.play.status().paused,
         scene: "${aion.core.engine.Running.identity(show.play.run).scene}",
@@ -134,13 +198,34 @@ priv fn toggle<X, R: aion.core.engine.Running + aion.core.engine.Kept<X>, T: aio
 
 priv fn paint<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.core.engine.Shown<X> + aion.core.engine.Kept<X>, T: aion.core.engine.Roster<X, R>>(
     mut show: aion.desktop.player.Show<R>,
-    booth: Booth,
+    mut booth: Booth,
     scenes: T,
     stage: X,
     thinner: aion.desktop.screen.Thinner,
 ) needs { Stage } fails { aion.core.Error } {
     let recording = booth.reel.recording()
-    let .Some(painted) = show.paint(stage, thinner, if recording { booth.recorded } else { booth.label })? else { return }
+    let shown = if !booth.panel.open { show.paint(stage, thinner, if recording { booth.recorded } else { booth.label }, { mut _frame => () })? } else {
+        let paused = show.play.status().paused
+        if booth.sizes.is_empty() {
+            aion.core.engine.Roster.offer(scenes, show.play.at(), stage) { assets => booth.sizes = aion.studio.debug.inspect.meshes(assets) }
+        }
+        let (width, height) = aion.desktop.screen.Windows.size()
+        let memory = aion.desktop.screen.Watch.process_work().map({ move work => work.footprint_bytes })
+        let panel = std.mem.replace(mut booth.panel, aion.studio.debug.inspect.Panel.new())
+        let laid: Result<(), aion.core.Error> = .Ok(())
+        let started = std.sys.Clock.now()
+        let result = try show.paint(stage, thinner, if recording { booth.recorded } else { booth.label }, { mut frame =>
+            panel.stats = aion.studio.debug.inspect.Stats.read(frame, booth.sizes, panel.stats.frame_us, memory)
+            let tick = frame.tick
+            laid = try panel.draw(mut frame.engine.ink, tick, width, height, paused)
+        })
+        panel.stats.frame_us = (std.sys.Clock.now() - started) / 1000
+        booth.panel = panel
+        let painted = result?
+        laid?
+        painted
+    }
+    let .Some(painted) = shown else { return }
     if recording && painted.tick != 0 && aion.desktop.screen.Watch.last_submission() is .Some(id) {
         let draw = aion.core.engine.capture.Draw.submitted(id, painted.tick, painted.submitted_us)
         aion.core.engine.Kept.draw(mut show.play.run, draw, show.now())
@@ -160,6 +245,7 @@ priv fn turn<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion
 ) -> bool needs { Stage } fails { aion.core.Error } {
     let recording = booth.reel.recording()
     let due = show.wait(server.fd(), thinner, mut events)?
+    show.ink { mut ink => booth.panel.erase(mut ink) }
     if booth.reel.recording() {
         booth.timings.clear()
         aion.desktop.screen.Watch.feedback(mut booth.timings)
@@ -175,13 +261,18 @@ priv fn turn<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion
         if (text(request, "op") ?? "") == "quit" { return false }
     }
     for event in events {
+        let action = booth.panel.window(event)
+        if !(action is .Pass) {
+            handle(mut show, mut booth, scenes, stage, action) catch { problem => std.sys.Stdio.eprintln(problem.reason) }
+            continue
+        }
         let now = show.now()
         match move show.asked(event, now) {
             .Quit => return false,
             .Fullscreen => aion.desktop.player.toggle_fullscreen(),
             .Orders(orders) => for command in orders { follow(mut show, mut booth, scenes, stage, command.clone())? },
             .Quality => show.step_quality(),
-            .Edges => if show.step_edges()? { show.prepare(scenes, stage, show.play.at())? },
+            .Edges => if show.step_edges()? { show.view(scenes, stage, show.play.at(), booth.panel.view)? },
             .Record => toggle(mut show, mut booth, scenes, stage)?,
         }
     }
@@ -192,8 +283,8 @@ priv fn turn<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion
         follow(mut show, mut booth, scenes, stage, .Advance { now: show.step_now() })?
     }
     if recording != booth.reel.recording() { show.play.request_redraw() }
-    if show.take_edges()? { show.prepare(scenes, stage, show.play.at())? }
-    if aion.desktop.screen.Windows.ready() { paint(mut show, booth, scenes, stage, thinner)? }
+    if show.take_edges()? { show.view(scenes, stage, show.play.at(), booth.panel.view)? }
+    if aion.desktop.screen.Windows.ready() { paint(mut show, mut booth, scenes, stage, thinner)? }
     !show.is_done()
 }
 
@@ -209,7 +300,7 @@ priv fn reachable() -> Server needs { Stage } {
         std.sys.Stdio.eprintln("Remote control unavailable. ${told(problem).reason}")
         return Server.shut()
     } }
-    std.sys.Stdio.eprintln("Player session ${std.sys.Process.pid()}. Press F9 to start or stop recording.")
+    std.sys.Stdio.eprintln("Player session ${std.sys.Process.pid()}. Press F3 to inspect, F9 to start or stop recording.")
     server
 }
 
@@ -229,7 +320,7 @@ priv fn present<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + a
     loop {
         let going = turn(mut show, mut booth, mut server, scenes, stage, thinner, mut events, mut samples) catch { problem => {
             show.recover(scenes, stage, move problem)?
-            show.prepare(scenes, stage, show.play.at())?
+            show.view(scenes, stage, show.play.at(), booth.panel.view)?
             let (label, recorded) = signed(build)
             booth.label = label
             booth.recorded = recorded
