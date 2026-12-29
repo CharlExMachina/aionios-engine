@@ -1,0 +1,130 @@
+namespace aion.studio.debug
+
+struct Strip {
+    first: u64
+    cursor: u64
+    end: u64
+    audible: bool
+    mixed: u64
+    samples: [f32; 256]
+    bytes: Vec<u8>
+}
+
+fn Strip.new(first: u64, end: u64) -> Strip {
+    Strip { first, cursor: 0, end, audible: false, mixed: 0, samples: [0.0; 256], bytes: Vec.with_capacity(2_048) }
+}
+
+priv fn noise(problem: aion.core.audio.Refused) -> aion.scene.Error { refuse(problem.reason) }
+
+priv fn boundary_at(ticks: u64, hz: u64) -> u64 fails { aion.scene.Error } {
+    aion.core.capture.sample_boundary(ticks, hz) catch { problem => fail capture(problem) }
+}
+
+fn Strip.until(
+    mut s: Strip,
+    target: u64,
+    write: ([u8]) -> Result<(), aion.scene.Error>,
+) needs { aion.core.audio.Track } fails { aion.scene.Error } {
+    let until = std.num.min(target, s.end)
+    while s.cursor < until {
+        if s.cursor >= s.mixed {
+            aion.core.audio.Track.mix(mut s.samples)
+            s.mixed = s.cursor + aion.core.audio.BLOCK
+        }
+        let from = aion.core.audio.BLOCK - (s.mixed - s.cursor)
+        let count = std.num.min(until, s.mixed) - s.cursor
+        s.bytes.clear()
+        for i in 2 * (from + std.num.min(s.first.saturating_sub(s.cursor), count))..2 * (from + count) {
+            let sample = s.samples[i]
+            s.audible = s.audible || std.f32.abs(sample) > aion.core.capture.AUDIO_SIGNAL_FLOOR
+            s.bytes.push_u32_le(sample.to_bits())
+        }
+        write(s.bytes)?
+        s.cursor += count
+    }
+}
+
+priv fn boundary(take: aion.core.capture.Take, log: Option<aion.core.capture.DrawLog>, tick: u64) -> u64 fails { aion.scene.Error } {
+    let .Some(drawn) = log else { return boundary_at(tick - 1, take.hz())? }
+    let points: [(u64, u64)] = drawn.points.view_of()
+    let next = points.partition_point { point => point.0 < tick }
+    let (b, y) = if next < points.len() { points[next] } else { (take.end(), drawn.duration_us) }
+    if next == 0 || tick == b { return boundary_at(y, 1_000_000)? }
+    let (a, x) = points[next - 1]
+    let (into, span, gap) = (tick - a, b - a, y - x)
+    boundary_at(x + into * (gap / span) + into * (gap % span) / span, 1_000_000)?
+}
+
+priv fn silent(_bytes: [u8]) -> Result<(), aion.scene.Error> { .Ok(()) }
+
+fn follow_ears(
+    ears: [Heard],
+    mut next: u64,
+    mut strip: Strip,
+    take: aion.core.capture.Take,
+    log: Option<aion.core.capture.DrawLog>,
+    part: u64,
+    before: u64,
+    write: ([u8]) -> Result<(), aion.scene.Error>,
+) needs { aion.core.audio.Track } fails { aion.scene.Error } {
+    while next < ears.len() && ears[next].part == part && ears[next].tick < before {
+        let heard: view Heard = ears[next]
+        let .Some(tick) = take.absolute(part, heard.tick) else { fail refuse("listener outside take") }
+        strip.until(boundary(take, log, tick)?, write)?
+        if heard.ear is .Some(ear) { aion.core.audio.Track.hear(ear) }
+        aion.core.audio.Track.trace(heard.traced)
+        next += 1
+    }
+}
+
+fn score(
+    take: aion.core.capture.Take,
+    s: aion.core.capture.Schedule,
+    log: Option<aion.core.capture.DrawLog>,
+    ears: [Heard],
+    write: ([u8]) -> Result<(), aion.scene.Error>,
+) -> bool needs { aion.core.audio.Track } fails { aion.scene.Error } {
+    let first = boundary(take, log, s.first)?
+    let strip = Strip.new(first, first + s.samples)
+    let parts = take.segments()
+    let next = 0u64
+    for i in 0..parts.len() {
+        let part: view aion.core.capture.Segment = parts[i]
+        let .Some(from) = take.absolute(i, part.first()) else { fail refuse("missing scene start") }
+        if from >= s.end { break }
+        let until = take.end()
+        if i + 1 < parts.len() {
+            let .Some(cut) = take.absolute(i + 1, parts[i + 1].first()) else { fail refuse("missing scene cut") }
+            until = cut
+        }
+        let limit = std.num.min(boundary(take, log, std.num.min(until, s.end))?, strip.end)
+        if limit <= strip.first {
+            strip.cursor = limit
+            continue
+        }
+        let hz = part.identity().hz.to_u64()
+        aion.core.audio.Track.open() catch { problem => fail noise(problem) }
+        defer aion.core.audio.Track.close()
+        if next < ears.len() && ears[next].part == i && ears[next].ear is .Some(ear) { aion.core.audio.Track.hear(ear) }
+        let warm = Strip.new(0, boundary_at(part.first() - part.anchor() - 1, hz)?)
+        for marker in part.history().markers {
+            let .Audio { cue } = marker.action else { continue }
+            if marker.tick >= part.end() { break }
+            if marker.tick < part.first() {
+                warm.until(boundary_at(marker.tick.saturating_sub(part.anchor() + 1), hz)?, silent)?
+            } else {
+                warm.until(warm.end, silent)?
+                let .Some(tick) = take.absolute(i, marker.tick) else { fail refuse("sound outside take") }
+                if tick >= s.end { break }
+                follow_ears(ears, mut next, mut strip, take, log, i, marker.tick, write)?
+                strip.until(boundary(take, log, tick)?, write)?
+            }
+            for order in aion.core.orders(cue)? { aion.core.audio.Track.obey(order, boundary_at(marker.tick - part.anchor(), hz)?) }
+        }
+        warm.until(warm.end, silent)?
+        follow_ears(ears, mut next, mut strip, take, log, i, std.u64.MAX, write)?
+        strip.until(limit, write)?
+    }
+    require(strip.cursor == strip.end, "incomplete audio history")?
+    strip.audible
+}
