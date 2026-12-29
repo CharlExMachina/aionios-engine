@@ -1,0 +1,241 @@
+namespace aion.gpu.vulkan
+
+struct ShaderNames { name: str, path: str }
+
+fn ShaderNames.of(p: aion.core.render.Pipeline) -> ShaderNames {
+    let name = aion.core.engine.vertex_name(p).to_owned()
+    let path = aion.core.engine.vertex_path(p)
+    if !p.fragment.is_empty() {
+        name.push(" ${p.fragment}")
+        path.push(" ${p.shader_namespace}.${p.fragment}")
+    }
+    ShaderNames { name, path }
+}
+
+priv struct Results {
+    slots: Slots
+    times: Vec<u64>
+    counts: Vec<u64>
+}
+
+priv fn results(device: aion.gpu.vk.Device, pool: aion.gpu.vk.QueryPool, count: u32, words: u64) -> Vec<u64> needs { Live } fails { aion.gpu.vk.Refused } {
+    let data: Vec<u64> = Vec.filled(count.to_u64() * words, 0)
+    let flags = aion.gpu.vk.QueryResultFlags.RESULT_64.with(aion.gpu.vk.QueryResultFlags.WITH_AVAILABILITY)
+    let _ = device.get_query_pool_results(pool, 0, count, mut data[0..], words * std.mem.size_of<u64>(), flags)?
+    data
+}
+
+priv fn Queries.results(q: Queries, device: aion.gpu.vk.Device) -> Results needs { Live } fails { aion.gpu.vk.Refused } {
+    let times = results(device, q.times, q.slots.timestamps(), 2)?
+    for i in 0..times.len() / 2 {
+        if times[2 * i + 1] == 0 { continue }
+        let offset = q.offset(times[2 * i])
+        if offset > q.ticks { times[2 * i + 1] = 0 } else { times[2 * i] = q.nanoseconds(offset).to_u64() }
+    }
+    let counts = if q.statistics { results(device, q.counts, q.slots.statistics(), 4)? } else { [] }
+    Results { slots: q.slots, times, counts }
+}
+
+priv fn Results.span(r: Results, at: u64) -> Option<aion.desktop.screen.GpuSpan> {
+    if r.times[at + 1] == 0 || r.times[at + 3] == 0 { return .None }
+    let (start_ns, end_ns) = (r.times[at], r.times[at + 2])
+    if start_ns > end_ns { return .None }
+    .Some(aion.desktop.screen.GpuSpan { start_ns, end_ns })
+}
+
+priv fn Results.sample(r: Results, unit: Unit, id: u64) -> Option<aion.desktop.screen.PassSample> {
+    let (stamp, index) = r.slots.indices(unit)
+    let at = stamp.to_u64() * 2
+    let .Some(span) = r.span(at) else { return .None }
+    let sample = aion.desktop.screen.PassSample { submission: id, start_ns: span.start_ns, end_ns: span.end_ns }
+    if unit.is_copy() { return .Some(sample) }
+    let row = index.to_u64() * 4
+    if unit is .Draw(_) || unit is .Extra(_) {
+        sample.vertex = r.span(at + 4)
+        sample.fragment = r.span(at + 8)
+        if !r.counts.is_empty() && r.counts[row + 3] != 0 {
+            sample.mesh_triangles = r.counts[row]
+            sample.threads = r.counts[row + 1]
+        }
+    } else if !r.counts.is_empty() && r.counts[row + 3] != 0 { sample.threads = r.counts[row + 2] }
+    .Some(sample)
+}
+
+@derive(Copy)
+priv struct Completion {
+    pass: u64
+    compute: bool
+    kernel: Option<u32>
+    end: u64
+}
+
+priv fn step(mut previous: Option<Completion>, pass: u64, compute: bool, kernel: Option<u32>, end: u64) -> Option<aion.desktop.screen.CompletionStep> {
+    let next = Completion { pass, compute, kernel, end }
+    let .Some(last) = std.mem.replace(mut previous, .Some(next)) else { return .None }
+    if last.end > end { return .None }
+    .Some(aion.desktop.screen.CompletionStep { previous_pass: last.pass, previous_compute: last.compute, previous_kernel_index: last.kernel, elapsed_ns: end - last.end })
+}
+
+priv struct Report {
+    work: aion.desktop.screen.Workload = aion.desktop.screen.Workload {}
+    trace: aion.desktop.screen.Timeline
+    longest: bool
+    previous: Option<Completion> = .None
+}
+
+priv fn Report.record(
+    mut report: Report,
+    mut w: aion.desktop.screen.Workload,
+    pass: u64,
+    compute: bool,
+    move sample: aion.desktop.screen.PassSample,
+    from: u64,
+    kernel: Option<u32> = .None,
+    copy: bool = false,
+) {
+    let (name, path): (Option<str>, Option<str>) = (.None, .None)
+    if kernel.is_some() {
+        name = .Some(report.work.work[from].shader.clone())
+        path = .Some(report.work.work[from].shader_path.clone())
+    } else { sample.completion_step = step(mut report.previous, pass, compute, .None, sample.end_ns) }
+    if report.longest {
+        let stage = if kernel.is_some() { "kernel" } else if compute { "compute" } else if copy { "copy" } else { "draw" }
+        report.trace.events.push(aion.desktop.screen.Timed {
+            pass, stage, kernel: name.clone(), kernel_index: kernel, kernel_path: path.clone()
+            start_ns: sample.start_ns, end_ns: sample.end_ns, completion_step: sample.completion_step.clone()
+        })
+        for (stage, span) in [("vertex", sample.vertex), ("fragment", sample.fragment)] {
+            if span is .Some(s) { report.trace.events.push(aion.desktop.screen.Timed { pass, stage: stage.clone(), start_ns: s.start_ns, end_ns: s.end_ns }) }
+        }
+    }
+    w.record(pass, compute, name, kernel, sample, report.work.work[from..], path)
+}
+
+priv fn Look.compute_work(look: Look, gpu: Gpu, frame: aion.core.Frame, pass: u64, r: Results, mut report: Report, mut w: aion.desktop.screen.Workload) needs { aion.core.engine.Kernels } {
+    let id = report.trace.submission
+    let from = report.work.work.len()
+    let last: Option<Completion> = .None
+    let (start, end) = (std.u64.MAX, 0u64)
+    let run = look.launches[pass]
+    let at = run.start
+    while at < run.start + run.count {
+        let first = at
+        let k = frame.engine.launches[first].kernel
+        while at < run.start + run.count && frame.engine.launches[at].kernel == k { at += 1 }
+        let .Some(sample) = r.sample(.Kernel(k.to_u64()), id) else { continue }
+        let kernel: view aion.core.render.Kernel = look.mills[k.to_u64()].kernel
+        let path = if gpu.roots(kernel) { aion.core.engine.tree_path(kernel) } else { aion.core.engine.kernel_path(kernel) }
+        let job = report.work.job(pass, kernel.name, path, .Some(k))
+        for launch in frame.engine.launches[first..at] {
+            let (wide, high) = look.threads(launch)
+            if wide == 0 || high == 0 { continue }
+            report.work.work[job].calls += 1
+            if r.counts.is_empty() && !(launch.grid is .Indirect(_)) { report.work.work[job].threads += wide.to_u64() * high.to_u64() }
+            if launch.mesh is .Some(mesh) { report.work.work[job].bindings.push(aion.desktop.screen.BoundMesh { submission: id, mesh }) }
+        }
+        if !r.counts.is_empty() { report.work.work[job].threads = std.mem.replace(mut sample.threads, 0) }
+        start = std.num.min(start, sample.start_ns)
+        end = std.num.max(end, sample.end_ns)
+        sample.completion_step = step(mut last, pass, true, .Some(k), sample.end_ns)
+        report.record(mut w, pass, true, sample, job, .Some(k))
+    }
+    if from < report.work.work.len() {
+        report.record(mut w, pass, true, aion.desktop.screen.PassSample { submission: id, start_ns: start, end_ns: end }, from)
+    }
+}
+
+priv fn Scene.ink_work(scene: Scene, frame: aion.core.Frame, pass: u64, mut w: aion.desktop.screen.Workload, in_light: bool) {
+    if !scene.inks(frame) || scene.inks_light(frame) != in_light { return }
+    for stretch in frame.engine.ink.stretches {
+        if stretch.marks.count == 0 { continue }
+        let name = if stretch.curved { "ink_fragment" } else { "flat_fragment" }
+        let job = w.job(pass, "ink_vertex $name", "$INK_VERTEX ${NIBS[if stretch.curved { 0 } else { 1 }]}")
+        w.work[job].calls += 1
+    }
+}
+
+priv fn Scene.draw_work(scene: Scene, frame: aion.core.Frame, pass: u64, mut w: aion.desktop.screen.Workload, smooth: bool) {
+    if scene.look.len_linear() == 0 {
+        let job = w.job(pass, "scene", "aion.core.shaders.scene")
+        w.work[job].calls = scene.sweeps.len() + frame.engine.before.len()
+        if !smooth { w.work[job].calls += frame.engine.after.len() }
+        for crowd in frame.engine.crowds { if scene.meshes[crowd.mesh.to_u64()].count > 0 { w.work[job].calls += 1 } }
+        for herd in frame.engine.herds { if scene.meshes[herd.mesh.to_u64()].count > 0 { w.work[job].calls += 1 } }
+        return
+    }
+    let look: view Look = scene.look[0]
+    let first = w.work.len()
+    for draw in look.runs[pass].of(frame.engine.draws) {
+        if !draws_any(draw.part, scene.meshes) { continue }
+        let names: view ShaderNames = look.shaders[look.fits.paint(draw)]
+        let job = w.job(pass, names.name, names.path)
+        let calls = 0u64
+        if !look.laid.outline.shadow_ranges(frame, draw, { _first, _count => calls += 1 }) { calls = 1 }
+        w.work[job].calls += calls
+    }
+    if !smooth && look.is_front(pass) && scene.shows(frame) { scene.ink_work(frame, pass, mut w, false) }
+    if first == w.work.len() { let _ = w.job(pass, "clear ${look.passes[pass].target}", "aion.gpu.vulkan.Look.draw") }
+}
+
+priv fn Report.other(mut report: Report, mut w: aion.desktop.screen.Workload, r: Results, unit: Unit, stage: Stage, frame: aion.core.Frame) {
+    let .Some(sample) = r.sample(unit, report.trace.submission) else { return }
+    let scene: view Scene = stage.scenes[0].scene
+    let pass = r.slots.index(unit)
+    let (name, path) = match unit {
+        .Repaint(i) => ("copy sheet ${frame.engine.repaints[i].sheet}", "aion.gpu.vulkan.Look.repaint")
+        .Mipmaps(i) => ("copy mipmaps after pass $i", "aion.gpu.vulkan.Recording.shrink")
+        .Extra(.Prime) => ("clear storage images", "aion.gpu.vulkan.Look.prime")
+        .Extra(.Judge) => ("judged_fragment", "aion.core.shaders.edges.judged_fragment")
+        .Extra(.Smooth) => ("smooth_fragment", "aion.core.shaders.edges.smooth_fragment")
+        .Extra(.Caption) => ("caption", "aion.gpu.vulkan.Scene.caption")
+        .Extra(.Present) => if scene.overlaid() { ("joined_fragment", "aion.core.shaders.vulkan.joined_fragment") } else { ("present_fragment", "aion.core.shaders.vulkan.present_fragment") }
+        .Extra(.Header) => ("title bar", "aion.core.shaders.vulkan.present_fragment")
+        _ => return
+    }
+    let job = report.work.job(pass, name, path)
+    report.work.work[job].calls = 1
+    if unit is .Extra(.Prime) { report.work.work[job].calls = 0 }
+    if unit is .Mipmaps(i) {
+        let look: view Look = scene.look[0]
+        if look.passes[i].target is .RenderTarget(k) { report.work.work[job].calls = look.pictures[k.to_u64()].levels.to_u64() - 1 }
+    }
+    if unit is .Extra(.Caption) {
+        report.work.work[job].calls = if scene.look.len_linear() > 0 || stage.worded { frame.engine.after.len() } else { 0 }
+        scene.ink_work(frame, pass, mut report.work, true)
+    }
+    if unit is .Extra(.Present) || unit is .Extra(.Smooth) && !stage.worded { scene.ink_work(frame, pass, mut report.work, false) }
+    report.record(mut w, pass, false, sample, job, .None, unit.is_copy())
+}
+
+fn Stage.measure(mut stage: Stage, frame: aion.core.Frame, id: u64, mut w: aion.desktop.screen.Workload) needs { Gauge, Live } fails { aion.gpu.vk.Refused } {
+    stage.rest()?
+    if !stage.gpu.queries.active { return }
+    let .Some(time) = stage.time else { return }
+    let .Some(span_ns) = time.worked_ns else { return }
+    let r = stage.gpu.queries.results(stage.gpu.device)?
+    let report = Report {
+        trace: aion.desktop.screen.Timeline { submission: id, span_ns }
+        longest: if w.longest is .Some(prior) { prior.span_ns < span_ns } else { true }
+    }
+    let scene: view Scene = stage.scenes[0].scene
+    for i in 0..frame.engine.repaints.len() { report.other(mut w, r, .Repaint(i), stage, frame) }
+    report.other(mut w, r, .Extra(.Prime), stage, frame)
+    for pass in 0..r.slots.draws {
+        if r.slots.kernels > 0 { scene.look.view_linear()[0].compute_work(stage.gpu, frame, pass, r, mut report, mut w) }
+        let .Some(sample) = r.sample(.Draw(pass), id) else { continue }
+        let first = report.work.work.len()
+        scene.draw_work(frame, pass, mut report.work, stage.smoothers.len_linear() > 0)
+        report.record(mut w, pass, false, sample, first)
+        report.other(mut w, r, .Mipmaps(pass), stage, frame)
+    }
+    for extra in [Extra.Judge, .Smooth, .Caption, .Present, .Header] {
+        report.other(mut w, r, .Extra(extra), stage, frame)
+    }
+    w.add(report.work)
+    w.frames += 1
+    if report.longest {
+        report.trace.in_order()
+        for item in move report.work.work { report.trace.work.push(aion.desktop.screen.Work { active_frames: 1, ..move item }) }
+        w.longest = .Some(move report.trace)
+    }
+}
