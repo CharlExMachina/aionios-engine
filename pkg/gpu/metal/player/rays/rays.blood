@@ -225,18 +225,6 @@ fn Rays.stand_up(rays: Rays, mesh: u32, of: aion.core.render.RayMaterial, seats:
     for k in own.start..own.start + own.count { rows.add(seats, first, count, Stood { body: k, of, name: rays.bodies[k].solid.name() }) }
 }
 
-fn Rays.rows(rays: Rays, lots: Vec<aion.core.render.RayBatch>) -> Rows needs { aion.gpu.metal.Live } {
-    let rows = Rows.new()
-    for lot in lots {
-        match lot.instances {
-            .Transforms(places) => rays.stand_up(lot.mesh, lot.material, .Placed, places.start, places.count, mut rows)
-            .Persistent { instance_buffer: shelf, instances: places } => rays.stand_up(lot.mesh, lot.material, .Kept(shelf), places.start, places.count, mut rows)
-            _ => {}
-        }
-    }
-    rows
-}
-
 fn Rays.body_of(rays: Rays, mesh: u64) -> aion.core.render.Span { if mesh < rays.of.len() { rays.of[mesh] } else { NOTHING } }
 
 fn Rays.want(mut rays: Rays, meshes: Meshes, lots: Vec<aion.core.render.RayBatch>) {
@@ -256,12 +244,22 @@ fn Rays.stones(rays: Rays) -> Vec<u64> {
     all
 }
 
-fn Rays.hear(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, meshes: Meshes, frame: aion.core.Frame) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+fn Rays.hear(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, meshes: Meshes, shelves: Vec<Shelves>, frame: aion.core.Frame) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
     if !frame.rays.rebuild_fixed { return }
     rays.told = frame.rays.fixed.clone()
     rays.is_told = true
-    fit(mut rays.resting, gpu, aion.core.engine.places(frame).len())?
-    rays.resting.write(mut gpu, 0, aion.core.engine.places(frame))?
+    let places = aion.core.engine.places(frame)
+    let count = places.len()
+    for lot in rays.told { if lot.instances is .Persistent { instances, .. } { count += instances.count } }
+    fit(mut rays.resting, gpu, count)?
+    rays.resting.write(mut gpu, 0, places)?
+    let first = places.len()
+    for lot in mut rays.told {
+        let .Persistent { instance_buffer, instances } = lot.instances else { continue }
+        rays.resting.fill_from(mut gpu, first, shelves[0].places(instance_buffer), instances.start, instances.count)?
+        lot.instances = .Transforms(aion.core.render.Span { start: first, count: instances.count })
+        first += instances.count
+    }
     rays.want(meshes, rays.told)
 }
 
@@ -284,8 +282,8 @@ fn Rays.write(
     rays.want(meshes, frame.rays.moving)
     for flock in frame.rays.engine { rays.want_body(meshes, flock.mesh.to_u64(), flock.mesh) }
     rays.finish(mut gpu)?
-    if rays.jobs.is_empty() { rays.begin(mut gpu, forge, meshes, textures, look.shelves)? }
-    if !look.waits { rays.catch_up(mut gpu, forge, meshes, textures, look.shelves)? }
+    if rays.jobs.is_empty() { rays.begin(mut gpu, forge, meshes, textures)? }
+    if !look.waits { rays.catch_up(mut gpu, forge, meshes, textures)? }
     rays.muster(mut gpu, forge, meshes, textures, look, frame)?
     rays.moving.write(mut gpu, rays.moves)?
     let most = rays.moves.count.to_u64()
@@ -331,11 +329,11 @@ fn Rays.say(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu) needs { aion.gpu.metal.
     rays.told_of.write(mut gpu, 0, words)?
 }
 
-fn Rays.catch_up(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, forge: Forge, meshes: Meshes, textures: Hangings, shelves: Vec<Shelves>) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+fn Rays.catch_up(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, forge: Forge, meshes: Meshes, textures: Hangings) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
     while !rays.jobs.is_empty() {
         gpu.wait(rays.jobs[0].ticket)?
         rays.finish(mut gpu)?
-        if rays.jobs.is_empty() { rays.begin(mut gpu, forge, meshes, textures, shelves)? }
+        if rays.jobs.is_empty() { rays.begin(mut gpu, forge, meshes, textures)? }
     }
 }
 
@@ -366,13 +364,16 @@ fn Rays.finish(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu) needs { aion.gpu.met
     }
 }
 
-fn Rays.begin(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, forge: Forge, meshes: Meshes, textures: Hangings, shelves: Vec<Shelves>) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+fn Rays.begin(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, forge: Forge, meshes: Meshes, textures: Hangings) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
     if rays.next < rays.wanted.len() { return rays.harden(mut gpu, forge, meshes, textures)? }
     rays.wanted.clear()
     rays.next = 0
     if !rays.is_told { return }
     rays.is_told = false
-    let rows = rays.rows(rays.told)
+    let rows = Rows.new()
+    for lot in rays.told {
+        if lot.instances is .Transforms(places) { rays.stand_up(lot.mesh, lot.material, .Placed, places.start, places.count, mut rows) }
+    }
     if rows.count == 0 {
         std.mem.replace(mut rays.stands, Vec.new_linear()).drain_with() { move old => old.release() }
         return
@@ -383,11 +384,9 @@ fn Rays.begin(mut rays: Rays, mut gpu: aion.gpu.metal.Gpu, forge: Forge, meshes:
     raised.push_linear(Raised.new(mut gpu, rows.count.to_u64(), false)?)
     let ticket = gpu.encode_beside() { mut encoder =>
         encoder.compute() { mut pass =>
-            for i in 0..rows.turns.len() {
-                rays.seat(mut pass, forge.kernel(rays.stand), rays.standing, i, raised[0])?
-                if rows.seats[i] is .Kept(shelf) { pass.buffer(aion.core.shaders.rays.stand.PLACES, shelves[0].places(shelf), 0)? } else { pass.buffer(aion.core.shaders.rays.stand.PLACES, rays.resting, 0)? }
-                pass.dispatch([rows.turns[i][3], 1], THREADS)?
-            }
+            rays.seat(mut pass, forge.kernel(rays.stand), rays.standing, 0, raised[0])?
+            pass.buffer(aion.core.shaders.rays.stand.PLACES, rays.resting, 0)?
+            pass.dispatch([rows.count, 1], THREADS)?
         }?
         encoder.raise(raised[0].crowd, rows.count.to_u64(), true)?
     }?
