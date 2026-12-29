@@ -17,6 +17,8 @@ No program sees these:
 - Fix a problem at its cause. Nothing hides a bug that sits elsewhere, handles a state that cannot occur or waits for a later use.
 - What a machine may lack is a `Feature` in `aion.present`. Without it the game still starts and runs.
 - A game asks for a capability, and the engine chooses the path on each platform.
+- Name features for outcomes and keep each vendor in one native folder.
+- A backend's first tuning goes in `tuning.blood`. Ask once at start and keep both paths for the same picture.
 - What you replace goes in the same change, with every trace.
 - C code resizes or frees only a block that the same package took with the same C calls.
 - A clock measures and reports. It decides nothing, also where its reading arrives as an argument.
