@@ -1,0 +1,115 @@
+namespace aion.system.profile
+
+struct WebPass {
+    name: str
+    compute: bool
+    times: Vec<u64> = []
+}
+
+struct WebTimes {
+    queue: Vec<u64> = []
+    gaps: Vec<u64> = []
+    passes: Vec<WebPass> = []
+}
+
+priv fn WebTimes.submission(mut w: WebTimes, frame: std.json.Value) {
+    if number(frame, "queueNs") is .Some(time) { w.queue.push(time) }
+    let .Some(total) = number(frame, "gpuNs") else { return }
+    let .Some(intervals) = frame.get_view("passes") else { return }
+    let spans: Vec<(u64, u64)> = []
+    let totals: Vec<(u64, u64)> = []
+    for i in 0..intervals.len() {
+        let .Some(span) = intervals.at_view(i) else { continue }
+        let .Some(name) = field(span, "part") else { continue }
+        let .Some(start) = number(span, "startNs") else { continue }
+        let .Some(end) = number(span, "endNs") else { continue }
+        if end < start || end > total { continue }
+        let compute = span.get_view("compute") is .Some(flag) && flag.as_bool() == .Some(true)
+        let at = w.passes.find_index({ pass => pass.name == name && pass.compute == compute }) ?? w.passes.len()
+        if at == w.passes.len() { w.passes.push(WebPass { name, compute }) }
+        if totals.find_index({ entry => entry.0 == at }) is .Some(k) { totals[k].1 += end - start } else { totals.push((at, end - start)) }
+        spans.push((start, end))
+    }
+    for (at, time) in totals { w.passes[at].times.push(time) }
+    spans.sort_by({ a, b => std.Ord.cmp(a.0, b.0) })
+    let (covered, last) = (0u64, 0u64)
+    for (start, end) in spans {
+        covered += end.saturating_sub(std.num.max(start, last))
+        last = std.num.max(end, last)
+    }
+    w.gaps.push(total - covered)
+}
+
+fn Analysis.web_parts(a: Analysis, mut rows: Vec<Part>) {
+    let times = WebTimes {}
+    for section in a.sections {
+        let .Some(context) = section.context else { continue }
+        let .Some(playback) = context.value.get_view("playback") else { continue }
+        let .Some(frames) = playback.get_view("submissions") else { continue }
+        for i in 0..frames.len() {
+            if frames.at_view(i) is .Some(frame) { times.submission(frame) }
+        }
+    }
+    if !times.queue.is_empty() {
+        let wait = part("queue completion", "pkg/web/gauge.blood:75", move times.queue, "wait")
+        wait.cause = field(a.details.value, "timing") ?? "queue completion"
+        rows.push(move wait)
+    }
+    if !times.gaps.is_empty() {
+        let gap = part("unexplained", "pkg/web/render/draw.blood:319", move times.gaps, "gpu")
+        gap.cause = "outside measured passes"
+        gap.unexplained_us = gap.median_us
+        rows.push(move gap)
+    }
+    for pass in move times.passes {
+        let source = if pass.compute { "pkg/web/render/kernels.blood:175" } else if pass.name == "upload" { "pkg/web/gpu/uploads.blood:87" } else if pass.name == "mipmaps" { "pkg/web/gpu/mipmaps.blood:94" } else { "pkg/web/render/draw.blood:328" }
+        if !pass.times.is_empty() { rows.push(part(pass.name, source, move pass.times, "gpu")) }
+    }
+}
+
+fn Selected.web_passes(mut f: Selected, spans: std.json.Value) {
+    for i in 0..spans.len() {
+        let .Some(span) = spans.at_view(i) else { continue }
+        let .Some(start) = number(span, "startNs") else { continue }
+        let .Some(end) = number(span, "endNs") else { continue }
+        if end < start { continue }
+        f.intervals.push(TimedPass {
+            pass: i
+            compute: span.get_view("compute") is .Some(flag) && flag.as_bool() == .Some(true)
+            kernel: .None
+            kernel_path: field(span, "part")
+            kernel_index: .None
+            duration_ns: end - start
+            before_vertex_ns: .None
+            finishes: .None
+            peers: .None
+            sample: span.to_owned()
+        })
+    }
+    f.intervals.sort_by({ a, b => std.Ord.cmp(b.duration_ns, a.duration_ns) })
+}
+
+priv fn micros(ns: u64) -> str { std.text.fmt_f64_fixed_ties_even(ns.to_f64() / 1000.0, 2) }
+
+fn Report.web_precision(r: Report, mut lines: Vec<str>) {
+    let details: view std.json.Value = r.analysis.details.value
+    if field(details, "timing") is .Some(timing) { lines.push(timing) }
+    for row in r.rows {
+        if row.kind == "wait" && row.part == "queue completion" {
+            lines.push("Queue completion   median ${milliseconds(row.median_us / 1000.0)}   p95 ${milliseconds(row.p95_us / 1000.0)}   peak ${milliseconds(row.worst_us / 1000.0)}")
+        }
+    }
+    if number(details, "observedStepNs") is .Some(step) { lines.push("Observed timestamp step $step ns. GPU passes can overlap.") }
+    let .Some(tick) = number(details, "repeatedTick") else { return }
+    let .Some(rows) = details.get_view("estimates") else { return }
+    lines.push("Repeated rendering at tick $tick")
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let .Some(name) = field(row, "part") else { continue }
+        let .Some(n) = number(row, "samples") else { continue }
+        let .Some(mean) = number(row, "meanNs") else { continue }
+        let nonzero = number(row, "nonzero") ?? 0
+        let error = if number(row, "standardErrorNs") is .Some(ns) { "standard error ${micros(ns)} us" } else { "standard error unresolved" }
+        lines.push("  $name   mean ${micros(mean)} us   $error   $nonzero/$n nonzero")
+    }
+}
