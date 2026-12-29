@@ -1,0 +1,155 @@
+namespace aion.gpu.metal
+
+const PASSES: u64 = 20
+priv const ASIDE: u64 = 1 << 63
+const VERTEX: u64 = 1
+const FRAGMENT: u64 = 2
+const DISPATCH: u64 = 1 << 27
+const DEVICE: u64 = 1
+
+struct Marks {
+    wrote: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    used: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    aside: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+}
+
+@derive(Copy)
+struct Last { picture: u64 = 0, aside: u64 = 0 }
+
+@derive(Copy)
+struct Order {
+    now: u64
+    done: u64
+    waited: bool = false
+    drawn: bool = false
+    pixels_waited: bool = false
+}
+
+fn Order.starts(serial: u64, oldest: u64, is_aside: bool) -> Order {
+    let now = serial << PASSES
+    Order { now: if is_aside { now | ASIDE } else { now }, done: oldest << PASSES }
+}
+
+fn Marks.last(marks: Marks) -> Last { Last { picture: (marks.used.load(.Relaxed) & (ASIDE - 1)) >> PASSES, aside: marks.aside.load(.Relaxed) } }
+
+fn Marks.clear(marks: Marks) {
+    marks.used.store(0, .Relaxed)
+    marks.aside.store(0, .Relaxed)
+}
+
+fn Marks.use(marks: Marks, now: u64) -> u64 {
+    if now >= ASIDE { marks.aside.store((now & (ASIDE - 1)) >> PASSES, .Relaxed) }
+    marks.used.swap(now, .Relaxed)
+}
+
+fn Order.advance(mut order: Order) {
+    order.now += 1
+    order.waited = false
+    order.drawn = false
+    order.pixels_waited = false
+}
+
+fn Order.must_wait(mut order: Order, since: u64) -> bool {
+    if order.waited || since < order.done { return false }
+    order.waited = true
+    true
+}
+
+fn Marks.reads(marks: Marks, now: u64) -> u64 {
+    let _ = marks.use(now)
+    let last = marks.wrote.load(.Relaxed)
+    if last == now { 0 } else { last }
+}
+
+fn Marks.writes(marks: Marks, now: u64) -> u64 {
+    marks.wrote.store(now, .Relaxed)
+    let last = marks.use(now)
+    if last == now { 0 } else { last }
+}
+
+fn Order.reads(order: Order, texture: Texture) -> u64 {
+    if texture.passing { 0 } else { texture.marks.with() { marks => marks.reads(order.now) } }
+}
+
+fn Order.writes(order: Order, texture: Texture) {
+    if !texture.passing { texture.marks.with() { marks => let _ = marks.writes(order.now) } }
+}
+
+fn Order.vertices_wait(mut order: Order, since: u64, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    if order.must_wait(since) { Mtl.render_after(encoder, DISPATCH, VERTEX, DEVICE) }
+}
+
+fn Order.corners_wait(mut order: Order, since: u64, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) -> bool needs { Live } {
+    if order.drawn || since < order.done { return false }
+    order.drawn = true
+    Mtl.render_after(encoder, FRAGMENT + DISPATCH, VERTEX, DEVICE)
+    true
+}
+
+fn Order.pixels_wait(mut order: Order, since: u64, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    if order.pixels_waited || since < order.done { return }
+    order.pixels_waited = true
+    Mtl.render_after(encoder, DISPATCH, FRAGMENT, DEVICE)
+}
+
+fn end_draws(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.render_before(encoder, FRAGMENT, FRAGMENT, DEVICE)
+    Mtl.end_render(encoder)
+}
+
+fn begin_writes(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } { Mtl.render_after(encoder, VERTEX, VERTEX, DEVICE) }
+
+fn end_writes(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.render_before(encoder, VERTEX, VERTEX, DEVICE)
+    Mtl.end_render(encoder)
+}
+
+fn end_dispatches(encoder: aion.objc.Ref<MTL4ComputeCommandEncoder>, is_drawn: bool) needs { Live } {
+    if is_drawn { Mtl.compute_before(encoder, DISPATCH, FRAGMENT, DEVICE) }
+    Mtl.end_compute(encoder)
+}
+
+fn end_wipe(encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.render_before(encoder, FRAGMENT, VERTEX, DEVICE)
+    Mtl.end_render(encoder)
+}
+
+fn Order.dispatches_wait(mut order: Order, since: u64, encoder: aion.objc.Ref<MTL4ComputeCommandEncoder>) needs { Live } {
+    if order.must_wait(since) { Mtl.compute_after(encoder, VERTEX + FRAGMENT + DISPATCH, DISPATCH, DEVICE) }
+}
+
+@derive(Copy)
+pub struct VertexBarrier {
+    pub draw: u64
+    pub slot: u64
+    pub writer: Option<Writer>
+    pub earlier_command: bool
+}
+
+@derive(Copy)
+pub enum Writer { Draw(u64), Kernel(u32) }
+
+struct DrawLog {
+    writers: Vec<(u64, Writer)> = []
+    barriers: Vec<VertexBarrier> = []
+}
+
+pub fn RenderPass.observe(mut pass: RenderPass, number: u64, draw: u64) {
+    pass.observed = .Some((number, draw))
+}
+
+pub fn ComputePass.observe(mut pass: ComputePass, kernel: u32) {
+    pass.writers.push((pass.order.now, Writer.Kernel(kernel)))
+}
+
+fn DrawLog.note(mut log: DrawLog, pass: RenderPass) {
+    let .Some((number, _)) = pass.observed else { return }
+    if pass.dependency is .Some((draw, slot, since)) {
+        let writer: Option<Writer> = .None
+        for (order, source) in log.writers { if order == since { writer = .Some(source); break } }
+        log.barriers.push(VertexBarrier { draw, slot, writer, earlier_command: since >> PASSES != pass.order.now >> PASSES })
+    }
+    log.writers.push((pass.order.now, Writer.Draw(number)))
+}
+
+pub fn Encoder.vertex_barriers(mut encoder: Encoder) -> Vec<VertexBarrier> { std.mem.take(mut encoder.draws.barriers) }

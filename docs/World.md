@@ -14,7 +14,7 @@
 
 - Soft shadows need `ShadowSettings.new().with_area_shadows()` and `LightShape.new(radius)` with a positive radius.
 - Set color intensity with `world.environment.set_saturation(1.1)`.
-- Check `aion.world.supports_global_illumination(view)` and call `world.environment.set_gi(strength)` (0 to 1). Lower `world.gi_budget` to spread updates over more frames. Light settles slowly and can leak through thin walls.
+- Check `aion.graphics.supports_global_illumination(view)` and call `world.environment.set_gi(strength)` (0 to 1). Lower `world.gi_budget` to spread updates over more frames. Light settles slowly and can leak through thin walls.
 - High keeps 128 lights, Medium 32 and Low 8. Medium omits reflections. Low also omits GI.
 - Transparent meshes neither cast shadows nor refract. They sort as whole objects, moving ones first. `Mesh.with_alpha_mask()` gives full coverage or none.
 - Ambient occlusion sees the camera view and roofs.

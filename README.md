@@ -19,7 +19,7 @@ You need Git and Blood 0.0.25, the version that [workspace.blood](workspace.bloo
 git clone https://github.com/CharlExMachina/aionios-engine.git
 cd aionios-engine
 blood pkg fetch
-blood run aion.install.main
+blood run aion.tools.install.main
 ```
 
 This puts `aionios` into `~/.local/bin`. Now make a game and play it:
@@ -30,7 +30,7 @@ cd my-game
 aionios run
 ```
 
-This is a ground, a block and a key, in [one file](pkg/world-empty/game.blood).
+This is a ground, a block and a key, in [one file](samples/empty/game.blood).
 
 Run `aionios` for all commands. Try `aionios profile gpu --explain` or `aionios profile --help`.
 
@@ -40,11 +40,11 @@ A word after the name begins with more, as in `aionios new my-game marble`.
 
 | Word | Shows |
 | --- | --- |
-| [marble](pkg/world-sample/sample.blood) | A world with sun, lamps, glass, grass, sparks, sound, a best that stays, a save and a shader of its own |
-| [sample](pkg/game-sample/sample.blood) | Two plain scenes with sprites and models |
-| [swarm](pkg/swarm/sample.blood) | A flock that the graphics chip moves |
+| [marble](samples/marble/sample.blood) | A world with sun, lamps, glass, grass, sparks, sound, a best that stays, a save and a shader of its own |
+| [sample](samples/sample/sample.blood) | Two plain scenes with sprites and models |
+| [swarm](samples/swarm/sample.blood) | A flock that the graphics chip moves |
 
-A game can name every package in `pkg`, and a build holds only those it names. Begin with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
+A game can name every package in `pkg`, and a build holds only those it names. Begin with [aion.core](pkg/core/player), [aion.graphics](pkg/graphics/world), [aion.graphics.ui](pkg/graphics/ui) and [aion.sound](pkg/sound/mix).
 
 To move a game to another revision of the engine, write it in the game's `package.blood` and run `blood pkg lock`.
 

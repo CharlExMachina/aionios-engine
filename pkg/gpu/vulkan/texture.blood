@@ -1,0 +1,99 @@
+namespace aion.gpu.vulkan
+
+@derive(Copy)
+struct Paper {
+    format: aion.gpu.vk.Format
+    light: aion.gpu.vk.Format = aion.gpu.vk.Format.UNDEFINED
+    flat: bool = false
+}
+
+fn Paper.lanes(paper: Paper) -> u64 { if paper.format == PRINT.format { 4 } else if paper.format == COLOR_FORMAT { 8 } else { 1 } }
+
+fn Paper.line(paper: Paper, width: u32) -> (u64, u32) {
+    if paper.format == PACKED.format || paper.format == PAIRS.format || paper.format == aion.gpu.vk.Format.BC6H_UFLOAT_BLOCK { (aion.scene.blocks.block_row(width), 4) } else { (width.to_u64() * paper.lanes(), 1) }
+}
+
+fn Paper.levels(paper: Paper, size: (u32, u32)) -> u32 { if paper.flat { 1 } else { aion.system.texture.levels(size) } }
+
+fn Paper.levels_of(paper: Paper, picture: aion.system.texture.Picture) -> u32 { if picture.sky { picture.levels } else { paper.levels(picture.size) } }
+
+const PRINT: Paper = Paper { format: aion.gpu.vk.Format.R8G8B8A8_UNORM }
+const PAINT: Paper = Paper { light: aion.gpu.vk.Format.R8G8B8A8_SRGB, ..PRINT }
+const PACKED: Paper = Paper { format: aion.gpu.vk.Format.BC7_UNORM_BLOCK, light: aion.gpu.vk.Format.BC7_SRGB_BLOCK }
+const PAIRS: Paper = Paper { format: aion.gpu.vk.Format.BC5_UNORM_BLOCK }
+const COVER: Paper = Paper { format: aion.gpu.vk.Format.R8_UNORM, flat: true }
+const TEXTURE: aion.gpu.vk.ImageUsageFlags = aion.gpu.vk.ImageUsageFlags.TRANSFER_DST.with(aion.gpu.vk.ImageUsageFlags.SAMPLED)
+
+fn sheets(extent: aion.gpu.vk.Extent2D, levels: u32, lanes: u64, at: u64) -> [aion.gpu.vk.BufferImageCopy; 16] requires levels <= 16 {
+    let all: [aion.gpu.vk.BufferImageCopy; 16] = [aion.gpu.vk.BufferImageCopy {}; 16]
+    let from = at
+    for level in 0..levels {
+        let side = shrunk(extent, level)
+        all[level.to_u64()] = aion.gpu.vk.BufferImageCopy { buffer_offset: from, ..whole(side, level) }
+        from += side.width.to_u64() * side.height.to_u64() * lanes
+    }
+    all
+}
+
+fn Gpu.sampler(gpu: Gpu, wrap: aion.scene.Wrap, sharpness: u32) -> Sampler needs { Live } fails { aion.gpu.vk.Refused } {
+    let most = std.num.min(sharpness.to_f32(), gpu.limits.sharpness)
+    gpu.glass(wrap, aion.gpu.vk.SamplerCreateInfo {
+        mag_filter: aion.gpu.vk.Filter.LINEAR
+        min_filter: aion.gpu.vk.Filter.LINEAR
+        mipmap_mode: aion.gpu.vk.SamplerMipmapMode.LINEAR
+        anisotropy_enable: if most > 1.0 { ON } else { 0 }
+        max_anisotropy: most
+    })?
+}
+
+fn Gpu.comparer(gpu: Gpu, wrap: aion.scene.Wrap) -> Sampler needs { Live } fails { aion.gpu.vk.Refused } {
+    gpu.glass(wrap, aion.gpu.vk.SamplerCreateInfo {
+        mag_filter: aion.gpu.vk.Filter.LINEAR
+        min_filter: aion.gpu.vk.Filter.LINEAR
+        compare_enable: ON
+        compare_op: aion.gpu.vk.CompareOp.GREATER_OR_EQUAL
+    })?
+}
+
+fn Gpu.picker(gpu: Gpu, wrap: aion.scene.Wrap) -> Sampler needs { Live } fails { aion.gpu.vk.Refused } { gpu.glass(wrap, aion.gpu.vk.SamplerCreateInfo {})? }
+
+fn address(mode: aion.scene.Address) -> aion.gpu.vk.SamplerAddressMode {
+    match mode { .Clamp => aion.gpu.vk.SamplerAddressMode.CLAMP_TO_EDGE, .Repeat => aion.gpu.vk.SamplerAddressMode.REPEAT, .Mirror => aion.gpu.vk.SamplerAddressMode.MIRRORED_REPEAT }
+}
+
+fn Gpu.glass(gpu: Gpu, wrap: aion.scene.Wrap, kind: aion.gpu.vk.SamplerCreateInfo) -> Sampler needs { Live } fails { aion.gpu.vk.Refused } {
+    let axes = wrap.axes()
+    Sampler {
+        raw: gpu.device.create_sampler(aion.gpu.vk.SamplerCreateInfo {
+            address_mode_u: address(axes[0])
+            address_mode_v: address(axes[1])
+            address_mode_w: address(axes[0])
+            max_lod: aion.gpu.vk.LOD_CLAMP_NONE
+            ..kind
+        })?
+    }
+}
+
+fn Gpu.texture(
+    mut gpu: Gpu,
+    runner: Runner,
+    staging: Mapped,
+    texels: [u8],
+    extent: aion.gpu.vk.Extent2D,
+    paper: Paper,
+) -> Image needs { Live } fails { aion.gpu.vk.Refused, Error } {
+    let _ = aion.gpu.vk.Memory.put_bytes(staging.room(0, texels.len()), texels, size(texels.len()))
+    let texture = gpu.image(extent, Make { format: paper.format, usage: TEXTURE })?
+    errdefer texture.release(gpu)
+    let work = gpu.record(runner.raw)?
+    work.print(texture.raw, FRESH, staging, [whole(extent, 0)])
+    runner.run(mut gpu, work.finish()?)?
+    texture
+}
+
+fn Recording.print(work: Recording, image: aion.gpu.vk.Image, from: Use, texels: Mapped, sheets: [aion.gpu.vk.BufferImageCopy]) needs { Live } {
+    let all = mips(aion.gpu.vk.ImageAspectFlags.COLOR, 0, sheets.len.to_u32())
+    work.barrier(image, all, from, FILL)
+    work.raw.copy_buffer_to_image(texels.raw, image, FILL.layout, sheets)
+    work.barrier(image, all, FILL, SAMPLED)
+}

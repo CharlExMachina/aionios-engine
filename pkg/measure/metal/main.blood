@@ -1,0 +1,257 @@
+namespace aion.measure.debug.metal
+
+layer MetalWarnings: aion.gpu.metal.Warnings needs { std.sys.Stdio } {
+    fn tell(message: str) { std.sys.Stdio.eprintln(message) }
+}
+
+priv const HELP: str = "usage: aion.measure.debug.metal timing [--isolate] | cost | memory"
+priv const LOAD: str = "pkg/measure/metal/shaders/load.blood"
+priv const LOADS: [u32; 4] = [16, 256, 1024, 4096]
+priv const BATCHES: u64 = 40
+priv const WARM_BATCHES: u64 = 4
+priv const FRAMES: u64 = 400
+priv const GAME_WIDTH: u32 = 3456
+priv const GAME_HEIGHT: u32 = 2234
+
+priv struct Fault { text: str }
+
+priv struct Readings {
+    load: Vec<u64>
+    fixed: Vec<u64>
+}
+
+priv fn Fault.of(text: str) -> Fault { Fault { text: text.clone() } }
+
+priv fn median(mut values: Vec<u64>) -> u64 {
+    values.sort()
+    values[values.len() / 2]
+}
+
+priv fn load_pipeline(
+    gpu: aion.gpu.metal.Gpu,
+) -> aion.gpu.metal.RenderPipeline needs { aion.gpu.metal.Live, std.sys.Fs } fails {
+    aion.gpu.metal.Error,
+    aion.scene.shade.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let source = aion.scene.shade.Source { path: LOAD, text: std.sys.Fs.read_text(LOAD)? }
+    let library = gpu.library(aion.scene.shade.parse([source])?.metal("aion.measure.debug.metal.load")?)?
+    defer library.release()
+    gpu.render_pipeline(aion.gpu.metal.Recipe {
+        library, vertex: "load_vertex", fragment: "load_fragment", format: .Rgba16Float, streams: []
+    })?
+}
+
+priv fn timed_frame(
+    mut gpu: aion.gpu.metal.Gpu,
+    target: aion.gpu.metal.Texture,
+    pipeline: aion.gpu.metal.RenderPipeline,
+    steps: aion.gpu.metal.Buffer<u32>,
+    round: u64,
+    which: u64,
+    isolate: bool,
+) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+    for (picture, load) in [(round * 2, which), (round * 2 + 1, 0u64)] {
+        let ticket = gpu.encode() { mut encoder =>
+            encoder.time(picture, true)
+            encoder.render(aion.gpu.metal.Pass { color: target.stored(.Clear([0.0, 0.0, 0.0, 1.0])) }) { mut pass =>
+                pass.pipeline(pipeline)?
+                pass.fragment_buffer(aion.measure.debug.metal.load.STEPS, steps, load)?
+                pass.draw(3, 1)?
+            }?
+        }?
+        if isolate { gpu.wait(ticket)? }
+    }
+}
+
+priv fn timing(isolate: bool) needs { aion.gpu.metal.Live, aion.scene.shade.Shaders, std.sys.Fs, std.sys.Stdio } fails {
+    Fault,
+    aion.gpu.metal.Error,
+    aion.scene.shade.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let gpu = aion.gpu.metal.Gpu.open()?
+    defer gpu.close()
+    let target = gpu.texture(aion.gpu.metal.Shape { width: 384, height: 384, format: .Rgba16Float })?
+    defer target.release()
+    let pipeline = load_pipeline(gpu)?
+    defer pipeline.release()
+    let steps = gpu.buffer(LOADS)?
+    defer steps.release()
+    let seen = [Readings { load: [], fixed: [] } for _ in 0..4u64]
+    for batch in 0..WARM_BATCHES + BATCHES {
+        for i in 0..4u64 {
+            timed_frame(mut gpu, target, pipeline, steps, batch * 4 + i, i, isolate)?
+        }
+        let got: u64 = 0
+        gpu.finish()?
+        gpu.times() { time =>
+            got += 1
+            if batch >= WARM_BATCHES && time.worked_ns is .Some(ns) {
+                let i = time.frame / 2 % 4
+                if time.frame % 2 == 0 { seen[i].load.push(ns) } else { seen[i].fixed.push(ns) }
+            }
+        }
+        if got != 8 { fail Fault { text: "expected 8 records, got $got" } }
+    }
+    let loads: Vec<u64> = []
+    let fixed: u64 = 0
+    for i in 0..4u64 {
+        let samples = seen[i].load.len()
+        if samples < 38 || seen[i].fixed.len() < 38 { fail Fault.of("insufficient coverage") }
+        loads.push(median(mut seen[i].load))
+        fixed = median(mut seen[i].fixed)
+        std.sys.Stdio.write_out("{\"iterations\":${LOADS[i]},\"samples\":$samples,\"medianNs\":${loads[i]},\"fixedMedianNs\":$fixed,\"isolated\":$isolate}\n")?
+    }
+    if loads[3] <= loads[1] * 3 || loads[2] <= loads[1] { fail Fault.of("known load not detected") }
+    if isolate && loads[3] <= fixed * 8 { fail Fault.of("fixed pass absorbed previous work") }
+}
+
+@derive(Copy)
+priv struct Targets { msaa: view aion.gpu.metal.Transient, depth: view aion.gpu.metal.Depth, scene: view aion.gpu.metal.Texture }
+
+priv fn encoded(
+    mut gpu: aion.gpu.metal.Gpu,
+    world: World,
+    targets: Targets,
+    draws: u64,
+) -> aion.gpu.metal.Encoder needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+    let encoder = gpu.encoder()?
+    errdefer gpu.discard(move encoder)
+    encoder.render(aion.gpu.metal.Pass {
+        color: targets.msaa.resolved([0.0, 0.0, 0.0, 0.0], targets.scene)
+        depth: .Some(targets.depth)
+    }) { mut pass =>
+        pass.pipeline(world.models)?
+        pass.vertex_buffer(aion.scene.shaders.scene.POINTS, world.points, 0)?
+        pass.fragment_sampler(aion.scene.shaders.scene.BILINEAR, world.sampler)?
+        for i in 0..draws {
+            pass.fragment_texture(aion.scene.shaders.scene.ART, world.art)?
+            pass.vertex_buffer(aion.scene.shaders.scene.PLACEMENT, world.placement, i % 5)?
+            pass.draw(3, 1)?
+        }
+    }?
+    encoder
+}
+
+priv fn cost() needs { aion.gpu.metal.Live, aion.scene.shade.Shaders, std.sys.Fs, std.sys.Stdio } fails {
+    aion.gpu.metal.Error,
+    aion.scene.shade.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let gpu = aion.gpu.metal.Gpu.open()?
+    defer gpu.close()
+    let world = World.new(mut gpu, aion.look.bake.read(["pkg/scene/shaders"])?)?
+    defer world.release()
+    let msaa = gpu.transient(16, 16, .Rgba16Float, 4)?
+    defer msaa.release()
+    let depth = gpu.depth(16, 16, 4)?
+    defer depth.release()
+    let scene = gpu.texture(aion.gpu.metal.Shape { width: 16, height: 16, format: .Rgba16Float })?
+    defer scene.release()
+    let targets = Targets { msaa, depth, scene }
+    for commit in [false, true] {
+        for draws in [1u64, 1000] {
+            let times: Vec<u64> = Vec.with_capacity(FRAMES)
+            let allocations = std.perf.heap_allocs()
+            for _ in 0..FRAMES {
+                let start = std.perf.now_ns()
+                let encoder = encoded(mut gpu, world, targets, draws)?
+                if commit {
+                    let ticket = gpu.submit(encoder)?
+                    times.push(std.perf.now_ns() - start)
+                    gpu.wait(ticket)?
+                } else {
+                    gpu.discard(encoder)
+                    times.push(std.perf.now_ns() - start)
+                }
+            }
+            allocations = std.perf.heap_allocs() - allocations
+            std.sys.Stdio.write_out("commit $commit draws $draws median ${median(mut times)} ns, $allocations allocations in $FRAMES frames\n")?
+        }
+    }
+    let data = [7u8; 4096]
+    let buffer = gpu.zeroed<u8>(4096)?
+    defer buffer.release()
+    let times: Vec<u64> = []
+    for _ in 0..FRAMES {
+        let start = std.perf.now_ns()
+        for _ in 0..64u64 { buffer.write(mut gpu, 0, data)? }
+        let ticket = gpu.encode() { mut _ => }?
+        times.push(std.perf.now_ns() - start)
+        gpu.wait(ticket)?
+    }
+    std.sys.Stdio.write_out("64 writes of 4 KiB and a submit: median ${median(mut times)} ns\n")?
+}
+
+priv fn memory() needs { aion.gpu.metal.Live, aion.scene.shade.Shaders, std.sys.Fs } fails {
+    aion.gpu.metal.Error,
+    aion.scene.shade.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let gpu = aion.gpu.metal.Gpu.open()?
+    defer gpu.close()
+    let world = World.new(mut gpu, aion.look.bake.read(["pkg/scene/shaders"])?)?
+    defer world.release()
+    let row: Vec<u8> = Vec.filled(4096 * 4, 90)
+    let wall = gpu.upload(aion.gpu.metal.Shape { width: 4096, height: 4096, format: .Rgba8Unorm }) { mut upload =>
+        for y in 0u32..4096 { upload.rows(0, y, row)? }
+    }?
+    defer wall.release()
+    let msaa = gpu.transient(GAME_WIDTH, GAME_HEIGHT, .Rgba16Float, 4)?
+    defer msaa.release()
+    let depth = gpu.depth(GAME_WIDTH, GAME_HEIGHT, 4)?
+    defer depth.release()
+    let scene = gpu.texture(aion.gpu.metal.Shape { width: GAME_WIDTH, height: GAME_HEIGHT, format: .Rgba16Float })?
+    defer scene.release()
+    let screen = gpu.texture(aion.gpu.metal.Shape { width: GAME_WIDTH, height: GAME_HEIGHT, format: .Bgra8Unorm })?
+    defer screen.release()
+    let pass = gpu.present_pass(.Bgra8Unorm, .Standard, .None)?
+    defer pass.release()
+    for _ in 0..120u64 {
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(aion.gpu.metal.Pass {
+                color: msaa.resolved([0.0, 0.0, 0.0, 1.0], scene)
+                depth: .Some(depth)
+            }) { mut open =>
+                open.pipeline(world.models)?
+                open.vertex_buffer(aion.scene.shaders.scene.POINTS, world.points, 0)?
+                open.vertex_buffer(aion.scene.shaders.scene.PLACEMENT, world.placement, 0)?
+                open.fragment_texture(aion.scene.shaders.scene.ART, wall)?
+                open.fragment_sampler(aion.scene.shaders.scene.BILINEAR, world.sampler)?
+                open.draw_indexed(world.index, 1)?
+            }?
+            pass.draw(mut encoder, screen, scene, .None)?
+        }?)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { aion.objc.Blocks, aion.gpu.metal.Mtl, MetalWarnings, std.sys.Host } {
+        let args = std.os.args()
+        let fault = try {
+            let tree = aion.look.bake.read(["pkg/scene/shaders"])?
+            provide { aion.scene.shade.Shaders.Source(tree) } {
+                match if args.len() == 0 { "" } else { args[0] } {
+                    "timing" => timing(args.contains("--isolate"))?
+                    "cost" => cost()?
+                    "memory" => memory()?
+                    _ => fail Fault.of(HELP)
+                }
+            }
+            return 0
+        } catch {
+            Fault { text } => text
+            aion.gpu.metal.Error { text } => text
+            aion.scene.shade.Error { path, line, column, message } => aion.scene.shade.Error { path, line, column, message }.text()
+            std.sys.IoError { .. } => "a shader file cannot be read"
+            std.Malformed { .. } => "a shader file is not UTF-8"
+        }
+        std.sys.Stdio.eprintln(fault)
+        1
+    }
+}

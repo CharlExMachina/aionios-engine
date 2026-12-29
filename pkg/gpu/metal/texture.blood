@@ -1,0 +1,229 @@
+namespace aion.gpu.metal
+
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    pub mips: u32 = 1
+    pub samples: u32 = 1
+}
+
+pub linear struct Texture {
+    priv raw: aion.objc.Retained<MTLTexture>
+    priv id: ResourceId
+    priv door: Door
+    priv owner: u64
+    priv shape: Shape
+    priv marks: std.sync.Shared<Marks>
+    priv passing: bool = false
+    priv written: bool = false
+}
+
+pub linear struct Transient { priv texture: Texture }
+
+pub linear struct Depth { priv texture: Texture }
+
+@derive(Copy, Eq, Show)
+pub enum Load { Clear([f64; 4]), Keep }
+
+pub struct Color {
+    priv target: view Texture
+    priv resolve: Option<view Texture>
+    priv load: Load
+    priv keep: bool
+}
+
+const LARGEST: u32 = 16384
+const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8]
+const FLAT: u64 = 2
+const MULTISAMPLED: u64 = 4
+const READ: u64 = 1
+const WRITE: u64 = 2
+const DRAW: u64 = 4
+const PLAIN: Channels = Channels { red: 2, green: 3, blue: 4, alpha: 5 }
+
+pub fn Gpu.texture(mut gpu: Gpu, shape: Shape) -> Texture needs { Live } fails { Error } { gpu.wiped(shape, READ + DRAW)? }
+
+pub fn Gpu.canvas(mut gpu: Gpu, shape: Shape) -> Texture needs { Live } fails { Error } {
+    let canvas = gpu.wiped(shape, READ + WRITE + DRAW)?
+    canvas.written = true
+    canvas
+}
+
+fn Gpu.wiped(mut gpu: Gpu, shape: Shape, usage: u64) -> Texture needs { Live } fails { Error } {
+    if !shape.format.is_target() { fail not_a_target(shape.format) }
+    let texture = Texture.made(gpu, shape, PRIVATE, usage)?
+    errdefer texture.release()
+    gpu.fill(0) { mut encoder => for level in 0..shape.mips { encoder.clear(texture, level) } }?
+    texture
+}
+
+pub fn Gpu.relief(mut gpu: Gpu, width: u32, height: u32, format: Format) -> Texture needs { Live } fails { Error } {
+    if !format.is_depth() { fail Error { text: "${format.name()} is a color format, not a relief" } }
+    let texture = Texture.allocate(gpu, Shape { width, height, format }, PRIVATE)?
+    errdefer texture.release()
+    gpu.fill(0) { mut encoder => encoder.flatten(texture) }?
+    texture
+}
+
+pub fn Gpu.transient(gpu: Gpu, width: u32, height: u32, format: Format, samples: u32) -> Transient needs { Live } fails { Error } {
+    if !format.is_target() { fail not_a_target(format) }
+    Transient { texture: Texture.allocate(gpu, Shape { width, height, format, samples }, gpu.passing())? }
+}
+
+pub fn Gpu.depth(gpu: Gpu, width: u32, height: u32, samples: u32) -> Depth needs { Live } fails { Error } {
+    Depth { texture: Texture.allocate(gpu, Shape { width, height, format: .Depth32Float, samples }, gpu.passing())? }
+}
+
+pub fn Gpu.kept_depth(gpu: Gpu, width: u32, height: u32, samples: u32) -> Depth needs { Live } fails { Error } {
+    Depth { texture: Texture.allocate(gpu, Shape { width, height, format: .Depth32Float, samples }, PRIVATE)? }
+}
+
+pub fn Depth.laid(depth: Depth, farthest: Texture) -> Cast from { depth, farthest } { Cast { relief: depth.texture, load: .Flat(0.0), farthest: .Some(farthest) } }
+
+fn Gpu.passing(gpu: Gpu) -> u64 { if gpu.stores { PRIVATE } else { MEMORYLESS } }
+
+pub fn Gpu.in_light(gpu: Gpu, texture: Texture) -> Texture needs { Live } fails { Error } {
+    gpu.owns(texture.owner)?
+    let every = Range { start: 0, count: texture.shape.mips.to_u64() }
+    let one = Range { start: 0, count: 1 }
+    let .Some(format) = texture.shape.format.in_light() else { fail Error { text: "a ${texture.shape.line()} texture has no view in light" } }
+    let .Some(view) = Mtl.new_view(texture.raw.borrow(), format.native(), FLAT, every, one, PLAIN) else {
+        fail Error { text: "Metal refused a view in light of a ${texture.shape.line()} texture" }
+    }
+    Texture {
+        id: Mtl.texture_id(view.borrow())
+        raw: view
+        door: gpu.home.others.another()
+        owner: texture.owner
+        shape: Shape { format, ..texture.shape }
+        marks: texture.marks.share()
+    }
+}
+
+fn Texture.level(texture: Texture, format: Format, level: u32) -> Texture needs { Live } fails { Error } {
+    let (width, height) = texture.shape.level(level)
+    let own = Range { start: level.to_u64(), count: 1 }
+    let one = Range { start: 0, count: 1 }
+    let .Some(view) = Mtl.new_view(texture.raw.borrow(), format.native(), FLAT, own, one, PLAIN) else {
+        fail Error { text: "Metal refused level ${level} of a ${texture.shape.line()} texture" }
+    }
+    Texture {
+        id: Mtl.texture_id(view.borrow())
+        raw: view
+        door: texture.door.another()
+        owner: texture.owner
+        shape: Shape { width, height, mips: 1, format, ..texture.shape }
+        marks: texture.marks.share()
+        written: texture.written
+    }
+}
+
+pub fn Texture.allocated_bytes(texture: Texture) -> u64 needs { Live } { Mtl.texture_bytes(texture.raw.borrow()) }
+
+pub fn Texture.name(texture: Texture) -> [u32; 2] { words(texture.id.raw) }
+
+pub fn Texture.release(move texture: Texture) needs { Live } {
+    let Texture { raw, door, marks, .. } = texture
+    door.leave(raw.keep())
+    door.close()
+    marks.release()
+}
+
+pub fn Transient.release(move transient: Transient) needs { Live } {
+    let Transient { texture } = transient
+    texture.release()
+}
+
+pub fn Depth.release(move depth: Depth) needs { Live } {
+    let Depth { texture } = depth
+    texture.release()
+}
+
+pub fn Texture.shape(texture: Texture) -> Shape { texture.shape }
+
+pub fn Texture.stored(texture: Texture, load: Load) -> Color {
+    Color { target: texture, resolve: .None, load, keep: true }
+}
+
+pub fn Texture.resolved(texture: Texture, load: Load, into: Texture) -> Color {
+    Color { target: texture, resolve: .Some(into), load, keep: false }
+}
+
+pub fn Transient.resolved(transient: Transient, clear: [f64; 4], into: Texture) -> Color {
+    Color { target: transient.texture, resolve: .Some(into), load: .Clear(clear), keep: false }
+}
+
+fn Texture.allocate(gpu: Gpu, shape: Shape, storage: u64) -> Texture needs { Live } fails { Error } {
+    Texture.made(gpu, shape, storage, READ + DRAW)?
+}
+
+fn Texture.made(gpu: Gpu, shape: Shape, storage: u64, usage: u64) -> Texture needs { Live } fails { Error } {
+    shape.check()?
+    gpu.takes(shape.samples)?
+    let descriptor = Mtl.new_descriptor(Mtl.texture_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    shape.describe(d, usage)
+    Mtl.set_storage(d, storage)
+    let .Some(raw) = Mtl.new_texture(gpu.device.borrow(), d) else {
+        fail Error { text: "Metal could not allocate a ${shape.line()} texture", full: true }
+    }
+    let passing = storage == MEMORYLESS
+    errdefer raw.release()
+    if !passing { gpu.home.take(raw.borrow())? }
+    Texture.over(gpu, raw, shape, passing)
+}
+
+fn Texture.over(gpu: Gpu, move raw: aion.objc.Retained<MTLTexture>, shape: Shape, passing: bool) -> Texture needs { Live } {
+    Texture {
+        id: Mtl.texture_id(raw.borrow())
+        raw
+        door: gpu.home.tenants.another()
+        owner: gpu.id
+        shape
+        marks: std.sync.Shared.new(Marks {})
+        passing
+    }
+}
+
+fn Shape.describe(shape: Shape, descriptor: aion.objc.Ref<Descriptor>, usage: u64) needs { Live } {
+    Mtl.set_texture_type(descriptor, if shape.samples > 1 { MULTISAMPLED } else { FLAT })
+    Mtl.set_texture_format(descriptor, shape.format.native())
+    Mtl.set_width(descriptor, shape.width.to_u64())
+    Mtl.set_height(descriptor, shape.height.to_u64())
+    Mtl.set_mips(descriptor, shape.mips.to_u64())
+    Mtl.set_samples(descriptor, shape.samples.to_u64())
+    Mtl.set_usage(descriptor, usage)
+}
+
+fn Shape.check(shape: Shape) fails { Error } {
+    if shape.width == 0 || shape.height == 0 || shape.width > LARGEST || shape.height > LARGEST {
+        fail Error { text: "texture size ${shape.width}x${shape.height} outside 1..=16384" }
+    }
+    if !SAMPLE_COUNTS.any({ count => count == shape.samples }) { fail Error { text: "${shape.samples} samples: Metal targets here use 1, 2, 4 or 8" } }
+    let most = if shape.samples == 1 { mip_limit(shape.width, shape.height) } else { 1 }
+    if shape.mips == 0 || shape.mips > most {
+        fail Error {
+            text: "${shape.mips} mip levels for ${shape.width}x${shape.height} at ${shape.samples} samples"
+        }
+    }
+}
+
+fn Shape.line(shape: Shape) -> str {
+    "${shape.width}x${shape.height} ${shape.format.name()} at ${shape.mips} mip levels and ${shape.samples} samples"
+}
+
+fn Shape.level(shape: Shape, level: u32) -> (u32, u32) {
+    (std.num.max(shape.width >> level, 1), std.num.max(shape.height >> level, 1))
+}
+
+fn mip_limit(width: u32, height: u32) -> u32 { 32 - std.num.max(width, height).leading_zeros() }
+
+fn not_a_target(format: Format) -> Error {
+    let kind = if format.is_depth() { "a depth" } else { "a packed" }
+    Error { text: "${format.name()} is $kind format, not a color target" }
+}
+
+fn Shape.is_readable(shape: Shape) -> bool { shape.samples == 1 }

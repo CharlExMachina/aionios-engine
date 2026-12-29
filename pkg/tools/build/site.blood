@@ -1,0 +1,105 @@
+namespace aion.tools.build
+
+const TEXTS: str = "texts"
+
+struct Release { game: aion.tools.pack.Game, files: Vec<aion.tools.pack.File>, module: str, texts: str, build: aion.tools.scan.Build, engine: str, sounded: bool, traced: bool, saves: bool, licenses: str, lists: Option<str> }
+
+priv fn sized(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let rest = bytes.len
+    while rest > 127 {
+        out.push_byte((rest % 128 + 128).to_u8())
+        rest /= 128
+    }
+    out.push_byte(rest.to_u8())
+    out.push_bytes(bytes)
+}
+
+priv fn section(mut module: std.bytes.Bytes, name: str, text: str) {
+    let body = std.bytes.Bytes.new()
+    sized(mut body, std.bytes.of_str(name))
+    body.push_str(text)
+    module.push_byte(0)
+    sized(mut module, body)
+}
+
+priv fn validate(move scanned: Result<Vec<aion.tools.check.Finding>, aion.tools.check.Error>) fails { aion.system.project.Refused } {
+    let found = scanned.value() catch { e => fail aion.tools.pack.refuse("browser game rejected by aion-check. $e") }
+    if found.len() > 0 { fail aion.tools.pack.refuse("browser game rejected by aion-check. ${found[0]}") }
+}
+
+priv fn Release.assemble(r: Release, folder: str) needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let module = "$folder/game.wasm"
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(std.sys.Fs.read(r.module)?)
+    section(mut whole, TEXTS, r.texts)
+    aion.tools.pack.put(module, whole, aion.tools.pack.PUBLIC)?
+    validate(try aion.tools.check.scan_wasm(module))?
+    validate(try aion.tools.check.scan_build(module, r.build))?
+    aion.tools.pack.put("$folder/style.css", aion.web.page.STYLE, aion.tools.pack.PUBLIC)?
+    aion.tools.pack.put("$folder/player.mjs", "$SCRIPT${if r.saves { "{$SAVES}" } else { "" }}${if r.sounded { "{$HEARING}" } else { "" }}${if r.traced { "{$OBSERVING}" } else { "" }}", aion.tools.pack.PUBLIC)?
+    aion.tools.pack.put("$folder/${aion.tools.scan.LICENSES}", r.licenses, aion.tools.pack.PUBLIC)?
+    for file in r.files { let _ = std.sys.Fs.copy_file_with(file.from, "$folder/${std.path.file_name(file.to) ?? ""}", std.sys.CopyOptions { mode: .Default })? }
+    if r.lists is .Some(lists) { let _ = std.sys.Fs.copy_file_with(lists, "$folder/${aion.web.page.LISTS}", std.sys.CopyOptions { mode: .Default })? }
+    let document = aion.web.page.document(aion.web.page.Site {
+        app: r.game.executable.clone(),
+        title: r.game.title.clone(),
+        build: if r.build is .Dev { "dev" } else { "production" },
+        engine: r.engine.clone(),
+        files: aion.tools.pack.last_names(aion.tools.pack.packed(r.game.others())),
+        sounds: aion.tools.pack.last_names(r.game.sounds()),
+        listed: r.lists.is_some(),
+        credit: if r.game.credit_engine { .Some(aion.tools.pack.CREDIT.clone()) } else { .None },
+        licenses: aion.tools.scan.LICENSES.clone(),
+    })
+    aion.tools.pack.put("$folder/index.html", document, aion.tools.pack.PUBLIC)?
+    validate(try aion.tools.check.scan_built(folder))?
+}
+
+priv fn Release.take_over(r: Release, out: str) needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    if !(std.sys.Fs.stat(out)?.kind is .Dir) { fail aion.tools.pack.refuse("Choose a directory for the website with --out") }
+    let entries = std.sys.Fs.list(out)?
+    if entries.len() == 0 { return }
+    let page = std.sys.Fs.read_text("$out/index.html") ?? ""
+    for entry in entries {
+        let own = aion.tools.pack.OWN.any({ name => name == entry.name }) || page.contains("=\"./${entry.name}\"")
+        if !(entry.kind is .File) || !own { fail aion.tools.pack.refuse("Move $out/${entry.name} out of the website or choose an empty directory with --out") }
+    }
+    let complete = page.contains(" data-app=\"${r.game.executable}\"") && entries.any({ entry => entry.name == "game.wasm" })
+    if !complete { fail aion.tools.pack.refuse("The website in $out belongs to another game. Choose an empty directory with --out") }
+}
+
+fn Release.publish(r: Release, out: str, protect: bool) needs { std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused, std.sys.IoError } {
+    let folder = std.path.parent(out) ?? fail aion.tools.pack.refuse("expected an output directory")
+    let stage = Stage.open(folder)?
+    defer stage.clear()
+    let site = "${stage.place}/site"
+    std.sys.Fs.create_dir(site)?
+    r.assemble(site)?
+    if std.sys.Fs.exists(out)? {
+        if protect { r.take_over(out)? }
+        std.sys.Fs.exchange(site, out)?
+    } else {
+        std.sys.Fs.rename(site, out)?
+    }
+}
+
+priv fn within(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+fn destination(root: str, work: str, out: str) -> str needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let name = std.path.file_name(out) ?? fail aion.tools.pack.refuse("expected an output directory")
+    let standing = std.path.parent(out) ?? fail aion.tools.pack.refuse("expected an output parent")
+    let missing = ""
+    while !std.sys.Fs.exists(standing)? {
+        let part = std.path.file_name(standing) ?? fail aion.tools.pack.refuse("use an existing directory before navigating to its parent")
+        missing = if missing == "" { part } else { std.path.join(part, missing) }
+        standing = std.path.parent(standing) ?? fail aion.tools.pack.refuse("cannot find output parent")
+    }
+    let folder = std.path.join(std.sys.Fs.resolve(standing)?, missing)
+    let place = std.path.join(folder, name)
+    if within(place, root) || within(work, place) || within(root, place) {
+        fail aion.tools.pack.refuse("browser output must be outside the game project and distinct from the build directory")
+    }
+    let linked = std.sys.Fs.lstat(place) catch { std.sys.IoError { .. } => { std.sys.Fs.make_dir_all(folder)?; return place } }
+    if linked.kind is .Symlink { fail aion.tools.pack.refuse("output cannot be a symbolic link") }
+    place
+}

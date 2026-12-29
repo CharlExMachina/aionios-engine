@@ -1,0 +1,161 @@
+namespace aion.gpu.mac
+
+@derive(Eq, Show)
+pub struct FrameReport {
+    pub last_submission: u64
+    pub last_feedback: Option<aion.scene.present.Timing>
+}
+
+pub service FrameWatch {
+    fn start()
+    fn shown(drawable: aion.objc.Ref<aion.gpu.metal.CAMetalDrawable>, frame: u64, refresh_ns: Option<u64>)
+    fn submitted(frame: u64)
+    fn report() -> Option<FrameReport>
+    fn process_work() -> Option<aion.scene.present.ProcessWork> { .None }
+}
+
+pub layer FrameWatch.Off: FrameWatch {
+    fn start() {}
+    fn shown(_drawable: aion.objc.Ref<aion.gpu.metal.CAMetalDrawable>, _frame: u64, _refresh_ns: Option<u64>) {}
+    fn submitted(_frame: u64) {}
+    fn report() -> Option<FrameReport> { .None }
+}
+
+@derive(Copy) pub struct Tally {}
+@derive(Copy) pub struct ShownFrame {}
+
+const CURRENT: u64 = 0
+
+const LAST_SUBMISSION: u64 = 0
+const NEWEST: u64 = 1
+const LATEST: u64 = 2
+
+const TALLY: u64 = 0
+const FRAME: u64 = 1
+const REFRESH_NS: u64 = 2
+const PIXEL_OUT_NS: u64 = 3
+
+const UNKNOWN: u64 = std.u64.MAX
+
+@repr(C) @derive(Copy)
+struct Timebase { numerator: u32 = 0, denominator: u32 = 0 }
+
+@repr(C)
+struct UsageV6 {
+    uuid: [u8; 16] = [0; 16]
+    user: u64 = 0
+    system: u64 = 0
+    wakeups_and_pages: [u64; 5] = [0; 5]
+    footprint: u64 = 0
+    lifetime: [u64; 2] = [0; 2]
+    children: [u64; 6] = [0; 6]
+    disk: [u64; 2] = [0; 2]
+    quality_of_service: [u64; 7] = [0; 7]
+    billing: [u64; 2] = [0; 2]
+    logical_writes: u64 = 0
+    peak_footprint: u64 = 0
+    instructions: u64 = 0
+    cycles: u64 = 0
+    billing_energy: [u64; 2] = [0; 2]
+    interval_footprint: u64 = 0
+    runnable_time: u64 = 0
+    flags: u64 = 0
+    performance_time: [u64; 2] = [0; 2]
+    performance_instructions: u64 = 0
+    performance_cycles: u64 = 0
+    energy: [u64; 2] = [0; 2]
+    secure: [u64; 2] = [0; 2]
+    neural: [u64; 3] = [0; 3]
+    conclave: u64 = 0
+    pages: [u64; 2] = [0; 2]
+    reserved: [u64; 6] = [0; 6]
+}
+
+pub extern service FrameNotes {
+    priv fn process() -> i32 = "getpid";
+    priv fn usage(pid: i32, version: i32, mut usage: UsageV6) -> i32 = "proc_pid_rusage";
+    priv fn timebase(mut units: Timebase) -> i32 = "mach_timebase_info";
+    @c_symbol("aion_mac_presented")
+    priv fn presented_imp() -> std.ffi.CFn<
+        fn(aion.objc.Block, aion.objc.Ref<aion.gpu.metal.CAMetalDrawable>) -> ()
+    >;
+}
+
+bundle Counting = {
+    FrameNotes, Acquiring,
+    aion.objc.Runtime, aion.objc.ClassRuntime, aion.objc.CellRuntime, aion.objc.BlockRuntime,
+}
+
+@c_fn("aion_mac_presented")
+pub fn presented(work: aion.objc.Block, drawable: aion.objc.Ref<aion.gpu.metal.CAMetalDrawable>) needs { Acquiring, Inbox } {
+    let note = work.owner<aion.objc.Object>()
+    let cells = Inbox.cells(note)
+    let out_ns = (Acquiring.presented_time(drawable).max(0.0) * 1000000000.0).round().to_u64()
+    let _ = swap(cells.at(PIXEL_OUT_NS), out_ns)
+    if collect(cells.at(TALLY)) is .Some(tally) {
+        let counts = Inbox.cells(tally)
+        leave(counts.at(NEWEST), note)
+        Inbox.release(tally)
+    }
+}
+
+fn tally_class() -> aion.objc.Class needs { Counting } { aion.objc.Class.define(c"AionFrameTally", 1, []) }
+
+fn tally() -> Option<aion.objc.Ref<Tally>> needs { Counting } { tally_class().cell(CURRENT).peek<Tally>() }
+
+fn known(value: u64) -> Option<u64> { if value == UNKNOWN { .None } else { .Some(value) } }
+
+fn latest(counts: aion.objc.Ref<Tally>) -> Option<aion.scene.present.Timing> needs { Counting } {
+    if move counts.cell(NEWEST).pick<ShownFrame>() is .Some(note) { counts.cell(LATEST).put(note) }
+    let .Some(note) = counts.cell(LATEST).peek<ShownFrame>() else { return .None }
+    let timing = aion.scene.present.Timing.new(note.cell(FRAME).get(), .MachAbsolute, .Compositor)
+    timing.refresh_ns = known(note.cell(REFRESH_NS).get())
+    let out_ns = note.cell(PIXEL_OUT_NS).get()
+    timing.discarded = out_ns == 0
+    if out_ns > 0 { timing.first_pixel_out_ns = .Some(out_ns) }
+    .Some(timing)
+}
+
+pub layer FrameWatch.Live: FrameWatch needs { aion.core.build.Dev, Counting } {
+    fn process_work() -> Option<aion.scene.present.ProcessWork> {
+        aion.core.build.Dev.only()
+        let units = Timebase {}
+        let usage = UsageV6 {}
+        if FrameNotes.timebase(mut units) != 0 || FrameNotes.usage(FrameNotes.process(), 6, mut usage) != 0 { return .None }
+        if usage.cycles == 0 { return .None }
+        .Some(aion.scene.present.ProcessWork {
+            active_ns: (usage.user + usage.system) * units.numerator.to_u64() / units.denominator.to_u64()
+            instructions: usage.instructions
+            cycles: usage.cycles
+            performance_instructions: usage.performance_instructions
+            performance_cycles: usage.performance_cycles
+            footprint_bytes: usage.footprint
+        })
+    }
+    fn start() {
+        aion.core.build.Dev.only()
+        let class = tally_class()
+        class.cell(CURRENT).put(class.instance<Tally>(3))
+    }
+    fn shown(drawable: aion.objc.Ref<aion.gpu.metal.CAMetalDrawable>, frame: u64, refresh_ns: Option<u64>) {
+        let .Some(counts) = tally() else { return }
+        let note = aion.objc.Class.define(c"AionFrameShown", 0, []).instance<ShownFrame>(4)
+        defer note.release()
+        note.borrow().cell(TALLY).put(counts.retain())
+        note.borrow().cell(FRAME).set(frame)
+        note.borrow().cell(REFRESH_NS).set(refresh_ns ?? UNKNOWN)
+        let call = aion.objc.Imp.of(FrameNotes.presented_imp())
+        Acquiring.on_presented(drawable, aion.objc.Block.on(note.borrow(), call))
+    }
+    fn submitted(frame: u64) {
+        let .Some(counts) = tally() else { return }
+        counts.cell(LAST_SUBMISSION).set(frame)
+    }
+    fn report() -> Option<FrameReport> {
+        let .Some(counts) = tally() else { return .None }
+        .Some(FrameReport {
+            last_submission: counts.cell(LAST_SUBMISSION).get()
+            last_feedback: latest(counts)
+        })
+    }
+}

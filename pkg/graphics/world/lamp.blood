@@ -1,0 +1,210 @@
+namespace aion.graphics
+
+const STRIPS: u64 = 128
+priv const SLICES: u64 = 256
+priv const MARKS: u64 = FIRST_LAMP - aion.graphics.light.Lamps_ROW.across
+const MOST: u64 = 128
+const FEWER: u64 = 32
+const FEWEST: u64 = 8
+priv const SHINE: f32 = 0.075
+priv const NEAR: f32 = 1.0 / 64.0
+priv const NIGHT: f32 = 14.0
+priv const FAINTEST: f32 = 1.0 / (255.0 * NIGHT)
+const STRONGEST: f32 = 1000000.0
+const FIRST_LAMP: u64 = aion.graphics.light.Lamps_ROW.each
+const EACH_LAMP: u64 = aion.graphics.light.LAMP_ROWS.to_u64()
+
+struct Lamps {
+    each: Vec<aion.scene.Light>
+    told: Vec<[f32; 4]>
+    found: Vec<Found>
+    arrives: [f32; 3]
+    lit: Vec<u64>
+    marks: Vec<[u32; 4]>
+    rows: Vec<[f32; 4]>
+    aimed: bool
+}
+
+@derive(Copy)
+struct Found {
+    lamp: u64
+    across: (u64, u64)
+    down: (u64, u64)
+    deep: (u64, u64)
+}
+
+fn Lamps.new() -> Lamps { Lamps { each: [], told: [], found: [], arrives: [0.0; 3], lit: [], marks: [], rows: [], aimed: false } }
+
+@derive(Copy)
+pub struct LightShape {
+    pub radius: f32 = 0.0
+    priv direction: [f32; 3] = [0.0; 3]
+    pub cone_half_angles: [f32; 2] = [0.0; 2]
+}
+
+pub fn LightShape.new(radius: f32 = 0.0) -> LightShape { LightShape { radius } }
+pub fn LightShape.with_direction(s: LightShape, value: [f32; 3]) -> LightShape { LightShape { direction: value, ..s } }
+
+pub fn World.draw_light(mut w: World, position: [f32; 3], color: [u8; 4], range: f32, shape: LightShape = LightShape {}) {
+    w.lamps.each.push(aion.scene.Light { position, color: spectrum(color), range, radius: shape.radius, direction: shape.direction, cone_half_angles: shape.cone_half_angles })
+}
+
+priv const WARMTHS: [[f32; 3]; 9] = [
+    [183.0, 208.0, 255.0]
+    [255.0, 255.0, 255.0]
+    [255.0, 219.0, 180.0]
+    [255.0, 192.0, 125.0]
+    [255.0, 169.0, 81.0]
+    [255.0, 148.0, 43.0]
+    [255.0, 130.0, 0.0]
+    [255.0, 113.0, 0.0]
+    [255.0, 97.0, 0.0]
+]
+
+pub fn kelvin(temperature: f32) -> [u8; 4] requires temperature >= 1500.0 && temperature <= 13000.0 {
+    let at = 13000.0 / temperature - 1.0
+    let from = std.num.min(at.to_u64(), 7)
+    let c = blend(WARMTHS[from], WARMTHS[from + 1], at - from.to_f32())
+    [c[0].round().to_u8(), c[1].round().to_u8(), c[2].round().to_u8(), 255]
+}
+
+pub fn World.draw_light_at(mut w: World, light: aion.scene.Light, transform: aion.scene.Transform) {
+    let stance = transform.rotation_scale()
+    let toward = stance.put(light.direction)
+    w.lamps.each.push(aion.scene.Light { position: sum(transform.position, stance.put(light.position), 1.0), range: light.range * stance.size(), radius: light.radius * stance.size(), direction: toward, profile: if aion.graphics.features.IES { placed_beam(light, stance, toward) } else { .None }, ..light })
+}
+
+fn luminous(light: [f32; 3], strength: f32, reach: f32) -> [f32; 3] {
+    let share = strength / (std.f32.PI * SHINE * reach * reach)
+    [light[0] * share, light[1] * share, light[2] * share]
+}
+
+fn glowing(lamp: aion.scene.pack.Lamp, strength: f32) -> aion.scene.Light {
+    let light = [lamp.light.0, lamp.light.1, lamp.light.2]
+    let most = light[0].max(light[1]).max(light[2]) * strength / std.f32.PI
+    let reach = lamp.range ?? (most / FAINTEST).sqrt()
+    aion.scene.Light { position: [lamp.at.0, lamp.at.1, lamp.at.2], color: luminous(light, strength, reach), range: reach, direction: [lamp.toward.0, lamp.toward.1, lamp.toward.2], cone_half_angles: [lamp.cone.0, lamp.cone.1] }
+}
+
+pub fn Assets.lights(s: Assets, model: Model, strength: f32) -> Vec<aion.scene.Light> requires strength > 0.0 && strength <= STRONGEST { [glowing(lamp, strength) for lamp in model.bulbs.of(s.bulbs)] }
+
+fn edge(x: f32, z: f32, wide: f32, aside: f32) -> f32 {
+    if z > 0.0 { (x / (z * wide) - aside).clamp(-1.0, 1.0) } else if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+fn strips(x: f32, z: f32, reach: f32, wide: f32, aside: f32) -> Option<(u64, u64)> {
+    let outside = x * x + z * z - reach * reach
+    if outside <= 0.0 { return .Some((0, STRIPS - 1)) }
+    let to = outside.sqrt()
+    let (low, high) = (edge(x * to - z * reach, z * to + x * reach, wide, aside), edge(x * to + z * reach, z * to - x * reach, wide, aside))
+    if low >= 1.0 || high <= -1.0 { return .None }
+    .Some((strip(low), strip(high)))
+}
+
+fn strip(x: f32) -> u64 { std.num.min(((x * 0.5 + 0.5) * STRIPS.to_f32()).to_u64(), STRIPS - 1) }
+
+fn Lamps.find(mut l: Lamps, eye: [f32; 3], gaze: Gaze, meter: f32) {
+    let ahead = cross(gaze.up, gaze.right)
+    l.found.clear()
+    l.arrives = [0.0; 3]
+    for i in 0..l.each.len() {
+        let (at, reach) = ball_of(l.each[i])
+        let off = sum(at, eye, -1.0)
+        let wide = l.each[i].range * l.each[i].range
+        l.arrives = sum(l.arrives, l.each[i].color, SHINE * wide / (dot(off, off) + NEAR * wide).max(0.000001))
+        let (x, y, z, far) = (dot(off, gaze.right), dot(off, gaze.up), dot(off, ahead), dot(off, off).sqrt())
+        let .Some(across) = strips(x, z, reach, gaze.wide, gaze.aside[0]) else { continue }
+        let .Some(down) = strips(-y, z, reach, gaze.high, -gaze.aside[1]) else { continue }
+        l.found.push(Found { lamp: i, across, down, deep: (slice(far - reach, meter), slice(far + reach, meter)) })
+    }
+}
+
+fn Lamps.nearest(l: Lamps, most: u64) -> (u64, u64) {
+    if l.found.len() <= most { return (SLICES, 0) }
+    let counts: [u64; 256] = [0; 256]
+    for one in l.found { counts[one.deep.0] += 1 }
+    let (last, spare) = (0u64, most)
+    while counts[last] <= spare {
+        spare -= counts[last]
+        last += 1
+    }
+    (last, spare)
+}
+
+fn slice(distance: f32, meter: f32) -> u64 { aion.graphics.light.slice((distance / meter).max(0.0)).to_u64() }
+
+fn Lamps.toggle(mut l: Lamps, first: u64, count: u64, from: (u64, u64), word: u64, bit: u32) {
+    l.marks[first + from.0][word] ^= bit
+    if from.1 + 1 < count { l.marks[first + from.1 + 1][word] ^= bit }
+}
+
+fn Lamps.fill(mut l: Lamps, first: u64, count: u64) {
+    for i in first + 1..first + count { for word in 0u64..4 { l.marks[i][word] ^= l.marks[i - 1][word] } }
+}
+
+fn Lamps.sort(mut l: Lamps, eye: [f32; 3], gaze: Gaze, meter: f32, view: aion.scene.Viewport, most: u64, wanted: bool) -> bool {
+    l.find(eye, gaze, meter)
+    l.lit.clear()
+    l.aimed = false
+    if l.found.is_empty() && !wanted { return false }
+    if l.rows.is_empty() {
+        l.marks = Vec.filled(MARKS, [0; 4])
+        l.rows = Vec.filled(shade.row_count<aion.graphics.light.Lamps>(), [0.0; 4])
+    }
+    for i in 0..MARKS { l.marks[i] = [0; 4] }
+    let (last, spare) = l.nearest(most)
+    let lit: u64 = 0
+    for i in 0..l.found.len() {
+        let found = l.found[i]
+        if found.deep.0 > last || found.deep.0 == last && spare == 0 { continue }
+        if found.deep.0 == last { spare -= 1 }
+        let (word, bit) = (lit / 32, 1u32 << (lit % 32).to_u32())
+        l.toggle(0, STRIPS, found.across, word, bit)
+        l.toggle(STRIPS, STRIPS, found.down, word, bit)
+        l.toggle(STRIPS * 2, SLICES, found.deep, word, bit)
+        let lamp = l.each[found.lamp]
+        let aion.scene.Light { position: at, range: reach, .. } = lamp
+        l.rows[FIRST_LAMP + lit * EACH_LAMP + aion.graphics.light.LAMP_PLACE.to_u64()] = row(at, 1.0 / (reach * reach))
+        l.rows[FIRST_LAMP + lit * EACH_LAMP + aion.graphics.light.LAMP_SHINE.to_u64()] = shining(lamp)
+        l.aimed = l.aimed || aion.graphics.features.AIMS && is_aimed(lamp)
+        l.lit.push(found.lamp)
+        lit += 1
+    }
+    l.fill(0, STRIPS)
+    l.fill(STRIPS, STRIPS)
+    l.fill(STRIPS * 2, SLICES)
+    let at = aion.graphics.light.Lamps_ROW
+    l.rows[at.size] = [STRIPS.to_f32() / view.width.to_f32().max(1.0), STRIPS.to_f32() / view.height.to_f32().max(1.0), 1.0 / meter, CLOSE * meter]
+    for i in 0..MARKS { for lane in 0u64..4 { l.rows[at.across + i][lane] = std.f32.from_bits(l.marks[i][lane]) } }
+    true
+}
+
+fn shining(lamp: aion.scene.Light) -> [f32; 4] {
+    let shine = [lamp.color[0] * SHINE, lamp.color[1] * SHINE, lamp.color[2] * SHINE]
+    if aion.graphics.features.AIMS && is_aimed(lamp) { packed(lamp, shine) } else { row(shine, 0.0) }
+}
+
+fn World.light_up(mut w: World, gaze: Gaze, view: aion.scene.Viewport, shown: Effects, numbers: u32, mut out: aion.scene.Frame) -> Option<u32> {
+    if !aion.graphics.features.LAMPS { return .None }
+    let wanted = aion.graphics.features.GRID && shown.grid
+    for form in 0..w.used.len() { wanted = wanted || w.used[form] > 0 && w.coats[form].own }
+    if aion.graphics.features.FIGURES { for form in 0..w.casts.len() { wanted = wanted || !w.casts[form].actors.is_empty() && w.coats[w.acting(form).to_u64()].own } }
+    if aion.graphics.features.FLOCKS { for flock in w.flocks { wanted = wanted || w.movements[flock.form.to_u64()] is .Flock(wing) && wing.coat.own } }
+    if aion.graphics.features.DISTRICTS { for estate in w.kept.estates { wanted = wanted || estate.stands && estate.lots.any({ lot => w.coats[w.keeping_as(lot.form).to_u64()].own }) } }
+    let lit = w.lamps.sort(w.eye, gaze, w.units_per_meter, view, shown.lamps, wanted)
+    w.lamps.told.clear()
+    if view.joins {
+        for lamp in w.lamps.each {
+            w.lamps.told.push(row(lamp.position, lamp.range))
+            w.lamps.told.push(row(lamp.color, lamp.radius))
+            if aion.graphics.features.AIMS && is_aimed(lamp) {
+                w.lamps.told.push(row(lamp.direction, lamp.cone_half_angles[0]))
+                let traits = if aion.graphics.features.IES && lamp.profile is .Some(beam) { [beam.first.to_f32() + 1.0, beam.roll, 0.0f32] } else { [0.0f32; 3] }
+                w.lamps.told.push(row(traits, lamp.cone_half_angles[1]))
+            }
+        }
+    }
+    w.darken(gaze, numbers, mut out)
+    w.lamps.each.clear()
+    if lit { .Some(out.block(w.lamps.rows)) } else { .None }
+}

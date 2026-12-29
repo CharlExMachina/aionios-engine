@@ -1,0 +1,285 @@
+namespace aion.tools.build
+
+const TARGET: str = "wasm32-unknown-unknown"
+const SUITE: str = "aion.graphics"
+const SOUND: str = "aion.sound"
+const PLACES: str = "aion.sound.Cue.at"
+const TRACES: str = "aion.sound.Cue.ray_traced"
+const TRACED: str = " with walls"
+const MEASURED: str = "aion.sound.around"
+const SPEECH: str = "aion.graphics.ui"
+const FONTS: str = "aion.graphics.letters"
+const KEPT: str = "aion.core.Persistent"
+const SHADERS: str = "aion.scene.shaders"
+const PLAYER: str = "player.blood"
+const COMPILER: str = "blood"
+const STOCKED: str = "stocked"
+const MARK: str = "mark"
+const LOCKED: str = "locked"
+const MADE: str = "made"
+const RECORDS: str = "records"
+const ANEW: str = "fresh"
+
+pub bundle Machine = { aion.tools.pack.Tools, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+@derive(Copy, Eq)
+pub enum Records { Fresh, Kept }
+
+struct Shop {
+    game: aion.tools.pack.Game
+    root: str
+    work: str
+    system: System
+    files: Vec<aion.tools.pack.File>
+    clang: str
+}
+
+fn Shop.open(project: aion.system.project.Project, game: aion.tools.pack.Game, system: System, pin: str) -> Shop
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { aion.system.project.Refused, std.sys.IoError }
+{
+    let home = std.sys.Fs.resolve(cache(project.root, game.executable)?)?
+    if within(home, project.root) { fail aion.tools.pack.refuse("the build cache must be outside the game project") }
+    claim(home, project.root)?
+    let work = "$home/${system.name()}"
+    std.sys.Fs.make_dir_all(work)?
+    Shop { files: files(home, project.root, game, pin)?, game: game.clone(), root: project.root.clone(), work, system, clang: std.sys.Env.var(CHOSEN) ?? CLANG }
+}
+
+fn Shop.prepare(project: aion.system.project.Project, system: System, pin: str) -> Shop
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { aion.system.project.Refused, std.sys.IoError }
+{
+    system.step("Preparing project and dependencies")
+    Shop.open(project, aion.tools.pack.Game.read(project)?, system, pin)?
+}
+
+fn Shop.source(s: Shop) -> str { "${s.work}/$SOURCE" }
+
+fn Shop.room(s: Shop, records: Records) -> str { match records { .Fresh => "${s.work}/$ANEW", .Kept => s.work.clone() } }
+
+fn Shop.sweep(s: Shop, records: Records) needs { std.sys.Fs, std.sys.Stdio } {
+    if records is .Fresh { aion.system.project.clear_away(s.room(records)) }
+}
+
+fn Shop.own_looks(s: Shop) -> Vec<str> { ["${s.root}/$own" for own in s.game.rendering.shaders] }
+
+fn Shop.looks(s: Shop, kit: Kit) -> Vec<str> {
+    let folders = s.own_looks()
+    if kit.suited { folders.push("${s.source()}/${copied(SUITE)}/shaders") }
+    folders
+}
+
+fn Shop.folders(s: Shop, kit: Kit) -> Vec<str> needs { aion.tools.pack.Tools } fails { aion.system.project.Refused } {
+    let shelf = stored(SHADERS, s.source())?
+    if s.looks(kit).is_empty() { return [shelf] }
+    [shelf, "$shelf/rays/shaders", "${stored("aion.scene.rays", s.source())?}/shaders"]
+}
+
+fn Shop.shaders(s: Shop, move folders: Vec<str>, kit: Kit) -> aion.scene.shade.Sources needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let looks = s.looks(kit)
+    for folder in looks { folders.push(folder.clone()) }
+    let files = aion.look.bake.sources(folders) catch {
+        std.Malformed { .. } => fail aion.tools.pack.refuse("a shader is not UTF-8")
+        _ => ?
+    }
+    aion.scene.shade.Sources {
+        files
+        looks
+        home: "${s.root}/"
+        omit: if s.game.holds(PROFILES) { [] } else { ["PROFILED"] }
+        enable: if s.game.holds(PANORAMAS) { ["aion.graphics.light.PHOTOGRAPHED"] } else { [] }
+    }
+}
+
+fn Shop.wants(s: Shop, shaders: aion.scene.shade.Tree, spaces: [str], build: aion.tools.scan.Build, kit: Kit) -> Vec<aion.scene.shade.Want> fails { aion.scene.shade.Error } {
+    let wants = s.system.wants(build, kit)
+    wants.append_move(shaders.wants(spaces, s.system.tongue())?)
+    wants
+}
+
+priv fn Shop.places(s: Shop, tree: Tree, needed: Set<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out: Vec<str> = [std.sys.Process.self_path()?]
+    if std.sys.which(COMPILER, .BinaryOnly) is .Some(compiler) { out.push(compiler) }
+    for name in [aion.system.project.FILE, WORKSPACE, aion.system.project.LOCK] { out.push("${s.root}/$name") }
+    for folder in tree.folders { out.push(folder.clone()) }
+    for home in tree.homes { for source in home.sources { if source.ends_with(MANIFEST) { out.push("${s.root}/$source") } } }
+    for source in tree.sources(needed) { out.push("${s.root}/$source") }
+    for own in s.game.rendering.shaders { for file in std.sys.Fs.list("${s.root}/$own")? { out.push("${s.root}/$own/${file.name}") } }
+    out
+}
+
+fn Shop.mark(s: Shop) -> Sight needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = "${s.work}/$MARK"
+    std.sys.Fs.write(mark, [])?
+    Sight.of(mark)?
+}
+
+@derive(std.Json)
+struct Stock { key: str, calls: Calls, world: bool, traced: bool }
+
+struct Ground { tree: Tree, engine: aion.system.project.Engine, lock: str, kit: Kit, key: str }
+
+fn Shop.stock(s: Shop, pin: str, build: aion.tools.scan.Build) -> Ground needs { aion.tools.pack.Tools, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails {
+    aion.system.project.Refused,
+    std.sys.IoError,
+} {
+    let tree = Tree.read(s.root)?
+    let lock = std.text.from_utf8_lossy(std.sys.Fs.read("${s.root}/${aion.system.project.LOCK}") catch { _ => fail aion.tools.pack.refuse("the project needs a package.lock") })
+    let engine = engine(lock)?
+    let ledger = "${s.work}/$STOCKED"
+    let stock = if standing(ledger, pin) is .Some(known) {
+        std.json.decode<Stock>(known) catch { problem => fail aion.tools.pack.refuse("cannot read the cached build: $problem") }
+    } else {
+        let since = s.mark()?
+        let needed = tree.reach(lock, s.game.libraries())?
+        let seen = [Sight.of(place)? for place in s.places(tree, needed)?]
+        let (result, shelf) = s.fill(tree, needed, engine, lock)?
+        let made = Ledger { key: pin.clone(), result: std.json.encode(result), seen }
+        if made.settled(since) {
+            made.seen.push(shelf)
+            made.keep(ledger)?
+        }
+        result
+    }
+    let kit = s.kit(stock.calls)
+    let key = stock.key.clone()
+    if stock.world { key.push(s.features(engine, stock.calls, build, stock.traced)?) }
+    Ground { tree, engine, lock, kit, key }
+}
+
+priv fn Shop.fill(s: Shop, tree: Tree, needed: Set<str>, engine: aion.system.project.Engine, lock: str) -> (Stock, Sight) needs { aion.tools.pack.Tools, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails {
+    aion.system.project.Refused,
+    std.sys.IoError,
+} {
+    let source = s.source()
+    std.sys.Fs.make_dir_all(source)?
+    let members = std.sys.Fs.read_text("${s.root}/$WORKSPACE") catch { _ => fail aion.tools.pack.refuse("the project needs a workspace.blood") }
+    let bench = Bench.new(source)
+    let shelves = s.shelves(lock)?
+    let direct: Set<str> = Set.new()
+    let local = staged(lock, needed)
+    let sources = tree.sources(needed)
+    let mirrored: Result<(), std.sys.IoError> = .Ok(())
+    let libraries = [p.name.clone() for p in aion.tools.pack.locked(lock) if p.url != engine.url && needed.contains(p.name)]
+    let calls = s.calls(needed, sources, libraries) { => mirrored = try bench.mirror(s.root, sources, local) }?
+    mirrored?
+    shelves.stage(mut bench, lock, local, mut direct)?
+    let kit = s.kit(calls)
+    let programs = s.programs(engine, kit)
+    for program in programs { for name in aion.tools.pack.declared(program.manifest).needs { direct.insert(name.clone()) } }
+    let folders = [program_folder(p.space) for p in programs]
+    for name in local { folders.push(copied(name)) }
+    bench.put(WORKSPACE, std.bytes.of_str(workspace(members, folders, needed, direct)?))?
+    for program in programs {
+        bench.put("${program_folder(program.space)}/$MANIFEST", std.bytes.of_str(program.manifest))?
+        bench.kept.insert("${program_folder(program.space)}/$PLAYER")
+    }
+    bench.prune("")?
+    s.lock(mut bench, lock)?
+    let shelf = s.folders(kit)?
+    let looks = s.shaded(shelf.clone(), kit)?
+    let font = if s.system is .Web && kit.spoken && !kit.typed { s.page_font(tree.text(needed)?)? } else { "" }
+    for program in s.programs(engine, Kit { computed: looks.computed, traced: looks.traced, ..kit }) {
+        let source = if program.space == SHIPPED || program.space == DEVELOPED { "${program.source}$font" } else { program.source.clone() }
+        bench.put("${program_folder(program.space)}/$PLAYER", std.bytes.of_str(source))?
+    }
+    if s.system is .Web { bench.put(choices(), std.bytes.of_str(Needs { kernels: true, rays: true, meshes: true }.source()))? }
+    (Stock { key: hex(bench.whole), calls, world: needed.contains(FEATURES), traced: looks.traced }, Sight.of(shelf[0])?)
+}
+
+fn Shop.programs(s: Shop, engine: aion.system.project.Engine, kit: Kit) -> Vec<Program> {
+    let programs = s.system.programs(s.game, engine, kit)
+    for build in [aion.tools.scan.Build.Production, .Dev] { programs.push(fitter(s.game, engine, build, kit)) }
+    programs
+}
+
+fn Shop.shaded(s: Shop, move shelf: Vec<str>, kit: Kit) -> Shaded needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.system.project.Refused } {
+    try {
+        let (shaders, spaces) = s.shaders(shelf, kit)?.open()?
+        s.fit(shaders, spaces)?
+    } catch {
+        aion.system.project.Refused { reason } => fail aion.tools.pack.refuse(reason)
+        aion.scene.shade.Error { path, line, column, message } => fail aion.tools.pack.refuse(aion.scene.shade.Error { path, line, column, message }.text())
+        problem => fail aion.tools.pack.refuse("$problem")
+    }
+}
+
+priv fn Shop.lock(s: Shop, mut bench: Bench, base: str) needs { aion.tools.pack.Tools, std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    bench.manifests.update(base)
+    let asked = hex(bench.manifests)
+    let record = "${s.work}/$LOCKED"
+    let known = same(record, asked)?
+    if !known {
+        std.sys.Fs.write(record, [])?
+        std.sys.Fs.write("${s.source()}/${aion.system.project.LOCK}", std.bytes.of_str(base))?
+    }
+    let _ = aion.tools.pack.Tools.run(COMPILER, ["pkg", if known { "fetch" } else { "lock" }], s.source())?
+    if !known { std.sys.Fs.write(record, std.bytes.of_str(asked))? }
+    bench.whole.update(std.sys.Fs.read("${s.source()}/${aion.system.project.LOCK}")?)
+}
+
+fn settled<T>(move done: Result<T, std.sys.IoError>) -> T fails { aion.system.project.Refused } {
+    match move done { .Ok(made) => move made, .Err(problem) => fail aion.tools.pack.refuse("$problem") }
+}
+
+fn Shop.compile(s: Shop, words: [str]) needs { aion.tools.pack.Tools } fails { aion.system.project.Refused } {
+    let _ = aion.tools.pack.Tools.run_quietly(COMPILER, words, s.source())?
+}
+
+fn Shop.make(s: Shop, entry: str, flags: [str], stock: str, out: str) needs { aion.tools.pack.Tools, std.sys.Fs } fails { aion.system.project.Refused } {
+    let words: Vec<str> = ["build", entry.clone()]
+    for flag in flags { words.push(flag.clone()) }
+    words.append_move(["--db", "$out.$RECORDS", "-o", out.clone()])
+    let key = "$stock ${std.text.join(words, " ")}"
+    if standing("$out.$MADE", key) is .Some(_) { return }
+    s.system.check_clang(s.clang)?
+    s.compile(words)?
+    settled(try Ledger { key, result: "", seen: [settled(try Sight.of(out))?] }.keep("$out.$MADE"))?
+}
+
+fn open(start: str, pin: str) -> aion.system.project.Project
+    needs { aion.system.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { aion.system.project.Refused }
+{
+    let project = aion.system.project.Project.discover(start, pin)?
+    if pin.len() != 40 || !std.bytes.of_str(pin).all({ c => std.enc.hex_nibble(c).is_some() }) { fail aion.tools.pack.refuse("use a pinned Aionios toolchain") }
+    project
+}
+
+pub fn site(project: aion.system.project.Project, out: Option<str>, pin: str, build: aion.tools.scan.Build, records: Records) -> str
+    needs { Machine, std.tasks.Tasks }
+    fails { aion.system.project.Refused, std.sys.IoError }
+{
+    let shop = Shop.prepare(project, .Web, pin)?
+    std.sys.Fs.with_lock("${shop.work}/$LOCK", .Exclusive) {
+        let asked = out ?? "${shop.work}/${if build is .Production { "player" } else { "dev" }}"
+        let place = destination(project.root, shop.work, std.path.join(std.sys.Fs.resolve(".")?, asked))?
+        let ground = shop.stock(pin, build)?
+        let stock = ground.key.clone()
+        if build is .Production { aion.tools.pack.separate(shop.source(), SHIPPED)? }
+        let seen: Vec<Sight> = []
+        let licenses = shop.licenses(ground, build, mut seen)?
+        let room = shop.room(records)
+        shop.sweep(records)
+        defer shop.sweep(records)
+        std.sys.Fs.make_dir_all(room)?
+        let module = "$room/${if build is .Production { "game" } else { "game-dev" }}.wasm"
+        let flags: Vec<str> = ["--target", TARGET, "--emit", "cdylib", "--release"]
+        if build is .Production { flags.append_move(["--lto", "full"]) }
+        let needs = shop.needs(ground.kit, build, stock)?
+        if build is .Production { stock = "${shop.choices(needs)?}$stock" }
+        shop.system.step("Compiling WebAssembly and shaders")
+        let (made, chosen) = all {
+            try shop.make(space(build), flags.view_of(), stock, module)
+            try shop.chosen(ground, build, needs.names)
+        }
+        made?
+        let (shaders, wants) = chosen?
+        shop.system.step("Packaging website")
+        let texts = shaders.packed(wants) catch { problem => fail aion.tools.pack.refuse(problem.text()) }
+        let lists: Option<str> = if build is .Production && std.sys.Fs.exists(shop.lists(build))? { .Some(shop.lists(build)) } else { .None }
+        Release { game: shop.game.clone(), files: shop.files.clone(), module, texts, build, engine: pin.clone(), sounded: ground.kit.sounded, traced: ground.kit.hearing is .Traced, saves: ground.kit.saves, licenses, lists }.publish(place, out.is_some())?
+        place
+    }?
+}
