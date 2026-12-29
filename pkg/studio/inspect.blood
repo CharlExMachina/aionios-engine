@@ -1,0 +1,136 @@
+namespace aion.studio.debug
+
+@derive(std.Json)
+struct Listed {
+    ok: bool = true
+    scenes: Vec<aion.core.engine.capture.Playable>
+    views: Vec<str>
+    view: str
+}
+
+@derive(std.Json)
+struct Selected {
+    ok: bool = true
+    view: str
+    tick: u64
+}
+
+@derive(std.Json)
+priv struct FrameStats {
+    priv ok: bool = true
+    priv tick: u64
+    priv view: str
+    @std.Json(flatten: true)
+    priv stats: aion.desktop.inspect.Stats
+}
+
+@derive(std.Json)
+priv struct Pixel {
+    priv ok: bool = true
+    priv tick: u64
+    priv view: str
+    priv at: Vec<u64>
+    priv linear: Vec<f32>
+    priv luminance: f32
+    priv reason: str
+}
+
+@derive(std.Json)
+priv struct Comparison {
+    priv ok: bool = true
+    priv tick: u64
+    priv a: str
+    priv b: str
+    priv mode: str
+    priv maximum: f32
+    priv at: Vec<u64>
+    priv still: str
+}
+
+fn chosen(request: std.json.Value, key: str, fallback: aion.core.engine.inspect.View) -> aion.core.engine.inspect.View fails { aion.core.Error } {
+    if request.get_view(key).is_none() { return fallback }
+    let .Some(name) = text(request, key) else { fail refuse("$key must be a view name") }
+    let .Some(view) = aion.core.engine.inspect.View.parse(name) else { fail refuse("unknown view $name. Use list for available views") }
+    require(view.available(), "$name is unavailable in this build")?
+    view
+}
+
+priv fn pixel(light: aion.core.engine.capture.Light, request: std.json.Value, view: aion.core.engine.inspect.View, tick: u64) -> aion.core.engine.json.Canonical fails { aion.core.Error } {
+    let at: Vec<u64> = part(request, "at")?
+    require(at.len() == 2 && at[0] < light.width && at[1] < light.height, "probe needs at [x,y] inside ${light.width}x${light.height}")?
+    let rgb = light.color(at[0], at[1])
+    let y = rgb[0].to_f32() * 0.2126 + rgb[1].to_f32() * 0.7152 + rgb[2].to_f32() * 0.0722
+    let reason = if y > 1.0 { "The resolved pixel is brighter than reference white." }
+        else if y <= 0.0 { "No light reaches this pixel in the resolved image." }
+        else if y < 0.18 { "The resolved pixel is darker than middle gray." }
+        else { "The resolved pixel is between middle gray and reference white." }
+    canonical(Pixel { tick, view: view.name(), at, linear: [value.to_f32() for value in rgb], luminance: y, reason })?
+}
+
+priv fn compare(a: Surface, mut b: Surface, left: aion.core.engine.inspect.View, right: aion.core.engine.inspect.View, mode: str, tick: u64) -> aion.core.engine.json.Canonical needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.core.Error } {
+    let (maximum, where) = (0.0f32, 0u64)
+    let width = a.width.to_u64()
+    for i in 0..width * a.height.to_u64() {
+        for c in 0u64..3 {
+            let at = i * 8 + c * 2
+            let before = std.bytes.load_u16_le(a.halves, at)
+            let after = std.bytes.load_u16_le(b.halves, at)
+            let delta = (std.f16.from_bits(before).to_f32() - std.f16.from_bits(after).to_f32()).abs()
+            if delta > maximum {
+                maximum = delta
+                where = i
+            }
+            let value = if mode == "difference" { delta.min(65504.0).to_f16().to_bits() }
+                else if i % width == width / 2 { (1.0f32).to_f16().to_bits() }
+                else if i % width < width / 2 { before } else { after }
+            b.halves[at] = (value & 255).to_u8()
+            b.halves[at + 1] = (value >> 8).to_u8()
+        }
+    }
+    let path = still(b.light()?, b.width, b.height)?
+    canonical(Comparison { tick, a: left.name(), b: right.name(), mode: mode.clone(), maximum, at: [where % width, where / width], still: path })?
+}
+
+fn Desk.inspect<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + aion.core.engine.Shown<X>, T: aion.core.engine.Roster<X, R>>(
+    mut d: Desk<R>, scenes: T, stage: X, op: str, request: std.json.Value,
+) -> aion.core.engine.json.Canonical needs {
+    Easel, aion.desktop.screen.Watch, std.sys.Clock, std.sys.Fs, std.sys.Process,
+} fails { aion.core.Error } {
+    let view = chosen(request, if op == "compare" { "a" } else { "view" }, d.panel.view)?
+    let other = if op == "compare" { chosen(request, "b", .Shaded)? } else { view }
+    let mode = text(request, "mode") ?? "split"
+    require(mode == "split" || mode == "difference", "compare mode must be split or difference")?
+    let tick = aion.core.engine.Running.tick(d.run)
+    let picture = Picture.new()
+    picture.direct(aion.core.engine.Kept.history(d.run), tick)
+    let surface = Surface.open<X, R, T>(scenes, d.at, stage, STILL, view)?
+    {
+        defer aion.desktop.screen.Easels.close()
+        let start = std.sys.Clock.now()
+        surface.freeze(mut d.run, stage, mut picture)?
+        let panel = op == "still" && (truth(request, "panel") ?? d.panel.open)
+        if panel || op == "stats" {
+            surface.render(picture, false)?
+            let us = (std.sys.Clock.now() - start) / 1000
+            aion.core.engine.Roster.offer(scenes, d.at, stage) { assets =>
+                d.panel.stats = aion.desktop.inspect.Stats.read(picture.frame, aion.desktop.inspect.meshes(assets), us)
+            }
+            if op == "stats" { return canonical(FrameStats { tick, view: view.name(), stats: d.panel.stats })? }
+            let shown = std.mem.replace(mut d.panel.open, true)
+            let selected = std.mem.replace(mut d.panel.view, view)
+            defer { d.panel.open = shown }
+            defer { d.panel.view = selected }
+            d.panel.draw(mut picture.frame.engine.ink, tick, STILL.width, STILL.height, aion.core.engine.Kept.paused(d.run))?
+        }
+        surface.render(picture, true)?
+    }
+    let light = surface.light()?
+    require(light.finite(), "nonfinite resolved pixel")?
+    if op == "probe" { return pixel(light, request, view, tick)? }
+    if op == "still" { return canonical(Shot { ok: true, view: view.name(), tick, still: still(light, STILL.width, STILL.height)? })? }
+    let b = Surface.open<X, R, T>(scenes, d.at, stage, STILL, other)?
+    defer aion.desktop.screen.Easels.close()
+    b.render(picture, true)?
+    require(b.light()?.finite(), "nonfinite comparison pixel")?
+    compare(surface, mut b, view, other, mode, tick)?
+}

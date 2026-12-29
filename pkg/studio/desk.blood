@@ -4,6 +4,9 @@ const LONGEST_ADVANCE: u64 = 1_000_000
 
 struct Desk<R> {
     run: R
+    demo: bool
+    timeline: Timeline = Timeline {}
+    panel: aion.desktop.inspect.Panel = aion.desktop.inspect.Panel.new()
     at: u64
     bank: aion.core.replay.Digest
     kept: str
@@ -13,6 +16,7 @@ struct Desk<R> {
 
 @derive(std.Json)
 struct Ready {
+    paused: bool
     ok: bool
     @std.Json(flatten: true)
     state: aion.core.engine.State
@@ -20,6 +24,7 @@ struct Ready {
 
 @derive(std.Json)
 struct Advanced {
+    paused: bool
     events: Vec<aion.core.engine.capture.Event>
     ok: bool
     reached: bool
@@ -42,6 +47,7 @@ struct Started {
 
 @derive(std.Json)
 struct Shot {
+    view: str
     ok: bool
     still: str
     tick: u64
@@ -62,7 +68,7 @@ fn truth(request: std.json.Value, key: str) -> Option<bool> {
     value.as_bool()
 }
 
-priv fn part<T: std.Json>(request: std.json.Value, key: str) -> T fails { aion.core.Error } {
+fn part<T: std.Json>(request: std.json.Value, key: str) -> T fails { aion.core.Error } {
     decoded<T>(std.json.encode(request.get(key) ?? .Null))?
 }
 
@@ -117,7 +123,7 @@ fn target(request: std.json.Value, op: str, current: aion.core.engine.capture.Pl
 }
 
 priv fn Desk.ready<X, R: aion.core.engine.Kept<X>>(d: Desk<R>, _stage: X) -> aion.core.engine.json.Canonical fails { aion.core.Error } {
-    canonical(Ready { ok: true, state: aion.core.engine.Kept.state(d.run)? })?
+    canonical(Ready { ok: true, paused: aion.core.engine.Kept.paused(d.run), state: aion.core.engine.Kept.state(d.run)? })?
 }
 
 priv fn rang(cues: [aion.core.Event], event: Option<str>) -> bool {
@@ -125,7 +131,7 @@ priv fn rang(cues: [aion.core.Event], event: Option<str>) -> bool {
     cues.any() { cue => cue.name == name }
 }
 
-priv fn Desk.advance<X, R: aion.core.engine.Running + aion.core.engine.Kept<X>>(
+priv fn Desk.advance<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.core.engine.Shown<X> + aion.core.engine.Kept<X>>(
     mut d: Desk<R>,
     stage: X,
     request: std.json.Value,
@@ -146,10 +152,11 @@ priv fn Desk.advance<X, R: aion.core.engine.Running + aion.core.engine.Kept<X>>(
     let heard = aion.core.engine.Kept.history(d.run).events.len()
     for step in 0..end - tick {
         if step == 1 { commands.clear() }
-        aion.core.engine.Kept.step(mut d.run, stage, commands)?
+        d.timeline.step(mut d.run, stage, commands)?
         if event.is_some() && rang(aion.core.engine.Running.cues(d.run), event) { break }
     }
     canonical(Advanced {
+        paused: aion.core.engine.Kept.paused(d.run),
         events: aion.core.engine.Kept.history(d.run).events[heard..].to_vec(),
         ok: true,
         reached: rang(aion.core.engine.Running.cues(d.run), event),
@@ -176,22 +183,37 @@ priv fn Desk.enter<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + a
     }
     d.reel.follow(d.reel.part(scenes, d.at, stage, d.bank, d.run)?, next)
     d.run = next
+    d.demo = demo
+    d.timeline = Timeline {}
     if at != d.at { d.bank = aion.core.engine.Roster.bank(scenes, at, stage) }
     d.at = at
 }
 
-fn Desk.act<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + aion.core.engine.Shown<X>, T: aion.core.engine.Roster<X, R>>(
+fn Desk.act<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.core.engine.Kept<X> + aion.core.engine.Shown<X>, T: aion.core.engine.Roster<X, R>>(
     mut d: Desk<R>,
     scenes: T,
     stage: X,
     request: std.json.Value,
 ) -> aion.core.engine.json.Canonical needs {
-    Easel, std.sys.Clock, std.sys.Fs, std.sys.Process,
+    Easel, aion.desktop.screen.Watch, std.sys.Clock, std.sys.Fs, std.sys.Process,
 } fails { aion.core.Error } {
     let .Some(op) = text(request, "op") else { fail refuse("missing op") }
     match op {
+        "list" => canonical(Listed {
+            scenes: [aion.core.engine.Roster.info(scenes, i).to_owned() for i in 0..aion.core.engine.Roster.scenes(scenes)],
+            views: [v.name() for v in aion.desktop.inspect.views()],
+            view: d.panel.view.name(),
+        })?,
+        "view" => {
+            d.panel.view = chosen(request, "view", d.panel.view)?
+            canonical(Selected { view: d.panel.view.name(), tick: aion.core.engine.Running.tick(d.run) })?
+        }
+        "rules" => rules(d.run, stage)?,
+        "audio" => audio(d.run, stage)?,
         "camera" | "hud" | "speed" => {
-            aion.core.engine.Kept.mark(mut d.run, action(op, request)?)
+            let mark = action(op, request)?
+            aion.core.engine.Kept.mark(mut d.run, mark.clone())
+            d.timeline.add(aion.core.engine.Running.tick(d.run), .Mark(move mark))
             canonical(Marked { ok: true, tick: aion.core.engine.Running.tick(d.run) })?
         }
         "start" => {
@@ -208,26 +230,32 @@ fn Desk.act<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + aion.cor
             d.enter(scenes, stage, scene, truth(request, "demo") == .Some(true))?
             d.ready(stage)?
         }
+        "pause" => {
+            let paused = if request.get_view("paused").is_some() { part<bool>(request, "paused")? } else { true }
+            let now = moment(d.run)
+            aion.core.engine.Kept.pause(mut d.run, paused, now)?
+            d.timeline.add(aion.core.engine.Running.tick(d.run), .Pause(paused))
+            d.ready(stage)?
+        }
+        "seek" => {
+            let .Some(to) = number(request, "tick") else { fail refuse("seek needs a nonnegative tick") }
+            d.seek(scenes, stage, to)?
+            d.ready(stage)?
+        }
         "input" => {
-            if text(request, "text") is .Some(words) {
-                let part = aion.input.engine.Composition { words, marked: truth(request, "marked") ?? false }
-                aion.core.engine.Kept.input(mut d.run, .Compose(part))?
-            } else if request.get_view("at").is_some() {
-                let at: Vec<f32> = part(request, "at")?
-                require(at.len() == 2, "input needs a pair of coordinates")?
-                for phase in [aion.input.engine.PointerPhase.Down(.Primary), .Up(.Primary)] {
-                    aion.core.engine.Kept.input(mut d.run, .Pointer { id: 0, at: aion.input.engine.WindowFraction { x: at[0], y: at[1] }, phase })?
-                }
-            } else { fail refuse("input needs text or a point at [x,y]") }
+            let input: Input = decoded(std.json.encode(request))?
+            let events = d.timeline.controls.events(input)?
+            if deliver(mut d.run, stage, events)? is .Some(edge) {
+                let at = if edge is .Next { (d.at + 1) % aion.core.engine.Roster.scenes(scenes) } else { d.at }
+                let scene = "${aion.core.engine.Roster.info(scenes, at).identity.scene}"
+                d.enter(scenes, stage, scene, false)?
+            } else { d.timeline.add(aion.core.engine.Running.tick(d.run), .Input(move input)) }
             d.ready(stage)?
         }
         "advance" | "step" => d.advance(stage, request)?,
         "state" | "quit" => d.ready(stage)?,
-        "still" => {
-            let shown = pictured(scenes, d.at, stage, mut d.run, aion.core.engine.Kept.history(d.run).to_owned(), STILL)?
-            canonical(Shot { ok: true, still: shown, tick: aion.core.engine.Running.tick(d.run) })?
-        }
-        other => fail refuse("Unknown drive operation `$other`. Use advance, step, state, input, camera, hud, speed, start, stop, seal, switch, restart, still or quit"),
+        "still" | "probe" | "compare" | "stats" => d.inspect(scenes, stage, op, request)?,
+        other => fail refuse("Unknown drive operation `$other`. Use list, pause, advance, step, seek, state, input, view, probe, stats, still, compare, rules, audio, camera, hud, speed, start, stop, seal, switch, restart or quit"),
     }
 }
 
