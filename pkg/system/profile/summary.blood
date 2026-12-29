@@ -14,6 +14,8 @@ struct Part {
     floor_how: str = "unknown"
     cause: str = "unknown"
     unexplained_us: f64 = 0.0
+    allocations_total: u64 = 0
+    allocated_bytes_total: u64 = 0
     @std.Json(rename: "where")
     source: str
 }
@@ -83,16 +85,62 @@ struct Summary {
     omitted: u64 = 0
 }
 
-priv fn cpu(name: str, source: str, move times: Vec<u64>) -> Part requires times.len() > 0 {
-    times.sort()
+priv struct Samples {
+    part: str
+    kind: str
+    source: str
+    ns: Vec<u64> = []
+    allocations: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn Samples.push(mut s: Samples, ns: u64, allocations: u64, bytes: u64) {
+    s.ns.push(ns)
+    s.allocations += allocations
+    s.bytes += bytes
+}
+
+priv fn Samples.row(move s: Samples) -> Part requires s.ns.len() > 0 {
+    s.ns.sort()
+    let middle = (percentile_ms(s.ns, 0.5) ?? 0.0) * 1000.0
+    let unknown = s.part == "unexplained"
     Part {
-        part: name.clone()
-        kind: "cpu"
-        median_us: (percentile_ms(times, 0.5) ?? 0.0) * 1000.0
-        p95_us: (percentile_ms(times, 0.95) ?? 0.0) * 1000.0
-        worst_us: times[times.len() - 1].to_f64() / 1000.0
-        source: source.clone()
+        part: s.part
+        kind: s.kind
+        median_us: middle
+        p95_us: (percentile_ms(s.ns, 0.95) ?? 0.0) * 1000.0
+        worst_us: s.ns[s.ns.len() - 1].to_f64() / 1000.0
+        source: s.source
+        cause: if unknown { "outside measured spans" } else { "unknown" }
+        unexplained_us: if unknown { middle } else { 0.0 }
+        allocations_total: s.allocations
+        allocated_bytes_total: s.bytes
     }
+}
+
+priv fn measure_frame(frame: std.json.Value, mut rest: Samples, mut groups: Vec<Samples>) {
+    let .Some(work) = number(frame, "cpuNs") else { return }
+    let count = number(frame, "allocations") ?? 0
+    let size = number(frame, "allocationBytes") ?? 0
+    if frame.get_view("spans") is .Some(spans) {
+        for i in 0..spans.len() {
+            let .Some(span) = spans.at_view(i) else { continue }
+            let .Some(part) = field(span, "part") else { continue }
+            if part == "unexplained" { continue }
+            let .Some(ns) = number(span, "ns") else { continue }
+            let kind = field(span, "kind") ?? "cpu"
+            let source = field(span, "where") ?? ""
+            let allocations = number(span, "allocations") ?? 0
+            let bytes = number(span, "bytes") ?? 0
+            let at = groups.find_index({ s => s.part == part && s.source == source && s.kind == kind }) ?? groups.len()
+            if at == groups.len() { groups.push(Samples { part, kind: kind.clone(), source }) }
+            groups[at].push(ns, allocations, bytes)
+            if kind == "cpu" { work = work.saturating_sub(ns) }
+            count = count.saturating_sub(allocations)
+            size = size.saturating_sub(bytes)
+        }
+    }
+    rest.push(work, count, size)
 }
 
 priv fn submissions(context: std.json.Value) -> Option<view std.json.Value> {
@@ -107,7 +155,8 @@ priv fn submissions(context: std.json.Value) -> Option<view std.json.Value> {
 fn Analysis.parts(a: Analysis) -> (Vec<Part>, Vec<Residency>) {
     let memory: Vec<Residency> = []
     let rows: Vec<Part> = []
-    let (steps, presents, rest): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let groups: Vec<Samples> = []
+    let rest = Samples { part: "unexplained", kind: "cpu", source: "" }
     for section in a.sections {
         let .Some(context) = section.context else { continue }
         let .Some(frames) = submissions(context.value) else { continue }
@@ -116,22 +165,11 @@ fn Analysis.parts(a: Analysis) -> (Vec<Part>, Vec<Residency>) {
             if number(frame, "submission") is .Some(id) {
                 for item in holdings(frame) { observe(mut memory, id, item) }
             }
-            let .Some(work) = number(frame, "cpuNs") else { continue }
-            let step = number(frame, "stepNs")
-            let present = number(frame, "presentNs")
-            if step is .Some(ns) { steps.push(ns) }
-            if present is .Some(ns) { presents.push(ns) }
-            rest.push(work.saturating_sub(step ?? 0).saturating_sub(present ?? 0))
+            measure_frame(frame, mut rest, mut groups)
         }
     }
-    if !rest.is_empty() {
-        let item = cpu("unexplained", "", move rest)
-        item.cause = "outside measured spans"
-        item.unexplained_us = item.median_us
-        rows.push(move item)
-    }
-    if !steps.is_empty() { rows.push(cpu("rules", "pkg/studio/profile.blood:194", move steps)) }
-    if !presents.is_empty() { rows.push(cpu("present", "pkg/desktop/player/show.blood:615", move presents)) }
+    if !rest.ns.is_empty() { rows.push(rest.row()) }
+    for group in move groups { if !group.ns.is_empty() { rows.push(group.row()) } }
     for section in a.sections {
         let .Some(middle) = section.gpu_ms.p50 else { continue }
         rows.push(Part {
