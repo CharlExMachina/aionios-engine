@@ -44,15 +44,6 @@ pub const MOST_IN_GROUP: u32 = 256
 priv const MOST_GROUPS: u32 = 65535
 pub const MOST_LISTS: u64 = 8
 pub const MOST_CANVASES: u64 = 4
-pub const LEVELLED: u32 = 65536
-
-pub fn picture_in(named: u32) -> u32 { named % LEVELLED }
-
-pub fn level_in(named: u32) -> u32 { if named < LEVELLED { 0 } else { named / LEVELLED - 1 } }
-
-pub fn base(c: aion.core.render.StorageTexture) -> u32 { picture_in(c.render_target) }
-
-pub fn level(c: aion.core.render.StorageTexture) -> u32 { level_in(c.render_target) }
 
 pub fn computes(l: aion.core.render.Graph) -> bool { !l.kernels.is_empty() || l.taa_route is .Some(route) && !route.kernels.is_empty() }
 
@@ -85,9 +76,9 @@ pub fn groups(k: aion.core.render.Kernel, threads: (u32, u32)) -> (u32, u32) { (
 pub fn threads(k: aion.core.render.Kernel, grid: aion.core.render.Grid, render_targets: [aion.core.render.Target], screen: (u32, u32)) -> (u32, u32) {
     let level: u32 = 0
     for storage_texture in k.storage_textures {
-        let count = render_targets[aion.core.engine.base(storage_texture).to_u64()].levels(screen)
-        if aion.core.engine.level(storage_texture) >= count || k.textures.any({ texture => texture.step() is .Some((render_target, read)) && render_target == aion.core.engine.base(storage_texture) && read >= count }) { return (0, 0) }
-        if grid == .RenderTarget(aion.core.engine.base(storage_texture)) { level = aion.core.engine.level(storage_texture) }
+        let count = render_targets[storage_texture.render_target.to_u64()].levels(screen)
+        if storage_texture.level >= count || k.textures.any({ texture => texture.from is .MipLevel { render_target, level: read } && render_target == storage_texture.render_target && read >= count }) { return (0, 0) }
+        if grid == .RenderTarget(storage_texture.render_target) { level = storage_texture.level }
     }
     match grid {
         .Threads { x: wide, y: high } => (wide, high)
@@ -99,15 +90,11 @@ pub fn threads(k: aion.core.render.Kernel, grid: aion.core.render.Grid, render_t
     }
 }
 
-pub fn kernel_steps(k: aion.core.render.Kernel) -> Vec<Option<(u32, u32)>> { [texture.step() for texture in k.textures] }
+pub fn sees(k: aion.core.render.Kernel, render_target: u32) -> bool { k.textures.any({ texture => texture.from is .RenderTarget(i) | .MipLevel { render_target: i, .. } && i == render_target }) }
 
-pub fn pieces(k: aion.core.render.Kernel) -> Vec<aion.core.render.TextureBinding> { [aion.core.render.TextureBinding { from: if texture.from is .RenderTarget(i) { .RenderTarget(picture_in(i)) } else { texture.from }, ..texture.clone() } for texture in k.textures] }
+pub fn climbs_on(k: aion.core.render.Kernel, render_target: u32) -> bool { k.textures.any({ texture => texture.from is .MipLevel { render_target: from, .. } && from == render_target }) }
 
-pub fn sees(k: aion.core.render.Kernel, render_target: u32) -> bool { k.textures.any({ texture => texture.from is .RenderTarget(i) && picture_in(i) == render_target }) }
-
-pub fn climbs_on(k: aion.core.render.Kernel, render_target: u32) -> bool { k.textures.any({ texture => texture.step() is .Some((from, _)) && from == render_target }) }
-
-pub fn paints(k: aion.core.render.Kernel, render_target: u32) -> bool { k.storage_textures.any({ storage_texture => aion.core.engine.base(storage_texture) == render_target }) }
+pub fn paints(k: aion.core.render.Kernel, render_target: u32) -> bool { k.storage_textures.any({ storage_texture => storage_texture.render_target == render_target }) }
 
 priv fn climbs(render_targets: [aion.core.render.Target], kernels: [aion.core.render.Kernel], render_target: u32) -> bool { render_targets[render_target.to_u64()].extra_mip_levels > 0 && kernels.any({ kernel => paints(kernel, render_target) }) }
 
@@ -129,28 +116,29 @@ pub fn doubled(slots: Vec<u64>) -> Option<u64> {
     .None
 }
 
-fn Outline.launches(o: Outline, f: aion.core.Frame) needs { Kernels } fails { aion.core.Error } {
-    if !Kernels.are_kept() { return }
+fn Outline.launches(o: Outline, f: aion.core.Frame) -> Option<str> needs { Kernels } {
+    if !Kernels.are_kept() { return .None }
     for each in o.turning {
-        if !f.engine.launches.any({ launch => each.kernels.contains(launch.kernel) }) { fail aion.core.Error { reason: "Nothing writes render target ${each.render_target} in this frame, and it keeps the one of the frame before. Run a kernel that writes it in every frame" } }
+        if !f.engine.launches.any({ launch => each.kernels.contains(launch.kernel) }) { return .Some("Nothing writes render target ${each.render_target} in this frame, and it keeps the one of the frame before. Run a kernel that writes it in every frame") }
     }
     let last: u32 = 0
     for i in 0..f.engine.launches.len() {
         let launch = f.engine.launches[i]
-        let drill = o.drills.get_cloned(launch.kernel.to_u64()) ?? fail stray("run", i, "Choose a kernel in `Graph.kernels`")
-        if launch.kernel < last { fail aion.core.Error { reason: "Run $i uses kernel ${launch.kernel} after kernel $last. Run kernels in `Graph.kernels` order" } }
-        if !o.lays(drill.blocks, launch.blocks, f) { fail stray("run", i, "Supply one row offset per binding in `Kernel.uniforms` with enough rows for each") }
-        if drill.mesh != launch.mesh.is_some() { fail stray("run", i, "Pass `mesh` exactly when `Kernel.mesh` is set") }
-        if launch.mesh is .Some(mesh) && mesh.to_u64() >= o.joints.len() { fail stray("run", i, "Choose an existing `mesh`") }
+        let drill = o.drills.get_cloned(launch.kernel.to_u64()) ?? return stray("run", i, "Choose a kernel in `Graph.kernels`")
+        if launch.kernel < last { return .Some("Run $i uses kernel ${launch.kernel} after kernel $last. Run kernels in `Graph.kernels` order") }
+        if !o.lays(drill.blocks, launch.blocks, f) { return stray("run", i, "Supply one row offset per binding in `Kernel.uniforms` with enough rows for each") }
+        if drill.mesh != launch.mesh.is_some() { return stray("run", i, "Pass `mesh` exactly when `Kernel.mesh` is set") }
+        if launch.mesh is .Some(mesh) && mesh.to_u64() >= o.joints.len() { return stray("run", i, "Choose an existing `mesh`") }
         last = launch.kernel
         match launch.grid {
             .Threads { x: wide, y: high } => if parts(wide, drill.group[0]) > MOST_GROUPS || parts(high, drill.group[1]) > MOST_GROUPS {
-                fail aion.core.Error { reason: "Run $i of the frame asks for $wide times $high threads in groups of ${drill.group[0]} times ${drill.group[1]}. A side holds at most $MOST_GROUPS groups: use both sides, or bigger groups" }
+                return .Some("Run $i of the frame asks for $wide times $high threads in groups of ${drill.group[0]} times ${drill.group[1]}. A side holds at most $MOST_GROUPS groups: use both sides, or bigger groups")
             }
-            .Indirect(arguments) => if !o.has_room(arguments.buffer, arguments.first_word.to_u64() + 3, f) { fail stray("run", i, "Choose an indirect argument buffer with three words starting at `first_word`") }
-            .RenderTarget(render_target) => if render_target >= LEVELLED { fail aion.core.Error { reason: "Run $i of the frame covers level ${level_in(render_target)} of render target ${picture_in(render_target)}. Name the render target alone: the run covers the level that its kernel writes" } } else if render_target.to_u64() >= o.render_targets.len() { fail aion.core.Error { reason: "Run $i of the frame covers render target $render_target, and the render graph has ${o.render_targets.len()}" } }
+            .Indirect(arguments) => if !o.has_room(arguments.buffer, arguments.first_word.to_u64() + 3, f) { return stray("run", i, "Choose an indirect argument buffer with three words starting at `first_word`") }
+            .RenderTarget(render_target) => if render_target.to_u64() >= o.render_targets.len() { return .Some("Run $i of the frame covers render target $render_target, and the render graph has ${o.render_targets.len()}") }
         }
     }
+    .None
 }
 
 fn Outline.lays(o: Outline, wanted: aion.core.render.Span, given: aion.core.render.Span, f: aion.core.Frame) -> bool {
