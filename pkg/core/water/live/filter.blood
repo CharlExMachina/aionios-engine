@@ -1,0 +1,186 @@
+namespace aion.core.engine.water
+
+struct Axis {
+    priv slope: Vec<f32>
+    priv force: Vec<f32>
+}
+
+fn Axis.new(g: Grid) -> Axis { Axis { slope: g.field(), force: g.field() } }
+
+struct Filter {
+    priv rest: Vec<f32>
+    priv levels: Vec<Layer>
+    priv row: Vec<f32>
+}
+
+priv struct Layer {
+    priv grid: Grid
+    priv weight: Vec<f32>
+    priv value: Vec<f32>
+}
+
+priv const WEIGHTS: [[f32; 6]; 12] = [
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.5, 0.0189, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 0.2185, 0.0, 0.0, 0.0, 0.0],
+    [1.5, 0.4218, 0.0, 0.0, 0.0, 0.0],
+    [2.0, 0.5422, 0.0231, 0.007, 0.0, 0.0],
+    [3.0, 0.4861, 0.2348, 0.0, 0.0, 0.0],
+    [4.0, 0.3831, 0.3673, 0.0414, 0.0, 0.0],
+    [6.0, 0.2518, 0.3852, 0.2234, 0.0, 0.0],
+    [8.0, 0.1888, 0.3075, 0.3677, 0.0296, 0.0017],
+    [10.0, 0.15163, 0.24497, 0.40619, 0.11354, 0.0],
+    [16.0, 0.0954, 0.1505, 0.3157, 0.3511, 0.0353],
+]
+
+priv fn thickness(depth: f32, cell: f32, level: u64) -> f32 {
+    let h = (depth / cell).min(16.0)
+    let j = 1u64
+    while WEIGHTS[j][0] < h { j += 1 }
+    let a = WEIGHTS[j - 1]
+    let b = WEIGHTS[j]
+    let t = (h - a[0]) / (b[0] - a[0])
+    cell * ((1.0 - t) * a[0] * a[level] + t * b[0] * b[level])
+}
+
+priv fn Grid.coarse(g: Grid) -> Grid {
+    Grid { width: g.width / 2, height: std.num.max(g.height / 2, 1), wall: g.wall / 2, wall_rows: g.wall_rows / 2 }
+}
+
+fn Filter.new(grid: Grid, cell: f32, level: f32, bed: [f32]) -> Filter {
+    let depth = [(level - b).max(0.0) for b in bed]
+    let fine = grid
+    let levels: Vec<Layer> = []
+    for l in 1u64..=5 {
+        let g = fine.coarse()
+        let weight = g.field()
+        let shallow = g.field()
+        for y in 0..g.height {
+            let i = g.row(y)
+            let a = fine.row(2 * y)
+            let b = fine.row(2 * y + 1)
+            for x in 0..g.width {
+                let j = 2 * x
+                let d = depth[a + j].min(depth[a + j + 1]).min(depth[b + j]).min(depth[b + j + 1])
+                shallow[i + x] = d
+                weight[i + x] = thickness(d, cell, l)
+            }
+            g.wrap(mut weight, i)
+        }
+        levels.push(Layer { grid: g, value: weight.clone(), weight })
+        depth = move shallow
+        fine = g
+    }
+    let rest = grid.field()
+    let row: Vec<f32> = Vec.filled(grid.width + 8, 0.0)
+    rise(grid, mut levels, mut rest, mut row, 1.0)
+    Filter { rest, levels, row }
+}
+
+fn Filter.apply(mut f: Filter, grid: Grid, mut axis: Axis, sign: f32) {
+    let fine = grid
+    for l in 0..f.levels.len() {
+        let value = std.mem.take(mut f.levels[l].value)
+        if l == 0 { fine.reduce(axis.slope, mut value, mut f.row, sign) }
+        else { fine.reduce(f.levels[l - 1].value, mut value, mut f.row, sign) }
+        f.levels[l].value = move value
+        fine = f.levels[l].grid
+    }
+    for layer in mut f.levels {
+        for k in 0..layer.value.len() / 4 {
+            let i = k * 4
+            let p = four(layer.value, i) * four(layer.weight, i)
+            put(mut layer.value, i, p)
+        }
+    }
+    rise(grid, mut f.levels, mut axis.force, mut f.row, sign)
+}
+
+priv fn rise(grid: Grid, mut levels: [Layer], mut out: [f32], mut row: [f32], sign: f32) {
+    let l = levels.len - 1
+    while l > 0 {
+        let value = std.mem.take(mut levels[l - 1].value)
+        levels[l - 1].grid.lift(levels[l].value, mut value, mut row, sign, .Add)
+        levels[l - 1].value = move value
+        l -= 1
+    }
+    grid.lift(levels[0].value, mut out, mut row, sign, .Set)
+}
+
+@inline(always)
+priv fn halves(a: simd<f32, 4>, b: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let l = std.simd.f32x4.to_array(a)
+    let r = std.simd.f32x4.to_array(b)
+    (std.simd.f32x4.from_array([l[0], l[2], r[0], r[2]]), std.simd.f32x4.from_array([l[1], l[3], r[1], r[3]]))
+}
+
+priv fn Grid.reduce(g: Grid, field: [f32], mut out: [f32], mut row: [f32], sign: f32) {
+    let coarse = g.coarse()
+    for y in 0..coarse.height {
+        let i = coarse.row(y)
+        let r = 2 * y + g.height * 2
+        let (a, b, c) = (g.row(r - 2) - 4, g.row(r - 1) - 4, g.row(r) - 4)
+        let (d, e, f) = (g.row(r + 1) - 4, g.row(r + 2) - 4, g.row(r + 3) - 4)
+        for k in 0..g.width / 4 + 2 {
+            let j = k * 4
+            let outer = four(field, a + j) + four(field, f + j)
+            let middle = four(field, b + j) + four(field, e + j)
+            let inner = four(field, c + j) + four(field, d + j)
+            put(mut row, j, outer + middle * 3.0 + inner * 4.0)
+        }
+        for k in 0..coarse.width / 4 {
+            let j = k * 8 + 4
+            let (a, b) = halves(four(row, j - 2), four(row, j + 2))
+            let (c, d) = halves(four(row, j), four(row, j + 4))
+            let (e, f) = halves(four(row, j + 2), four(row, j + 6))
+            put(mut out, i + k * 4, ((a + f) + (b + e) * 3.0 + (c + d) * 4.0) * (1.0 / 256.0))
+        }
+        if y < coarse.wall_rows {
+            let w = g.wall + 4
+            let j = i + coarse.wall
+            out[j - 1] = (row[w - 4] + sign * row[w - 2] + 3.0 * (row[w - 3] + sign * row[w - 1]) + 4.0 * (row[w - 2] + row[w - 1])) / 256.0
+            out[j] = (sign * row[w + 1] + row[w + 3] + 3.0 * (sign * row[w] + row[w + 2]) + 4.0 * (row[w] + row[w + 1])) / 256.0
+        }
+        coarse.wrap(mut out, i)
+    }
+}
+
+@derive(Copy)
+priv enum Blend { Set, Add }
+
+@inline(always)
+priv fn store(mut out: [f32], i: u64, v: simd<f32, 4>, blend: Blend) {
+    let result = if blend is .Add { four(out, i) + v } else { v }
+    put(mut out, i, result)
+}
+
+priv fn Grid.lift(g: Grid, field: [f32], mut out: [f32], mut row: [f32], sign: f32, blend: Blend) {
+    let coarse = g.coarse()
+    for y in 0..g.height {
+        let i = g.row(y)
+        let r = y / 2 + coarse.height
+        let (a, c) = if y & 1 == 0 { (coarse.row(r + 1), coarse.row(r - 1)) } else { (coarse.row(r - 1), coarse.row(r + 1)) }
+        let b = coarse.row(r)
+        for k in 0..coarse.width / 4 + 2 {
+            let j = k * 4
+            put(mut row, j, four(field, a - 4 + j) + four(field, b - 4 + j) * 4.0 + four(field, c - 4 + j) * 3.0)
+        }
+        for k in 0..coarse.width / 4 {
+            let j = k * 4 + 4
+            let left = four(row, j - 1)
+            let center = four(row, j) * 4.0
+            let right = four(row, j + 1)
+            if y < g.wall_rows {
+                let w = coarse.wall + 4
+                if j == w { left = std.simd.f32x4.from_array([sign * row[w], row[w], row[w + 1], row[w + 2]]) }
+                if j + 4 == w { right = std.simd.f32x4.from_array([row[w - 3], row[w - 2], row[w - 1], sign * row[w - 1]]) }
+            }
+            let even = std.simd.f32x4.to_array((right + center + left * 3.0) * (1.0 / 64.0))
+            let odd = std.simd.f32x4.to_array((left + center + right * 3.0) * (1.0 / 64.0))
+            store(mut out, i + k * 8, std.simd.f32x4.from_array([even[0], odd[0], even[1], odd[1]]), blend)
+            store(mut out, i + k * 8 + 4, std.simd.f32x4.from_array([even[2], odd[2], even[3], odd[3]]), blend)
+        }
+        if blend is .Add { g.wrap(mut out, i) }
+    }
+}
