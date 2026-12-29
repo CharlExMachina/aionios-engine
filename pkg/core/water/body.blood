@@ -1,0 +1,250 @@
+namespace aion.core
+
+@derive(Copy, Eq)
+pub enum BodyShape {
+    Box([Fx; 3])
+    Ball(Fx)
+    Capsule([Fx; 2])
+}
+
+@derive(Copy, Eq, bind.Pack, std.Json)
+pub struct Rotation {
+    pub x: Fx = Fx.ZERO
+    pub y: Fx = Fx.ZERO
+    pub z: Fx = Fx.ZERO
+    pub w: Fx = Fx.ONE
+}
+
+@derive(Eq, bind.Pack, std.Json)
+pub struct Body {
+    pub shape: BodyShape
+    pub mass: Fx = Fx.ZERO
+    pub place: Vec3 = Vec3.ZERO
+    pub speed: Vec3 = Vec3.ZERO
+    pub turn: Rotation = Rotation {}
+    pub spin: Vec3 = Vec3.ZERO
+    pub force: Vec3 = Vec3.ZERO
+}
+
+pub fn Body.push(mut b: Body, force: Vec3) fails { Halt } {
+    b.force = b.force.add(force) catch { e => fail Halt { reason: "Cannot add a force to the body due to ${e.message()}" } }
+}
+
+priv const GRAVITY: f64 = aion.core.shaders.water.GRAVITY.to_f64()
+priv const WATER_DENSITY: f64 = aion.core.shaders.water.DENSITY.to_f64()
+
+priv struct Hull {
+    priv size: linear.DVec3
+    priv volume: f64
+    priv inertia: linear.DVec3
+    priv resistance: linear.DVec3
+}
+
+priv fn hull_of(shape: BodyShape) -> Hull fails { Halt } {
+    let size = match shape {
+        .Ball(radius) => linear.DVec3 { x: 2.0 * radius.to_f64(), y: 2.0 * radius.to_f64(), z: 2.0 * radius.to_f64() }
+        .Box(d) => linear.DVec3 { x: d[0].to_f64(), y: d[1].to_f64(), z: d[2].to_f64() }
+        .Capsule(d) => linear.DVec3 { x: d[1].to_f64(), y: 2.0 * d[0].to_f64(), z: 2.0 * d[0].to_f64() }
+    }
+    let (x, y, z) = (size.x, size.y, size.z)
+    if !(x > 0.0 && y > 0.0 && z > 0.0) {
+        fail Halt { reason: "A body's dimensions must be positive" }
+    }
+    if shape is .Box(_) {
+        return Hull {
+            size
+            volume: x * y * z
+            inertia: linear.DVec3 { x: y * y + z * z, y: x * x + z * z, z: x * x + y * y }.scale(1.0 / 12.0)
+            resistance: linear.DVec3 { x: y * z, y: x * z, z: x * y }.scale(1.05)
+        }
+    }
+    if x < y { fail Halt { reason: "A capsule's length must include both rounded ends" } }
+    let r = y * 0.5
+    let length = x - y
+    let disk = std.f64.PI * r * r
+    let volume = disk * (length + 4.0 / 3.0 * r)
+    let tube = disk * length / volume
+    let axial = (0.4 + 0.1 * tube) * r * r
+    let across = tube * (length * length / 12.0 + r * r * 0.25)
+        + (1.0 - tube) * (0.4 * r * r + length * (length * 0.25 + 0.375 * r))
+    let broadside = 0.47 * disk + y * length
+    Hull {
+        size
+        volume
+        inertia: linear.DVec3 { x: axial, y: across, z: across }
+        resistance: linear.DVec3 { x: 0.47 * disk, y: broadside, z: broadside }
+    }
+}
+
+@derive(Copy)
+priv struct WaterPlane {
+    priv level: f64 = 0.0
+    priv gradient: linear.DVec3 = linear.DVec3.Y
+    priv flow: linear.DVec3 = linear.DVec3.ZERO
+    priv wet: bool = true
+}
+
+priv struct Load {
+    priv volume: f64 = 0.0
+    priv area: f64 = 0.0
+    priv lift: linear.DVec3 = linear.DVec3.ZERO
+    priv torque: linear.DVec3 = linear.DVec3.ZERO
+    priv flow: linear.DVec3 = linear.DVec3.ZERO
+}
+
+priv fn pressure(shape: BodyShape, hull: Hull, at: linear.DVec3, turn: linear.DQuat, time: f64,
+    sample: (linear.DVec3, f64) -> WaterPlane) -> Load {
+    let load = Load {}
+    let size = hull.size
+    let (long, wide) = (linear.DVec3.ZERO, linear.DVec3.ZERO)
+    let sections = 1u64
+    if shape is .Box(_) {
+        let lengths = size.to_array()
+        let (i, j, k) = (0u64, 1u64, 2u64)
+        if lengths[i] < lengths[j] { std.mem.swap(mut i, mut j) }
+        if lengths[j] < lengths[k] { std.mem.swap(mut j, mut k) }
+        if lengths[i] < lengths[j] { std.mem.swap(mut i, mut j) }
+        lengths[i] *= 0.25
+        lengths[j] *= 0.5
+        size = linear.DVec3.from_array(lengths)
+        let axes = [linear.DVec3.X, linear.DVec3.Y, linear.DVec3.Z]
+        long = axes[i].scale(lengths[i])
+        wide = axes[j].scale(lengths[j])
+        sections = 8
+    }
+    for i in 0..sections {
+        let arm = long.scale((i / 2).to_f64() - 1.5).add(wide.scale((i % 2).to_f64() - 0.5))
+        let center = at.add(turn.mul_vec3(arm))
+        let water = sample(center, time)
+        if !water.wet { continue }
+        let normal = turn.inverse().mul_vec3(water.gradient)
+        let inverse = 1.0 / normal.length()
+        let up = normal.scale(inverse)
+        let h = (water.level - center.y) * inverse
+        let cut = match shape {
+            .Ball(_) => ball_cut(size.y * 0.5, h, up)
+            .Box(_) => box_cut(size, h, up)
+            .Capsule(_) => capsule_cut(size.y * 0.5, (size.x - size.y) * 0.5, h, up)
+        }
+        load.volume += cut.volume
+        load.area += cut.area * inverse
+        load.lift = load.lift.add(water.gradient.scale(cut.volume))
+        load.torque = load.torque.add(cut.moment.add(arm.scale(cut.volume)).cross(normal))
+        load.flow = load.flow.add(water.flow.scale(cut.volume))
+    }
+    if load.volume > 0.0 { load.flow = load.flow.div(load.volume) }
+    load
+}
+
+priv fn body_vector(v: Vec3) -> linear.DVec3 { linear.DVec3.from_array(v.to_f64()) }
+
+priv fn body_fixed(v: linear.DVec3) -> Vec3 fails { Halt } {
+    if !(v.x.abs() < 2147483648.0 && v.y.abs() < 2147483648.0 && v.z.abs() < 2147483648.0) {
+        fail Halt { reason: "The body's motion exceeds the fixed-point range" }
+    }
+    Vec3 { x: Fx.new(v.x), y: Fx.new(v.y), z: Fx.new(v.z) }
+}
+
+priv fn entrained(shape: BodyShape, hull: Hull, wet: Load) -> (f64, f64) {
+    let displaced = wet.volume * WATER_DENSITY
+    let rate = wet.area * WATER_DENSITY
+    match shape {
+        .Ball(_) => {
+            if wet.volume >= hull.volume * 0.5 { return (0.5 * displaced, 0.5 * rate) }
+            let r = hull.size.y * 0.5
+            let width = (wet.area / std.f64.PI).sqrt()
+            (rate * width / 3.0, std.f64.PI * WATER_DENSITY * width * (r * r - width * width).max(0.0).sqrt())
+        }
+        .Capsule(_) => (0.27 * displaced, 0.27 * rate)
+        .Box(_) => {
+            let length = hull.size.x.max(hull.size.z)
+            let beam = hull.size.x.min(hull.size.z)
+            let plate = WATER_DENSITY * std.f64.PI / 8.0 * beam * beam * length / (1.0 + 0.73 * beam / length)
+            if 1.5 * displaced >= plate { (plate, 0.0) } else { (1.5 * displaced, 1.5 * rate) }
+        }
+    }
+}
+
+priv fn product_of(a: linear.DVec3, b: linear.DVec3) -> linear.DVec3 {
+    linear.DVec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+priv fn divided_by(a: linear.DVec3, b: linear.DVec3) -> linear.DVec3 {
+    linear.DVec3 { x: a.x / b.x, y: a.y / b.y, z: a.z / b.z }
+}
+
+priv struct Motion {
+    priv place: linear.DVec3
+    priv speed: linear.DVec3
+    priv turn: linear.DQuat
+    priv spin: linear.DVec3
+}
+
+priv fn Motion.advance(mut state: Motion, hull: Hull, shape: BodyShape, mass: f64, force: linear.DVec3,
+    wet: Load, dt: f64) -> linear.DVec3 {
+    let relative = state.speed.sub(wet.flow)
+    let local = state.turn.inverse().mul_vec3(relative)
+    let cover = (wet.volume / hull.volume).sqrt()
+    let resistance = hull.resistance.scale(0.5 * WATER_DENSITY * cover)
+    let drag = product_of(resistance, local.abs())
+    let lift = wet.lift.scale(GRAVITY * WATER_DENSITY)
+    if mass == 0.0 { return state.turn.mul_vec3(product_of(local, drag)).sub(lift).scale(dt) }
+    let (added, rate) = entrained(shape, hull, wet)
+    let spring = wet.area * GRAVITY * WATER_DENSITY
+    let inertia = mass + added
+    let damping = 0.22 * wet.volume * WATER_DENSITY * (spring / inertia).sqrt()
+    let gravity = linear.DVec3.Y.scale(mass * GRAVITY)
+    let applied = lift.add(force).sub(gravity)
+    let thrust = applied.scale(dt / inertia)
+    let local_free = state.turn.inverse().mul_vec3(relative.add(thrust))
+    let loss = divided_by(product_of(drag, local_free).scale(dt), drag.scale(dt).add(linear.DVec3 { x: inertia, y: inertia, z: inertia }))
+    let change = thrust.sub(state.turn.mul_vec3(loss))
+    let entry = rate * (-relative.y).max(0.0)
+    let brake = (damping + dt * spring + entry) * dt
+    change.y -= (relative.y + change.y) * brake / (inertia + brake)
+    state.speed = state.speed.add(change)
+    state.place = state.place.add(state.speed.scale(dt))
+
+    let angular = state.turn.inverse().mul_vec3(state.spin)
+    let torque = wet.torque.scale(GRAVITY * WATER_DENSITY)
+    let angular_drag = damping + dt * spring + entry + resistance.length() * angular.length() * cover * hull.inertia.length().sqrt()
+    let momentum = product_of(angular, hull.inertia).scale(inertia).add(torque.scale(dt)).div(inertia + dt * angular_drag)
+    let spin = divided_by(momentum, hull.inertia)
+    let half = spin.scale(dt * 0.5)
+    let delta = linear.DQuat { x: half.x, y: half.y, z: half.z }.normalize()
+    state.turn = state.turn.mul(delta).normalize()
+    state.spin = state.turn.mul_vec3(divided_by(delta.inverse().mul_vec3(momentum), hull.inertia))
+    gravity.scale(-dt).sub(change.scale(mass))
+}
+
+priv fn float_bodies(hz: Hertz, mut bodies: [Body], sample: (linear.DVec3, f64) -> WaterPlane,
+    react: (linear.DVec3, linear.DVec3) -> ()) fails { Halt } {
+    let duration = 1.0 / hz.to_f64()
+    for body in mut bodies {
+        let hull = hull_of(body.shape)?
+        let mass = body.mass.to_f64()
+        if mass < 0.0 { fail Halt { reason: "A body needs a positive mass or zero for a body moved by the rules" } }
+        let q = body.turn
+        let turn = linear.DQuat { x: q.x.to_f64(), y: q.y.to_f64(), z: q.z.to_f64(), w: q.w.to_f64() }
+        if turn.length_squared() == 0.0 { fail Halt { reason: "A body's rotation must have nonzero length" } }
+        let state = Motion { place: body_vector(body.place), speed: body_vector(body.speed), turn: turn.normalize(), spin: body_vector(body.spin) }
+        let force = body_vector(body.force)
+        let distance = duration * (state.speed.y.abs() + duration * GRAVITY)
+        let thickness = hull.size.x.min(hull.size.y).min(hull.size.z)
+        let steps = (distance * 4.0 / thickness).min(31.0).to_u64() + 1
+        let dt = duration / steps.to_f64()
+        let impulse = linear.DVec3.ZERO
+        for step in 0..steps {
+            let wet = pressure(body.shape, hull, state.place, state.turn, step.to_f64() * dt, sample)
+            impulse = impulse.add(state.advance(hull, body.shape, mass, force, wet, dt))
+        }
+        react(body_vector(body.place), impulse)
+        if mass > 0.0 {
+            body.place = body_fixed(state.place)?
+            body.speed = body_fixed(state.speed)?
+            body.spin = body_fixed(state.spin)?
+            body.turn = Rotation { x: Fx.new(state.turn.x), y: Fx.new(state.turn.y), z: Fx.new(state.turn.z), w: Fx.new(state.turn.w) }
+        }
+        body.force = Vec3.ZERO
+    }
+}
