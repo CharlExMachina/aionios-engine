@@ -28,8 +28,11 @@ struct Param {
 struct Command {
     name: str
     short: str
+    returns: str
+    result: str
     status: bool
     outcomes: bool
+    table: bool = false
     params: Vec<Param>
 }
 
@@ -50,7 +53,11 @@ fn Selection.commands_file(s: Selection) -> str fails { Error } {
         out.push("    fn put_${snake(short)}(at: Address, @ptr xs: [$short], bytes: std.ffi.CSize) -> Address = \"memcpy\";\n")
         if s.roots.chained.contains(name) { out.push("    fn get_${snake(short)}(mut out: $short, at: Address, bytes: std.ffi.CSize) = \"memcpy\";\n") }
     }
-    out.push("}\n\npub bundle Live = { Command, Memory }\n")
+    for m in s.registry.members("VkAccelerationStructureGeometryDataKHR") {
+        let type = s.type(s.registry.tree.decl(m)?)?
+        out.push("    fn copy_${snake(type)}(mut out: AccelerationStructureGeometryData, data: $type, bytes: std.ffi.CSize) = \"memcpy\";\n")
+    }
+    out.push("}\n\npub bundle Live = { Command, Memory, aion.gpu.vk.rays.Calls }\n")
     for c in commands { c.wrapper(mut out) }
     out
 }
@@ -80,7 +87,7 @@ fn Selection.command(s: Selection, name: str) -> Command fails { Error } {
     if !r.offers(name)? { fail Error { reason: "$name is in no core version and no allowed extension" } }
     let node = r.command(name)?
     let result = r.tree.decl(r.tree.named(node, "proto")[0])?
-    if result.pointers != 0 || !(result.base == "void" || result.base == "VkResult") { fail Error { reason: "$name returns ${result.base}" } }
+    if result.pointers != 0 || !(result.base is "void" | "VkResult" | "VkDeviceAddress") { fail Error { reason: "$name returns ${result.base}" } }
     let nodes = r.tree.named(node, "param").filter { p => r.tree.enabled(p) }
     let decls: Vec<Decl> = []
     for p in nodes { decls.push(r.tree.decl(p)?) }
@@ -97,9 +104,9 @@ fn Selection.command(s: Selection, name: str) -> Command fails { Error } {
             if length == "" { .Info } else { .List }
         } else if counter is .Some(at) {
             if decls[at].pointers > 0 { .Found { count: at } } else if d.base == "void" { .Into } else { .Many { count: "" } }
-        } else if length != "" { .Many { count: length } } else if r.counts(nodes, d.name) { .Counted } else if r.tagged(d.base) { .Fill } else { .Out }
+        } else if length != "" { .Many { count: length.clone() } } else if r.counts(nodes, d.name) { .Counted } else if r.tagged(d.base) { .Fill } else { .Out }
         if role is .Info | .Fill && !(r.kind(d.base)? is .Struct) { fail Error { reason: "$name takes a pointer to ${d.base}" } }
-        if role is .List && counter.is_none() { fail Error { reason: "$name has a list with no count" } }
+        if role is .List && counter.is_none() && !length.contains("->") { fail Error { reason: "$name has a list with no count" } }
         params.push(Param { name: bare(d.name, d.pointers), decl: move d, role: move role, type })
     }
     for i in 0..params.len() {
@@ -124,6 +131,8 @@ fn Selection.command(s: Selection, name: str) -> Command fails { Error } {
     Command {
         short: r.command_name(name),
         name: name.clone(),
+        returns: result.base.clone(),
+        result: if result.base == "void" { "" } else { s.type(result)? },
         status: result.base == "VkResult",
         outcomes: codes.view_of().any({ c => !(c is "" | "VK_SUCCESS" | "VK_INCOMPLETE" | "VK_PIPELINE_COMPILE_REQUIRED_EXT") }),
         params: move params,
@@ -135,6 +144,7 @@ fn Registry.counts(r: Registry, nodes: Vec<u64>, name: str) -> bool { nodes.view
 fn Registry.tagged(r: Registry, base: str) -> bool { r.members(base).view_of().any({ m => r.tree.attr(m, "values").is_some() }) }
 
 fn Selection.param_type(s: Selection, command: str, d: Decl) -> str fails { Error } {
+    if d.pointers == 2 && d.base != "void" { return "${s.registry.type_name(d.base)}.Ref" }
     if d.base == "VkAllocationCallbacks" || d.base == "char" || d.pointers == 2 { return "Address" }
     if d.base != "void" { return s.type(Decl { pointers: 0, ..d.clone() })? }
     for (name, type) in s.roots.untyped {
@@ -150,33 +160,44 @@ fn Command.extern_op(c: Command, mut out: str) {
 
 fn Command.extern_form(c: Command, mut out: str, count: bool) {
     let params: Vec<str> = []
+    let table = c.table
+    if table { params.push("table: Raw") }
     for p in c.params {
+        if table && p.decl.base == "VkDevice" { continue }
         params.push(match p.role {
             .Owner | .Value | .Count | .Room => "${p.name}: ${p.type}",
-            .Allocator | .Text => "${p.name}: Address",
+            .Allocator | .Text => "${p.name}: ${p.type}",
             .List => "@ptr ${p.name}: [${p.type}]",
             .Info | .Fill | .Out | .Counted => "mut ${p.name}: ${p.type}",
             .Found => if count { "${p.name}: Address" } else { "@ptr mut ${p.name}: [${p.type}]" },
             .Many | .Into => "@ptr mut ${p.name}: [${p.type}]",
         })
     }
-    out.push("    fn ${c.short}${if count { "_count" } else { "" }}(${std.text.join(params, ", ")})${if c.status { " -> Status" } else { "" }} = \"${c.name}\";\n")
+    let symbol = if table { "aion_vk_rays_${c.short}" } else { c.name.clone() }
+    out.push("    ${if table { "priv " } else { "" }}fn ${c.short}${if count { "_count" } else { "" }}(${std.text.join(params, ", ")})${if c.result == "" { "" } else { " -> ${c.result}" }} = \"$symbol\";\n")
 }
 
 fn Command.wrapper(c: Command, mut out: str) {
     let owner = ""
     let takes: Vec<str> = []
     let args: Vec<str> = []
+    let table = c.table
+    if table {
+        takes.push("table: Acceleration")
+        args.push("table.raw")
+    }
     let counting: Vec<str> = []
     let before = ""
     let results: Vec<str> = []
     let gives: Vec<str> = []
     let found = ""
+    if c.result != "" && !c.status { gives.push(c.result.clone()) }
     if c.outcomes {
         gives.push("Status")
         results.push("status")
     }
     for p in c.params {
+        if table && p.decl.base == "VkDevice" { continue }
         let n = p.name.clone()
         match p.role {
             .Owner => {
@@ -208,7 +229,7 @@ fn Command.wrapper(c: Command, mut out: str) {
                 if width == "" { "${c.params[list].name}.len().to_u32()" } else { "(${c.params[list].name}.len()$width).to_u32()" }
             }
             .Room { list } => "${c.params[list].name}.len() * std.mem.size_of<${c.params[list].type}>()",
-            .Allocator => "Address {}",
+            .Allocator => "${p.type} {}",
             .Info | .Fill | .Out | .Into | .Counted => "mut $n",
             .Many | .Found => "mut $n.slice_mut(0, $n.len())",
         }
@@ -216,15 +237,17 @@ fn Command.wrapper(c: Command, mut out: str) {
         args.push(arg)
     }
     let given = if found != "" { "Vec<$found>" } else if gives.len() > 1 { "(${std.text.join(gives, ", ")})" } else { std.text.join(gives, "") }
-    let name = if owner == "" { c.short.clone() } else { "$owner.${method(c.short, snake(owner))}" }
-    let refusal = if c.status { " fails { Refused }" } else { "" }
-    out.push("\npub fn $name(${std.text.join(takes, ", ")})${if given == "" { "" } else { " -> $given" }} needs { Command }$refusal {\n$before")
+    let name = if table { "Acceleration.${c.short}" } else if owner == "" { c.short.clone() } else { "$owner.${method(c.short, snake(owner))}" }
+    let service = if table { "Calls" } else { "Command" }
+    let prefix = if table { "aion.gpu.vk." } else { "" }
+    let refusal = if c.status { " fails { ${prefix}Refused }" } else { "" }
+    out.push("\npub fn $name(${std.text.join(takes, ", ")})${if given == "" { "" } else { " -> $given" }} needs { $service }$refusal {\n$before")
     if found != "" {
         c.enumerate(mut out, std.text.join(args, ", "), std.text.join(counting, ", "))
         return
     }
-    let call = "Command.${c.short}(${std.text.join(args, ", ")})"
-    if c.status { call = "${if c.outcomes { "accept" } else { "check" }}(\"${c.name}\", $call)?" }
+    let call = "$service.${c.short}(${std.text.join(args, ", ")})"
+    if c.status { call = "$prefix${if c.outcomes { "accept" } else { "check" }}(\"${c.name}\", $call)?" }
     let alone = c.outcomes && results.len() == 1
     out.push(if c.outcomes && !alone { "    let status = $call\n" } else { "    $call\n" })
     if results.len() > 0 && !alone { out.push(if results.len() > 1 { "    (${std.text.join(results, ", ")})\n" } else { "    ${results[0]}\n" }) }
