@@ -15,8 +15,8 @@ The last one checks the engine's rules. Each finding says what to do instead, an
 No program sees these:
 
 - Fix a problem at its cause. Nothing hides a bug that sits elsewhere, handles a state that cannot occur or waits for a later use.
-- What a machine may lack is a `Feature` in `aion.present`. Without it the game still starts and runs.
-- A game asks for a capability, and the engine chooses the path on each platform.
+- Hardware tuning gives the same picture for less time or memory. Ask once as the device opens in each backend's `tuning.blood` and compare frames and cost on both paths.
+- What players notice or can turn off gets one `Feature` in `aion.present` named for the outcome. Keep each vendor in one native folder, ask once at start and run our own step if it is missing or fails.
 - What you replace goes in the same change, with every trace.
 - C code resizes or frees only a block that the same package took with the same C calls.
 - A clock measures and reports. It decides nothing, also where its reading arrives as an argument.
