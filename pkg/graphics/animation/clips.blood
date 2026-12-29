@@ -13,22 +13,30 @@ pub struct Clip {
     priv still: Option<u32> = .None
 }
 
-pub fn Clip.looping(seconds: f32, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip requires seconds > 0.0 { Clip.record(seconds, true, pose) }
+pub fn Clip.looping(seconds: f32, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip fails { aion.core.Error } { Clip.record(seconds, true, pose)? }
 
-pub fn Clip.one_shot(seconds: f32, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip requires seconds > 0.0 { Clip.record(seconds, false, pose) }
+pub fn Clip.one_shot(seconds: f32, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip fails { aion.core.Error } { Clip.record(seconds, false, pose)? }
 
-fn Clip.record(seconds: f32, loops: bool, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip {
+fn Clip.record(seconds: f32, loops: bool, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip fails { aion.core.Error } {
+    if !(seconds > 0.0 && seconds.is_finite()) { fail aion.core.Error { reason: "A clip cannot last $seconds seconds. Give a positive, finite duration in seconds" } }
+    if seconds * RATE >= std.u64.MAX.to_f32() { fail aion.core.Error { reason: "A clip of $seconds seconds has too many poses to record. Use a shorter clip" } }
     let steps = (seconds * RATE).round().max(1.0).to_u64()
-    let moments: Vec<Vec<aion.core.Matrix>> = []
-    for i in 0..steps + 1 { moments.push(pose(if loops && i == steps { 0.0 } else { seconds * i.to_f32() / steps.to_f32() })) }
+    let moments: Vec<Vec<aion.core.Matrix>> = [pose(0.0)]
+    let joints = moments[0].len()
+    if joints == 0 || joints > 256 { fail aion.core.Error { reason: "The first pose has $joints joints. Give each pose between 1 and 256 joint matrices" } }
+    for i in 1..=steps {
+        let next = pose(if loops && i == steps { 0.0 } else { seconds * i.to_f32() / steps.to_f32() })
+        if next.len() != joints { fail aion.core.Error { reason: "Pose $i has ${next.len()} joints. Give it $joints joint matrices to match pose 0" } }
+        moments.push(next)
+    }
     let bones: Vec<aion.core.Bone> = []
-    for joint in 0..moments[0].len() {
+    for joint in 0..joints {
         for moment in moments {
             let c = moment[joint].cells
             bones.push(aion.core.Bone { rows: [across(c, 0).to_array(), across(c, 1).to_array(), across(c, 2).to_array()] })
         }
     }
-    Clip { seconds, loops, joints: moments[0].len().to_u32(), bones }
+    Clip { seconds, loops, joints: joints.to_u32(), bones }
 }
 
 fn Clip.ball(c: Clip, reach: Vec<[f32; 4]>) -> [f32; 4] {
@@ -75,6 +83,10 @@ fn World.rehearse(mut w: World, forms: Vec<Mesh>) {
             }
             for k in 0..skin.clips.len() {
                 let each = skin.clips[k]
+                if each.joints != skin.joints {
+                    w.refuse("Clip $k of mesh ${w.casts.len()} has ${each.joints} joints. Record every pose with the skin's ${skin.joints} joints")
+                    break
+                }
                 if each.like is .Some(lead) && forms[lead.to_u64()].skin is .Some(other) {
                     cast.roles.push(aion.core.Motion { ball: other.clips[k].ball(reach), ..w.casts[lead.to_u64()].roles[k] })
                     continue
@@ -88,46 +100,45 @@ fn World.rehearse(mut w: World, forms: Vec<Mesh>) {
     }
 }
 
-fn World.clips(w: World, form: u32) -> u64 { if form.to_u64() < w.casts.len() { w.casts[form.to_u64()].roles.len() } else { 0 } }
-
-fn World.unplayed(w: World, form: u32, clip: u32, seconds: f32) -> str {
-    if clip.to_u64() < w.clips(form) { return "Clip $clip of mesh $form was played at a time that is no number: $seconds" }
-    "Mesh $form has ${w.clips(form)} clips, and clip $clip was played. The first is clip 0"
+@derive(Copy)
+pub struct Animation {
+    pub weight: f32 = 1.0
+    pub receiver: u8 = 0
 }
 
 pub fn World.draw_animated(
     mut w: World,
     mesh: u32,
     transform: aion.core.Transform,
-    clip: u32,
-    seconds: f32,
-    receiver: u8 = 0,
-) requires receiver == 0 || !w.imprints.is_empty() {
-    if clip.to_u64() >= w.clips(mesh) || !seconds.is_finite() { return w.refuse(w.unplayed(mesh, clip, seconds)) }
-    let (ball, actor) = w.cue(transform, w.casts[mesh.to_u64()].roles[clip.to_u64()], seconds)
-    if aion.graphics.features.DECALS && receiver != 0 { w.bear_on(mesh, w.acting(mesh.to_u64()), receiver, transform) }
+    clips: [(u32, f32)],
+    animation: Animation = Animation {},
+) {
+    let (weight, receiver) = (animation.weight, animation.receiver)
+    if clips.is_empty() || clips.len > 2 { return w.refuse("Mesh $mesh was given ${clips.len} clips. Give one clip to play or two to blend") }
+    if !weight.is_finite() { return w.refuse("Mesh $mesh was given weight $weight. Use a finite blend weight") }
+    if weight < 1.0 && clips.len < 2 { return w.refuse("Mesh $mesh needs two clips to blend. Give a second clip or omit the weight") }
+    if !w.can_receive(receiver) { return }
+    let .Some(cast) = w.casts.get_view(mesh.to_u64()) else { return w.refuse("Mesh $mesh has no clips to play. Choose a mesh with clips in its skin") }
+    for (clip, seconds) in clips {
+        if clip.to_u64() >= cast.roles.len() { return w.refuse("Mesh $mesh has ${cast.roles.len()} clips and no clip $clip. Choose a clip from its skin, starting at 0") }
+        if !seconds.is_finite() { return w.refuse("Clip $clip of mesh $mesh was played at $seconds seconds. Give a finite time in seconds") }
+    }
+    let (first, time) = clips[0]
+    let (ball, actor) = if clips.len == 1 {
+        w.cue(transform, cast.roles[first.to_u64()], time)
+    } else {
+        let (second, next) = clips[1]
+        w.mingle(transform, cast.roles[first.to_u64()], time, cast.roles[second.to_u64()], next, weight)
+    }
+    if aion.graphics.features.DECALS && receiver != 0 {
+        w.bear_on(mesh, w.acting(mesh.to_u64()), receiver, transform)
+        if w.wrong.is_some() { return }
+    }
     w.act(mesh, ball, actor, receiver)
 }
 
 @inline(always) fn World.cue(w: World, place: aion.core.Transform, role: aion.core.Motion, seconds: f32) -> ([f32; 4], aion.core.Actor) {
     (bounds(role.ball, place), aion.core.Actor { place, clips: [role.clip, role.clip], phases: [w.phase(role, seconds), 0.0], share: 0.0 })
-}
-
-pub fn World.draw_blended(
-    mut w: World,
-    mesh: u32,
-    transform: aion.core.Transform,
-    from: (u32, f32),
-    to: (u32, f32),
-    weight: f32,
-    receiver: u8 = 0,
-) requires receiver == 0 || !w.imprints.is_empty() {
-    for (clip, seconds) in [from, to] { if clip.to_u64() >= w.clips(mesh) || !seconds.is_finite() { return w.refuse(w.unplayed(mesh, clip, seconds)) } }
-    if !weight.is_finite() { return w.refuse("Mesh $mesh was blended with a weight that is no number") }
-    let cast: view aion.core.Cast = w.casts[mesh.to_u64()]
-    let (ball, actor) = w.mingle(transform, cast.roles[from.0.to_u64()], from.1, cast.roles[to.0.to_u64()], to.1, weight)
-    if aion.graphics.features.DECALS && receiver != 0 { w.bear_on(mesh, w.acting(mesh.to_u64()), receiver, transform) }
-    w.act(mesh, ball, actor, receiver)
 }
 
 @inline(always)
