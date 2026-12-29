@@ -10,12 +10,13 @@ struct Step {
     priv dry: f32
     priv cap: f32
     priv friction: f32
+    priv drag: f32
 }
 
 fn Step.new(seconds: f32, cell: f32, manning: f32) -> Step {
     Step {
         seconds, ratio: seconds / cell, diffusion: seconds / cell / cell,
-        dry: cell * 1.0e-5, cap: 0.25 * cell * cell / seconds, friction: seconds * G * manning * manning
+        dry: cell * 1.0e-5, cap: 0.25 * cell * cell / seconds, friction: seconds * G * manning * manning, drag: cell * manning * manning
     }
 }
 
@@ -42,8 +43,8 @@ priv fn resistance(h: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
-priv fn pressure(slope: simd<f32, 4>, force: simd<f32, 4>, used: simd<f32, 4>, depth: simd<f32, 4>) -> simd<f32, 4> {
-    slope + (force - used * slope) / depth.max(used).max(wide(1.0e-9))
+priv fn pressure(slope: simd<f32, 4>, force: simd<f32, 4>, used: simd<f32, 4>, depth: simd<f32, 4>, local: simd<f32, 4>) -> simd<f32, 4> {
+    local + (force - used * slope) / depth.max(used).max(wide(1.0e-9))
 }
 
 @inline(always)
@@ -58,9 +59,9 @@ priv fn diffuse(s: State, k: u64, b: u64, t: u64) -> (simd<f32, 4>, simd<f32, 4>
     let n = four(s.viscosity, k)
     let right = four(s.viscosity, k + 1)
     let top = four(s.viscosity, t)
-    let ne = (n + right + top + four(s.viscosity, t + 1)) * 0.25
-    let nw = (n + four(s.viscosity, k - 1) + top + four(s.viscosity, t - 1)) * 0.25
-    let se = (n + four(s.viscosity, b) + right + four(s.viscosity, b + 1)) * 0.25
+    let ne = n.min(right).min(top.min(four(s.viscosity, t + 1)))
+    let nw = n.min(four(s.viscosity, k - 1)).min(top.min(four(s.viscosity, t - 1)))
+    let se = n.min(four(s.viscosity, b)).min(right.min(four(s.viscosity, b + 1)))
     let x = four(s.qx, k)
     let y = four(s.qy, k)
     let dx = ne * (four(s.qx, t) - x) - se * (x - four(s.qx, b)) +
@@ -112,6 +113,15 @@ fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: A
         let h = level - bottom
         let right = four(surface_in, k + 1) - four(floor_in, k + 1)
         let top = four(surface_above, k) - four(floor_above, k)
+        if !(h.max(right).max(top) > wide(p.dry)).any() {
+            let zero = wide(0.0)
+            put(mut u_out, lane * 4, zero)
+            put(mut v_out, lane * 4, zero)
+            put(mut qx_out, lane * 4, zero)
+            put(mut qy_out, lane * 4, zero)
+            hash = velocities(hash, zero, zero, zero, zero)
+            continue
+        }
         let hx = (h + right) * 0.5
         let hy = (h + top) * 0.5
         let x = four(qx_in, k)
@@ -123,26 +133,51 @@ fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: A
         let u = four(u_in, k)
         let v = four(v_in, k)
         let used = four(used_rest, k)
-        let a = u + ax * p.ratio / hx.max(wide(1.0e-9)) - pressure(four(east_slope, k), four(east_force, k), used, hx) * (p.ratio * G)
-        let c = v + ay * p.ratio / hy.max(wide(1.0e-9)) - pressure(four(north_slope, k), four(north_force, k), used, hy) * (p.ratio * G)
+        let sill_x = bottom.max(four(floor_in, k + 1))
+        let sill_y = bottom.max(four(floor_above, k))
+        let local_x = four(surface_in, k + 1).max(sill_x) - level.max(sill_x)
+        let local_y = four(surface_above, k).max(sill_y) - level.max(sill_y)
+        let a = u + ax * p.ratio / hx.max(wide(1.0e-9)) - pressure(four(east_slope, k), four(east_force, k), used, hx, local_x) * (p.ratio * G)
+        let c = v + ay * p.ratio / hy.max(wide(1.0e-9)) - pressure(four(north_slope, k), four(north_force, k), used, hy, local_y) * (p.ratio * G)
         if s.breaking {
             let (dx, dy) = diffuse(s, i + lane * 4, below + lane * 4, above + lane * 4)
             a += (wide(1.0) / hx.max(wide(p.dry))) * p.diffusion * dx
             c += (wide(1.0) / hy.max(wide(p.dry))) * p.diffusion * dy
         }
-        let friction = std.simd.f32x4.sqrt(u * u + v * v) * p.friction
+        let squared = u * u + v * v
+        let friction = std.simd.f32x4.sqrt(squared) * p.friction
         a /= wide(1.0) + friction * resistance(hx.max(wide(p.dry)))
         c /= wide(1.0) + friction * resistance(hy.max(wide(p.dry)))
-        let wet_x = level.max(four(surface_in, k + 1)) - bottom.max(four(floor_in, k + 1)) > wide(p.dry)
-        let wet_y = level.max(four(surface_above, k)) - bottom.max(four(floor_above, k)) > wide(p.dry)
+        let wet_x = level.max(four(surface_in, k + 1)) - sill_x > wide(p.dry)
+        let wet_y = level.max(four(surface_above, k)) - sill_y > wide(p.dry)
         a = std.simd.f32x4.select(wet_x, a, wide(0.0))
         c = std.simd.f32x4.select(wet_y, c, wide(0.0))
-        if y < g.wall_rows && lane * 4 + 4 == g.wall {
-            let row = std.simd.f32x4.to_array(a)
-            a = std.simd.f32x4.from_array([row[0], row[1], row[2], 0.0])
-        }
         let qx = a * std.simd.f32x4.select(a >= wide(0.0), h, right)
         let qy = c * std.simd.f32x4.select(c >= wide(0.0), h, top)
+        if (squared.max(wide(p.dry * G)) >= h.min(right).min(top) * G).any() {
+            let index = i + lane * 4
+            let above_index = above + lane * 4
+            let fan_x = (h != right) & ((u * u >= h.min(right) * G) | (h.min(right) <= wide(p.dry)))
+            let fan_y = (h != top) & ((v * v >= h.min(top) * G) | (h.min(top) <= wide(p.dry)))
+            if fan_x.any() {
+                let (normal, flux) = p.wet_front(std.simd.boolx4.bitmask(fan_x), index - 1, index, index + 1, index + 2,
+                    s.surface, bed, s.u, s.qx, a, qx)
+                a = normal
+                qx = flux
+            }
+            if fan_y.any() {
+                let (normal, flux) = p.wet_front(std.simd.boolx4.bitmask(fan_y), below + lane * 4, index, above_index, g.row(y + 2) + lane * 4,
+                    s.surface, bed, s.v, s.qy, c, qy)
+                c = normal
+                qy = flux
+            }
+        }
+        if y < g.wall_rows && lane * 4 + 4 == g.wall {
+            let speed = std.simd.f32x4.to_array(a)
+            let flow = std.simd.f32x4.to_array(qx)
+            a = std.simd.f32x4.from_array([speed[0], speed[1], speed[2], 0.0])
+            qx = std.simd.f32x4.from_array([flow[0], flow[1], flow[2], 0.0])
+        }
         put(mut u_out, lane * 4, a)
         put(mut v_out, lane * 4, c)
         put(mut qx_out, lane * 4, qx)
