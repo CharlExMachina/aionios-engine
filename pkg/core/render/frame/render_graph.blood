@@ -5,13 +5,21 @@ pub const EVERYTHING: u32 = std.u32.MAX >> 1
 @derive(Copy, Eq, Show)
 pub enum Format { Rgba16Float, R16Float, Rgba8Unorm, Rgba32Uint, Depth16Unorm, Depth32Float }
 
+pub type Dimension = u32 where self > 0
+pub type TextureSide = u32 where self > 0 && self <= 4096
+pub type UniformRows = u32 where self > 0 && self <= 1024
+
+impl std.Show for Dimension { fn show(x: Self, mut s: str) { s.push_u64(x.to_u64()) } }
+impl std.Show for TextureSide { fn show(x: Self, mut s: str) { s.push_u64(x.to_u64()) } }
+impl std.Show for UniformRows { fn show(x: Self, mut s: str) { s.push_u64(x.to_u64()) } }
+
 @derive(Copy, Eq, Show)
 pub enum Size {
     Screen
-    MaxHeight(u32)
-    ScreenDividedBy(u32)
-    HalfMaxHeight(u32)
-    Fixed { width: u32, height: u32 }
+    MaxHeight(Dimension)
+    ScreenDividedBy(Dimension)
+    HalfMaxHeight(Dimension)
+    Fixed { width: TextureSide, height: TextureSide }
 }
 
 @derive(Copy, Eq, Show)
@@ -85,8 +93,8 @@ pub enum Texels {
 
 @derive(Copy, Eq)
 pub struct DataTexture {
-    pub width: u32
-    pub height: u32
+    pub width: TextureSide
+    pub height: TextureSide
     pub texels: Texels
 }
 
@@ -111,7 +119,7 @@ pub struct StorageBufferBinding {
 pub struct UniformBinding {
     pub name: str
     pub slot: u64
-    pub rows: u32
+    pub rows: UniformRows
 }
 
 @derive(Copy, Eq, Show)
@@ -206,7 +214,6 @@ pub struct Route {
 
 @derive(Eq)
 pub struct Graph {
-    pub engine: aion.core.engine.GraphState = aion.core.engine.GraphState {}
     pub data_textures: Vec<DataTexture> = []
     pub render_targets: Vec<Target> = []
     pub passes: Vec<Pass>
@@ -215,7 +222,8 @@ pub struct Graph {
     pub buffers: Vec<Buffer> = []
     pub index_buffers: Vec<[u32]> = []
     pub clips: Vec<Clip> = []
-    pub joined: Option<Route> = .None
+    pub taa_route: Option<Route> = .None
+    pub engine: aion.core.engine.GraphHints = aion.core.engine.GraphHints {}
 }
 
 @derive(Copy, Eq)
@@ -247,46 +255,75 @@ fn Graph.clipped(l: Graph) -> u64 {
     rows
 }
 
-fn Target.is_drawable(p: Target, climbed: bool) -> bool {
-    if p.extra_mip_levels > 0 && (p.keeps_previous || p.format is .Rgba32Uint && !climbed) || p.keeps_previous && p.format is .Depth16Unorm | .Depth32Float { return false }
-    if p.allow_double_size && (p.extra_mip_levels > 0 || p.keeps_previous || !(p.size is .Fixed { .. })) { return false }
-    match p.size {
-        .Screen => true,
-        .MaxHeight(most) | .HalfMaxHeight(most) => most > 0,
-        .ScreenDividedBy(times) => times > 0,
-        .Fixed { width, height } => width > 0 && height > 0 && aion.core.engine.can_hold(width, height),
+@cold
+priv fn bad_target(i: u64, why: str) -> aion.core.Error { aion.core.Error { reason: "Render target $i $why" } }
+
+fn Target.check(p: Target, i: u64, climbed: bool) fails { aion.core.Error } {
+    if p.extra_mip_levels > 0 {
+        if p.keeps_previous { fail bad_target(i, "cannot keep mip levels across frames. Drop `extra_mip_levels` or `keeps_previous`") }
+        if p.format is .Rgba32Uint && !climbed { fail bad_target(i, "needs a kernel to write each integer mip level. Otherwise omit `extra_mip_levels`") }
+    }
+    if p.keeps_previous && p.format is .Depth16Unorm | .Depth32Float { fail bad_target(i, "stores depth. Disable `keeps_previous`") }
+    if p.allow_double_size {
+        if !(p.size is .Fixed { .. }) { fail bad_target(i, "needs a `.Fixed` size for `allow_double_size`") }
+        if p.extra_mip_levels > 0 { fail bad_target(i, "cannot double in size with mip levels. Omit `extra_mip_levels`") }
+        if p.keeps_previous { fail bad_target(i, "cannot double in size with `keeps_previous` enabled") }
     }
 }
 
-priv fn Graph.cells(l: Graph, pipeline: Pipeline) -> u64 {
-    let cells: u64 = 0
-    for binding in pipeline.buffers { if binding.kind == .Vertex { cells += l.buffers[binding.buffer.to_u64()].layout.len() } }
-    cells
-}
+@cold
+priv fn bad_pass(i: u64, why: str) -> aion.core.Error { aion.core.Error { reason: "Pass $i $why" } }
 
-fn Graph.draws_into(l: Graph, pass: Pass) -> bool {
-    if pass.tiles != .Full && !(pass.skip_if_empty && !pass.multisample && l.tiled(pass).is_some()) { return false }
-    if pass.depth_target is .Some(i) && (!pass.multisample || pass.depth == .Off || l.render_targets.get_cloned(i.to_u64()) != .Some(Target { format: .Depth32Float, size: .Screen })) { return false }
-    if pass.depth_resolve == .Farthest && !(pass.depth_target.is_some() && pass.depth == .Reversed) { return false }
-    if pass.depth_clamp && !l.is_cast(pass) { return false }
-    if pass.motion_target is .Some(i) && (pass.target == .RenderTarget(i) || l.is_cast(pass) || l.render_targets.get_cloned(i.to_u64()) != .Some(Target { format: .Rgba16Float, size: .Screen })) { return false }
-    match pass.target {
-        .Screen => true,
-        .Overlay => !pass.multisample && pass.depth == .Off,
-        .Depth => pass.multisample && pass.depth != .Off && pass.depth_target.is_some() && !pass.skip_if_empty,
-        .RenderTarget(i) => match l.render_targets.get_cloned(i.to_u64()) {
-            .Some(Target { format: .Depth16Unorm, extra_mip_levels: smaller, .. }) => pass.depth == .Reversed && !pass.multisample && smaller == 0,
-            .Some(Target { format: .Depth32Float, .. }) => false,
-            .Some(Target { format: .Rgba32Uint, keeps_previous: past, .. }) => !pass.multisample && !(past && pass.skip_if_empty) && pass.clear == [0.0; 4],
-            .Some(render_target) => !(render_target.keeps_previous && pass.skip_if_empty) && (!pass.multisample || render_target == (Target { format: .Rgba16Float, size: .Screen })),
-            .None => false,
-        },
+fn Graph.check_pass(l: Graph, i: u64) fails { aion.core.Error } {
+    let p = l.passes[i]
+    match p.target {
+        .Screen => {}
+        .Overlay => {
+            if p.multisample { fail bad_pass(i, "draws an overlay. Disable `multisample`") }
+            if p.depth != .Off { fail bad_pass(i, "draws an overlay. Set `depth` to `.Off`") }
+        }
+        .Depth => {
+            if p.depth_target.is_none() { fail bad_pass(i, "draws only depth. Set `depth_target` to a screen-sized `.Depth32Float` target") }
+            if p.skip_if_empty { fail bad_pass(i, "draws only depth. Disable `skip_if_empty`") }
+            if !(l.passes.get_cloned(i + 1) is .Some(next) && !(next.target is .Depth) && next.multisample && next.depth == .Reversed && next.depth_target.is_some()) { fail bad_pass(i, "draws only depth. Follow it with a multisampled color pass with reversed depth and a `depth_target`") }
+        }
+        .RenderTarget(at) => {
+            let t = l.render_targets.get_cloned(at.to_u64()) ?? fail bad_pass(i, "uses render target $at. `Graph.render_targets` has ${l.render_targets.len()}, counted from 0")
+            if t.keeps_previous && p.skip_if_empty { fail bad_pass(i, "must write a target with `keeps_previous` every frame. Disable `skip_if_empty`") }
+            match t.format {
+                .Depth16Unorm => {
+                    if p.depth != .Reversed { fail bad_pass(i, "writes `.Depth16Unorm`. Set `depth` to `.Reversed`") }
+                    if p.multisample { fail bad_pass(i, "writes `.Depth16Unorm`. Disable `multisample`") }
+                    if t.extra_mip_levels > 0 { fail bad_pass(i, "writes `.Depth16Unorm`. Omit `extra_mip_levels` on its target") }
+                }
+                .Depth32Float => fail bad_pass(i, "writes `.Depth32Float`. Use `depth_target` instead of `target`")
+                .Rgba32Uint => {
+                    if p.multisample { fail bad_pass(i, "writes integers. Disable `multisample`") }
+                    if p.clear != [0.0; 4] { fail bad_pass(i, "writes integers. Set `clear` to `[0.0; 4]`") }
+                }
+                _ => if p.multisample && t != (Target { format: .Rgba16Float, size: .Screen }) { fail bad_pass(i, "needs a plain screen-sized `.Rgba16Float` target for `multisample`") }
+            }
+        }
     }
+    if p.tiles != .Full {
+        if !p.skip_if_empty { fail bad_pass(i, "uses tiles. Enable `skip_if_empty`") }
+        if p.multisample { fail bad_pass(i, "uses tiles. Disable `multisample`") }
+        if l.tiled(p).is_none() { fail bad_pass(i, "uses tiles. Choose a `.RenderTarget` of `.Fixed` size") }
+    }
+    if p.depth_target is .Some(at) {
+        if !p.multisample { fail bad_pass(i, "has a `depth_target`. Enable `multisample`") }
+        if p.depth == .Off { fail bad_pass(i, "has a `depth_target`. Set `depth` to `.Forward` or `.Reversed`") }
+        if l.render_targets.get_cloned(at.to_u64()) != .Some(Target { format: .Depth32Float, size: .Screen }) { fail bad_pass(i, "needs a plain screen-sized `.Depth32Float` for `depth_target`") }
+    }
+    if p.depth_resolve == .Farthest && (p.depth_target.is_none() || p.depth != .Reversed) { fail bad_pass(i, "needs a `depth_target` and reversed depth for `.Farthest`") }
+    if p.depth_clamp && !l.is_cast(p) { fail bad_pass(i, "needs a `.Depth16Unorm` target for `depth_clamp`") }
+    if p.motion_target is .Some(at) {
+        if p.target == .RenderTarget(at) { fail bad_pass(i, "needs a `motion_target` distinct from `target`") }
+        if l.is_cast(p) { fail bad_pass(i, "writes `.Depth16Unorm`. Omit `motion_target`") }
+        if l.render_targets.get_cloned(at.to_u64()) != .Some(Target { format: .Rgba16Float, size: .Screen }) { fail bad_pass(i, "needs a plain screen-sized `.Rgba16Float` for `motion_target`") }
+    }
+    if p.load_previous_pass && !l.passes[..i].any({ earlier => earlier.target == p.target || earlier.motion_target is .Some(at) && p.target == .RenderTarget(at) }) { fail bad_pass(i, "has no earlier pass writing this target. Disable `load_previous_pass`") }
 }
-
-fn Graph.continues(l: Graph, at: u64) -> bool { l.passes.get_cloned(at) is .Some(pass) && pass.multisample && pass.depth == .Reversed && pass.depth_target.is_some() && !(pass.target is .Depth) }
-
-fn Graph.is_begun(l: Graph, at: u64) -> bool { l.passes[..at].any({ pass => pass.target == l.passes[at].target || pass.motion_target is .Some(i) && l.passes[at].target == .RenderTarget(i) }) }
 
 fn Graph.tiled(l: Graph, pass: Pass) -> Option<(u32, u32)> {
     if pass.tiles != .Full && pass.target is .RenderTarget(i) && l.render_targets[i.to_u64()].size is .Fixed { .. } { .Some(aion.core.engine.target_on(l.render_targets[i.to_u64()], (1, 1), true)) } else { .None }
@@ -296,78 +333,172 @@ priv fn Graph.is_cast(l: Graph, pass: Pass) -> bool { pass.target is .RenderTarg
 
 priv fn Graph.is_light(l: Graph, pass: Pass) -> bool { pass.target is .RenderTarget(i) && l.render_targets[i.to_u64()].format is .Rgba16Float }
 
-fn Graph.can_paint(l: Graph, pipeline: Pipeline, textures: u64, buffers_enabled: bool) -> bool needs { aion.core.engine.Kernels } {
-    let .Some(pass) = l.passes.get_cloned(pipeline.pass.to_u64()) else { return false }
-    if pipeline.shader_features != 0 && (pipeline.display.is_some() || pipeline.fragment.is_empty()) { return false }
-    if pipeline.write_motion && (pass.motion_target.is_none() || aion.core.engine.mixes(pipeline)) { return false }
-    if pipeline.depth_test && pass.depth == .Off || pipeline.display is .Some(display) && !l.can_show(pipeline, display) { return false }
-    if aion.core.engine.holds_numbers(l, pass.target) && aion.core.engine.mixes(pipeline) { return false }
+@cold
+priv fn bad_pipeline(i: u64, why: str) -> aion.core.Error { aion.core.Error { reason: "Pipeline $i $why" } }
+
+@cold
+priv fn too_many(i: u64, limit: u64, what: str) -> aion.core.Error { aion.core.Error { reason: "Pipeline $i takes at most $limit $what" } }
+
+fn Graph.check_pipeline(l: Graph, i: u64, textures: u64, buffers_enabled: bool) needs { aion.core.engine.Kernels } fails { aion.core.Error } {
+    let p = l.pipelines[i]
+    let pass = l.passes.get_cloned(p.pass.to_u64()) ?? fail bad_pipeline(i, "uses pass ${p.pass}. `Graph.passes` has ${l.passes.len()}, counted from 0")
+    if p.shader_features != 0 && p.display.is_some() { fail bad_pipeline(i, "uses `display`. Omit `shader_features`") }
+    if p.shader_features != 0 && p.fragment.is_empty() { fail bad_pipeline(i, "needs a `fragment` function for `shader_features`") }
+    if p.write_motion && pass.motion_target.is_none() { fail bad_pipeline(i, "writes motion. Set `motion_target` on its pass") }
+    if p.write_motion && aion.core.engine.mixes(p) { fail bad_pipeline(i, "cannot blend and write motion. Disable `write_motion`") }
+    if p.depth_test && pass.depth == .Off { fail bad_pipeline(i, "uses `depth_test`. Enable `depth` on its pass") }
+    if p.display is .Some(display) { l.check_display(i, pass, display)? }
+    if aion.core.engine.holds_numbers(l, pass.target) && aion.core.engine.mixes(p) { fail bad_pipeline(i, "cannot blend integers. Disable `alpha_blend` and use `.Standard` mode") }
     let deep = l.is_cast(pass) || pass.target is .Depth
-    if pipeline.fragment.is_empty() && !deep || deep && !pipeline.depth_test || pass.target is .Depth && !(pipeline.mode == .Standard || pipeline.mode == .SampleMask) { return false }
-    if pipeline.mode == .Multiply { if pipeline.depth_test || pipeline.alpha_blend || pass.multisample || !l.is_light(pass) { return false } } else if pipeline.mode != .Standard && (!pipeline.depth_test || pipeline.alpha_blend || l.is_cast(pass) != (pipeline.mode == .ReplaceDepth)) { return false }
-    if pipeline.mesh is .Some(MeshBinding { instances: .None, instance_data: .Some(_), .. }) { return false }
-    if pipeline.mesh is .Some(MeshBinding { instances: places, instance_data: bends, instance_indices: true, .. }) && (places.is_none() || bends.is_some()) { return false }
-    if pipeline.indirect_buffer is .Some(binding) && (pipeline.mesh.is_some() || !aion.core.engine.Kernels.are_kept() || !l.tells(binding)) { return false }
-    let indirect_buffer = aion.core.engine.Kernels.are_kept() && pipeline.indirect_buffer.is_some()
-    if pipeline.mesh is .Some(MeshBinding { instance_data: .Some(.Animated { .. }), .. }) && l.clips.is_empty() { return false }
-    if buffers_enabled {
-        for binding in pipeline.buffers {
-            let .Some(buffer) = l.buffers.get_view(binding.buffer.to_u64()) else { return false }
-            if binding.kind == .FragmentStorage {
-                if buffer.streamed_bytes != 0 { return false }
-                if aion.core.engine.is_taken(l, binding.buffer) {
-                    if buffer.dynamic { return false }
-                } else if buffer.resizable || aion.core.engine.buffer_words(buffer) != 4 { return false } else if buffer.dynamic {
-                    if pipeline.mesh.is_none() || aion.core.engine.buffer_bytes(buffer) > 134217728 { return false }
-                } else if aion.core.engine.buffer_bytes(buffer) > aion.core.engine.TABLE_ROWS * 16 || !(buffer.data is .F32x4(_)) { return false }
-            } else if pipeline.mesh.is_some() {
-                if aion.core.engine.buffer_words(buffer) != 4 { return false }
-            } else if buffer.resizable && !indirect_buffer { return false }
+    if p.fragment.is_empty() && !deep { fail bad_pipeline(i, "draws color. Name a `fragment` function") }
+    if deep && !p.depth_test { fail bad_pipeline(i, "draws only depth. Enable `depth_test`") }
+    if pass.target is .Depth && !(p.mode is .Standard | .SampleMask) { fail bad_pipeline(i, "draws to `.Depth`. Choose `.Standard` or `.SampleMask` mode") }
+    if p.mode != .Standard {
+        if p.alpha_blend { fail bad_pipeline(i, "needs `.Standard` mode for `alpha_blend`") }
+        if p.mode == .Multiply {
+            if p.depth_test { fail bad_pipeline(i, "uses `.Multiply`. Disable `depth_test`") }
+            if pass.multisample { fail bad_pipeline(i, "uses `.Multiply`. Disable `multisample` on its pass") }
+            if !l.is_light(pass) { fail bad_pipeline(i, "needs a `.Rgba16Float` render target for `.Multiply`") }
+        } else {
+            if !p.depth_test { fail bad_pipeline(i, "needs `depth_test` for this mode") }
+            if l.is_cast(pass) != (p.mode == .ReplaceDepth) { fail bad_pipeline(i, "needs `.ReplaceDepth` only for `.Depth16Unorm`. Otherwise choose `.Standard`") }
         }
-        if if indirect_buffer { pipeline.buffers.len() > aion.core.engine.MOST_LISTS } else { pipeline.mesh.is_none() && l.cells(pipeline) > aion.core.engine.MOST_CELLS } { return false }
-    } else if !pipeline.buffers.is_empty() { return false }
-    if pipeline.uniforms.any({ uniform => uniform.rows == 0 || uniform.rows > aion.core.engine.MOST_ROWS }) { return false }
-    if pipeline.uniforms.len() > aion.core.engine.MOST_BLOCKS || pipeline.textures.len() > aion.core.engine.MOST_ART { return false }
-    let done = aion.core.engine.Done { passes: pipeline.pass.to_u64(), kernels: if aion.core.engine.Kernels.are_kept() { l.kernels.count({ k => k.before_pass <= pipeline.pass }) } else { 0 } }
-    pipeline.textures.all { texture => match texture.from {
-        .Mesh => pipeline.mesh is .Some(_) || indirect_buffer,
-        .MaterialTexture(i) => pipeline.mesh is .Some(_) && i.to_u64() < aion.core.engine.WORN,
-        .RenderTarget(i) => pass.target != .RenderTarget(i) && l.can_see(texture, done, textures),
-        .Texture(_) | .DataTexture(_) | .PreviousFrame(_) => l.can_see(texture, done, textures),
-    } }
-}
-
-priv fn Graph.tells(l: Graph, buffer: u32) -> bool {
-    l.buffers.get_view(buffer.to_u64()) is .Some(indirect_buffer) && aion.core.engine.buffer_words(indirect_buffer) == 1 && indirect_buffer.resizable && l.kernels.any({ kernel => kernel.write_buffers.any({ binding => binding.buffer == buffer }) })
-}
-
-fn Graph.can_see(l: Graph, texture: TextureBinding, done: aion.core.engine.Done, textures: u64) -> bool needs { aion.core.engine.Kernels } {
-    match texture.from {
-        .Texture(i) => i.to_u64() < textures,
-        .DataTexture(i) => i.to_u64() < l.data_textures.len() && (texture.reads != .LinearColor || aion.core.engine.lanes(l.data_textures[i.to_u64()]) == 4),
-        .RenderTarget(i) => i.to_u64() < l.render_targets.len() && l.is_ready(i, done) && l.suits(i, texture.sampler),
-        .PreviousFrame(i) => i.to_u64() < l.render_targets.len() && l.render_targets[i.to_u64()].keeps_previous && l.is_filled(i, aion.core.engine.Done { passes: l.passes.len(), kernels: l.kernels.len() }) && l.suits(i, texture.sampler),
-        .Mesh | .MaterialTexture(_) => false,
     }
+    if p.mesh is .Some(mesh) {
+        if mesh.instances.is_none() && mesh.instance_data.is_some() { fail bad_pipeline(i, "needs a `mesh.instances` slot for `instance_data`") }
+        if mesh.instance_indices && mesh.instances.is_none() { fail bad_pipeline(i, "needs a `mesh.instances` slot for `instance_indices`") }
+        if mesh.instance_indices && mesh.instance_data.is_some() { fail bad_pipeline(i, "cannot combine `mesh.instance_indices` with `instance_data`. Choose one") }
+        if mesh.instance_data is .Some(.Animated { .. }) && l.clips.is_empty() { fail bad_pipeline(i, "draws animated instances. Add clips to `Graph.clips`") }
+    }
+    if p.indirect_buffer is .Some(at) {
+        if p.mesh.is_some() { fail bad_pipeline(i, "cannot combine `mesh` and `indirect_buffer`. Choose one") }
+        if !aion.core.engine.Kernels.are_kept() { fail bad_pipeline(i, "needs kernels for `indirect_buffer`. Use a direct draw on this route") }
+        let buffer = l.buffers.get_view(at.to_u64()) ?? fail bad_binding(i, at, "Add this `indirect_buffer` to `Graph.buffers`")
+        if aion.core.engine.buffer_words(buffer) != 1 { fail bad_binding(i, at, "Use one word per `indirect_buffer` element, for example `layout: [.F32]`") }
+        if !buffer.resizable { fail bad_binding(i, at, "Enable `resizable` on `indirect_buffer`") }
+        if !l.kernels.any({ k => k.write_buffers.any({ b => b.buffer == at }) }) { fail bad_binding(i, at, "Add `indirect_buffer` to `Kernel.write_buffers`") }
+    }
+    if !buffers_enabled && !p.buffers.is_empty() { fail bad_pipeline(i, "uses `buffers` on a route without buffers. Omit those bindings") }
+    if buffers_enabled { l.check_buffers(i)? }
+    if p.uniforms.len() > aion.core.engine.MOST_BLOCKS { fail too_many(i, aion.core.engine.MOST_BLOCKS, "uniform bindings") }
+    if p.textures.len() > aion.core.engine.MOST_ART { fail too_many(i, aion.core.engine.MOST_ART, "textures") }
+    let done = aion.core.engine.Done { passes: p.pass.to_u64(), kernels: if aion.core.engine.Kernels.are_kept() { l.kernels.count({ k => k.before_pass <= p.pass }) } else { 0 } }
+    for texture in p.textures {
+        match texture.from {
+            .Mesh => if p.mesh.is_none() && p.indirect_buffer.is_none() { fail bad_pipeline(i, "reads `.Mesh`. Set `mesh` or `indirect_buffer`") }
+            .MaterialTexture(at) => {
+                if p.mesh.is_none() { fail bad_pipeline(i, "reads `.MaterialTexture`. Set `mesh`") }
+                if at.to_u64() >= aion.core.engine.WORN { fail bad_pipeline(i, "reads material texture $at. Choose 0 through ${aion.core.engine.WORN - 1}") }
+            }
+            _ => {
+                if texture.from is .RenderTarget(at) && pass.target == .RenderTarget(at) { fail bad_pipeline(i, "reads render target $at while drawing into it. Use `.PreviousFrame` or another target") }
+                if l.texture_error(texture, done, textures) is .Some(why) { fail bad_pipeline(i, "cannot read `${texture.name}`. $why") }
+            }
+        }
+    }
+    if p.fallback_pipeline is .Some(at) { l.check_fallback(i, at)? }
 }
 
-fn Graph.can_wait(l: Graph, pipeline: Pipeline) -> bool {
-    let .Some(i) = pipeline.fallback_pipeline else { return true }
-    if i.to_u64() >= l.pipelines.len() { return false }
-    let other = l.pipelines[i.to_u64()]
-    if other.fallback_pipeline.is_some() || other.uniforms.len() > pipeline.uniforms.len() { return false }
-    for k in 0..other.uniforms.len() { if other.uniforms[k].slot != pipeline.uniforms[k].slot || other.uniforms[k].rows != pipeline.uniforms[k].rows { return false } }
-    if other.buffers != pipeline.buffers && other.buffers != [binding for binding in pipeline.buffers if binding.kind == .Vertex] { return false }
-    other.pass == pipeline.pass && other.mesh == pipeline.mesh && other.indirect_buffer == pipeline.indirect_buffer && other.depth_test == pipeline.depth_test && other.alpha_blend == pipeline.alpha_blend && other.write_motion == pipeline.write_motion
-        && other.cull_back == pipeline.cull_back && other.mode == pipeline.mode && other.display.is_some() == pipeline.display.is_some()
+@cold
+priv fn bad_binding(i: u64, buffer: u32, why: str) -> aion.core.Error { aion.core.Error { reason: "Pipeline $i binds buffer $buffer. $why" } }
+
+priv fn Graph.check_buffers(l: Graph, i: u64) fails { aion.core.Error } {
+    let p = l.pipelines[i]
+    let cells: u64 = 0
+    for b in p.buffers {
+        let buffer = l.buffers.get_view(b.buffer.to_u64()) ?? fail bad_pipeline(i, "binds buffer ${b.buffer} at slot ${b.slot}. `Graph.buffers` has ${l.buffers.len()}, counted from 0")
+        if b.kind == .Vertex {
+            cells += buffer.layout.len()
+            if p.mesh.is_some() {
+                if aion.core.engine.buffer_words(buffer) != 4 { fail bad_binding(i, b.buffer, "Use four words per vertex element with `mesh`") }
+            } else if buffer.resizable && p.indirect_buffer.is_none() { fail bad_binding(i, b.buffer, "Set `indirect_buffer` for resizable vertex data") }
+            continue
+        }
+        if buffer.streamed_bytes != 0 { fail bad_binding(i, b.buffer, "Omit `streamed_bytes` for `.FragmentStorage`") }
+        if aion.core.engine.is_taken(l, b.buffer) {
+            if buffer.dynamic { fail bad_binding(i, b.buffer, "Disable `dynamic` when sharing `.FragmentStorage` with a kernel") }
+            continue
+        }
+        if buffer.resizable { fail bad_binding(i, b.buffer, "Bind it to a kernel or disable `resizable`") }
+        if aion.core.engine.buffer_words(buffer) != 4 { fail bad_binding(i, b.buffer, "Storage needs four words per element. Use `layout: [.F32x4]`") }
+        if buffer.dynamic {
+            if p.mesh.is_none() { fail bad_binding(i, b.buffer, "Set `mesh` for dynamic storage") }
+            if aion.core.engine.buffer_bytes(buffer) > 134217728 { fail bad_binding(i, b.buffer, "Limit dynamic storage to 128 MiB") }
+        } else {
+            if !(buffer.data is .F32x4(_)) { fail bad_binding(i, b.buffer, "Use `.F32x4` data for static storage") }
+            if aion.core.engine.buffer_bytes(buffer) > aion.core.engine.TABLE_ROWS * 16 { fail bad_binding(i, b.buffer, "Limit static storage to ${aion.core.engine.TABLE_ROWS} rows") }
+        }
+    }
+    if p.indirect_buffer.is_some() {
+        if p.buffers.len() > aion.core.engine.MOST_LISTS { fail too_many(i, aion.core.engine.MOST_LISTS, "buffers for indirect draws") }
+    } else if p.mesh.is_none() && cells > aion.core.engine.MOST_CELLS { fail too_many(i, aion.core.engine.MOST_CELLS, "vertex attributes across all buffer layouts") }
 }
 
-priv fn Graph.can_show(l: Graph, pipeline: Pipeline, display: Display) -> bool {
-    let pass = l.passes[pipeline.pass.to_u64()]
-    pass.target == .Screen && !pass.multisample && pass.depth == .Off && !pipeline.alpha_blend && !pipeline.cull_back && pipeline.mesh.is_none() && pipeline.buffers.is_empty()
-        && l.passes.count({ p => p.target == .Screen }) == 1
-        && !l.pipelines.any({ p => p.pass == pipeline.pass && p.display.is_none() })
-        && l.passes.any({ p => p.target == .Overlay }) == display.overlay.is_some()
+@cold
+priv fn bad_fallback(i: u64, at: u32, field: str) -> aion.core.Error { aion.core.Error { reason: "Pipeline $i and fallback $at need matching `$field`" } }
+
+priv fn Graph.check_fallback(l: Graph, i: u64, at: u32) fails { aion.core.Error } {
+    let p = l.pipelines[i]
+    let other = l.pipelines.get_view(at.to_u64()) ?? fail bad_pipeline(i, "uses `fallback_pipeline` $at. `Graph.pipelines` has ${l.pipelines.len()}, counted from 0")
+    if other.fallback_pipeline.is_some() { fail bad_pipeline(i, "needs a fallback without its own `fallback_pipeline`") }
+    if other.uniforms.len() > p.uniforms.len() { fail bad_pipeline(i, "has fewer `uniforms` than its fallback. Remove the extra bindings from the fallback") }
+    for k in 0..other.uniforms.len() {
+        if other.uniforms[k].slot != p.uniforms[k].slot || other.uniforms[k].rows != p.uniforms[k].rows { fail bad_pipeline(i, "needs matching `slot` and `rows` at `uniforms` index $k in its fallback") }
+    }
+    if other.buffers != p.buffers && other.buffers != [b for b in p.buffers if b.kind == .Vertex] { fail bad_pipeline(i, "needs matching `buffers` in its fallback. Only `.FragmentStorage` bindings may be omitted") }
+    if other.pass != p.pass { fail bad_fallback(i, at, "pass") }
+    if other.mesh != p.mesh { fail bad_fallback(i, at, "mesh") }
+    if other.indirect_buffer != p.indirect_buffer { fail bad_fallback(i, at, "indirect_buffer") }
+    if other.depth_test != p.depth_test { fail bad_fallback(i, at, "depth_test") }
+    if other.alpha_blend != p.alpha_blend { fail bad_fallback(i, at, "alpha_blend") }
+    if other.write_motion != p.write_motion { fail bad_fallback(i, at, "write_motion") }
+    if other.cull_back != p.cull_back { fail bad_fallback(i, at, "cull_back") }
+    if other.mode != p.mode { fail bad_fallback(i, at, "mode") }
+    if other.display.is_some() != p.display.is_some() { fail bad_fallback(i, at, "display") }
+}
+
+priv fn Graph.check_display(l: Graph, i: u64, pass: Pass, display: Display) fails { aion.core.Error } {
+    let p = l.pipelines[i]
+    if pass.target != .Screen { fail bad_pipeline(i, "needs a `.Screen` pass for `display`") }
+    if pass.multisample { fail bad_pipeline(i, "uses `display`. Disable `multisample` on its pass") }
+    if pass.depth != .Off { fail bad_pipeline(i, "uses `display`. Set pass `depth` to `.Off`") }
+    if p.alpha_blend { fail bad_pipeline(i, "uses `display`. Disable `alpha_blend`") }
+    if p.cull_back { fail bad_pipeline(i, "uses `display`. Disable `cull_back`") }
+    if p.mesh.is_some() { fail bad_pipeline(i, "uses `display`. Omit `mesh`") }
+    if !p.buffers.is_empty() { fail bad_pipeline(i, "uses `display`. Omit `buffers`") }
+    if l.passes.count({ other => other.target == .Screen }) != 1 { fail bad_pipeline(i, "uses `display`. Keep only one `.Screen` pass") }
+    if l.pipelines.any({ other => other.pass == p.pass && other.display.is_none() }) { fail bad_pipeline(i, "needs `display` on every pipeline in its pass") }
+    if l.passes.any({ other => other.target == .Overlay }) != display.overlay.is_some() { fail bad_pipeline(i, "needs `display.overlay` exactly when the graph has an `.Overlay` pass") }
+}
+
+fn Graph.texture_error(l: Graph, t: TextureBinding, done: aion.core.engine.Done, textures: u64) -> Option<str> needs { aion.core.engine.Kernels } {
+    match t.from {
+        .Texture(i) => if i.to_u64() >= textures { return .Some("Texture $i is missing. The game has $textures, counted from 0") }
+        .DataTexture(i) => {
+            if i.to_u64() >= l.data_textures.len() { return .Some("Data texture $i is missing. `Graph.data_textures` has ${l.data_textures.len()}, counted from 0") }
+            if t.reads == .LinearColor && aion.core.engine.lanes(l.data_textures[i.to_u64()]) != 4 { return .Some("Use `.Rgba8` texels for `.LinearColor`") }
+        }
+        .RenderTarget(i) | .PreviousFrame(i) => {
+            let target = l.render_targets.get_cloned(i.to_u64()) ?? return .Some("Render target $i is missing. `Graph.render_targets` has ${l.render_targets.len()}, counted from 0")
+            if t.from is .PreviousFrame(_) {
+                if !target.keeps_previous { return .Some("Enable `keeps_previous` on render target $i") }
+                if !l.is_filled(i, aion.core.engine.Done { passes: l.passes.len(), kernels: l.kernels.len() }) { return .Some("Add a pass or kernel that writes render target $i") }
+            } else if !l.is_ready(i, done) { return .Some("Write render target $i in an earlier pass or kernel") }
+            return target.sampler_error(t.sampler)
+        }
+        .Mesh | .MaterialTexture(_) => return .Some("Only a pipeline can read mesh textures")
+    }
+    .None
+}
+
+fn Target.sampler_error(t: Target, sampler: Option<Sampler>) -> Option<str> {
+    let .Some(s) = sampler else { return .None }
+    match t.format {
+        .Depth32Float | .Rgba32Uint => return .Some("Omit `sampler` for `.Depth32Float` and `.Rgba32Uint`")
+        .Depth16Unorm => if s.filter == .Linear { return .Some("Set `filter` to `.Nearest` or `.Compare` for `.Depth16Unorm`") }
+        _ => if s.filter == .Compare { return .Some("Use `.Compare` only for `.Depth16Unorm`") }
+    }
+    .None
 }
 
 fn Graph.is_ready(l: Graph, render_target: u32, done: aion.core.engine.Done) -> bool needs { aion.core.engine.Kernels } {
@@ -376,11 +507,4 @@ fn Graph.is_ready(l: Graph, render_target: u32, done: aion.core.engine.Done) -> 
 
 priv fn Graph.is_filled(l: Graph, render_target: u32, done: aion.core.engine.Done) -> bool needs { aion.core.engine.Kernels } {
     l.passes[0..done.passes].any({ p => p.target == .RenderTarget(render_target) || p.motion_target == .Some(render_target) }) || aion.core.engine.Kernels.are_kept() && l.kernels[0..done.kernels].any({ k => aion.core.engine.paints(k, render_target) })
-}
-
-fn Graph.suits(l: Graph, render_target: u32, sampler: Option<Sampler>) -> bool {
-    match sampler {
-        .Some(s) => match l.render_targets[render_target.to_u64()].format { .Depth32Float | .Rgba32Uint => false, .Depth16Unorm => s.filter != .Linear, _ => s.filter != .Compare },
-        .None => true,
-    }
 }
