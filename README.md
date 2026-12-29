@@ -32,7 +32,7 @@ Package it with `aionios build` or `aionios build --web`.
 | --- | --- |
 | [aion.core](pkg/core) | Rules, scenes, saves and replays |
 | [aion.input](pkg/input) | Keys, mouse and controllers |
-| [aion.graphics](pkg/graphics) | [Worlds](docs/World.md), [shaders](docs/Shaders.md) and UI |
+| [aion.graphics](pkg/graphics) | Worlds, shaders and UI |
 | [aion.sound](pkg/sound) | Music and effects |
 
 `aionios` brings all four. To omit sound in the first game, edit its `package.blood`. Set the dependency name to `aion.graphics` and path to `pkg/graphics`. Graphics brings core and input. Run `blood pkg lock`.
