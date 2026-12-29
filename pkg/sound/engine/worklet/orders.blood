@@ -1,0 +1,107 @@
+namespace aion.sound.engine.worklet
+
+priv fn audio_device(sides: u64) -> aion.sound.engine.Device {
+    if sides < 6 { aion.sound.engine.Device {} } else { aion.sound.engine.Device { reaches: .Surround51, channels: 6, map: 0x5_4210 } }
+}
+
+@derive(Copy)
+priv struct Unread {}
+
+priv fn addressed(word: u64) -> aion.core.Heard { if word < aion.core.engine.audio.wire.GROUP { .Voice { id: word.to_u32() } } else { .Group { id: (word - aion.core.engine.audio.wire.GROUP).to_u8() } } }
+
+priv fn word(mut from: std.bytes.Reader) -> u64 fails { Unread } { from.u64_le() ?? fail Unread {} }
+
+priv fn point(x: u64, y: u64, z: u64) -> [f32; 3] {
+    let part = std.u32.MAX.to_u64()
+    [std.f32.from_bits((x & part).to_u32()), std.f32.from_bits((y & part).to_u32()), std.f32.from_bits((z & part).to_u32())]
+}
+
+priv fn three(mut from: std.bytes.Reader) -> [f32; 3] fails { Unread } { point(word(mut from)?, word(mut from)?, word(mut from)?) }
+
+priv fn ear(mut from: std.bytes.Reader) -> aion.core.Ear fails { Unread } {
+    aion.core.Ear { at: three(mut from)?, ahead: three(mut from)?, up: three(mut from)?, meter: three(mut from)?[0] }
+}
+
+priv fn spot(mut from: std.bytes.Reader) -> aion.core.Spot fails { Unread } {
+    let (kind, aimed) = (word(mut from)?, word(mut from)? == 1)
+    let (at, falls, toward, cone, size) = (three(mut from)?, three(mut from)?, three(mut from)?, three(mut from)?, three(mut from)?)
+    let steep = falls[2]
+    aion.core.Spot {
+        at
+        near: falls[0]
+        fall: match kind { 0 => .Inverse { rolloff: steep }, 1 => .Linear { max_distance: falls[1], rolloff: steep }, _ => .Exponential { rolloff: steep } }
+        size: size[0]
+        beam: if aimed { .Some(aion.core.Beam { toward, inner_half_angle: cone[0], outer_half_angle: cone[1], outside: cone[2] }) } else { .None }
+    }
+}
+
+priv fn noise(mut from: std.bytes.Reader) -> aion.core.AudioClip fails { Unread } {
+    let count = word(mut from)?
+    if count == aion.core.engine.audio.wire.NAME {
+        let text = from.take(word(mut from)?) ?? fail Unread {}
+        return .File { name: std.bytes.to_str(text) catch { std.Malformed => fail Unread {} } }
+    }
+    let all: Vec<aion.core.Tone> = []
+    for _ in 0..count {
+        all.push(aion.core.Tone {
+            hz: std.f64.from_bits(word(mut from)?)
+            end_hz: std.f64.from_bits(word(mut from)?)
+            ms: word(mut from)?
+            delay_ms: word(mut from)?
+            gain: std.f64.from_bits(word(mut from)?)
+        })
+    }
+    .Tones { tones: all }
+}
+
+priv fn placing(act: u64, voice: u32, to: [f32; 3], mut from: std.bytes.Reader) -> aion.core.AudioCommand fails { Unread } {
+    match act { 6 => .Move { voice, to }, 7 => .Aim { voice, toward: to }, 8 => .Hear { ear: ear(mut from)? }, _ => fail Unread {} }
+}
+
+@inline(always)
+priv fn order(mut from: std.bytes.Reader, follows: bool) -> (aion.core.AudioCommand, u64, u64) fails { Unread } {
+    let (act, on, a, b, c, d, start) = (word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?)
+    let at = word(mut from)?
+    let order: aion.core.AudioCommand = match act {
+        0 => {
+            let spot: Option<aion.core.Spot> = if follows && d >= 2 { .Some(spot(mut from)?) } else { .None };
+            .Play { voice: on.to_u32(), noise: noise(mut from)?, group: a.to_u8(), volume: std.f64.from_bits(b), pitch: std.f64.from_bits(c), loops: d % 2 == 1, spot }
+        }
+        1 => .Turn { on: addressed(on), dial: if a == 1 { .Pitch } else { .Volume }, to: std.f64.from_bits(b), ms: c },
+        2 => .Hold { on: addressed(on), held: a == 1 },
+        3 => .Stop { on: addressed(on), ms: a },
+        4 => .Rest { group: on.to_u8(), rests: a == 1 },
+        5 => .Tune { heard: on.to_u32(), ceiling: std.f64.from_bits(a), release: std.f64.from_bits(b), doppler: std.f64.from_bits(c) },
+        _ => if follows { placing(act, on.to_u32(), point(a, b, c), mut from)? } else { fail Unread {} },
+    }
+    (order, start, at)
+}
+
+priv fn read_orders<A: aion.sound.engine.Around + std.Storable>(mut studio: aion.sound.engine.Studio<A>, device: aion.sound.engine.Device, letter: [u8], traces: bool) needs { aion.sound.engine.Formats } fails { Unread } {
+    let from = std.bytes.Reader.new(letter)
+    if word(mut from)? == 1 { studio.leave() }
+    if word(mut from)? == 1 { studio.clear() }
+    let rest: aion.core.engine.Rest = match word(mut from)? { 0 => .Plays, 1 => .Paused, _ => .Away }
+    let muted = word(mut from)? == 1
+    let loud = aion.core.Volumes { all: word(mut from)?.to_u32() }
+    for g in 0..aion.core.engine.GROUPS { loud.groups[g] = word(mut from)?.to_u32() }
+    let (wish, hears) = (word(mut from)?, word(mut from)? == 1)
+    if studio.turns() {
+        studio.through(device, aion.core.engine.audio.wire.WISHES[wish])
+        if hears { studio.hear(ear(mut from)?) }
+    }
+    let traced: Vec<aion.core.engine.Traced> = []
+    if traces {
+        let size = 4 * word(mut from)?
+        let words = from.take(size) ?? fail Unread {}
+        traced = aion.core.engine.audio.wire.answered(words.to_vec())
+    }
+    while !from.is_empty() {
+        let (order, start, at) = order(mut from, studio.turns())?
+        studio.obey(order, start, at)
+    }
+    if traces { for one in traced { studio.trace(one) } }
+    studio.rest(rest)
+    studio.mute(muted)
+    studio.level(loud)
+}
