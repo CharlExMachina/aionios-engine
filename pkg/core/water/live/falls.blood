@@ -1,0 +1,124 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+struct Ledge {
+    priv face: u64
+    priv source: u64
+    priv below: u64
+    priv north: bool
+    priv flow: f32 = 0.0
+}
+
+priv fn Ring.inspect_drop(mut r: Ring, i: u64, j: u64, north: bool) {
+    if (r.bed[i] - r.bed[j]).abs() < r.cell { return }
+    let (source, below) = if r.bed[i] > r.bed[j] { (i, j) } else { (j, i) }
+    r.ledges.push(Ledge { face: i, source, below, north })
+}
+
+fn Ring.find_ledges(mut r: Ring) {
+    let g = r.grid
+    r.ledges.clear()
+    for y in 0..g.height {
+        let row = g.row(y)
+        for x in 0..g.width {
+            let i = row + x
+            if x + 1 < g.width { r.inspect_drop(i, i + 1, false) }
+            if y + 1 < g.height { r.inspect_drop(i, g.row(y + 1) + x, true) }
+        }
+    }
+}
+
+fn Ring.divert(mut r: Ring) {
+    for edge in mut r.ledges {
+        edge.flow = 0.0
+        if r.bed[edge.source] <= r.now.surface[edge.below] { continue }
+        let k = edge.face
+        let q = if edge.north { r.previous.qy[k] } else { r.previous.qx[k] }
+        if q == 0.0 || (q > 0.0) != (k == edge.source) { continue }
+        edge.flow = q
+        if edge.north { r.previous.qy[k] = 0.0 } else { r.previous.qx[k] = 0.0 }
+    }
+}
+
+priv fn row_of(g: Grid, i: u64) -> u64 { i / (g.width + 8) }
+
+priv fn mark(mut rows: Vec<u64>, y: u64) {
+    if !rows.contains(y) { rows.push(y) }
+}
+
+priv fn Ring.launch(mut r: Ring, edge: Ledge, seconds: f32) {
+    let g = r.grid
+    let s = edge.source
+    let y = row_of(g, edge.face)
+    let x = edge.face - g.row(y)
+    let u = (x.to_f32() + (if edge.north { 0.5 } else { 1.0 }) - g.width.to_f32() * 0.5) * r.cell
+    let v = (y.to_f32() + (if edge.north { 1.0 } else { 0.5 }) - g.height.to_f32() * 0.5) * r.cell
+    let speed = edge.flow / (r.now.surface[s] - r.bed[s])
+    let jet = aion.core.water.Jet {
+        lip: [u, r.now.surface[s], v], width: r.cell, discharge: edge.flow.abs() * r.cell
+        velocity: if edge.north { [0.0, 0.0, speed] } else { [speed, 0.0, 0.0] }
+    }
+    let area = r.cell * r.cell
+    let supply = (r.previous.surface[s] - r.bed[s]) * area
+    mark(mut r.changed, y)
+    if jet.release(r.now.surface[edge.below], seconds, mut supply) is .Some(flight) {
+        r.previous.surface[s] -= flight.volume / area
+        r.flying.push(flight)
+        mark(mut r.changed, row_of(g, s))
+    }
+}
+
+priv fn Ring.receive(mut r: Ring, point: [f32; 3], amount: f32, momentum: [f64; 3]) {
+    let g = r.grid
+    let x = (point[0] / r.cell + g.width.to_f32() * 0.5).clamp(0.0, (g.width - 1).to_f32()).to_u64()
+    let y = (point[2] / r.cell + g.height.to_f32() * 0.5).clamp(0.0, (g.height - 1).to_f32()).to_u64()
+    let k = g.row(y) + x
+    let area = r.cell * r.cell
+    let old = (r.previous.surface[k] - r.bed[k]).max(0.0) * area
+    let total = old + amount
+    r.previous.surface[k] += amount / area
+    r.previous.u[k] = (r.previous.u[k] * old + momentum[0].to_f32()) / total
+    r.previous.v[k] = (r.previous.v[k] * old + momentum[2].to_f32()) / total
+    let depth = total / area
+    r.previous.qx[k] = r.previous.u[k] * depth
+    r.previous.qy[k] = r.previous.v[k] * depth
+    r.previous.wet[y] = true
+    mark(mut r.changed, y)
+}
+
+fn Ring.falls(mut r: Ring, seconds: f32) {
+    if r.ledges.is_empty() && r.flying.is_empty() { return }
+    r.changed.clear()
+    for i in 0..r.ledges.len() {
+        let edge = r.ledges[i]
+        if edge.flow != 0.0 { r.launch(edge, seconds) }
+    }
+    let count = 0u64
+    for i in 0..r.flying.len() {
+        let f = r.flying[i]
+        let amount = 0.0f64
+        let momentum = [0.0f64; 3]
+        f.advance(seconds, mut amount, mut momentum)
+        if amount > 0.0 { r.receive(f.impact.position, amount.to_f32(), momentum) }
+        if f.volume > 0.0 || f.spray > 0.0 {
+            r.flying[count] = f
+            count += 1
+        }
+    }
+    r.flying.truncate(count)
+    for y in r.changed {
+        let i = r.grid.row(y)
+        r.grid.wrap(mut r.previous.surface, i)
+        r.previous.wrap_motion(r.grid, i)
+        r.previous.seal(r.grid, y, mut r.marks)
+    }
+}
+
+fn Ring.digest(r: Ring) -> aion.core.replay.Digest {
+    let grid = aion.core.replay.Digest.of(r.marks)
+    if r.flying.is_empty() { return grid }
+    let bytes: buf<u8> = std.buf.new()
+    grid.pack(mut bytes)
+    r.flying.pack(mut bytes)
+    aion.core.replay.Digest.of(bytes.view_of())
+}
