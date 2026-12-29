@@ -1,12 +1,56 @@
 namespace aion.graphics
 
-priv fn register<T>(mut items: Vec<T>, move item: T) -> u32 {
-    let id = items.len().to_u32()
+@derive(Copy, Eq)
+struct PassId { priv index: u32 = 0 }
+
+@derive(Copy, Eq)
+struct TargetId { priv index: u32 = 0 }
+
+@derive(Copy, Eq)
+struct PipelineId { priv index: u32 = 0 }
+
+@derive(Copy, Eq)
+struct BufferId { priv index: u32 = 0 }
+
+@derive(Copy, Eq)
+struct KernelId { priv index: u32 = 0 }
+
+@derive(Copy, Eq)
+struct KernelStep { priv index: u32 = 0 }
+
+fn KernelId.at(first: KernelId, step: KernelStep) -> KernelId { KernelId { index: first.index + step.index } }
+
+priv fn register_target(mut items: Vec<aion.core.render.Target>, move item: aion.core.render.Target) -> TargetId {
+    let index = items.len().to_u32()
     items.push(move item)
-    id
+    TargetId { index }
 }
 
-@derive(Copy, Eq, std.Variants)
+priv fn register_pipeline(mut items: Vec<aion.core.render.Pipeline>, move item: aion.core.render.Pipeline) -> PipelineId {
+    let index = items.len().to_u32()
+    items.push(move item)
+    PipelineId { index }
+}
+
+priv fn register_buffer(mut items: Vec<aion.core.render.Buffer>, move item: aion.core.render.Buffer) -> BufferId {
+    let index = items.len().to_u32()
+    items.push(move item)
+    BufferId { index }
+}
+
+priv fn register_step(mut items: Vec<aion.core.render.Kernel>, move item: aion.core.render.Kernel) -> KernelStep {
+    let index = items.len().to_u32()
+    items.push(move item)
+    KernelStep { index }
+}
+
+priv fn register_kernel(mut items: Vec<aion.core.render.Kernel>, move item: aion.core.render.Kernel) -> KernelId {
+    let index = items.len().to_u32()
+    items.push(move item)
+    KernelId { index }
+}
+
+@derive(Copy, Eq, std.Variants, std.EnumTag)
 enum Place {
     BeforeShadows
     Shadows
@@ -15,85 +59,147 @@ enum Place {
     Clouds
     Atmosphere
     Opaque
-    AfterOpaque
-    AfterWater
     Transparent
+    AfterOpaque
+    Water
+    AfterWater
     Post
     Temporal
     BeforeDisplay
     Display
 }
 
+@derive(Copy)
+struct Position { priv stage: Place, priv draw: bool }
+
 struct Assembly {
     priv passes: Vec<aion.core.render.Pass> = []
-    priv places: Vec<Place> = []
+    priv positions: Vec<Position> = []
+    priv scene: SceneImages = OPAQUE
+    priv resolved: Option<TargetId> = .None
 }
 
-fn Assembly.insert(mut a: Assembly, at: aion.core.render.PassPlace, move pass: aion.core.render.Pass) -> u32 {
-    let place: Place = match at {
+fn Assembly.display(a: Assembly) -> TargetId { a.resolved ?? a.scene.color }
+
+priv fn pass_stage(at: aion.core.render.PassPlace) -> Place {
+    match at {
         .BeforeShadows => .BeforeShadows
         .AfterOpaque => .AfterOpaque
         .AfterWater => .AfterWater
         .BeforeDisplay => .BeforeDisplay
     }
-    a.add(place, move pass)
 }
 
-fn Assembly.add(mut a: Assembly, at: Place, move pass: aion.core.render.Pass) -> u32 {
-    a.places.push(at)
-    register(mut a.passes, move pass)
+fn Assembly.insert(mut a: Assembly, at: aion.core.render.PassPlace, move pass: aion.core.render.Pass) -> PassId {
+    a.add(pass_stage(at), move pass)
+}
+
+fn Assembly.before(mut a: Assembly, at: aion.core.render.PassPlace) -> PassId {
+    let index = a.positions.len().to_u32()
+    a.positions.push(Position { stage: pass_stage(at), draw: false })
+    PassId { index }
+}
+
+fn Assembly.add(mut a: Assembly, at: Place, move pass: aion.core.render.Pass) -> PassId {
+    let index = a.positions.len().to_u32()
+    a.positions.push(Position { stage: at, draw: true })
+    a.passes.push(move pass)
+    PassId { index }
 }
 
 fn Assembly.finish(move a: Assembly, mut paints: Vec<aion.core.render.Pipeline>, mut kernels: Vec<aion.core.render.Kernel>) -> Vec<aion.core.render.Pass> {
-    let passes: Vec<aion.core.render.Pass> = Vec.with_capacity(a.passes.len())
-    let order: Vec<u32> = Vec.filled(a.passes.len(), 0)
-    for k in 0..std.Variants.count<Place>() {
-        let .Some(place) = std.Variants.at<Place>(k) else { continue }
-        for i in 0..a.places.len() {
-            if a.places[i] == place { order[i] = register(mut passes, a.passes[i].clone()) }
+    let starts: Vec<u32> = Vec.filled(std.Variants.count<Place>() + 1, 0)
+    for p in a.positions { if p.draw { starts[p.stage.tag() + 1] += 1 } }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let next = starts.clone()
+    let order: Vec<u32> = Vec.with_capacity(a.positions.len())
+    let moves: Vec<u64> = Vec.with_capacity(a.passes.len())
+    for p in a.positions {
+        let at = p.stage.tag()
+        order.push(if p.draw { next[at] } else { starts[at] })
+        if p.draw {
+            moves.push(next[at].to_u64())
+            next[at] += 1
         }
     }
-    for paint in mut paints { paint.pass = order[paint.pass.to_u64()] }
+    for i in 0..moves.len() {
+        while moves[i] != i {
+            let to = moves[i]
+            a.passes.swap(i, to)
+            moves.swap(i, to)
+        }
+    }
+    for paint in mut paints {
+        let at = paint.pass.to_u64()
+        if a.scene != OPAQUE && a.positions[at].stage is .Post | .Temporal | .Display {
+            for piece in mut paint.textures {
+                if piece.from == .RenderTarget(OPAQUE.color.index) { piece.from = .RenderTarget(a.scene.color.index) }
+                if piece.from == .RenderTarget(OPAQUE.depth.index) { piece.from = .RenderTarget(a.scene.depth.index) }
+            }
+        }
+        paint.pass = order[at]
+    }
     for kernel in mut kernels { kernel.before_pass = order[kernel.before_pass.to_u64()] }
+    let Assembly { passes, .. } = a
     passes
 }
 
-fn Layer.stage(l: Layer) -> Place {
-    if l.id() < Layer.Noise.id() { return .Shadows }
-    if l == .Noise { return .Noise }
-    if l.id() < Layer.Opaque.id() { return .Atmosphere }
-    if l == .Opaque { return .Opaque }
-    if l == .Display { return .Display }
-    .Post
+priv const SUN_LEVELS: [Layer; 5] = [.ShadowNear, .ShadowMid, .ShadowFar, .ShadowFarthest, .ShadowAbove]
+priv const MOVING_MAPS: [Layer; 3] = [.ShadowClosest, .ShadowMoving, .ShadowBeyond]
+
+fn Layer.kept(l: Layer) -> bool { SUN_LEVELS.any({ layer => layer == l }) || l is .ShadowSpareNear | .ShadowSpareFar }
+
+fn Layer.shadow(l: Layer) -> bool { l.kept() || MOVING_MAPS.any({ layer => layer == l }) }
+
+priv fn shadow_layers() -> Vec<Layer> {
+    let shadows: Vec<Layer> = []
+    for i in 0..std.Variants.count<Layer>() {
+        if std.Variants.at<Layer>(i) is .Some(layer) && layer.shadow() { shadows.push(layer) }
+    }
+    shadows
 }
 
-fn Layer.pass(l: Layer, dense: bool) -> aion.core.render.Pass {
-    let pass = aion.core.render.Pass { name: std.Name.name(l).clone(), target: .RenderTarget(l.id()), clear: [0.0; 4], skip_if_empty: true }
+fn Layer.mist(l: Layer) -> bool { l is .Noise | .FogOpen | .FogStray | .FogCells | .FogSums | .FogHeaps | .Fog }
+
+fn Layer.stage(l: Layer) -> Place {
+    if l.shadow() { return .Shadows }
+    match l {
+        .LampStanding | .LampMoving | .LampCopies | .LampCoarse => .Shadows
+        .ColoredShadows => .ColoredShadows
+        .Noise => .Noise
+        .FogOpen | .FogStray | .FogCells | .FogSums | .FogHeaps | .Fog | .Gloss | .EarlyDepth => .Atmosphere
+        .Opaque => .Opaque
+        _ => .Post
+    }
+}
+
+fn Layer.pass(l: Layer, dense: bool, scene: SceneImages) -> aion.core.render.Pass {
+    let pass = aion.core.render.Pass { name: std.Name.name(l).clone(), target: .RenderTarget(l.target_id().index), clear: [0.0; 4], skip_if_empty: true }
     let replaces = aion.core.engine.PassHints { overwrites_target: true }
-    if l.id() <= Layer.LampMoving.id() {
-        let tiles: aion.core.render.TileMode = if l.id() < Layer.ShadowClosest.id() { .PreserveScissors } else if l is .ShadowBeyond | .LampMoving { .Viewports } else if l == .LampStanding { .PreserveViewports } else { .Full }
+    if l.shadow() || l is .LampStanding | .LampMoving {
+        let tiles: aion.core.render.TileMode = if l.kept() { .PreserveScissors } else if l is .ShadowBeyond | .LampMoving { .Viewports } else if l == .LampStanding { .PreserveViewports } else { .Full }
         return aion.core.render.Pass { depth: .Reversed, depth_clamp: true, tiles, ..move pass }
     }
-    if l.id() >= Layer.Noise.id() && l.id() <= Layer.Fog.id() && !aion.graphics.features.GRID { return pass }
+    if l.mist() && !aion.graphics.features.GRID { return pass }
     match l {
         .LampCopies | .LampCoarse | .Fog => aion.core.render.Pass { tiles: .PreserveViewports, ..move pass }
         .ColoredShadows => aion.core.render.Pass { clear: [1.0, 1.0, 1.0, -1.0], tiles: .PreserveViewports, ..move pass }
         .FogOpen | .FogStray => aion.core.render.Pass { clear: [1.0; 4], engine: replaces, ..move pass }
         .Gloss | .Motion => aion.core.render.Pass { depth: .Reversed, ..move pass }
         .EarlyDepth => if dense {
-            aion.core.render.Pass { target: .Depth, skip_if_empty: false, multisample: true, depth: .Reversed, depth_target: .Some(l.id()), depth_resolve: .Farthest, ..move pass }
+            aion.core.render.Pass { target: .Depth, skip_if_empty: false, multisample: true, depth: .Reversed, depth_target: .Some(l.target_id().index), depth_resolve: .Farthest, ..move pass }
         } else { aion.core.render.Pass { tiles: .PreserveViewports, ..move pass } }
-        .Opaque => aion.core.render.Pass { clear: [0.0, 0.0, 0.0, 1.0], skip_if_empty: false, multisample: true, depth: .Reversed, depth_target: .Some(IMAGE.depths), engine: replaces, ..move pass }
+        .Opaque => aion.core.render.Pass { target: .RenderTarget(scene.color.index), clear: [0.0, 0.0, 0.0, 1.0], skip_if_empty: false, multisample: true, depth: .Reversed, depth_target: .Some(scene.depth.index), engine: replaces, ..move pass }
         .ExposureHistory => aion.core.render.Pass { tiles: .PreserveViewports, ..move pass }
-        .Display => aion.core.render.Pass { target: .Screen, clear: [0.0, 0.0, 0.0, 1.0], skip_if_empty: false, engine: replaces, ..move pass }
         _ => aion.core.render.Pass { engine: replaces, ..move pass }
     }
 }
 
-fn Assembly.new(dense: bool) -> Assembly {
-    let a = Assembly {}
+fn Assembly.new(dense: bool, scene: SceneImages) -> Assembly {
+    let a = Assembly { scene }
     for i in 0..std.Variants.count<Layer>() {
-        if std.Variants.at<Layer>(i) is .Some(layer) { let _ = a.add(layer.stage(), layer.pass(dense)) }
+        if std.Variants.at<Layer>(i) is .Some(layer) { let _ = a.add(layer.stage(), layer.pass(dense, scene)) }
     }
+    let _ = a.add(.Display, aion.core.render.Pass { name: "Display", target: .Screen, clear: [0.0, 0.0, 0.0, 1.0], engine: aion.core.engine.PassHints { overwrites_target: true } })
     a
 }
