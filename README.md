@@ -44,7 +44,7 @@ A word after the name begins with more, as in `aionios new my-game marble`.
 | [sample](samples/sample/sample.blood) | Two plain scenes with sprites and models |
 | [swarm](samples/swarm/sample.blood) | A flock that the graphics chip moves |
 
-A game can name every package in `pkg`, and a build holds only those it names. Begin with [aion.core](pkg/core/player), [aion.graphics](pkg/graphics/world), [aion.graphics.ui](pkg/graphics/ui) and [aion.sound](pkg/sound/mix).
+Four islands make a game, [aion.core](pkg/core), [aion.input](pkg/input), [aion.graphics](pkg/graphics) and [aion.sound](pkg/sound). A build holds only what the game uses.
 
 To move a game to another revision of the engine, write it in the game's `package.blood` and run `blood pkg lock`.
 
