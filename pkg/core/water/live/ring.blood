@@ -1,0 +1,157 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+struct Grid {
+    priv width: u64
+    priv height: u64
+    priv wall: u64 = 0
+    priv wall_rows: u64 = 0
+}
+
+struct State {
+    priv surface: Vec<f32>
+    priv u: Vec<f32>
+    priv v: Vec<f32>
+    priv qx: Vec<f32>
+    priv qy: Vec<f32>
+    priv age: Vec<f32>
+    priv viscosity: Vec<f32>
+    priv wet: Vec<bool>
+    priv breaking: bool
+}
+
+struct Ring {
+    priv grid: Grid
+    priv cell: f32
+    priv bed: Vec<f32>
+    priv now: State
+    priv previous: State
+    priv east: Axis
+    priv north: Axis
+    priv summary: Summary
+    priv marks: Vec<u8>
+    priv filter: Filter
+    priv active: bool
+}
+
+@inline
+fn Grid.row(g: Grid, y: u64) -> u64 { (y & (g.height - 1)) * (g.width + 8) + 4 }
+
+fn Grid.field(g: Grid) -> Vec<f32> { Vec.filled((g.width + 8) * g.height, 0.0) }
+
+@inline
+fn Grid.wrap(g: Grid, mut f: [f32], i: u64) {
+    put(mut f, i - 4, four(f, i + g.width - 4))
+    put(mut f, i + g.width, four(f, i))
+}
+
+priv fn State.new(g: Grid) -> State {
+    State {
+        surface: g.field(), u: g.field(), v: g.field(), qx: g.field(), qy: g.field(),
+        age: g.field(), viscosity: g.field(), wet: Vec.filled(g.height, false), breaking: false
+    }
+}
+
+fn Ring.new(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
+    let bed = grid.field()
+    let now = State.new(grid)
+    for y in 0..grid.height {
+        let i = grid.row(y)
+        for x in 0..grid.width {
+            let b = bottom[y * grid.width + x]
+            bed[i + x] = b
+            now.surface[i + x] = b.max(level)
+        }
+        grid.wrap(mut bed, i)
+        grid.wrap(mut now.surface, i)
+    }
+    let filter = Filter.new(grid, cell, level, bed)
+    Ring {
+        grid, cell, bed, previous: now.clone(), now, east: Axis.new(grid), north: Axis.new(grid), filter, active: false,
+        summary: Summary.new(grid, cell, level, bottom), marks: Vec.filled(grid.height * 32, 0)
+    }
+}
+
+fn Ring.start(mut r: Ring) {
+    let g = r.grid
+    r.active = false
+    for y in 0..g.height { g.wrap(mut r.now.surface, g.row(y)) }
+    for y in 0..g.height {
+        let i = g.row(y)
+        let j = g.row(y + 1)
+        if y < g.wall_rows { r.now.u[i + g.wall - 1] = 0.0 }
+        let wet = false
+        for x in 0..g.width {
+            let k = i + x
+            let h = r.now.surface[k] - r.bed[k]
+            let u = r.now.u[k]
+            let v = r.now.v[k]
+            wet = wet || h > 0.0
+            r.now.qx[k] = u * (if u >= 0.0 { h } else { r.now.surface[k + 1] - r.bed[k + 1] })
+            r.now.qy[k] = v * (if v >= 0.0 { h } else { r.now.surface[j + x] - r.bed[j + x] })
+            if !r.active {
+                let right = r.bed[k].max(r.bed[k + 1])
+                let top = r.bed[k].max(r.bed[j + x])
+                r.active = u != 0.0 || v != 0.0 ||
+                    r.now.surface[k].max(right) != r.now.surface[k + 1].max(right) && !(y < g.wall_rows && x + 1 == g.wall) ||
+                    r.now.surface[k].max(top) != r.now.surface[j + x].max(top)
+            }
+        }
+        r.now.wet[y] = wet
+        g.wrap(mut r.now.u, i)
+        g.wrap(mut r.now.v, i)
+        g.wrap(mut r.now.qx, i)
+        g.wrap(mut r.now.qy, i)
+        r.now.seal(g, y, mut r.marks)
+    }
+    r.summary.digest = aion.core.replay.Digest.of(r.marks)
+}
+
+priv fn slopes(g: Grid, s: State, bed: [f32], mut east: [f32], mut north: [f32]) {
+    let surface = s.surface.view_of()
+    for y in 0..g.height {
+        let i = g.row(y)
+        let j = g.row(y + 1)
+        for lane in 0..g.width / 4 {
+            let k = i + lane * 4
+            let t = j + lane * 4
+            let level = four(surface, k)
+            let bottom = four(bed, k)
+            let right = bottom.max(four(bed, k + 1))
+            let top = bottom.max(four(bed, t))
+            put(mut east, k, four(surface, k + 1).max(right) - level.max(right))
+            put(mut north, k, four(surface, t).max(top) - level.max(top))
+        }
+        if y < g.wall_rows { east[i + g.wall - 1] = 0.0 }
+        g.wrap(mut east, i)
+        g.wrap(mut north, i)
+    }
+}
+
+fn Ring.step(mut r: Ring, seconds: f32, manning: f32) {
+    if !r.active { return }
+    let g = r.grid
+    slopes(g, r.now, r.bed, mut r.east.slope, mut r.north.slope)
+    r.filter.apply(g, mut r.east, -1.0)
+    r.filter.apply(g, mut r.north, 1.0)
+    let update = Step.new(seconds, r.cell, manning)
+    for y in 0..g.height {
+        if g.needed(r.now, r.previous, y) {
+            update.momentum(g, r.now, mut r.previous, r.bed, r.east, r.north, r.filter.rest, y)
+        }
+    }
+    r.previous.breaking = false
+    for y in 0..g.height {
+        if g.needed(r.now, r.previous, y) {
+            update.continuity(g, r.now, mut r.previous, r.bed, y)
+            r.previous.seal(g, y, mut r.marks)
+        }
+    }
+    r.summary.digest = aion.core.replay.Digest.of(r.marks)
+    std.mem.swap(mut r.now, mut r.previous)
+}
+
+@inline
+priv fn Grid.needed(g: Grid, s: State, next: State, y: u64) -> bool {
+    s.wet[y] || s.wet[(y + 1) & (g.height - 1)] || s.wet[(y + g.height - 1) & (g.height - 1)] || next.wet[y]
+}
