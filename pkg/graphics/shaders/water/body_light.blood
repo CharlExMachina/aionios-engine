@@ -1,46 +1,79 @@
 namespace aion.graphics.water
 
-priv fn fade(c: simd<f32, 4>, path: f32) -> simd<f32, 4> {
-    shade.vec3((-c.lane(0) * path).exp(), (-c.lane(1) * path).exp(), (-c.lane(2) * path).exp())
+pub const COLUMN: u64 = 13
+
+priv fn fourth(v: simd<f32, 4>) -> simd<f32, 4> {
+    let square = v * v
+    square * square
 }
 
-priv fn column_light(column: shade.Texture, soft: shade.Sampler, through: simd<f32, 4>, sun: simd<f32, 4>, deep: f32, light: simd<f32, 4>, diffuse: simd<f32, 4>) -> simd<f32, 4> {
-    let s = shade.xz(sun)
-    let d = shade.xz(through)
-    let bearing = 1.5 * (1.0 + shade.dot2(s, d) / (shade.dot2(s, s) * shade.dot2(d, d)).max(0.00000001).sqrt())
-    let base = bearing.floor().min(2.0)
-    let cell = shade.vec2(1.0, 1.0) / column.size()
-    let at = shade.vec2(7.0 * shade.saturate1((-through.lane(1) - 0.4) / 0.6) + 0.5, (1.8 * (1.0 + 4.0 * deep).log2()).min(15.0) + 0.5)
-    let ahead = at + shade.vec2(0.0, base * 16.0)
-    let beam = shade.mix(shade.xyz(column.sample_level(soft, ahead * cell, 0.0)), shade.xyz(column.sample_level(soft, (ahead + shade.vec2(0.0, 16.0)) * cell, 0.0)), bearing - base)
-    let sky = shade.xyz(column.sample_level(soft, (at + shade.vec2(8.0, 0.0)) * cell, 0.0))
-    beam * beam * light + sky * sky * diffuse
+priv fn sample_depth(column: [simd<f32, 4>], first: u32, fraction: f32) -> simd<f32, 4> {
+    let a = column[first]
+    a + (column[first + 18] - a) * fraction
+}
+
+priv fn sample_angle(column: [simd<f32, 4>], first: u32, fraction: f32, weights: simd<f32, 4>) -> simd<f32, 4> {
+    sample_depth(column, first, fraction) * weights.lane(0) + sample_depth(column, first + 1, fraction) * weights.lane(1) + sample_depth(column, first + 2, fraction) * weights.lane(2)
 }
 
 @derive(Copy)
-priv struct BodyLight {
-    priv extinction: simd<f32, 4>
-    priv scattered: simd<f32, 4>
-    priv from_floor: simd<f32, 4>
-    priv to_floor: simd<f32, 4>
+pub struct FloorLight {
+    pub sun: simd<f32, 4>
+    pub sky: simd<f32, 4>
+    pub back: simd<f32, 4>
+}
+
+@derive(Copy)
+priv struct Sample {
+    priv first: u32
+    priv fraction: f32
+}
+
+priv fn depth_row(depth: f32, index: simd<f32, 4>) -> Sample {
+    let lower = depth > index.lane(2)
+    let z = if lower { (depth - index.lane(2)) * index.lane(3) } else { depth * index.lane(1) }
+    let row = if z <= 1.0 { z } else { (1.0 + 2.0 * z.log2()).min(23.0) }
+    let low = row.floor().min(22.0)
+    let start = index.lane(0).to_u32() + (if lower { 432u32 } else { 0u32 })
+    Sample { first: start + low.to_u32() * 18, fraction: row - low }
+}
+
+pub fn floor_light(column: [simd<f32, 4>], index: simd<f32, 4>, depth: f32) -> FloorLight {
+    let row = depth_row(depth, index)
+    let first = row.first
+    let t = row.fraction
+    FloorLight {
+        sun: fourth(sample_depth(column, first + 15, t))
+        sky: fourth(sample_depth(column, first + 16, t))
+        back: sample_depth(column, first + 17, t)
+    }
 }
 
 priv fn body_light(
-    floor: Floor,
+    depth: f32,
+    radiance: simd<f32, 4>,
     view_down: simd<f32, 4>,
-    sun_down: simd<f32, 4>,
     sun: simd<f32, 4>,
     light: simd<f32, 4>,
     diffuse: simd<f32, 4>,
-    sea: bool,
-    column: shade.Texture,
-    soft: shade.Sampler,
-) -> BodyLight {
-    let extinction = if sea { shade.vec3(0.403, 0.1255, 0.09122) } else { shade.vec3(0.532, 0.2865, 0.40922) }
-    BodyLight {
-        extinction: shade.with_w(extinction, 0.0)
-        scattered: shade.with_w(column_light(column, soft, view_down, sun, floor.depth, light, diffuse), 0.0)
-        from_floor: shade.with_w(fade(extinction, floor.distance), 0.0)
-        to_floor: shade.with_w(fade(extinction, floor.depth / -sun_down.lane(1)), 0.0)
-    }
+    column: [simd<f32, 4>],
+    index: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let row = depth_row(depth, index)
+    let first = row.first
+    let t = row.fraction
+    let cosine = -view_down.lane(1)
+    let x = cosine.max(0.32).log2()
+    let near = (x + 0.2639191624) * (x + 0.0554149503) * 9.06777057
+    let far = (x + 0.5077319816) * (x + 0.2639191624) * 10.60332875
+    let weights = shade.vec3(near, 1.0 - near - far, far)
+    let horizon = shade.xz(sun)
+    let along = shade.dot2(horizon, shade.xz(view_down)) / shade.dot2(horizon, horizon).max(0.00000001).sqrt()
+    let twice = 2.0 * along * along + cosine * cosine - 1.0
+    let beam = sample_angle(column, first, t, weights) + sample_angle(column, first + 3, t, weights) * along + sample_angle(column, first + 6, t, weights) * twice
+    let sky = sample_angle(column, first + 9, t, weights)
+    let up = fourth(sample_angle(column, first + 12, t, weights))
+    let sunlight = aion.core.shaders.water.bands(light)
+    let skylight = aion.core.shaders.water.bands(diffuse)
+    aion.core.shaders.water.linear_color(beam * sunlight + sky * skylight + up * radiance) * (ETA * ETA)
 }
