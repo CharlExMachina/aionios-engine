@@ -1,0 +1,129 @@
+namespace aion.tools.build
+
+priv linear struct Browser {
+    child: std.sys.IoChild
+    messages: std.bytes.Bytes
+    session: str = ""
+    id: u64 = 0
+}
+
+priv fn browser() -> str needs { std.sys.Fs } fails { std.sys.IoError, aion.system.project.Refused } {
+    if std.os.target() is .Linux { return "chromium" }
+    for name in ["Helium", "Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"] {
+        let app = "/Applications/$name.app/Contents/MacOS/$name"
+        if std.sys.Fs.exists(app)? { return app }
+    }
+    fail aion.tools.pack.refuse("No Chromium browser found. Give its executable with --browser PATH")
+}
+
+priv fn Browser.launch(program: str, home: str) -> Browser needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command {
+        program: "/bin/sh"
+        cwd: ""
+        args: ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "sh", program.clone(),
+            "--headless=new", "--log-level=3", "--enable-gpu", "--mute-audio", "--remote-debugging-pipe", "--allow-file-access-from-files",
+            "--disable-extensions", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--user-data-dir=$home"]
+        stdout: .Capture
+        stderr: .Inherit
+        timeout_ns: 0
+    }
+    let pipe = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    Browser { child: std.sys.spawn_io(command, pipe)?, messages: std.bytes.Bytes.new() }
+}
+
+priv fn Browser.next(mut b: Browser) -> std.json.Value fails { std.sys.IoError, aion.system.project.Refused } {
+    let at = 0u64
+    loop {
+        at = std.bytes.find_byte(b.messages, at, b.messages.len(), 0)
+        if at < b.messages.len() {
+            let message = aion.core.engine.json.decode<std.json.Value>(b.messages.view_range(0, at)) catch { bad => fail aion.tools.pack.refuse("Invalid browser response. $bad") }
+            b.messages.consume(at + 1)
+            if message.get_view("method") is .Some(event) && event.as_str() == .Some("Inspector.targetCrashed") { fail aion.tools.pack.refuse("The browser tab crashed") }
+            return message
+        }
+        if at > 64 * 1024 * 1024 { fail aion.tools.pack.refuse("Browser profile exceeds 64 MiB. Request fewer frames") }
+        if b.child.read_stdout_some(mut b.messages)? == 0 { fail aion.tools.pack.refuse("The browser closed the DevTools pipe") }
+    }
+}
+
+priv fn property(item: std.json.Value, name: str) -> view std.json.Value from { item } fails { aion.system.project.Refused } {
+    item.get_view(name) ?? fail aion.tools.pack.refuse("Missing $name in browser response")
+}
+
+priv fn Browser.call(mut b: Browser, method: str, params: str = "{}") -> std.json.Value fails { std.sys.IoError, aion.system.project.Refused } {
+    b.id += 1
+    let session = if b.session == "" { "" } else { ",\"sessionId\":${std.json.encode(b.session)}" }
+    let line = "{\"id\":${b.id},\"method\":\"$method\",\"params\":$params$session}"
+    b.child.write_all(line)?
+    b.child.write_all([0])?
+    loop {
+        let message = b.next()?
+        if !(message.get_view("id") is .Some(id) && id.as_u64() == .Some(b.id)) { continue }
+        if message.get_view("error") is .Some(error) { fail aion.tools.pack.refuse("$method failed. ${error.encode()}") }
+        return property(message, "result")?.to_owned()
+    }
+}
+
+priv fn Browser.visit(mut b: Browser, site: str) fails { std.sys.IoError, aion.system.project.Refused } {
+    let target = b.call("Target.createTarget", "{\"url\":\"about:blank\"}")?
+    let tab = property(target, "targetId")?.encode()
+    let attached = b.call("Target.attachToTarget", "{\"targetId\":$tab,\"flatten\":true}")?
+    b.session = property(attached, "sessionId")?.as_str() ?? fail aion.tools.pack.refuse("Browser provided no session")
+    let _ = b.call("Page.enable")?
+    let _ = b.call("Emulation.setDeviceMetricsOverride", r#"{"width":1052,"height":754,"deviceScaleFactor":1,"mobile":false}"#)?
+    let path = site.replace("%", "%25").replace("#", "%23").replace("?", "%3F")
+    let url = std.json.encode("file://$path/index.html")
+    let navigation = b.call("Page.navigate", "{\"url\":$url}")?
+    if navigation.get_view("errorText") is .Some(problem) { fail aion.tools.pack.refuse("Could not open $site. ${problem.encode()}") }
+    loop {
+        let event = b.next()?
+        if event.get_view("method") is .Some(method) && method.as_str() == .Some("Page.loadEventFired") { break }
+    }
+}
+
+priv fn Browser.measure(mut b: Browser, script: str, folder: str) -> aion.web.profile.Capture needs { std.sys.Fs } fails { std.sys.IoError, aion.system.project.Refused } {
+    let _ = b.call("Profiler.enable")?
+    let _ = b.call("Profiler.setSamplingInterval", "{\"interval\":200}")?
+    let _ = b.call("Profiler.start")?
+    let reply = b.call("Runtime.evaluate", "{\"awaitPromise\":true,\"returnByValue\":true,\"expression\":${std.json.encode(script)}}")?
+    let result = property(reply, "result")?
+    if reply.get_view("exceptionDetails") is .Some(problem) { fail aion.tools.pack.refuse(property(problem, "text")?.as_str() ?? "Web profile failed") }
+    let processor = b.call("Profiler.stop")?
+    std.sys.Fs.write_atomic("$folder/cpu.cpuprofile", property(processor, "profile")?.encode())?
+    let value = property(result, "value")?.encode()
+    std.json.decode<aion.web.profile.Capture>(value) catch { bad => fail aion.tools.pack.refuse("Invalid web profile. $bad") }
+}
+
+priv fn Browser.record(mut b: Browser, site: str, script: str, folder: str) -> aion.web.profile.Capture needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    try {
+        b.visit(site)?
+        let result = b.measure(script, folder)?
+        b.session = ""
+        let _ = b.call("Browser.close")?
+        result
+    } catch {
+        std.sys.IoError { path, kind } => fail aion.tools.pack.refuse("Browser I/O failed. $path ${kind.message()}")
+        _ => ?
+    }
+}
+
+fn capture_web(program: Option<str>, site: str, script: str, folder: str) -> aion.web.profile.Capture
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, aion.system.project.Refused }
+{
+    let home = "$folder/browser"
+    std.sys.Fs.create_dir_mode(home, 0o700)?
+    defer aion.system.project.clear_away(home)
+    let agent = Browser.launch(program ?? browser()?, home)?
+    let result = agent.record(site, script, folder) catch {
+        problem => {
+            let Browser { child, .. } = move agent
+            std.sys.IoChild.abort(move child)
+            fail problem
+        }
+    }
+    let Browser { child, .. } = move agent
+    let status = std.sys.IoChild.close_exit(move child)?
+    if status != .Code(0) { fail aion.tools.pack.refuse("Browser exited with ${aion.system.project.ended(status)}") }
+    result
+}
