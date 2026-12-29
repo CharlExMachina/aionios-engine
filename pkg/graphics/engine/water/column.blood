@@ -1,0 +1,126 @@
+namespace aion.graphics.column
+
+priv const DEPTHS: u64 = 24
+priv const STRIDE: u64 = 18
+priv const WATER: f32 = aion.core.shaders.water.INDEX
+priv const CLEAR: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+
+@inline(always)
+priv fn weighted(a: [simd<f32, 4>; 6], b: [f32; 6]) -> simd<f32, 4> {
+    let sum = CLEAR
+    for j in 0u64..6 { sum += a[j] * b[j] }
+    sum
+}
+
+@inline(always)
+priv fn compressed(v: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.sqrt(std.simd.f32x4.sqrt(std.simd.f32x4.max(v, CLEAR)))
+}
+
+priv fn Transport.sample(s: Transport, sky: Boundary, order: u64, mut response: [[simd<f32, 4>; 6]; 10], mut out: [simd<f32, 4>; 18]) {
+    let sides = Modes {}
+    let up = Modes {}
+    for i in 0u64..6 {
+        for j in 0u64..6 { sides.row[i][j] = -s.reflection.row[i][j] * sky.reflection[j] }
+        sides.row[i][i] += 1.0
+        for j in 0u64..3 { up.row[j][i] = s.reflection.row[i][j + 3] }
+        if order == 0 { up.row[3][i] = s.up[i] }
+    }
+    if order == 0 { sides.solve(mut up, 4) } else { sides.solve(mut up, 3) }
+    for j in 0u64..3 {
+        let i = j + 3
+        let sine = (1.0 - DOWN[i] * DOWN[i]).sqrt()
+        let angle = if order == 0 { 1.0 } else if order == 1 { sine } else { sine * sine }
+        for k in 0u64..6 { response[order * 3 + j][k] = up.row[j][k] / (FLUX[i] * angle) }
+        if order == 0 {
+            out[j + 9] = weighted(up.row[j], sky.sky) / FLUX[i]
+            out[j + 12] = compressed(up.row[3][i] / FLUX[i])
+        }
+    }
+    if order == 0 {
+        let floor = up.row[3]
+        response[9] = floor
+        out[16] = compressed(weighted(floor, sky.sky) * 2.0)
+        let back = s.back
+        for i in 0u64..6 {
+            back += s.up[i] * floor[i] * sky.reflection[i]
+        }
+        out[17] = back * 2.0
+    }
+}
+
+struct Light {
+    priv rows: [[simd<f32, 4>; 18]; 24] = [[CLEAR; 18]; 24]
+    priv basis: [[[simd<f32, 4>; 6]; 10]; 24] = [[[CLEAR; 6]; 10]; 24]
+    priv scale: f32 = 0.0
+}
+
+fn Light.shine(mut light: Light, sun: f32, slope: f32) {
+    let beam = Beam.of(sun, slope)
+    for i in 0u64..DEPTHS {
+        for order in 0u64..3 {
+            for j in 0u64..3 {
+                light.rows[i][order * 3 + j] = weighted(light.basis[i][order * 3 + j], beam.modes[order])
+            }
+        }
+        light.rows[i][15] = compressed(weighted(light.basis[i][9], beam.modes[0]) * 2.0)
+    }
+}
+
+priv fn Medium.at(w: Medium, rates: Slab, height: f32) -> Slab {
+    let depth = height
+    let limit = 0.003 / std.simd.f32x4.reduce_max(w.extinction)
+    let steps = 0u64
+    while depth > limit {
+        depth *= 0.5
+        steps += 1
+    }
+    let slab = rates.thin(depth)
+    for _ in 0..steps { slab = slab.twice() }
+    slab
+}
+
+priv fn Medium.reach(w: Medium) -> f32 {
+    6.0 / std.simd.f32x4.reduce_min(w.attenuation)
+}
+
+fn Medium.solve(w: Medium, slope: f32, depth: f32, lower: Medium, mut light: Light, mut below: Vec<Light>) {
+    let sky = Boundary.of(slope)
+    let reach = w.reach().min(depth)
+    let first = reach / 2048.0
+    light.scale = 1.0 / first
+    let start = Slab {}
+    for i in 0u64..6 { start.transmitted.row[i][i] = std.simd.f32x4.splat(1.0) }
+    start.transport(0).sample(sky, 0, mut light.basis[0], mut light.rows[0])
+    for order in 0u64..3 {
+        let rates = w.rates(order)
+        for phase in 0u64..2 {
+            let slab = w.at(rates, first * (if phase == 0 { 1.0 } else { 1.41421356 }))
+            let i = phase + 1
+            loop {
+                slab.transport(order).sample(sky, order, mut light.basis[i], mut light.rows[i])
+                i += 2
+                if i >= DEPTHS { break }
+                slab = slab.twice()
+            }
+            if phase == 0 && !below.is_empty() { lower.under(slab, sky, order, mut below[0]) }
+        }
+    }
+}
+
+priv fn Medium.under(w: Medium, cap: Slab, sky: Boundary, order: u64, mut light: Light) {
+    let first = w.reach() / 2048.0
+    light.scale = 1.0 / first
+    cap.transport(order).sample(sky, order, mut light.basis[0], mut light.rows[0])
+    let rates = w.rates(order)
+    for phase in 0u64..2 {
+        let slab = w.at(rates, first * (if phase == 0 { 1.0 } else { 1.41421356 }))
+        let i = phase + 1
+        loop {
+            slab.below(cap, order).sample(sky, order, mut light.basis[i], mut light.rows[i])
+            i += 2
+            if i >= DEPTHS { break }
+            slab = slab.twice()
+        }
+    }
+}

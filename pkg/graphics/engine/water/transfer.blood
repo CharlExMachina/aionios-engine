@@ -1,0 +1,123 @@
+namespace aion.graphics.column
+
+priv const DOWN: [f32; 6] = [0.0750192853, 0.3328224346, 0.590625584, 0.7033272493, 0.8328224346, 0.9623176199]
+priv const FLUX: [f32; 6] = [0.11777592, 0.3137880006, 0.3304655343, 0.2555827081, 0.3517944185, 0.2989592287]
+priv const ZERO: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+priv const ONE: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+
+struct Modes {
+    priv row: [[simd<f32, 4>; 6]; 6] = [[ZERO; 6]; 6]
+}
+
+@inline(always)
+priv fn product(x: [simd<f32, 4>; 6], y: [simd<f32, 4>; 6]) -> simd<f32, 4> {
+    let a = std.simd.f32x4.fma(x[1], y[1], x[0] * y[0])
+    let b = std.simd.f32x4.fma(x[3], y[3], x[2] * y[2])
+    std.simd.f32x4.fma(x[5], y[5], std.simd.f32x4.fma(x[4], y[4], a + b))
+}
+
+@inline(always)
+fn Modes.solve(mut a: Modes, mut b: Modes, count: u64) {
+    for j in 0u64..6 {
+        let scale = ONE / a.row[j][j]
+        for k in j + 1..6 { a.row[j][k] *= scale }
+        for i in 0u64..count { b.row[i][j] *= scale }
+        for i in j + 1..6 {
+            let f = -a.row[i][j]
+            for k in j + 1..6 { a.row[i][k] = std.simd.f32x4.fma(f, a.row[j][k], a.row[i][k]) }
+            for k in 0u64..count { b.row[k][i] = std.simd.f32x4.fma(f, b.row[k][j], b.row[k][i]) }
+        }
+    }
+    for d in 0u64..5 {
+        let i = 4 - d
+        for j in i + 1..6 {
+            for k in 0u64..count { b.row[k][i] = std.simd.f32x4.fma(-a.row[i][j], b.row[k][j], b.row[k][i]) }
+        }
+    }
+}
+
+struct Slab {
+    priv reflected: Modes = Modes {}
+    priv transmitted: Modes = Modes {}
+}
+
+priv fn legendre(order: u64, x: f32) -> [f32; 12] {
+    let p = [0.0f32; 12]
+    let m = order.to_f32()
+    p[order] = if order == 0 { 1.0 } else if order == 1 { ((1.0 - x * x) * 0.5).sqrt() } else { (1.0 - x * x) * 0.612372436 }
+    p[order + 1] = x * (2.0 * m + 1.0).sqrt() * p[order]
+    for l in order + 2..12 {
+        let a = l.to_f32()
+        p[l] = ((2.0 * a - 1.0) * x * p[l - 1] - ((a - 1.0) * (a - 1.0) - m * m).sqrt() * p[l - 2]) / (a * a - m * m).sqrt()
+    }
+    p
+}
+
+fn Medium.rates(w: Medium, order: u64) -> Slab {
+    let p = [[0.0f32; 12]; 6]
+    for i in 0u64..6 { p[i] = legendre(order, DOWN[i]) }
+    let rates = Slab {}
+    for i in 0u64..6 {
+        for j in 0u64..i + 1 {
+            let (even, odd) = (ZERO, ZERO)
+            for l in order..12 {
+                let term = w.moments[l] * ((2.0 * l.to_f32() + 1.0) * p[i][l] * p[j][l])
+                if (l + order) % 2 == 0 { even += term } else { odd += term }
+            }
+            let scale = 0.5 * FLUX[i] * FLUX[j] / (DOWN[i] * DOWN[j])
+            let back = (even - odd) * scale
+            let ahead = (even + odd) * scale
+            rates.reflected.row[i][j] = back
+            rates.reflected.row[j][i] = back
+            rates.transmitted.row[i][j] = ahead
+            rates.transmitted.row[j][i] = ahead
+        }
+        rates.transmitted.row[i][i] -= w.extinction / DOWN[i]
+    }
+    rates
+}
+
+fn Slab.thin(rates: Slab, depth: f32) -> Slab {
+    let layer = Slab {}
+    let half = depth * depth * 0.5
+    for i in 0u64..6 {
+        for j in 0u64..i + 1 {
+            let r = rates.reflected.row[i][j] * depth + (product(rates.reflected.row[i], rates.transmitted.row[j]) + product(rates.transmitted.row[i], rates.reflected.row[j])) * half
+            let t = rates.transmitted.row[i][j] * depth + (product(rates.transmitted.row[i], rates.transmitted.row[j]) + product(rates.reflected.row[i], rates.reflected.row[j])) * half
+            layer.reflected.row[i][j] = r
+            layer.reflected.row[j][i] = r
+            layer.transmitted.row[i][j] = t
+            layer.transmitted.row[j][i] = t
+        }
+        layer.transmitted.row[i][i] += ONE
+    }
+    layer
+}
+
+fn Slab.twice(s: Slab) -> Slab {
+    let loss = Modes {}
+    for i in 0u64..6 {
+        for j in 0u64..i + 1 {
+            let pair = -product(s.reflected.row[i], s.reflected.row[j])
+            loss.row[i][j] = pair
+            loss.row[j][i] = pair
+        }
+        loss.row[i][i] += ONE
+    }
+    let across = Modes { row: s.transmitted.row }
+    loss.solve(mut across, 6)
+    let result = Slab {}
+    for i in 0u64..6 {
+        let back = [ZERO; 6]
+        for j in 0u64..6 { back[j] = product(s.reflected.row[j], across.row[i]) }
+        for j in 0u64..i + 1 {
+            let r = s.reflected.row[i][j] + product(s.transmitted.row[j], back)
+            let t = product(s.transmitted.row[j], across.row[i])
+            result.reflected.row[i][j] = r
+            result.reflected.row[j][i] = r
+            result.transmitted.row[i][j] = t
+            result.transmitted.row[j][i] = t
+        }
+    }
+    result
+}
