@@ -1,45 +1,182 @@
 namespace aion.gpu.vulkan
 
-const NEVER: aion.gpu.vk.QueryPool = aion.gpu.vk.QueryPool {}
+priv const STATISTICS: aion.gpu.vk.QueryPipelineStatisticFlags = aion.gpu.vk.QueryPipelineStatisticFlags.INPUT_ASSEMBLY_PRIMITIVES
+    .with(aion.gpu.vk.QueryPipelineStatisticFlags.FRAGMENT_SHADER_INVOCATIONS)
+    .with(aion.gpu.vk.QueryPipelineStatisticFlags.COMPUTE_SHADER_INVOCATIONS)
+
+@derive(Copy, Eq, std.Enum)
+enum Extra { Prime, Judge, Smooth, Caption, Present, Header }
+
+@derive(Copy)
+enum Unit { Draw(u64), Extra(Extra), Kernel(u64), Mipmaps(u64), Repaint(u64) }
+
+fn Unit.is_copy(unit: Unit) -> bool { unit is .Mipmaps(_) || unit is .Repaint(_) }
+
+@derive(Copy, Eq)
+struct Slots { draws: u64, kernels: u64, repaints: u64 = 0 }
+
+fn Slots.graphics(s: Slots) -> u64 { s.draws + Extra.values().len() }
+
+fn Slots.timestamps(s: Slots) -> u32 { (6 * s.graphics() + 2 * (s.kernels + s.draws + s.repaints)).to_u32() }
+
+fn Slots.statistics(s: Slots) -> u32 { (s.graphics() + s.kernels).to_u32() }
+
+fn Slots.index(s: Slots, unit: Unit) -> u64 {
+    match unit {
+        .Draw(i) => i
+        .Extra(extra) => s.draws + extra.index()
+        .Kernel(i) => s.graphics() + i
+        .Mipmaps(i) => s.graphics() + s.kernels + i
+        .Repaint(i) => s.graphics() + s.kernels + s.draws + i
+    }
+}
+
+fn Slots.indices(s: Slots, unit: Unit) -> (u32, u32) {
+    let i = s.index(unit)
+    let graphics = std.num.min(i, s.graphics())
+    ((6 * graphics + 2 * (i - graphics)).to_u32(), i.to_u32())
+}
+
+struct Queries {
+    mask: u64
+    period: f64
+    statistics: bool
+    frame: aion.gpu.vk.QueryPool = aion.gpu.vk.QueryPool {}
+    times: aion.gpu.vk.QueryPool = aion.gpu.vk.QueryPool {}
+    counts: aion.gpu.vk.QueryPool = aion.gpu.vk.QueryPool {}
+    slots: Slots = Slots { draws: 0, kernels: 0 }
+    asked: bool = false
+    active: bool = false
+    origin: u64 = 0
+    ticks: u64 = 0
+}
+
+fn Queries.of(adapter: Adapter) -> Queries {
+    let bits = adapter.timestamp_bits
+    Queries {
+        mask: if bits == 0 { 0 } else { std.u64.MAX >> (64 - bits.to_u64()) }
+        period: adapter.properties.limits.timestamp_period.to_f64()
+        statistics: adapter.statistics
+    }
+}
+
+fn Queries.answer(q: Queries) -> aion.core.present.FeatureStatus {
+    if q.mask == 0 { return .Unsupported("The graphics queue has no timestamp bits.") }
+    if q.frame.raw == 0 { return .Off }
+    .On(if q.statistics { "timestamp_query+pipeline_statistics" } else { "timestamp_query" })
+}
+
+fn Queries.release(q: Queries, device: aion.gpu.vk.Device) needs { Live } {
+    if q.frame.raw != 0 { device.destroy_query_pool(q.frame) }
+    if q.times.raw != 0 { device.destroy_query_pool(q.times) }
+    if q.counts.raw != 0 { device.destroy_query_pool(q.counts) }
+}
+
+fn Queries.reserve(mut q: Queries, device: aion.gpu.vk.Device, slots: Slots) needs { Live } fails { aion.gpu.vk.Refused } {
+    let times = device.create_query_pool(aion.gpu.vk.QueryPoolCreateInfo { query_type: aion.gpu.vk.QueryType.TIMESTAMP, query_count: slots.timestamps() })?
+    errdefer device.destroy_query_pool(times)
+    let counts = if q.statistics {
+        device.create_query_pool(aion.gpu.vk.QueryPoolCreateInfo {
+            query_type: aion.gpu.vk.QueryType.PIPELINE_STATISTICS
+            query_count: slots.statistics()
+            pipeline_statistics: STATISTICS
+        })?
+    } else { aion.gpu.vk.QueryPool {} }
+    device.destroy_query_pool(std.mem.replace(mut q.times, times))
+    device.destroy_query_pool(std.mem.replace(mut q.counts, counts))
+    q.slots = slots
+}
+
+@overflow(wrap)
+fn Queries.offset(q: Queries, tick: u64) -> u64 { (tick - q.origin) & q.mask }
+
+fn Queries.nanoseconds(q: Queries, ticks: u64) -> f64 { (ticks.to_f64() * q.period).round() }
 
 pub service Gauge {
-    fn queries(gpu: Gpu) -> aion.gpu.vk.QueryPool fails { aion.gpu.vk.Refused }
-    fn start(work: Recording, queries: aion.gpu.vk.QueryPool)
-    fn stop(work: Recording, queries: aion.gpu.vk.QueryPool)
-    fn read(gpu: Gpu, queries: aion.gpu.vk.QueryPool, frame: u64) -> Option<aion.core.engine.present.FrameTime> fails { aion.gpu.vk.Refused }
+    fn statistics() -> bool
+    fn open(mut gpu: Gpu) fails { aion.gpu.vk.Refused }
+    fn prepare(mut stage: Stage, frame: aion.core.Frame) fails { aion.gpu.vk.Refused }
+    fn start(work: Recording, gpu: Gpu)
+    fn sample(work: Recording, gpu: Gpu, unit: Unit, first: bool)
+    fn stop(work: Recording, gpu: Gpu)
+    fn read(mut gpu: Gpu, frame: u64) -> Option<aion.core.engine.present.FrameTime> fails { aion.gpu.vk.Refused }
 }
 
 layer Gauge.Production: Gauge {
-    fn queries(_gpu: Gpu) -> aion.gpu.vk.QueryPool { NEVER }
-    fn start(_work: Recording, _queries: aion.gpu.vk.QueryPool) {}
-    fn stop(_work: Recording, _queries: aion.gpu.vk.QueryPool) {}
-    fn read(_gpu: Gpu, _queries: aion.gpu.vk.QueryPool, _frame: u64) -> Option<aion.core.engine.present.FrameTime> { .None }
+    fn statistics() -> bool { false }
+    fn open(mut _gpu: Gpu) {}
+    fn prepare(mut _stage: Stage, _frame: aion.core.Frame) {}
+    fn start(_work: Recording, _gpu: Gpu) {}
+    fn sample(_work: Recording, _gpu: Gpu, _unit: Unit, _first: bool) {}
+    fn stop(_work: Recording, _gpu: Gpu) {}
+    fn read(mut _gpu: Gpu, _frame: u64) -> Option<aion.core.engine.present.FrameTime> { .None }
 }
 
-layer Gauge.Development: Gauge needs { Live, aion.core.engine.build.Dev } {
-    fn queries(gpu: Gpu) -> aion.gpu.vk.QueryPool fails { aion.gpu.vk.Refused } {
+layer Gauge.Development: Gauge needs { Live, aion.gpu.vk.Statistics, aion.core.engine.build.Dev } {
+    fn statistics() -> bool { true }
+    fn open(mut gpu: Gpu) fails { aion.gpu.vk.Refused } {
         aion.core.engine.build.Dev.only()
-        gpu.device.create_query_pool(aion.gpu.vk.QueryPoolCreateInfo { query_type: aion.gpu.vk.QueryType.TIMESTAMP, query_count: 2 })?
+        if gpu.queries.mask == 0 { return }
+        gpu.queries.frame = gpu.device.create_query_pool(aion.gpu.vk.QueryPoolCreateInfo { query_type: aion.gpu.vk.QueryType.TIMESTAMP, query_count: 2 })?
     }
-    fn start(work: Recording, queries: aion.gpu.vk.QueryPool) {
-        aion.core.engine.build.Dev.only()
-        work.raw.reset_query_pool(queries, 0, 2)
-        work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.TOP_OF_PIPE, queries, 0)
+    fn prepare(mut stage: Stage, frame: aion.core.Frame) fails { aion.gpu.vk.Refused } {
+        let active = std.mem.replace(mut stage.gpu.queries.asked, false) && stage.gpu.queries.frame.raw != 0
+        if !active && !stage.gpu.queries.active { return }
+        let slots = stage.gpu.queries.slots
+        if active {
+            let scene: view Scene = stage.scenes[0].scene
+            slots = if scene.look.len_linear() == 0 { Slots { draws: 1, kernels: 0 } } else {
+                let look: view Look = scene.look[0]
+                Slots { draws: look.passes.len(), kernels: look.mills.len_linear(), repaints: std.num.max(slots.repaints, frame.engine.repaints.len()) }
+            }
+        }
+        if active == stage.gpu.queries.active && slots == stage.gpu.queries.slots { return }
+        if slots != stage.gpu.queries.slots { stage.gpu.queries.reserve(stage.gpu.device, slots)? }
+        stage.gpu.queries.active = active
+        stage.scenes[0].scene.reel.forget()
+        stage.forget()
     }
-    fn stop(work: Recording, queries: aion.gpu.vk.QueryPool) {
-        aion.core.engine.build.Dev.only()
-        work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.BOTTOM_OF_PIPE, queries, 1)
+    fn start(work: Recording, gpu: Gpu) {
+        let q: view Queries = gpu.queries
+        if q.frame.raw == 0 { return }
+        work.raw.reset_query_pool(q.frame, 0, 2)
+        if q.active {
+            work.raw.reset_query_pool(q.times, 0, q.slots.timestamps())
+            if q.statistics { work.raw.reset_query_pool(q.counts, 0, q.slots.statistics()) }
+        }
+        work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.TOP_OF_PIPE, q.frame, 0)
     }
-    fn read(gpu: Gpu, queries: aion.gpu.vk.QueryPool, frame: u64) -> Option<aion.core.engine.present.FrameTime> fails { aion.gpu.vk.Refused } {
-        aion.core.engine.build.Dev.only()
+    fn sample(work: Recording, gpu: Gpu, unit: Unit, first: bool) {
+        let q: view Queries = gpu.queries
+        if !q.active { return }
+        let (at, counter) = q.slots.indices(unit)
+        if first {
+            work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.TOP_OF_PIPE, q.times, at)
+            if q.statistics && !unit.is_copy() { aion.gpu.vk.Statistics.begin(work.raw, q.counts, counter, aion.gpu.vk.QueryControlFlags {}) }
+        }
+        if unit is .Draw(_) || unit is .Extra(_) {
+            let offset = if first { at + 2 } else { at + 3 }
+            work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.VERTEX_SHADER, q.times, offset)
+            work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.FRAGMENT_SHADER, q.times, offset + 2)
+        }
+        if !first {
+            if q.statistics && !unit.is_copy() { aion.gpu.vk.Statistics.end(work.raw, q.counts, counter) }
+            work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.BOTTOM_OF_PIPE, q.times, at + 1)
+        }
+    }
+    fn stop(work: Recording, gpu: Gpu) {
+        if gpu.queries.frame.raw != 0 { work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.BOTTOM_OF_PIPE, gpu.queries.frame, 1) }
+    }
+    fn read(mut gpu: Gpu, frame: u64) -> Option<aion.core.engine.present.FrameTime> fails { aion.gpu.vk.Refused } {
         let ticks: [u64; 2] = [0; 2]
-        let status = gpu.device.get_query_pool_results(queries, 0, 2, mut ticks, 8, aion.gpu.vk.QueryResultFlags.RESULT_64) catch {
+        let status = gpu.device.get_query_pool_results(gpu.queries.frame, 0, 2, mut ticks, 8, aion.gpu.vk.QueryResultFlags.RESULT_64) catch {
             aion.gpu.vk.Refused { command, status } => {
                 if status == aion.gpu.vk.Status.ERROR_DEVICE_LOST { fail aion.gpu.vk.Refused { command, status } }
                 status
             }
         }
-        let intact = status == aion.gpu.vk.Status.SUCCESS && ticks[1] >= ticks[0]
-        .Some(aion.core.engine.present.FrameTime.whole(frame, if intact { (ticks[1] - ticks[0]).to_f64() * gpu.timestamp_period } else { 0.0 }, intact))
+        gpu.queries.origin = ticks[0]
+        gpu.queries.ticks = gpu.queries.offset(ticks[1])
+        .Some(aion.core.engine.present.FrameTime.whole(frame, gpu.queries.nanoseconds(gpu.queries.ticks), status == aion.gpu.vk.Status.SUCCESS))
     }
 }
