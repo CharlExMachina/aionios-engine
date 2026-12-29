@@ -1,0 +1,158 @@
+namespace aion.graphics
+
+@derive(Copy)
+pub struct ModelOptions {
+    pub animations: [Model] = []
+    pub joints: [(str, str)] = []
+}
+
+struct Skeleton {
+    priv nodes: Vec<aion.core.engine.pack.Node> = []
+    priv palettes: Vec<Vec<aion.core.engine.pack.Binding>> = []
+    priv keys: Vec<Vec<aion.core.render.Bone>> = []
+    priv motions: Vec<aion.core.engine.pack.Motion> = []
+}
+
+struct Family { priv clips: Vec<Vec<u32>> = [] }
+
+fn Cargo.skeleton(mut c: Cargo, bytes: [u8], animate: bool) fails { aion.core.Error } {
+    let .Some(rig) = aion.core.engine.pack.rig(bytes, c.table)? else { return }
+    let keys = [aion.core.engine.pack.bones(taken(bytes, c.start, pose)?) for pose in rig.poses]
+    c.keys.rigs.items[0] = Skeleton { nodes: std.mem.take(mut rig.nodes), palettes: std.mem.take(mut rig.palettes), keys }
+    if animate { rig.dress(mut c.table) }
+}
+
+priv fn combined(a: aion.core.render.Bone, b: aion.core.render.Bone) -> aion.core.render.Bone {
+    let out = a
+    for r in 0u64..3 {
+        for j in 0u64..4 {
+            out.rows[r][j] = a.rows[r][0] * b.rows[0][j] + a.rows[r][1] * b.rows[1][j] + a.rows[r][2] * b.rows[2][j]
+        }
+        out.rows[r][3] += a.rows[r][3]
+    }
+    out
+}
+
+priv fn Cargo.record(mut c: Cargo, rig: Skeleton, motion: aion.core.engine.pack.Motion, poses: Vec<aion.core.render.Bone>) {
+    let count = motion.times.len()
+    for i in 0..c.table.troupes.len() {
+        let palette = rig.palettes[i]
+        let film: Vec<aion.core.render.Bone> = Vec.with_capacity(palette.len() * count)
+        let moved = false
+        for b in palette {
+            let rest = rig.nodes[b.node].rest.bone()
+            let after = b.after.bone()
+            for key in 0..count {
+                let pose = poses[key * rig.nodes.len() + b.node]
+                moved = moved || pose != rest
+                film.push(combined(pose, after))
+            }
+        }
+        c.table.troupes[i].moved.push(moved)
+        c.films[i].push(film)
+    }
+    if aion.graphics.features.BLEND_SHAPES {
+        for pair in mut c.keys.blend_shapes.items[0].each { pair.1.motions.push(.None) }
+    }
+    c.table.motions.push(motion.clone())
+}
+
+priv fn Skeleton.copy_motion(r: Skeleton, source: Skeleton, k: u64, own: str, theirs: str) -> Vec<aion.core.render.Bone> fails { aion.core.Error } {
+    let indices: Vec<Option<u64>> = []
+    for node in r.nodes {
+        let i = source.nodes.find_index({ other => other.name == node.name && other.rest.bone() == node.rest.bone() })
+        if i.is_none() && node.joint {
+            fail aion.core.Error { reason: "$own cannot retarget animations from $theirs. Export ${node.name} with the same rest pose" }
+        }
+        indices.push(i)
+    }
+    let out: Vec<aion.core.render.Bone> = []
+    for j in 0..source.motions[k].times.len() {
+        for n in 0..indices.len() { out.push(if indices[n] is .Some(i) { source.keys[k][j * source.nodes.len() + i] } else { r.nodes[n].rest.bone() }) }
+    }
+    out
+}
+
+priv fn Cargo.borrow_clips(mut c: Cargo, mut rig: Skeleton, s: Assets, name: str, options: ModelOptions) -> Family fails { aion.core.Error } {
+    let family = Family {}
+    for model in options.animations {
+        let owner = model.name.to_u64()
+        let .Some(source) = s.originals.rigs.items[0].get_view(owner) else { fail aion.core.Error { reason: "$name needs animations from a model loaded into these assets" } }
+        let file = s.models[owner].name
+        if rig.nodes.is_empty() || source.keys.is_empty() {
+            fail aion.core.Error { reason: "$name cannot retarget animations from $file. Export the bones with $name and the animations with $file, then rebuild both packs" }
+        }
+        let local: Vec<u32> = []
+        for k in 0..source.motions.len() {
+            let motion = source.motions[k]
+            let existing = c.table.motions.find_index({ own => own.name == motion.name })
+            let clip = (existing ?? c.table.motions.len()).to_u32()
+            local.push(clip)
+            if existing.is_some() { continue }
+            let poses = rig.copy_motion(source, k, name, file)?
+            c.record(rig, motion, poses)
+            rig.keys.push(poses)
+        }
+        if family.clips.len() <= owner {
+            family.clips.reserve(owner + 1 - family.clips.len())
+            while family.clips.len() <= owner { family.clips.push([]) }
+        }
+        let inherited = s.playing.animations.items[0][owner].clips
+        for i in 0..inherited.len() {
+            if !inherited[i].is_empty() { family.clips[i] = [local[index.to_u64()] for index in inherited[i]] }
+        }
+        family.clips[owner] = local
+    }
+    family
+}
+
+fn Assets.prepare_model(mut s: Assets, mut c: Cargo, name: str, options: ModelOptions) fails { aion.core.Error } {
+    let rig = std.mem.replace(mut c.keys.rigs.items[0], Skeleton {})
+    if aion.graphics.features.ANIMATIONS {
+        let family = c.borrow_clips(mut rig, s, name, options)?
+        s.playing.animations.items[0].push(family)
+    }
+    rig.motions = c.table.motions.clone()
+    s.originals.rigs.items[0].push(rig)
+}
+
+@inline(always)
+fn World.local(w: World, model: Model, clip: ModelClip) -> Option<u32> {
+    if clip.owner == model.name { return if clip.clip.to_u64() < model.motions.count { .Some(clip.clip) } else { .None } }
+    if !aion.graphics.features.ANIMATIONS { return .None }
+    w.playing.animations.items[0][model.name.to_u64()].clips.get_view(clip.owner.to_u64())?.get_cloned(clip.clip.to_u64())
+}
+
+@derive(Copy)
+struct Performance {
+    priv from: (ModelClip, f32)
+    priv to: (ModelClip, f32)
+    priv weight: f32
+}
+
+@inline(always)
+fn World.select_motion(w: World, model: Model, moved: [bool], drawing: ModelDrawing) -> Option<Performance> {
+    let clips = drawing.clips
+    if clips.is_empty() { return .None }
+    let (previous, chosen, last) = (clips[0], clips[0], clips.len)
+    for k in 0..clips.len {
+        let (clip, t) = clips[k]
+        let index = w.local(model, clip)?
+        let pair = (ModelClip { clip: index, ..clip }, t)
+        if k == 0 { chosen = pair }
+        if !moved.is_empty() && !moved[index.to_u64()] { continue }
+        previous = chosen
+        chosen = pair
+        last = k
+    }
+    if last == clips.len { return .None }
+    .Some(Performance { from: previous, to: chosen, weight: if last + 1 == clips.len { drawing.weight } else { 1.0 } })
+}
+
+@inline(always)
+fn World.played(w: World, form: u32, own: aion.core.Transform, play: Performance) -> ([f32; 4], aion.core.render.AnimatedInstance) {
+    let (to, time) = play.to
+    if play.weight >= 1.0 { return w.cue(own, w.role(form, to), time) }
+    let (from, start) = play.from
+    w.mingle(own, w.role(form, from), start, w.role(form, to), time, play.weight)
+}
