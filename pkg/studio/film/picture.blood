@@ -1,0 +1,422 @@
+namespace aion.studio.debug
+
+const FLAT: f32 = 1e-8
+
+@derive(Copy, Eq)
+struct Crop {
+    center: [f32; 2]
+    zoom: f32
+}
+
+struct Picture {
+    frame: aion.core.Frame
+    crop: Option<Crop>
+    show_hud: bool
+}
+
+fn Picture.new() -> Picture { Picture { frame: aion.core.Frame.default(), crop: .None, show_hud: true } }
+
+fn Picture.direct(mut p: Picture, history: aion.core.engine.capture.History, tick: u64) {
+    let markers = history.markers[..history.markers.view_of().partition_point { marker => marker.tick <= tick }]
+    let shown: Option<bool> = .None
+    p.crop = .None
+    for back in 0..markers.len() {
+        match markers[markers.len() - 1 - back].action {
+            .Hud { visible } => if shown.is_none() { shown = .Some(visible) },
+            .Camera { center, zoom } => if p.crop.is_none() { p.crop = .Some(Crop { center, zoom }) },
+            _ => {}
+        }
+        if shown.is_some() && p.crop.is_some() { break }
+    }
+    p.show_hud = shown ?? true
+}
+
+fn Picture.shot(p: Picture) -> Crop { p.crop ?? Crop { center: [0.0, 0.0], zoom: 1.0 } }
+
+fn Picture.trim(mut p: Picture) {
+    let .Some(crop) = p.crop else { return }
+    for i in 0u64..2 {
+        p.frame.engine.camera[i] += crop.center[i] * p.frame.engine.camera[i + 2] * 0.5
+        p.frame.engine.camera[i + 2] /= crop.zoom
+        for sprite in mut p.frame.engine.sprites {
+            sprite.area[i] = (sprite.area[i] - crop.center[i]) * crop.zoom
+            sprite.area[i + 2] *= crop.zoom
+            sprite.turn[i] *= crop.zoom
+            sprite.turn[i + 2] *= crop.zoom
+        }
+    }
+}
+
+priv fn put(mut out: buf<u8>, numbers: [f32]) { for number in numbers { number.pack(mut out) } }
+
+priv fn step(mut out: buf<u8>, place: aion.core.Transform) {
+    put(mut out, place.position)
+    for shade in place.tint { out.push(shade) }
+    for bits in place.stance { bits.pack(mut out) }
+}
+
+priv fn set(mut out: buf<u8>, corner: aion.core.Vertex) {
+    put(mut out, corner.position)
+    put(mut out, corner.normal)
+    put(mut out, corner.uv)
+    for shade in corner.color { out.push(shade) }
+}
+
+priv fn stand(mut out: buf<u8>, places: [aion.core.Transform]) {
+    places.len().pack(mut out)
+    for place in places { step(mut out, place) }
+}
+
+fn Picture.pose(p: Picture) -> str {
+    let f: view aion.core.Frame = p.frame
+    let out: buf<u8> = std.buf.new()
+    f.tick.pack(mut out)
+    put(mut out, f.engine.camera)
+    f.engine.models.len().pack(mut out)
+    for model in f.engine.models {
+        model.mesh.pack(mut out)
+        model.instance.pack(mut out)
+        put(mut out, model.transform.cells)
+        model.joints.count.pack(mut out)
+        for joint in model.joints.of(f.joints) { put(mut out, joint.cells) }
+        model.patches.count.pack(mut out)
+        for patch in model.patches.of(f.engine.patches) {
+            patch.start.pack(mut out)
+            patch.vertices.count.pack(mut out)
+            for corner in patch.vertices.of(f.vertices) { set(mut out, corner) }
+        }
+    }
+    for draw in f.engine.draws {
+        draw.paint.pack(mut out)
+        if draw.tile is .Some(tile) { for number in [tile.x, tile.y, tile.width, tile.height] { number.pack(mut out) } }
+        match draw.part {
+            .Vertices { first, count } => for number in [first, count] { number.pack(mut out) },
+            .Indexed { index_buffer: net, first, count } => for number in [net, first, count] { number.pack(mut out) },
+            .IndexedIndirect { index_buffer: net, command: call, max_instances: most, mesh } => for number in [net, call, most, mesh] { number.pack(mut out) },
+            .Instances { mesh, instances: places } => {
+                mesh.pack(mut out)
+                stand(mut out, places.of(aion.core.engine.places(f)))
+            }
+            .IndirectInstances { mesh, instances: places, .. } => {
+                mesh.pack(mut out)
+                stand(mut out, places.of(aion.core.engine.places(f)))
+            }
+            .IndirectIndexedInstances { mesh, .. } => mesh.pack(mut out),
+            .ProceduralInstances { mesh, count } => {
+                mesh.pack(mut out)
+                count.pack(mut out)
+            }
+            .AnimatedInstances { mesh, instance_indices: chosen } => {
+                for number in [mesh, chosen.count.to_u32()] { number.pack(mut out) }
+                for i in chosen.of(aion.core.engine.chosen(f)) { i.pack(mut out) }
+            }
+            .PersistentInstances { mesh, instance_buffer: shelf, instance_indices: chosen } => {
+                for number in [mesh, shelf, chosen.count.to_u32()] { number.pack(mut out) }
+                for i in chosen.of(aion.core.engine.chosen(f)) { i.pack(mut out) }
+            }
+            .SkinnedInstances { mesh, instances: figures } => {
+                for number in [mesh, figures.count.to_u32()] { number.pack(mut out) }
+                for figure in figures.of(aion.core.engine.figures(f)) {
+                    step(mut out, figure.transform)
+                    figure.first_bone.pack(mut out)
+                }
+            }
+        }
+        for block in draw.blocks.of(f.engine.blocks) { block.pack(mut out) }
+    }
+    for row in f.uniform_rows { put(mut out, row) }
+    for bone in f.bones { for line in bone.rows { put(mut out, line) } }
+    for actor in f.animated_instances {
+        step(mut out, actor.transform)
+        for clip in actor.clips { clip.pack(mut out) }
+        put(mut out, actor.phases)
+        actor.blend.pack(mut out)
+    }
+    for load in f.engine.loads {
+        load.shelf.pack(mut out)
+        load.start.pack(mut out)
+        stand(mut out, load.places.of(f.engine.loaded))
+    }
+    for feed in f.engine.feeds {
+        feed.stream.pack(mut out)
+        feed.first.pack(mut out)
+        for word in feed.words.of(f.buffer_words) { word.pack(mut out) }
+    }
+    for texel in f.texels { out.push(texel) }
+    for reshape in f.engine.reshapes {
+        reshape.mesh.pack(mut out)
+        reshape.start.pack(mut out)
+        reshape.vertices.count.pack(mut out)
+        for corner in reshape.vertices.of(f.vertices) { set(mut out, corner) }
+    }
+    for crowd in f.engine.crowds {
+        crowd.mesh.pack(mut out)
+        stand(mut out, crowd.places.of(aion.core.engine.places(f)))
+    }
+    for herd in f.engine.herds {
+        herd.mesh.pack(mut out)
+        herd.mover.pack(mut out)
+        for number in [herd.count, herd.numbers] { number.pack(mut out) }
+    }
+    "${aion.core.replay.Digest.of(out.view_of())}"
+}
+
+fn lerp(mut from: [f32], to: [f32], weight: f32) { for i in 0..from.len() { from[i] += (to[i] - from[i]) * weight } }
+
+priv fn turned(mut from: aion.core.Matrix, to: aion.core.Matrix, weight: f32) {
+    let (a, b) = (aion.core.linear.mat4.from_array(from.cells), aion.core.linear.mat4.from_array(to.cells))
+    if std.f32.abs(aion.core.linear.mat4.determinant(a)) < FLAT || std.f32.abs(aion.core.linear.mat4.determinant(b)) < FLAT { return }
+    let (start, end) = (aion.core.linear.mat4.parts(a), aion.core.linear.mat4.parts(b))
+    from.cells = aion.core.linear.mat4.to_array(aion.core.linear.mat4.from_parts(aion.core.linear.mat4.Parts {
+        scale: aion.core.linear.vec3.lerp(start.scale, end.scale, weight),
+        rotation: aion.core.linear.quat.slerp(
+            aion.core.linear.quat.normalize(start.rotation),
+            aion.core.linear.quat.normalize(end.rotation),
+            weight,
+        ),
+        translation: aion.core.linear.vec3.lerp(start.translation, end.translation, weight),
+    }))
+}
+
+fn bent(mut from: aion.core.render.Bone, to: aion.core.render.Bone, weight: f32) {
+    let whole = aion.core.engine.bone_matrix(from)
+    turned(mut whole, aion.core.engine.bone_matrix(to), weight)
+    for line in 0u64..3 { for k in 0u64..4 { from.rows[line][k] = whole.cells[k * 4 + line] } }
+}
+
+fn strolled(mut from: aion.core.Transform, to: aion.core.Transform, weight: f32) {
+    lerp(mut from.position, to.position, weight)
+    for i in 0..from.tint.len() {
+        let (a, b) = (from.tint[i].to_f32(), to.tint[i].to_f32())
+        from.tint[i] = (a + (b - a) * weight + 0.5).to_u8()
+    }
+    let (a, b) = (aion.core.engine.rotation_scale(from), aion.core.engine.rotation_scale(to))
+    let (turn, end) = (a.turn(), b.turn())
+    let meet = turn[0] * end[0] + turn[1] * end[1] + turn[2] * end[2] + turn[3] * end[3]
+    let way = if meet < 0.0 { -weight } else { weight }
+    let long: f32 = 0.0
+    for i in 0u64..4 {
+        turn[i] = turn[i] * (1.0 - weight) + end[i] * way
+        long += turn[i] * turn[i]
+    }
+    for i in 0u64..4 { turn[i] /= long.sqrt() }
+    lerp(mut a.sizes, b.sizes, weight)
+    from = aion.core.Transform.nonuniform(from.position, turn, a.sizes, from.tint)
+}
+
+priv fn turned_round(a: aion.core.render.AnimatedInstance) -> aion.core.render.AnimatedInstance {
+    aion.core.render.AnimatedInstance { clips: [a.clips[1], a.clips[0]], phases: [a.phases[1], a.phases[0]], blend: 1.0 - a.blend, ..a }
+}
+
+fn onward(from: f32, to: f32, weight: f32) -> f32 {
+    let way = to - from
+    let at = from + (way - way.round()) * weight
+    if at > 1.0 { at - 1.0 } else if at < 0.0 { at + 1.0 } else { at }
+}
+
+priv fn take_second(mut from: aion.core.render.AnimatedInstance, to: aion.core.render.AnimatedInstance) {
+    from.clips[1] = to.clips[1]
+    from.phases[1] = to.phases[1]
+}
+
+fn acted(mut from: aion.core.render.AnimatedInstance, to: aion.core.render.AnimatedInstance, weight: f32) {
+    strolled(mut from.transform, to.transform, weight)
+    let (here, there) = (if from.clips[0] != to.clips[0] && from.clips[1] == to.clips[0] { turned_round(from) } else { from }, to)
+    if here.blend == 0.0 { take_second(mut here, there) }
+    if there.blend == 0.0 { take_second(mut there, here) }
+    if here.clips != there.clips { return }
+    for i in 0u64..2 { here.phases[i] = onward(here.phases[i], there.phases[i], weight) }
+    here.blend += (there.blend - here.blend) * weight
+    from = here
+}
+
+priv fn same(a: aion.core.Frame, here: aion.core.engine.Draw, b: aion.core.Frame, there: aion.core.engine.Draw) -> bool {
+    here.paint == there.paint && here.tile == there.tile && here.blocks.of(a.engine.blocks) == there.blocks.of(b.engine.blocks)
+        && (here.part == there.part || here.part is .AnimatedInstances { mesh: one, .. } && there.part is .AnimatedInstances { mesh: other, .. } && one == other)
+}
+
+priv fn alike(a: aion.core.Frame, b: aion.core.Frame) -> bool {
+    let (i, k) = (0u64, 0u64)
+    while i < a.engine.draws.len() && k < b.engine.draws.len() {
+        if a.engine.draws[i].part is .PersistentInstances { .. } && b.engine.draws[k].part is .PersistentInstances { .. } {
+            let (paint, tile) = (a.engine.draws[i].paint, a.engine.draws[i].tile)
+            if b.engine.draws[k].paint != paint || b.engine.draws[k].tile != tile { return false }
+            i += others(a.engine.draws[i..], paint, tile)
+            k += others(b.engine.draws[k..], paint, tile)
+            continue
+        }
+        if !same(a, a.engine.draws[i], b, b.engine.draws[k]) { return false }
+        i += 1
+        k += 1
+    }
+    i == a.engine.draws.len() && k == b.engine.draws.len()
+}
+
+priv fn others(draws: [aion.core.engine.Draw], paint: u32, tile: Option<aion.core.render.Tile>) -> u64 {
+    let count: u64 = 0
+    for draw in draws {
+        if draw.paint != paint || draw.tile != tile || !(draw.part is .PersistentInstances { .. }) { break }
+        count += 1
+    }
+    count
+}
+
+priv fn partners(from: aion.core.Frame, next: aion.core.Frame) -> Option<Vec<u64>> {
+    let (here, there) = (aion.core.engine.figures(from), aion.core.engine.figures(next))
+    if [figure.first_bone for figure in here] == [figure.first_bone for figure in there] { return .Some([i for i in 0..here.len()]) }
+    let at: Vec<Option<u64>> = Vec.filled(next.bones.len(), .None)
+    for i in 0..there.len() {
+        let bones = there[i].first_bone.to_u64()
+        if at[bones] is .Some(other) && there[other].transform != there[i].transform { return .None }
+        at[bones] = .Some(i)
+    }
+    let all: Vec<u64> = []
+    for figure in here {
+        let .Some(i) = at[figure.first_bone.to_u64()] else { return .None }
+        all.push(i)
+    }
+    .Some(all)
+}
+
+priv fn namesakes(from: aion.core.Frame, next: aion.core.Frame) -> Option<Vec<u64>> {
+    let (here, there) = (from.engine.names.clone(), next.engine.names.clone())
+    if here.len() != there.len() { return .None }
+    here.sort()
+    there.sort()
+    let all = [i for i in 0..aion.core.engine.places(from).len()]
+    for i in 0..here.len() {
+        if here[i].name != there[i].name { return .None }
+        all[here[i].place] = there[i].place
+    }
+    .Some(all)
+}
+
+priv fn follows(from: Picture, next: Picture) -> bool {
+    let (a, b): (view aion.core.Frame, view aion.core.Frame) = (from.frame, next.frame)
+    if a.engine.models.len() != b.engine.models.len() { return false }
+    for i in 0..a.engine.models.len() {
+        let here: view aion.core.engine.Model = a.engine.models[i]
+        let there: view aion.core.engine.Model = b.engine.models[i]
+        if here.mesh != there.mesh || here.instance != there.instance || here.joints.count != there.joints.count { return false }
+    }
+    if a.engine.picks != b.engine.picks || a.bones.len() != b.bones.len() || a.animated_instances.len() != b.animated_instances.len() || !alike(a, b) { return false }
+    a.engine.crowds == b.engine.crowds && a.engine.herds == b.engine.herds && a.uniform_rows.len() == b.uniform_rows.len()
+}
+
+struct Strand {
+    cells: Vec<aion.core.render.VertexFormat>
+    words: u64
+    moves: bool
+}
+
+fn strung(assets: aion.core.RenderAssets) -> Vec<Strand> {
+    let .Some(look) = assets.render_graph else { return [] }
+    let made: Vec<Strand> = []
+    for i in 0..look.buffers.len() {
+        let stream = look.buffers[i]
+        let worded = look.pipelines.any { paint =>
+            look.passes[paint.pass.to_u64()].target is .Overlay && paint.buffers.any({ lane => lane.buffer.to_u64() == i })
+        }
+        made.push(Strand { cells: stream.layout.clone(), words: aion.core.engine.buffer_words(stream), moves: !worded })
+    }
+    made
+}
+
+fn Strand.drift(s: Strand, mut from: [u32], to: [u32], weight: f32) {
+    let at: u64 = 0
+    while at < from.len() {
+        for cell in s.cells {
+            for i in at..at + aion.core.engine.format_words(cell) {
+                if cell is .U8x4 { continue }
+                let (a, b) = (std.f32.from_bits(from[i]), std.f32.from_bits(to[i]))
+                from[i] = (a + (b - a) * weight).to_bits()
+            }
+            at += aion.core.engine.format_words(cell)
+        }
+    }
+}
+
+priv fn Picture.flow(mut p: Picture, next: aion.core.Frame, strands: [Strand], weight: f32) {
+    for i in 0..p.frame.uniform_rows.len() { lerp(mut p.frame.uniform_rows[i], next.uniform_rows[i], weight) }
+    for i in 0..std.num.min(p.frame.engine.feeds.len(), next.engine.feeds.len()) {
+        let (here, there) = (p.frame.engine.feeds[i], next.engine.feeds[i])
+        let strand = strands[here.stream.to_u64()]
+        if !strand.moves || here.stream != there.stream || here.first != there.first || here.words.count != there.words.count { continue }
+        let end = here.words.start + here.words.count
+        strand.drift(mut p.frame.buffer_words[here.words.start..end], there.words.of(next.buffer_words), weight)
+    }
+}
+
+fn moved(mut corner: aion.core.Vertex, to: aion.core.Vertex, weight: f32) {
+    lerp(mut corner.position, to.position, weight)
+    lerp(mut corner.normal, to.normal, weight)
+    corner.normal = aion.core.linear.vec3.to_array(aion.core.linear.vec3.normalize_or_zero(aion.core.linear.vec3.from_array(corner.normal)))
+}
+
+priv fn Picture.bow(mut p: Picture, here: aion.core.render.Span, next: aion.core.Frame, there: aion.core.render.Span, weight: f32) {
+    if here.count != there.count { return }
+    for k in 0..here.count { moved(mut p.frame.vertices[here.start + k], next.vertices[there.start + k], weight) }
+}
+
+priv fn Picture.layers(mut p: Picture, here: [aion.core.engine.Batch], next: aion.core.Frame, there: [aion.core.engine.Batch], weight: f32) {
+    for i in 0..std.num.min(here.len(), there.len()) {
+        let (from, to) = (here[i], there[i])
+        if from.texture != to.texture || from.sprites.count != to.sprites.count { continue }
+        for j in 0..from.sprites.count {
+            let end = next.engine.sprites[to.sprites.start + j]
+            let at = from.sprites.start + j
+            if p.frame.engine.sprites[at].source != end.source { continue }
+            lerp(mut p.frame.engine.sprites[at].area, end.area, weight)
+            lerp(mut p.frame.engine.sprites[at].turn, end.turn, weight)
+            lerp(mut p.frame.engine.sprites[at].tint, end.tint, weight)
+        }
+    }
+}
+
+fn succeeds(from: Picture, next: Picture) -> bool { from.crop == next.crop && from.frame.engine.epoch == next.frame.engine.epoch && from.frame.tick + 1 == next.frame.tick }
+
+fn Picture.wear(mut p: Picture, from: Picture, next: Picture, weight: f32) {
+    p.frame.tick = from.frame.tick
+    p.frame.engine.ink = from.frame.engine.ink.clone()
+    p.frame.canvas = from.frame.canvas
+    p.frame.background = from.frame.background
+    p.frame.engine.sprites = from.frame.engine.sprites.clone()
+    p.frame.engine.before = from.frame.engine.before.clone()
+    p.frame.engine.after = from.frame.engine.after.clone()
+    p.layers(from.frame.engine.before, next.frame, next.frame.engine.before, weight)
+    p.layers(from.frame.engine.after, next.frame, next.frame.engine.after, weight)
+}
+
+fn Picture.blend(mut p: Picture, from: Picture, next: Picture, strands: [Strand], weight: f32) -> bool {
+    if !succeeds(from, next) || !follows(from, next) { return false }
+    let to: view aion.core.Frame = next.frame
+    let (.Some(partners), .Some(namesakes)) = (partners(from.frame, to), namesakes(from.frame, to)) else { return false }
+    p.frame = from.frame.clone()
+    p.crop = from.crop
+    p.show_hud = from.show_hud
+    lerp(mut p.frame.engine.camera, to.engine.camera, weight)
+    for i in 0..p.frame.engine.models.len() {
+        let here: view aion.core.engine.Model = from.frame.engine.models[i]
+        let there: view aion.core.engine.Model = to.engine.models[i]
+        turned(mut p.frame.engine.models[i].transform, there.transform, weight)
+        for j in 0..here.joints.count { turned(mut p.frame.joints[here.joints.start + j], to.joints[there.joints.start + j], weight) }
+        for j in 0..std.num.min(here.patches.count, there.patches.count) {
+            let (old, new) = (p.frame.engine.patches[here.patches.start + j], to.engine.patches[there.patches.start + j])
+            if old.start == new.start { p.bow(old.vertices, to, new.vertices, weight) }
+        }
+    }
+    for i in 0..std.num.min(p.frame.engine.reshapes.len(), to.engine.reshapes.len()) {
+        let (old, new) = (p.frame.engine.reshapes[i], to.engine.reshapes[i])
+        if old.mesh == new.mesh && old.start == new.start { p.bow(old.vertices, to, new.vertices, weight) }
+    }
+    let (places, ahead) = (aion.core.engine.places_mut(mut p.frame), aion.core.engine.places(to))
+    for i in 0..places.len() { strolled(mut places[i], ahead[namesakes[i]], weight) }
+    let figures = aion.core.engine.figures_mut(mut p.frame)
+    for i in 0..figures.len() { strolled(mut figures[i].transform, aion.core.engine.figures(to)[partners[i]].transform, weight) }
+    for i in 0..p.frame.bones.len() { bent(mut p.frame.bones[i], to.bones[i], weight) }
+    for i in 0..p.frame.animated_instances.len() { acted(mut p.frame.animated_instances[i], to.animated_instances[i], weight) }
+    p.layers(from.frame.engine.before, to, to.engine.before, weight)
+    p.layers(from.frame.engine.after, to, to.engine.after, weight)
+    p.flow(to, strands, weight)
+    true
+}

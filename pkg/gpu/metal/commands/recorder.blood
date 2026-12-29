@@ -1,0 +1,163 @@
+namespace aion.gpu.metal
+
+@derive(Copy) struct Report {}
+
+const BELL: u64 = 0
+const FAULT: u64 = 1
+const CALLS: u64 = 2
+const BEGUN: u64 = 3
+const ENDED: u64 = 4
+const DRAWABLE: u64 = 5
+const DIRECT: u64 = 6
+const MET: u64 = 7
+const HOST: u64 = 8
+const EPOCH: u64 = 9
+
+const NANOSECONDS: f64 = 1000000000.0
+
+const ORDERED: i32 = 5
+
+struct Recorder {
+    commands: aion.objc.Ref<MTL4CommandBuffer>
+    allocator: aion.objc.Ref<MTL4CommandAllocator>
+    options: aion.objc.Ref<MTL4CommitOptions>
+    vertex: aion.objc.Ref<MTL4ArgumentTable>
+    fragment: aion.objc.Ref<MTL4ArgumentTable>
+    report: aion.objc.Ref<Report>
+    call: aion.objc.Block
+}
+
+const AT_ONCE: u64 = 0
+const FOREVER: u64 = 18446744073709551615
+
+@c_fn("aion_metal_finished")
+pub fn finished(work: aion.objc.Block, feedback: aion.objc.Ref<MTL4CommitFeedback>) needs { Mtl, aion.gpu.mac.Inbox } {
+    let report = Mtl.cells(work.owner<aion.objc.Object>())
+    let failure = Mtl.error(feedback)
+    if failure is .Some(error) {
+        Mtl.leave(report.at(FAULT), Mtl.retain(error.any()), ORDERED)
+        Mtl.note(lost(report), Mtl.load(report.at(EPOCH), ORDERED), ORDERED)
+    }
+    Mtl.note(report.at(BEGUN), nanoseconds(Mtl.begun(feedback)), ORDERED)
+    Mtl.note(report.at(ENDED), nanoseconds(Mtl.ended(feedback)), ORDERED)
+    meet(report)
+    Mtl.signal(Mtl.bell(report.at(BELL), ORDERED))
+    if failure is .Some(_) || Mtl.load(report.at(CALLS), ORDERED) != 0 { aion.gpu.mac.wake_main() }
+}
+
+fn meet(report: aion.objc.Cell) needs { Mtl } {
+    if Mtl.exchange(report.at(MET), 1, ORDERED) == 0 { return }
+    let drawable = Mtl.drawable_at(report.at(DRAWABLE), ORDERED)
+    if Mtl.load(lost(report), ORDERED) != Mtl.load(report.at(EPOCH), ORDERED) { hand_over(drawable, Mtl.load(report.at(DIRECT), ORDERED) != 0) }
+    Mtl.release(drawable.any())
+}
+
+fn lost(report: aion.objc.Cell) -> aion.objc.Cell needs { Mtl } { Mtl.cells(Mtl.line_at(report.at(HOST), ORDERED).any()).at(LOST) }
+
+fn hand_over(drawable: aion.objc.Ref<CAMetalDrawable>, at_once: bool) needs { Mtl } {
+    if at_once { Mtl.present(drawable) } else { Mtl.present_after(drawable, 0.0) }
+}
+
+fn nanoseconds(seconds: f64) -> u64 { (seconds * NANOSECONDS).round().to_u64() }
+
+fn new_report() -> aion.objc.Ref<Report> needs { Live } {
+    let report = aion.objc.Class.define(c"AionCommitReport", 0, []).instance<Report>(10)
+    report.borrow().cell(BELL).put(Mtl.new_semaphore(0))
+    report.keep()
+}
+
+fn call(report: aion.objc.Ref<Report>) -> aion.objc.Block needs { Live } {
+    aion.objc.Block.on(report, aion.objc.Imp.of(Mtl.finished_imp()))
+}
+
+fn Recorder.new(device: aion.objc.Ref<MTLDevice>) -> Recorder needs { Live } fails { Error } {
+    let .Some(allocator) = Mtl.new_allocator(device) else { fail Error { text: "Metal refused a command allocator" } }
+    errdefer allocator.release()
+    let .Some(commands) = Mtl.new_commands(device) else { fail Error { text: "Metal refused a command buffer" } }
+    errdefer commands.release()
+    let vertex = table(device)?
+    errdefer vertex.release()
+    let fragment = table(device)?
+    let report = new_report()
+    Recorder {
+        report
+        call: call(report)
+        options: Mtl.new_commit_options(Mtl.commit_options_class()).keep()
+        commands: commands.keep()
+        allocator: allocator.keep()
+        vertex: vertex.keep()
+        fragment: fragment.keep()
+    }
+}
+
+fn table(device: aion.objc.Ref<MTLDevice>) -> aion.objc.Retained<MTL4ArgumentTable> needs { Live } fails { Error } {
+    let descriptor = Mtl.new_descriptor(Mtl.table_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    Mtl.set_table_buffers(d, SLOTS)
+    Mtl.set_table_textures(d, SLOTS)
+    Mtl.set_table_samplers(d, SAMPLERS)
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Mtl.new_table(device, d, mut error) else { fail Error { text: "Metal refused an argument table: ${reason(error)}" } }
+        raw
+    }
+}
+
+fn Recorder.report_fault(mut recorder: Recorder) needs { Live } {
+    if recorder.fault() is .Some(reason) { Warnings.tell("Metal command buffer failed. $reason") }
+}
+
+fn Recorder.release(move recorder: Recorder) needs { Live } {
+    recorder.report_fault()
+    for object in [
+        recorder.commands.any(), recorder.allocator.any(), recorder.options.any(), recorder.vertex.any()
+        recorder.fragment.any()
+    ] { Mtl.release(object) }
+    if move recorder.report.cell(BELL).pick<DispatchObject>() is .Some(bell) { bell.release() }
+    Mtl.release(recorder.report.any())
+}
+
+fn Recorder.begin(recorder: Recorder, line: aion.objc.Ref<Line>, epoch: u64) needs { Live } {
+    recorder.report.cell(CALLS).set(0)
+    recorder.report.cell(MET).set(0)
+    recorder.report.cell(EPOCH).set(epoch)
+    Mtl.leave(recorder.report.cell(HOST), line.any(), ORDERED)
+    Mtl.reset(recorder.allocator)
+    Mtl.begin(recorder.commands, recorder.allocator)
+}
+
+fn Recorder.commit(recorder: Recorder, queue: aion.objc.Ref<MTL4CommandQueue>) needs { Live } {
+    Mtl.end(recorder.commands)
+    Mtl.on_finished(recorder.options, recorder.call)
+    Mtl.commit(queue, [recorder.commands], 1, recorder.options)
+}
+
+fn Recorder.show(recorder: Recorder, drawable: aion.objc.Ref<CAMetalDrawable>, at_once: bool) needs { Live } {
+    let report = Mtl.cells(recorder.report.any())
+    Mtl.leave(report.at(DRAWABLE), Mtl.retain(drawable.any()), ORDERED)
+    Mtl.note(report.at(DIRECT), if at_once { 1 } else { 0 }, ORDERED)
+    meet(report)
+}
+
+fn Recorder.call_main(recorder: Recorder) needs { Live } { recorder.report.cell(CALLS).set(1) }
+
+fn Recorder.is_done(recorder: Recorder) -> bool needs { Live } { waited(recorder.report, AT_ONCE) }
+
+fn Recorder.wait(recorder: Recorder) needs { Live } { let _ = waited(recorder.report, FOREVER) }
+
+fn waited(report: aion.objc.Ref<Report>, until: u64) -> bool needs { Live } {
+    if report.cell(BELL).peek<DispatchObject>() is .Some(bell) { Mtl.wait(bell, until) == 0 } else { true }
+}
+
+fn Recorder.shift(recorder: Recorder, part: Share) -> Shift needs { Live } {
+    Shift { part, begun: recorder.report.cell(BEGUN).get(), ended: recorder.report.cell(ENDED).get() }
+}
+
+fn Recorder.fault(recorder: Recorder) -> Option<str> needs { Live } { said(recorder.report) }
+
+fn said(report: aion.objc.Ref<Report>) -> Option<str> needs { Live } {
+    let .Some(error) = report.cell(FAULT).pick<NSError>() else { return .None }
+    defer error.release()
+    .Some(aion.objc.pooled() { reason(.Some(error.borrow())) })
+}

@@ -1,36 +1,36 @@
-namespace aion.core
+namespace aion.core.replay
 
-const SHEET: u64 = 2_048
+priv const TICKS_PER_BATCH: u64 = 2_048
 
 @derive(Copy)
 priv struct Line {
-    turn: Turn
-    from: u64
-    state: u64
-    events: u64
-    end: u64
+    priv turn: aion.core.engine.sim.Turn
+    priv from: u64
+    priv state: u64
+    priv events: u64
+    priv end: u64
 }
 
-pub struct Sheet {
-    priv frame: Frame
+pub struct RecordedTicks {
+    priv frame: aion.core.engine.sim.Frame
     priv lines: Vec<Line>
 }
 
-pub fn Sheet.new() -> Sheet { Sheet { frame: Frame.new(), lines: [] } }
+pub fn RecordedTicks.new() -> RecordedTicks { RecordedTicks { frame: aion.core.engine.sim.Frame.new(), lines: [] } }
 
 @inline
-priv fn Sheet.write<S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut s: Sheet, tick: u64, commands: [C], state: S, events: [E]) {
+priv fn RecordedTicks.write<S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut s: RecordedTicks, tick: u64, commands: [C], state: S, events: [E]) {
     let from = s.frame.bytes.len()
     s.frame.put_body(tick, commands, state, events)
-    let turn = Turn { tick, commands: commands.len, command_bytes: s.frame.command_bytes() }
+    let turn = aion.core.engine.sim.Turn { tick, commands: commands.len, command_bytes: s.frame.command_bytes() }
     s.lines.push(Line { turn, from, state: s.frame.state, events: s.frame.events, end: s.frame.bytes.len() })
 }
 
-pub fn Sheet.digests(s: Sheet, previous: Digest) -> Vec<Digest> {
+pub fn RecordedTicks.digests(s: RecordedTicks, previous: Digest) -> Vec<Digest> {
     let digests: Vec<Digest> = Vec.with_capacity(s.lines.len())
     let digest = previous
     for line in s.lines {
-        digest = Digest { bytes: aion.hash.blake3_behind(digest.bytes, s.frame.bytes.slice(line.from, line.end)) }
+        digest = Digest { bytes: aion.core.engine.hash.blake3_behind(digest.bytes, s.frame.bytes.slice(line.from, line.end)) }
         digests.push(digest)
     }
     digests
@@ -43,67 +43,81 @@ pub struct Writer<G, S, C, E> {
     priv halt: Option<Error>
 }
 
-pub fn Writer.new<G, S, C, E>(move scene: Scene<G>, move initial: S, move tape: Tape<C>) -> Writer<G, S, C, E> {
+pub fn Writer.new<G, S, C, E>(move scene: aion.core.Scene<G>, move initial: S, move tape: Tape<C>) -> Writer<G, S, C, E> {
     Writer { runtime: Runtime.new(move scene, move initial), tape, batch: 0, halt: .None }
 }
 
-pub fn Writer.play<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut w: Writer<G, S, C, E>, mut sheet: Sheet) -> bool {
-    sheet.frame.bytes.clear()
-    sheet.lines.clear()
-    let end = std.num.min(w.runtime.tick + SHEET, w.tape.ticks)
+pub fn Writer.play<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut w: Writer<G, S, C, E>, mut ticks: RecordedTicks) -> bool {
+    ticks.frame.clear()
+    ticks.lines.clear()
+    let end = std.num.min(w.runtime.tick + TICKS_PER_BATCH, w.tape.ticks)
     while w.halt.is_none() && w.runtime.tick < end {
         let tick = w.runtime.tick + 1
         let commands = w.tape.next(mut w.batch, tick)
         if (try w.runtime.step(commands)) is .Err(stop) {
             w.halt = .Some(.Halted { tick, reason: stop.reason })
         } else {
-            sheet.write(tick, commands, w.runtime.state, w.runtime.events.view_of())
+            ticks.write(tick, commands, w.runtime.state, w.runtime.events.view_of())
         }
     }
-    !sheet.lines.is_empty()
+    !ticks.lines.is_empty()
 }
 
-pub struct Binder<S, C> {
+pub struct RecordingBuilder<S, C> {
     priv digest: Digest
-    priv account: Account<S, C>
+    priv account: aion.core.engine.sim.Account<S, C>
 }
 
-pub fn Writer.binder<G, S: bind.Pack, C, E>(w: Writer<G, S, C, E>, save_every: u64) -> Binder<S, C> fails { Error } {
+pub fn Writer.builder<G, S: bind.Pack, C, E>(w: Writer<G, S, C, E>, save_every: u64) -> RecordingBuilder<S, C> fails { Error } {
+    if w.runtime.tick != 0 { fail .InvalidInput { reason: "The writer has already played a tick. Create its builder before calling play" } }
     let identity = w.runtime.scene.identity
-    let digest = initial_digest(identity, w.runtime.state)
-    let account: Account<S, C> = Account.open(identity, w.runtime.tick, digest, packed(w.runtime.state).view_of(), MAX_COMMANDS, save_every)?
-    account.history.marks.reserve(w.tape.ticks * Digest.LEN)
-    Binder { digest, account }
+    let digest = aion.core.engine.sim.initial_digest(identity, w.runtime.state)
+    let account: aion.core.engine.sim.Account<S, C> = aion.core.engine.sim.open_account(
+        identity, 0, digest, aion.core.engine.sim.packed(w.runtime.state).view_of(),
+        aion.core.engine.sim.MAX_COMMANDS, save_every, w.tape.ticks + 1,
+    )?
+    RecordingBuilder { digest, account }
 }
 
 @inline
-pub fn Binder.digest<S, C>(b: Binder<S, C>) -> Digest { b.digest }
+pub fn RecordingBuilder.digest<S, C>(b: RecordingBuilder<S, C>) -> Digest { b.digest }
 
-pub fn Binder.bind<S, C>(mut b: Binder<S, C>, sheet: Sheet, digests: [Digest]) fails { Error } requires digests.len == sheet.lines.len() {
+pub fn RecordingBuilder.append<S, C>(mut b: RecordingBuilder<S, C>, ticks: RecordedTicks, digests: [Digest]) fails { Error } {
+    if digests.len != ticks.lines.len() { fail .InvalidInput { reason: "The digest count differs from the tick count. Supply one digest per recorded tick" } }
+    if !ticks.lines.is_empty() && ticks.lines[0].turn.tick != b.account.history.end() + 1 {
+        fail .InvalidInput { reason: "The recorded ticks are out of order. Append each batch once in play order" }
+    }
     for i in 0..digests.len {
-        let line = sheet.lines[i]
-        if !b.account.enter(line.turn, digests[i], sheet.frame.bytes.slice(line.state, line.events)) {
+        let line = ticks.lines[i]
+        if !aion.core.engine.sim.record_turn(mut b.account, line.turn, digests[i], ticks.frame.bytes.slice(line.state, line.events)) {
             fail .Truncated { tick: line.turn.tick }
         }
         b.digest = digests[i]
     }
 }
 
-pub fn Binder.finish<G, S, C, E>(move b: Binder<S, C>, move w: Writer<G, S, C, E>) -> Recording<S, C> fails { Error } {
+pub fn RecordingBuilder.finish<G, S, C, E>(move b: RecordingBuilder<S, C>, move w: Writer<G, S, C, E>) -> Recording<S, C> fails { Error } {
     if w.halt is .Some(halt) { fail halt.clone() }
-    b.account.history.tape = w.tape
-    b.account.history
+    let history = b.account.history
+    if history.identity != w.runtime.scene.identity {
+        fail .InvalidInput { reason: "The writer belongs to another scene. Finish with the writer that created this builder" }
+    }
+    if w.runtime.tick != w.tape.ticks || history.end() != w.tape.ticks {
+        fail .InvalidInput { reason: "The recording is incomplete. Play the entire tape and append each batch before finishing" }
+    }
+    history.tape = w.tape
+    history
 }
 
-pub fn record<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
-    move scene: Scene<G>,
+pub fn record<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    move scene: aion.core.Scene<G>,
     move initial: S,
     move tape: Tape<C>,
     save_every: u64,
 ) -> Recording<S, C> fails { Error } {
     let writer: Writer<G, S, C, E> = Writer.new(move scene, move initial, move tape)
-    let binder = writer.binder(save_every)?
-    let sheet = Sheet.new()
-    while writer.play(mut sheet) { binder.bind(sheet, sheet.digests(binder.digest))? }
-    binder.finish(move writer)?
+    let builder = writer.builder(save_every)?
+    let ticks = RecordedTicks.new()
+    while writer.play(mut ticks) { builder.append(ticks, ticks.digests(builder.digest))? }
+    builder.finish(move writer)?
 }

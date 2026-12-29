@@ -1,0 +1,140 @@
+namespace aion.core.engine.shade
+
+@derive(Copy, Eq, Show)
+pub enum Socket { Stream, List, Block, Texture, Numbers, Relief, Sampler, Canvas, NumberCanvas }
+
+@derive(Copy, Eq, Show)
+pub enum Paints { Nothing, Color, Glass, Motion, Numbers }
+
+@derive(Eq, Show)
+pub struct Reading {
+    pub socket: Socket
+    pub name: str
+    pub slot: u64
+    pub line: u64
+    pub shape: str = ""
+    pub bytes: u64 = 0
+    pub writes: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Reader {
+    pub path: str
+    pub file: str
+    pub line: u64
+    pub crosses: str
+    pub paints: Paints
+    pub reads: Vec<Reading>
+    pub asks: Vec<Asking>
+}
+
+priv fn cells(unit: Unit, type: Type) -> (Vec<str>, u32) {
+    match type {
+        .Lanes { lane, width: 1 } => ([lane.show()], 4)
+        .Lanes { lane, width } | .Packed { lane, width } => (["[${lane.show()}; $width]"], if lane is .U8 { width } else { 4 * width })
+        .Matrix(n) => (["[f32; $n]" for _ in 0..n], 4 * n * n)
+        _ => ([type.show(unit)], unit.layout(type, .C).size)
+    }
+}
+
+priv fn row(unit: Unit, type: Type) -> str {
+    let types: Vec<Type> = [type]
+    let starts: Vec<u32> = [0]
+    if type is .Record(r) {
+        types = [f.type for f in unit.records[r].fields]
+        starts = unit.offsets(r, .C)
+    }
+    let whole = unit.layout(type, .C)
+    let words: Vec<str> = []
+    let end = 0u32
+    for i in 0..types.len() {
+        if starts[i] > end { words.push("${starts[i] - end} empty bytes") }
+        let (each, bytes) = cells(unit, types[i])
+        words.append_move(each)
+        end = starts[i] + bytes
+    }
+    let stride = round(whole.size, whole.align)
+    if stride > end { words.push("${stride - end} empty bytes") }
+    std.text.join(words, ", ")
+}
+
+priv fn reading(t: Tree, unit: Unit, input: Input) -> Option<Reading> {
+    let .Slot(n) = input.role else { return .None }
+    let slot = n.to_u64()
+    let name = input.name.clone()
+    let line = t.line(input.at)
+    .Some(match input.type {
+        .Texture => Reading { socket: .Texture, name, slot, line }
+        .Numbers => Reading { socket: .Numbers, name, slot, line }
+        .Relief => Reading { socket: .Relief, name, slot, line }
+        .Sampler => Reading { socket: .Sampler, name, slot, line }
+        .Array { element, length } if unit.nested[element] == U4 => Reading { socket: .List, name, slot, line, shape: "simd<u32, 4>", bytes: length.to_u64() * 16 }
+        .Canvas => Reading { socket: .Canvas, name, slot, line, writes: true }
+        .NumberCanvas => Reading { socket: .NumberCanvas, name, slot, line, writes: true }
+        .World => return .None
+        .Atomics => Reading { socket: .Stream, name, slot, line, shape: "u32", writes: true }
+        .Slice { element, writable } => match unit.nested[element] {
+            .Lanes { lane, width: 4 } => Reading { socket: .List, name, slot, line, shape: "simd<${lane.show()}, 4>", writes: writable }
+            type => Reading { socket: if input.listed { .List } else { .Stream }, name, slot, line, shape: row(unit, type), writes: writable }
+        }
+        type => Reading { socket: .Block, name, slot, line, shape: type.show(unit), bytes: unit.layout(type, .Block).size.to_u64() }
+    })
+}
+
+priv fn crossing(unit: Unit, type: Type) -> str {
+    if type is .Record(r) && unit.records[r].varying { "${unit.records[r].space}.${unit.records[r].name}" } else { "" }
+}
+
+pub fn Tree.readers(t: Tree, spaces: [str], wanted: (str) -> bool) -> Vec<Reader> fails { Error } {
+    try {
+        let sides: Vec<(str, u64)> = []
+        for (side, entry) in t.entered(spaces)? { if wanted("$side.${t.fns[entry].name}") { sides.push((side.clone(), entry)) } }
+        let cast = t.cast([.Words("$side.${t.fns[entry].name}") for (side, entry) in sides], false)?
+        [cast.reader(t, k, sides[k].0)? for k in 0..sides.len()]
+    } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+}
+
+priv fn Cast.reader(mut cast: Cast, t: Tree, k: u64, side: str) -> Reader fails { Refusal } {
+    let unit = cast.units[cast.show(k)]
+    let entry = unit.entries[0]
+    let at = t.fns[entry.decl].at
+    let result = unit.piece(entry.body).result
+    let crosses = crossing(unit, result)
+    let paints: Paints = if entry.stage != .Fragment { .Nothing } else if result == U4 { .Numbers } else { match unit.colors(result) { 0 => .Nothing, 1 => .Color, _ => if unit.moves(result) { .Motion } else { .Glass } } }
+    let reads: Vec<Reading> = []
+    for input in entry.inputs {
+        if input.role == .Stage { crosses = crossing(unit, input.type) }
+        if !input.idle && reading(t, unit, input) is .Some(each) { reads.push(each) }
+    }
+    Reader { path: "$side.${entry.name}", file: t.files[at.file].path.clone(), line: t.line(at), crosses, paints, reads, asks: t.askings(unit)? }
+}
+
+priv struct Seat { priv name: str, priv entry: u64, priv texture: bool }
+
+priv fn Tree.is_texture(t: Tree, space: str, spelled: u64) -> Option<bool> {
+    let .Named(name) = t.spelled[spelled] else { return .Some(false) }
+    match name {
+        "shade.Texture" | "shade.Numbers" | "shade.Relief" | "shade.Canvas" | "shade.NumberCanvas" => .Some(true)
+        "shade.Sampler" | "shade.World" | "shade.Flag" => .None
+        _ => if t.find_record(space, name) is .Some(r) && (t.records[r].varying || t.records[r].fixed || t.records[r].kit) { .None } else { .Some(false) }
+    }
+}
+
+pub fn Tree.mixed(t: Tree, spaces: [str]) -> Vec<Error> {
+    let out: Vec<Error> = []
+    for space in spaces {
+        let held: Vec<Seat> = []
+        for entry in t.entries(space) {
+            for p in t.fns[entry].params {
+                let .Some(texture) = t.is_texture(space, p.spelled) else { continue }
+                if held.find_index({ h => h.name == p.name }) is .Some(first) {
+                    let other = held[first]
+                    if other.texture == texture { continue }
+                    let (picture, buffer) = if texture { (entry, other.entry) } else { (other.entry, entry) }
+                    out.push(locate(t.files, Refusal { at: p.at, message: "`${p.name}` is a texture in `${t.fns[picture].name}` and a buffer in `${t.fns[buffer].name}`, so give one of them another name" }))
+                } else { held.push(Seat { name: p.name.clone(), entry, texture }) }
+            }
+        }
+    }
+    out
+}

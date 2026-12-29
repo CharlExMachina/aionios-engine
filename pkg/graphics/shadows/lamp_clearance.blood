@@ -1,0 +1,120 @@
+namespace aion.graphics
+
+@derive(Copy)
+priv struct Slab { priv low: [f32; 3], priv high: [f32; 3], priv axis: [f32; 2] = [1.0, 0.0] }
+
+priv struct Surface { priv middle: [f32; 3] = [0.0; 3], priv slabs: Vec<Slab> = [] }
+
+priv fn surface_of(vertices: [aion.core.Vertex], corners: [u32], center: [f32; 4], half: [f32; 3]) -> Surface {
+    let (middle, scale) = ([center[0], center[1], center[2]], [0.0f32; 3])
+    let divisions = if corners.len >= 3072 { 16u64 } else { 8 }
+    for k in 0u64..3 {
+        if half[k] > 0.0 { scale[k] = divisions.to_f32() / (6.0 * half[k]) }
+    }
+    let (origin, grid) = (shade.unpack3(middle), shade.unpack3(scale))
+    let mid = std.simd.f32x4.splat(divisions.to_f32() * 0.5)
+    let cap = std.simd.f32x4.splat((divisions - 1).to_f32())
+    let bins: Vec<u16> = Vec.filled(divisions * divisions * divisions * 4, 0)
+    let slabs: Vec<Slab> = []
+    for i in 0..corners.len / 3 {
+        let a = shade.unpack3(vertices[corners[i * 3].to_u64()].position) - origin
+        let b = shade.unpack3(vertices[corners[i * 3 + 1].to_u64()].position) - origin
+        let c = shade.unpack3(vertices[corners[i * 3 + 2].to_u64()].position) - origin
+        let lower = std.simd.f32x4.min(a, std.simd.f32x4.min(b, c))
+        let upper = std.simd.f32x4.max(a, std.simd.f32x4.max(b, c))
+        let spot = std.simd.f32x4.min((a + b + c) * grid + mid, cap)
+        let xyz = std.simd.f32x4.max(spot, std.simd.f32x4.splat(0.0))
+        let cell = ((xyz.lane(0).to_u64() * divisions + xyz.lane(1).to_u64()) * divisions + xyz.lane(2).to_u64()) * 4
+        let d = upper - lower
+        if (d * grid).reduce_max() > 1.0 / 3.0 {
+            cell += if d.lane(0) <= d.lane(1) && d.lane(0) <= d.lane(2) { 1 } else if d.lane(1) <= d.lane(2) { 2 } else { 3 }
+        }
+        let low = [lower.lane(0), lower.lane(1), lower.lane(2)]
+        let high = [upper.lane(0), upper.lane(1), upper.lane(2)]
+        if bins[cell] == 0 {
+            slabs.push(Slab { low, high })
+            bins[cell] = slabs.len().to_u16()
+        } else {
+            let j = bins[cell].to_u64() - 1
+            for k in 0u64..3 {
+                slabs[j].low[k] = slabs[j].low[k].min(low[k])
+                slabs[j].high[k] = slabs[j].high[k].max(high[k])
+            }
+        }
+    }
+    Surface { middle, slabs }
+}
+
+priv fn expanded(bounds: [aion.core.engine.pack.Bound], middle: [f32; 4], half: [f32; 3]) -> Surface {
+    let result: Vec<Slab> = Vec.with_capacity(bounds.len)
+    for bound in bounds {
+        let (low, high, axis) = bound.box(half)
+        result.push(Slab { low, high, axis })
+    }
+    Surface { middle: [middle[0], middle[1], middle[2]], slabs: result }
+}
+
+fn Assets.surface(s: Assets, i: u64, piece: aion.core.engine.Piece) -> Surface {
+    if aion.graphics.features.FUR && s.fleece.fur.items[0].covers(i) { return Surface {} }
+    if s.solid(i) is .Some(at) {
+        let solid = s.solids[at]
+        return expanded(solid.bounds, solid.ball, solid.half)
+    }
+    let mesh = s.forms[i]
+    if mesh.dynamic || mesh.skin.is_some() || mesh.instance_shader.is_some() { return Surface {} }
+    surface_of(mesh.vertices, mesh.indices, piece.ball, piece.half)
+}
+
+@inline(always) priv fn outside(a: f32, lo: f32, hi: f32, scale: f32) -> f32 { (lo * scale - a).max(a - hi * scale).max(0.0) }
+
+priv fn clearance(surface: Surface, lamp: [f32; 3], place: aion.core.Transform, limit: f32) -> f32 {
+    if surface.slabs.is_empty() { return 0.0 }
+    let stance = aion.core.engine.rotation_scale(place)
+    let size = stance.sizes
+    let off = stance.unturned(sum(lamp, place.position, -1.0))
+    for i in 0u64..3 { off[i] -= surface.middle[i] * size[i] }
+    let across = size[0].min(size[2])
+    if size[0] != size[2] {
+        if size[0] > 0.0 { off[0] *= across / size[0] }
+        if size[2] > 0.0 { off[2] *= across / size[2] }
+    }
+    let space = limit * limit
+    for box in surface.slabs {
+        let (c, s) = (box.axis[0], box.axis[1])
+        let x = outside(off[0] * c + off[2] * s, box.low[0], box.high[0], across)
+        let y = outside(off[1], box.low[1], box.high[1], size[1])
+        let z = outside(off[2] * c - off[0] * s, box.low[2], box.high[2], across)
+        space = space.min(x * x + y * y + z * z)
+    }
+    space.sqrt()
+}
+
+fn World.bulb_mesh(w: World, run: Run, bulb: Bulb) -> u32 { cast_by(w.pieces.each[run.piece], run.widest, bulb.reach / bulb.side.to_f32() * BLURRED) }
+
+fn World.surface_for(w: World, form: u64, piece: u64, mesh: u32) -> Option<u64> {
+    if w.pieces.each[piece].meshes[0] == mesh { .Some(form) } else { .None }
+}
+
+fn World.clearance(w: World, run: Run, bulb: Bulb, limit: f32) -> (f32, bool) {
+    let (space, enclosed) = (limit, true)
+    let source = w.surface_for(run.form.to_u64(), run.piece, w.bulb_mesh(run, bulb))
+    for one in w.shadows.close {
+        let at = one.at.to_u64()
+        let balls = w.crowd.balls(at, bulb.at)
+        let far = all(bulb.reach) - balls.size
+        let squared = balls.x * balls.x + balls.y * balls.y + balls.z * balls.z
+        let inside = std.simd.boolx8.bitmask((far > all(0.0)) & (squared < far * far))
+        if one.seen & ~inside != 0 { enclosed = false }
+        let close = one.seen & balls.touches(space)
+        while close != 0 {
+            if w.bends(run.form) { return (0.0, false) }
+            let .Some(form) = source else { return (0.0, false) }
+            let k = close.trailing_zeros().to_u64()
+            let place = w.now[form][w.crowd.of[at + k].to_u64()]
+            space = clearance(w.shadows.surfaces[form], bulb.at, place, space)
+            if space == 0.0 { return (0.0, false) }
+            close &= close - 1
+        }
+    }
+    (space, enclosed)
+}

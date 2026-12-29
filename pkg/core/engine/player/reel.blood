@@ -1,0 +1,116 @@
+namespace aion.core.engine
+
+priv struct ReelMark {
+    priv bytes: u64
+    priv first: u64
+    priv outcome: aion.core.Outcome
+    priv segments: Vec<aion.core.engine.capture.Segment>
+}
+
+pub struct ReelPart {
+    priv segment: Option<(aion.core.engine.capture.Segment, aion.core.Outcome)>
+    priv bytes: u64
+}
+
+pub struct Reel {
+    priv renderer: str
+    priv build: str
+    priv mark: Option<ReelMark>
+}
+
+pub fn Reel.new(renderer: str, build: str) -> Reel { Reel { renderer: renderer.clone(), build: build.clone(), mark: .None } }
+
+pub fn Reel.recording(r: Reel) -> bool { r.mark is .Some(_) }
+
+pub fn Reel.cancel(mut r: Reel) { r.mark = .None }
+
+pub fn Reel.begin<X, R: Running + Kept<X>>(mut r: Reel, _stage: X, mut run: R) fails { aion.core.Error } {
+    require(!r.recording(), "recording already active")?
+    if Kept.truncated(run) { Kept.begin(mut run)? }
+    r.mark = .Some(ReelMark { bytes: 0, first: Running.tick(run) + 1, outcome: Running.outcome(run), segments: [] })
+}
+
+priv fn Reel.current<X, R: Running + Kept<X>, T: Roster<X, R>>(
+    r: Reel,
+    mark: ReelMark,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.replay.Digest,
+    run: R,
+) -> Option<aion.core.engine.capture.Segment> fails { aion.core.Error } {
+    let tick = Running.tick(run)
+    if tick < mark.first { return .None }
+    let appearance = aion.core.engine.capture.Appearance {
+        digest: Roster.appearance(scenes, at, stage, bank),
+        renderer: r.renderer.clone(),
+        build: r.build.clone(),
+    }
+    let whole_assets = Kept.seal(run, move appearance)?
+    .Some(whole_assets.cut(mark.first, tick + 1) catch { problem => fail refuse(problem.reason) })
+}
+
+pub fn Reel.part<X, R: Running + Kept<X>, T: Roster<X, R>>(
+    r: Reel,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.replay.Digest,
+    run: R,
+) -> ReelPart fails { aion.core.Error } {
+    let .Some(mark) = r.mark else { return ReelPart { segment: .None, bytes: 0 } }
+    let segment = r.current(mark, scenes, at, stage, bank, run)?
+    let bytes = mark.bytes
+    if segment is .Some(kept) {
+        bytes += kept.encoded_size() ?? aion.core.engine.capture.MAX_PAYLOAD
+        require(
+            bytes < aion.core.engine.capture.MAX_PAYLOAD && mark.segments.len() + 1 < aion.core.engine.capture.MAX_SEGMENTS,
+            "take is full. Save it before switching scenes",
+        )?
+    }
+    ReelPart { segment: segment.map({ move kept => (kept, Running.outcome(run)) }), bytes }
+}
+
+pub fn Reel.follow<R: Running>(mut r: Reel, move part: ReelPart, next: R) {
+    let .Some(mark) = r.mark.take() else { return }
+    let ReelPart { segment, bytes } = part
+    if move segment is .Some((kept, outcome)) {
+        mark.segments.push(kept)
+        mark.outcome = outcome
+    }
+    mark.first = Running.tick(next) + 1
+    mark.bytes = bytes
+    r.mark = .Some(mark)
+}
+
+pub fn Reel.finish<X, R: Running + Kept<X>, T: Roster<X, R>, V>(
+    mut r: Reel,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.replay.Digest,
+    run: R,
+    publish: |aion.core.engine.capture.Take, aion.core.Outcome| -> Result<V, aion.core.Error> from {},
+) -> V from {} fails { aion.core.Error } {
+    let .Some(mark) = r.mark.take() else { fail refuse("no recording in progress") }
+    require(!Kept.truncated(run), "recording exceeded the history limit. Start a new take")?
+    let kept = mark.segments.len()
+    let result: Result<V, aion.core.Error> = try {
+        let outcome = if r.current(mark, scenes, at, stage, bank, run)? is .Some(segment) {
+            mark.segments.push(segment)
+            Running.outcome(run)
+        } else {
+            require(!mark.segments.is_empty(), "Advance at least one tick before sealing")?
+            mark.outcome
+        }
+        let take = aion.core.engine.capture.Take.new(mut mark.segments) catch { problem => fail refuse(problem.reason) }
+        let shown = publish(take, outcome)
+        mark.segments = take.into_segments()
+        shown?
+    }
+    if result is .Err(_) {
+        mark.segments.truncate(kept)
+        r.mark = .Some(mark)
+    }
+    result?
+}

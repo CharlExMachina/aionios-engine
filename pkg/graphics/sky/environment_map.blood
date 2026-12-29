@@ -1,0 +1,86 @@
+namespace aion.graphics
+
+@derive(Copy)
+pub struct Sky {
+    priv toward: [f32; 3]
+    priv light: [f32; 3]
+    priv fill: [f32; 3]
+    priv last: f32
+}
+
+priv fn triple(bytes: [u8], at: u64) -> [f32; 3] {
+    [std.f32.from_bits(std.bytes.load_u32_le(bytes, at)), std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4)), std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8))]
+}
+
+pub fn Assets.load_sky(mut s: Assets, mut files: aion.core.Files, name: str) -> Sky fails { aion.core.Error } {
+    if !name.ends_with(".hdr") { fail aion.core.Error { reason: "$name needs a Radiance panorama (.hdr)" } }
+    if !s.panorama.is_empty() { fail aion.core.Error { reason: "One `Assets` holds one sky. Load $name in another one" } }
+    let bytes = files.take(name)?
+    let map = aion.core.engine.pack.panorama(bytes) catch { aion.core.Error { reason } => fail aion.core.Error { reason: "$name: $reason" } }
+    let sky = Sky { toward: triple(bytes, 12), light: triple(bytes, 24), fill: triple(bytes, 36), last: (aion.core.engine.radiance_levels(map) - 1).to_f32() }
+    s.panorama = move bytes
+    if s.settings.area_shadows {
+        aion.core.engine.FileStore.note(mut files, "The sky takes the last texture slot. Lights cast hard shadows.")
+        s.settings.area_shadows = false
+        s.settings.light_shadows = true
+    }
+    sky
+}
+
+priv fn measured_day(sky: Sky, rotation: f32, strength: f32) -> Day {
+    let (s, c) = aion.core.libm.sin_cosf(rotation)
+    let d = sky.toward
+    let toward = [c * d[0] + s * d[2], d[1], c * d[2] - s * d[0]]
+    let sunlight = sum([0.0; 3], sky.light, strength)
+    let beam = dot(sunlight, EYE) * toward[1]
+    let falls = (beam + dot(sky.fill, EYE)).max(0.000001)
+    let zero = shade.splat3(0.0)
+    Day {
+        toward
+        sunlight
+        zenith: sky.fill
+        horizon: sky.fill
+        ground: sky.fill
+        open: sky.fill
+        sunshine: sunlight
+        tilt: 0.0
+        arch: [zero; 7]
+        aureole: shade.vec4(s, c, sky.last, -1.0)
+        evening: [zero; 7]
+        height: 1.0
+        swing: 1.0
+        exposure: 0.78 * pow(USUAL / falls, EVENS)
+        dusk: ((1.0 - EVENS) * aion.core.libm.log2((falls / USUAL).to_f64()).to_f32()).min(0.0)
+        sunny: beam / falls
+        bright: 1.0
+        direct: if beam > 0.0 { 1.0 } else { 0.0 }
+    }
+}
+
+fn Assets.has_sky(s: Assets) -> bool { aion.graphics.features.SKY && !s.panorama.is_empty() }
+
+fn Assets.hang_sky(s: Assets, mut textures: Vec<aion.core.Texture>, mut look: aion.core.render.Graph) {
+    let index = textures.len().to_u32()
+    let sky = aion.core.engine.Radiance { width: std.bytes.load_u32_le(s.panorama, 8), blocks: s.panorama[aion.core.engine.pack.SKY_HEAD..] }
+    textures.push(.Radiance(sky))
+    let scene = look.passes.find_index({ pass => pass.target == .RenderTarget(SCENE) })
+    for paint in mut look.pipelines { hang_sky(mut paint, scene, index) }
+    hang_sky_for_kernels(mut look.kernels, index)
+    if std.mem.take(mut look.taa_route) is .Some(route) {
+        let scene = route.passes.find_index({ pass => pass.target == .RenderTarget(SCENE) })
+        for paint in mut route.pipelines { hang_sky(mut paint, scene, index) }
+        hang_sky_for_kernels(mut route.kernels, index)
+        look.taa_route = .Some(route)
+    }
+}
+
+priv fn photo(index: u32) -> aion.core.render.TextureBinding { aion.core.render.TextureBinding { name: "photo", slot: ImageSlot.Photo.slot(), from: .Texture(index), sampler: .Some(sharp()), reads: .Data } }
+
+priv fn hang_sky_for_kernels(mut kernels: Vec<aion.core.render.Kernel>, index: u32) {
+    for kernel in mut kernels { if aion.graphics.features.MIRRORS && is_mirroring(kernel) || aion.graphics.features.GI && WEIGHS_SKY.any({ name => name == kernel.name }) { kernel.textures.push(photo(index)) } }
+}
+
+priv fn hang_sky(mut p: aion.core.render.Pipeline, scene: Option<u64>, index: u32) {
+    if scene != .Some(p.pass.to_u64()) { return }
+    if p.fragment == "sky_fragment" || p.textures.any({ a => a.name == "standing_near" }) { p.textures.push(photo(index)) }
+}

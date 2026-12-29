@@ -1,0 +1,66 @@
+namespace aion.core.engine
+
+trait Progress<S> {
+    fn enabled() -> bool;
+    fn snapshot(identity: Identity, tick: u64, state: S, words: Vec<(u64, str)>) -> Vec<u8>;
+    fn restore(identity: Identity, envelope: aion.core.engine.sim.Envelope, first: [u8], mut words: Vec<(u64, str)>) -> S from {} fails { aion.core.Error };
+}
+
+@derive(Copy)
+pub struct Transient<S> {}
+
+@derive(Copy)
+pub struct Saving<S> {}
+
+impl<S> Progress<S> for Transient<S> {
+    fn enabled() -> bool { false }
+    fn snapshot(_identity: Identity, _tick: u64, _state: S, _words: Vec<(u64, str)>) -> Vec<u8> { [] }
+    fn restore(_identity: Identity, _envelope: aion.core.engine.sim.Envelope, _first: [u8], mut _words: Vec<(u64, str)>) -> S fails { aion.core.Error } { fail refuse("this game does not save progress") }
+}
+
+impl<S: bind.Pack + aion.core.SavedGame> Progress<S> for Saving<S> {
+    fn enabled() -> bool { true }
+    fn snapshot(identity: Identity, tick: u64, state: S, words: Vec<(u64, str)>) -> Vec<u8> { aion.core.engine.sim.snapshot(identity, tick, state, words) }
+    fn restore(identity: Identity, envelope: aion.core.engine.sim.Envelope, first: [u8], mut words: Vec<(u64, str)>) -> S fails { aion.core.Error } {
+        aion.core.engine.sim.restore(identity, envelope, first, mut words) catch {
+            aion.core.replay.Error.BadFile(reason) => fail refuse(reason)
+            aion.core.replay.Error.Codec(_) => fail refuse("the saved state is malformed")
+            problem => fail core(problem)
+        }
+    }
+}
+
+pub const SAVE_LIMIT: u64 = aion.core.engine.sim.MAX_SAVE
+
+pub fn seal(snapshot: [u8]) -> Vec<u8> fails { aion.core.Error } {
+    aion.core.engine.sim.seal_save(snapshot) catch { problem => fail core(problem) }
+}
+
+pub fn Interactive.has_pending_saves<R>(i: Interactive<R>) -> bool { !i.saves.active.is_empty() }
+
+pub fn Interactive.receive<X, R: Running, T: Roster<X, R>>(
+    mut i: Interactive<R>, scenes: T, stage: X, move reply: aion.core.engine.SaveReply,
+) -> Option<(u64, R)> from {} {
+    i.dirty = true
+    let .Some((bytes, action)) = i.saves.receive(move reply, !i.hidden && i.status.phase is .Live) else { return .None }
+    i.keep()
+    let next: Result<(u64, R), aion.core.Error> = try {
+        let envelope = aion.core.engine.sim.Envelope.open(bytes) catch {
+            aion.core.replay.Error.BadFile(reason) => fail refuse(reason)
+            _ => fail refuse("the save header is malformed")
+        }
+        let scene = "${envelope.identity().scene}"
+        let at = Roster.find(scenes, .Some(scene))?
+        (at, Roster.open(scenes, at, stage, .Load { envelope, kept: i.kept })?)
+    }
+    match move next {
+        .Ok(run) => {
+            i.saves.loaded(action)
+            .Some(move run)
+        }
+        .Err(problem) => {
+            i.saves.failed(action, problem.reason)
+            .None
+        }
+    }
+}

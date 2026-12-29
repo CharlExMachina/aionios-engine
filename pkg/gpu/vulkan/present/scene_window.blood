@@ -1,0 +1,372 @@
+namespace aion.gpu.vulkan
+
+pub linear struct SceneWindow {
+    priv window: Window
+    priv schedule: Schedule
+    priv settings: aion.system.Settings
+    priv setup: Setup
+    priv edges: aion.core.engine.present.EdgeWish
+    priv stages: Vec<Stage>
+    priv loss: Loss
+    priv size: (u32, u32)
+    priv prepared: u64
+    priv slots: Vec<Slot>
+}
+
+@derive(Copy, Eq)
+pub struct SceneResources { priv serial: u64 }
+
+@derive(Copy, Eq, Show)
+enum Loss {
+    Surface
+    Device
+}
+
+fn Loss.of(problem: Error) -> Option<Loss> {
+    match problem {
+        .SurfaceLost => .Some(.Surface),
+        .DeviceLost => .Some(.Device),
+        _ => .None,
+    }
+}
+
+fn Loss.error(loss: Loss) -> Error {
+    match loss {
+        .Surface => .SurfaceLost,
+        .Device => .DeviceLost,
+    }
+}
+
+fn surface(
+    app_id: str,
+    title: str,
+    size: (u32, u32),
+    wish: aion.core.engine.present.Preferences,
+) -> Window needs { Windowing, aion.core.engine.build.Kind, std.sys.Env, std.sys.Fs } fails { Error } {
+    if size.0 == 0 || size.1 == 0 { fail Error.NoExtent }
+    if app_id.contains("\0") || title.contains("\0") { fail Error.Wayland("invalid application ID or title") }
+    Window.open(app_id, aion.core.engine.build.Kind.title(title), size, locale(), wish)?
+}
+
+fn names(event: aion.core.engine.present.WindowEvent, wanted: aion.input.Key) -> bool { event is .Key { key, .. } && key == wanted }
+
+fn presses(event: aion.core.engine.present.WindowEvent) -> bool { event is .Key { down: true, repeat: false, .. } }
+
+fn taken(mut input: Vec<aion.core.engine.present.WindowEvent>, key: aion.input.Key) -> u64 {
+    let count: u64 = 0
+    for event in input { if names(event, key) && presses(event) { count += 1 } }
+    input.retain({ event => !names(event, key) })
+    count
+}
+
+fn Schedule.follow(mut schedule: Schedule, mut window: Window) {
+    if window.state.events.changed {
+        schedule.driver.set_visible(window.state.visible())
+        schedule.driver.invalidate()
+    }
+    let mood = window.state.mood()
+    if window.state.framed && mood != window.mood { schedule.driver.request_redraw() }
+    window.mood = mood
+    if window.typist.news || window.colors.news {
+        schedule.told += 1
+        schedule.driver.request_redraw()
+    }
+    window.typist.news = false
+    window.colors.news = false
+}
+
+fn Schedule.sync(mut schedule: Schedule, mut settings: aion.system.Settings, value: aion.core.engine.present.VSync) needs { std.sys.Fs } {
+    settings.set_vsync(value)
+    schedule.driver.set_vsync(value)
+}
+
+pub fn SceneWindow.open(
+    app_id: str,
+    title: str,
+    size: (u32, u32),
+    wishes: aion.core.Options,
+    started: () -> Result<Start, Error>,
+) -> SceneWindow needs { Windowing, Inspect, Gauge, aion.core.engine.build.Kind, std.sys.Env, std.sys.Fs } fails { Error } {
+    let setup = Inspect.start()?
+    let hdr = aion.core.engine.request_for(wishes, .HdrOutput) != .Off
+    let window = surface(app_id, title, size, aion.core.engine.present.Preferences { hdr, ..aion.core.engine.present.Preferences.default() })?
+    errdefer window.close()
+    let edges = aion.core.engine.present.EdgeWish.of(wishes)
+    let stage = Stage.open(window.native(), started()?, edges)?
+    let stages: Vec<Stage> = Vec.new_linear()
+    stages.push_linear(stage)
+    let settings = aion.system.Settings.open(app_id)
+    if settings.word(aion.desktop.screen.BRIGHT) == .Some(aion.desktop.screen.OFF) { window.colors.dull(window.link) }
+    let schedule = Schedule.new(settings.vsync())
+    schedule.driver.set_visible(window.state.visible())
+    SceneWindow { schedule, settings, setup, edges, stages, loss: .Device, size: window.state.fit().room(), prepared: 0, slots: Vec.with_capacity(ROOM), window }
+}
+
+pub fn SceneWindow.close(move live: SceneWindow) needs { Windowing, std.sys.Fs } {
+    let SceneWindow { window, stages, .. } = live
+    stages.drain_with() { move stage => stage.release() }
+    window.close()
+}
+
+pub fn SceneWindow.prepare(
+    mut live: SceneWindow,
+    assets: aion.core.RenderAssets,
+    ready: aion.system.texture.Feed,
+) -> SceneResources needs { aion.core.engine.build.Kind, Windowing, Gauge, aion.core.engine.shade.Shaders, std.tasks.Tasks } fails { Error } {
+    if live.stages.len() == 0 { live.stages.push_linear(Stage.open(live.window.native(), Start.windowed()?, live.edges)?) }
+    live.stages[0].joins = aion.core.engine.joins(assets)
+    let edges = live.edges
+    let _ = live.wish(edges)?
+    let assets = aion.core.engine.drawn_with(assets, live.stages.view_linear()[0].smoothing.taken)
+    let serial = live.prepared + 1
+    try { live.stages[0].prepare(serial, assets, ready)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+    live.prepared = serial
+    SceneResources { serial }
+}
+
+fn SceneWindow.smoothing(live: SceneWindow) -> aion.core.engine.present.Smoothing { live.stages.view_linear()[0].smoothing.clone() }
+
+fn SceneWindow.wish(mut live: SceneWindow, edges: aion.core.engine.present.EdgeWish) -> bool needs { Live, Gauge, aion.core.engine.shade.Shaders } fails { Error } {
+    let before = live.smoothing()
+    let renews = try { live.stages[0].smooth(edges)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+    live.edges = edges
+    if live.stages.view_linear()[0].smoothing != before { live.schedule.told += 1 }
+    renews
+}
+
+fn SceneWindow.step_down(mut live: SceneWindow) -> bool needs { Live, Gauge, aion.core.engine.shade.Shaders } fails { Error } {
+    if live.stages.len() == 0 { return false }
+    let .Some(edges) = live.edges.step_down(live.stages.view_linear()[0].smoothing, live.size) else { return false }
+    live.wish(edges)?
+}
+
+fn SceneWindow.extend(mut live: SceneWindow, meshes: [aion.core.Mesh]) needs { Windowing } fails { Error } {
+    try { live.stages[0].extend(meshes)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn SceneWindow.spent(mut live: SceneWindow) -> Vec<aion.core.engine.rays.Crate> { if live.traces() { live.stages[0].spent() } else { [] } }
+
+pub fn SceneWindow.size(live: SceneWindow) -> (u32, u32) { live.size }
+
+pub fn SceneWindow.toggle_fullscreen(mut live: SceneWindow) needs { Client } { live.window.set_fullscreen(!live.window.state.filling) }
+
+fn SceneWindow.vsync(live: SceneWindow) -> bool { live.schedule.driver.status().requested.enabled() }
+
+fn SceneWindow.set_vsync(mut live: SceneWindow, on: bool) needs { std.sys.Fs } { live.schedule.sync(mut live.settings, if on { .On } else { .Off }) }
+
+fn SceneWindow.toggle_bright(mut live: SceneWindow) needs { Windowing } fails { aion.core.Error } {
+    if live.window.colors.brighten(live.window.link) is .Some(reason) { fail aion.core.Error { reason } }
+}
+
+fn SceneWindow.keep(live: SceneWindow, name: str, word: str) needs { std.sys.Fs } fails { aion.core.Error } {
+    live.settings.keep(name, word) catch { aion.system.Unavailable { reason } => fail aion.core.Error { reason } }
+}
+
+pub fn SceneWindow.ready(live: SceneWindow) -> bool { live.stages.len() > 0 && live.schedule.ready() }
+
+fn SceneWindow.mouse_look(mut live: SceneWindow, enabled: bool) needs { Client, Raw, std.sys.Stdio } {
+    live.window.state.mouse_look = enabled
+    if !enabled && live.window.state.lock.is_some() {
+        live.window.state.unlock()
+        live.window.perform()
+    }
+}
+
+pub fn SceneWindow.wait(
+    mut live: SceneWindow,
+    wake: aion.desktop.screen.Wake,
+    external: [i32],
+    emit: |move aion.core.engine.present.WindowEvent| -> (),
+) -> bool needs { Windowing, Inspect, aion.core.engine.shade.Shaders, std.sys.Fs } fails { Error } {
+    live.mouse_look(wake.mouse_look)
+    if wake.draw { live.schedule.driver.request_redraw() }
+    live.window.state.events.clear()
+    let settled = live.start()?
+    let due = live.window.pump(mut live.slots, external, settled && !live.ready(), wake.step_ns)?
+    live.schedule.follow(mut live.window)
+    for _ in 0..taken(mut live.window.state.events.input, aion.core.engine.present.TOGGLE_KEY) { live.schedule.sync(mut live.settings, live.schedule.driver.status().requested.toggled()) }
+    for _ in 0..taken(mut live.window.state.events.input, aion.core.engine.present.HDR_KEY) { live.window.colors.toggle(live.window.link) }
+    for callback in live.window.state.events.callbacks { live.schedule.callback(callback) }
+    for feedback in live.window.state.events.feedback { live.schedule.shown(feedback) }
+    for event in live.window.state.events.input { emit(event.clone()) }
+    due
+}
+
+pub fn SceneWindow.present(
+    mut live: SceneWindow,
+    resources: SceneResources,
+    frame: aion.core.Frame,
+) -> bool needs { Windowing, Gauge, std.tasks.Tasks } fails { Error } {
+    let .Some(id) = live.stage(resources, frame, true)? else { return false }
+    let light = live.arm(id)?
+    let reconfigure = live.shown(frame, id, light) catch { problem => {
+        live.window.disarm()
+        return live.fault(problem)?
+    } }
+    live.schedule.retire(reconfigure)
+    true
+}
+
+fn SceneWindow.asks(mut live: SceneWindow, frame: aion.core.Frame) -> Option<Baking> {
+    if live.stages.len() == 0 { return .None }
+    live.stages[0].asks(frame)
+}
+
+fn SceneWindow.culls(live: SceneWindow) -> bool { live.stages.len() > 0 && live.stages.view_linear()[0].gpu.limits.resolves_farthest }
+
+fn SceneWindow.traces(live: SceneWindow) -> bool {
+    if live.stages.len() == 0 { return false }
+    let stage: view Stage = live.stages.view_linear()[0]
+    stage.scenes.len() > 0 && stage.scenes.view_linear()[0].scene.traces()
+}
+
+fn SceneWindow.is_making(live: SceneWindow) -> bool { live.stages.len() > 0 && live.stages.view_linear()[0].is_making() }
+
+fn SceneWindow.late(live: SceneWindow) -> Vec<u32> { if live.stages.len() == 0 { [] } else { live.stages.view_linear()[0].late() } }
+
+pub fn SceneWindow.capture(
+    mut live: SceneWindow,
+    resources: SceneResources,
+    frame: aion.core.Frame,
+) -> Option<Readback> needs { Windowing, Gauge, std.tasks.Tasks, aion.core.engine.build.Dev } fails { Error } {
+    let .Some(id) = live.stage(resources, frame, false)? else { return .None }
+    let light = live.arm(id)?
+    let top = live.stages.view_linear()[0].top
+    let (reconfigure, readback) = live.captured(id, frame, top, light) catch { problem => {
+        live.window.disarm()
+        let _ = live.fault(problem)?
+        return .None
+    } }
+    live.schedule.retire(reconfigure)
+    .Some(readback)
+}
+
+fn SceneWindow.start(mut live: SceneWindow) -> bool needs { Windowing, Inspect, aion.core.engine.shade.Shaders } fails { Error } {
+    if live.window.colors.outcome is .Untold { return true }
+    while live.stages.len() > 0 {
+        let .Some(step) = live.schedule.next(live.window.state.fit().pixels()) else { return true }
+        live.step(step) catch { problem => {
+            if problem != Error.NoExtent {
+                let _ = live.fault(problem)?
+                return false
+            }
+            live.schedule.dormant()
+        } }
+    }
+    true
+}
+
+fn SceneWindow.step(mut live: SceneWindow, step: Step) needs { Windowing, Inspect, aion.core.engine.shade.Shaders } fails { Error } {
+    try {
+        match step {
+            .Configure { size, request } => {
+                let hope = live.window.colors.hope()
+                let configuration = live.stages[0].configure(size, live.window.state.fit().top(), request, live.setup, hope)?
+                if live.schedule.configured(configuration.plan) { live.report(configuration) }
+            }
+            .Acquire { attempt } => {
+                let available = live.stages[0].acquire()?
+                if !available { live.window.capacity(attempt)? }
+                live.schedule.capacity(available)
+            }
+        }
+    } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn SceneWindow.report(mut live: SceneWindow, move configuration: Configuration) needs { Inspect } {
+    live.window.colors.deep = configuration.deep
+    live.schedule.told += 1
+    let Configuration { size, name, .. } = configuration
+    live.size = size
+    Inspect.tell(live.setup, name, size, live.schedule.driver.status())
+}
+
+fn SceneWindow.stage(
+    mut live: SceneWindow,
+    resources: SceneResources,
+    frame: aion.core.Frame,
+    waits: bool,
+) -> Option<u64> needs { Windowing, Gauge, std.tasks.Tasks } fails { Error } {
+    if live.stages.len() == 0 { fail live.loss.error() }
+    if !live.stages.view_linear()[0].holds(resources.serial) { fail Error.DeviceLost }
+    if !live.schedule.ready() { return .None }
+    live.upload(resources, frame, waits) catch { problem => {
+        if Loss.of(problem).is_some() { let _ = live.fault(problem.clone())? }
+        fail problem
+    } }
+    live.schedule.submit()
+}
+
+fn SceneWindow.upload(
+    mut live: SceneWindow,
+    resources: SceneResources,
+    frame: aion.core.Frame,
+    waits: bool,
+) needs { Live, Gauge, std.tasks.Tasks } fails { Error } {
+    try {
+        live.stages[0].upload(resources.serial, frame, waits)?
+        live.stages[0].head(live.window.title, live.window.state.mood())?
+    } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn SceneWindow.arm(mut live: SceneWindow, id: u64) -> aion.core.engine.color.View needs { Client, Raw, std.sys.Stdio } fails { Error } {
+    let bright = live.stages.view_linear()[0].chain.swap.palette.bright()
+    let tint: Option<Tint> = if bright { live.window.colors.chosen } else { .None }
+    live.window.arm(id, live.schedule.driver.awaits_callback(), tint)?
+    if tint is .Some(t) { t.view } else { aion.core.engine.color.View.SDR }
+}
+
+fn SceneWindow.shown(
+    mut live: SceneWindow,
+    frame: aion.core.Frame,
+    id: u64,
+    light: aion.core.engine.color.View,
+) -> bool needs { Live, Gauge } fails { Error } {
+    try { live.stages[0].show(frame, id, light)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn SceneWindow.captured(
+    mut live: SceneWindow,
+    id: u64,
+    frame: aion.core.Frame,
+    top: u32,
+    light: aion.core.engine.color.View,
+) -> (bool, Readback) needs { Windowing, Gauge, aion.core.engine.build.Dev } fails { Error } {
+    try { live.stages[0].capture(frame, id, top, light)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn SceneWindow.fault(mut live: SceneWindow, move problem: Error) -> bool needs { Live } fails { Error } {
+    live.schedule.retire(true)
+    if problem == Error.OutOfDate { return true }
+    if Loss.of(problem) is .Some(loss) {
+        live.loss = loss
+        std.mem.replace(mut live.stages, Vec.new_linear()).drain_with() { move stage => stage.release() }
+    }
+    fail problem
+}
+
+fn SceneWindow.disconnected(live: SceneWindow) -> bool needs { Client } {
+    let code = Client.error(live.window.link.display)
+    code == std.os.EPIPE || code == std.os.ECONNRESET
+}

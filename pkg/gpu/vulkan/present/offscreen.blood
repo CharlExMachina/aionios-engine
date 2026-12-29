@@ -1,0 +1,160 @@
+namespace aion.gpu.vulkan
+
+linear struct Offscreen {
+    priv gpu: Gpu
+    priv runner: Runner
+    priv scene: Scene
+    priv target: Canvas
+    priv joined: Vec<Composite>
+    priv smoothers: Vec<Smoother>
+    priv sealed: Vec<Sealed>
+    priv readback: Mapped
+}
+
+linear struct Sealed { composite: Composite, picture: Image }
+
+fn Sealed.release(move sealed: Sealed, gpu: Gpu) needs { Live } {
+    let Sealed { composite, picture } = sealed
+    composite.release(gpu)
+    picture.release(gpu)
+}
+
+fn Gpu.sealed(mut gpu: Gpu, target: Canvas) -> Sealed needs { Live, aion.core.engine.shade.Shaders } fails { aion.gpu.vk.Refused, Error } {
+    let composite = gpu.composite(Finish {
+        fragment: "aion.core.shaders.present.present_fragment"
+        art: [aion.core.shaders.present.SCENE, aion.core.shaders.present.HUD]
+        push: 16
+        blend: .Off
+    })?
+    errdefer composite.release(gpu)
+    composite.adapt(gpu, COLOR_FORMAT)?
+    for slot in [aion.core.shaders.present.SCENE, aion.core.shaders.present.HUD] { composite.hang(mut gpu, slot, target.resolve.view) }
+    let usage = aion.gpu.vk.ImageUsageFlags.COLOR_ATTACHMENT.with(aion.gpu.vk.ImageUsageFlags.TRANSFER_SRC)
+    Sealed { picture: gpu.image(target.extent, Make { format: COLOR_FORMAT, usage })?, composite }
+}
+
+fn Offscreen.new(
+    assets: aion.core.RenderAssets,
+    ready: aion.system.texture.Feed,
+    width: u32,
+    height: u32,
+    edges: aion.core.present.Antialiasing,
+) -> Offscreen needs { aion.core.engine.build.Kind, Live, aion.core.engine.shade.Shaders, aion.core.engine.build.Dev, std.tasks.Tasks } fails { Error } {
+    aion.core.engine.build.Dev.only()
+    if width == 0 || height == 0 { fail Error.NoExtent }
+    try { Gpu.open()?.offscreen(assets, ready, aion.gpu.vk.Extent2D { width, height }, edges)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn Gpu.offscreen(
+    move gpu: Gpu,
+    assets: aion.core.RenderAssets,
+    ready: aion.system.texture.Feed,
+    extent: aion.gpu.vk.Extent2D,
+    edges: aion.core.present.Antialiasing,
+) -> Offscreen needs { aion.core.engine.build.Kind, Live, aion.core.engine.shade.Shaders, std.tasks.Tasks } fails { aion.gpu.vk.Refused, Error } {
+    errdefer gpu.close()
+    if std.num.max(extent.width, extent.height) > gpu.limits.side { fail Error.Capacity }
+    let runner = gpu.runner()?
+    errdefer runner.release(gpu)
+    let samples = aion.core.engine.present.samples(edges)
+    let assets = aion.core.engine.drawn_with(assets, edges)
+    let scene = gpu.scene(runner, assets, ready, samples, COLOR_FORMAT)?
+    errdefer scene.release(gpu)
+    let target = gpu.target(extent, samples, aion.gpu.vk.ImageUsageFlags.TRANSFER_SRC.with(aion.gpu.vk.ImageUsageFlags.SAMPLED), scene.turn())?
+    errdefer target.release(gpu)
+    let joined: Vec<Composite> = Vec.new_linear()
+    errdefer joined.drain_with() { move each => each.release(gpu) }
+    if scene.overlaid() {
+        joined.push_linear(gpu.composite(laid())?)
+        joined[0].adapt(gpu, COLOR_FORMAT)?
+    }
+    let smoothers: Vec<Smoother> = Vec.new_linear()
+    errdefer smoothers.drain_with() { move each => each.release(gpu) }
+    if edges == .Fxaa {
+        smoothers.push_linear(gpu.smoother(runner, true)?)
+        smoothers[0].fit(mut gpu, target)?
+    }
+    let sealed: Vec<Sealed> = Vec.new_linear()
+    errdefer sealed.drain_with() { move each => each.release(gpu) }
+    if has_marks() { sealed.push_linear(gpu.sealed(target)?) }
+    let readback = gpu.readback(extent.width.to_u64() * extent.height.to_u64() * 8)?
+    Offscreen { runner, scene, target, joined, smoothers, sealed, readback, gpu }
+}
+
+fn laid() -> Finish {
+    Finish { fragment: "aion.core.shaders.present.overlay_fragment", art: [aion.core.shaders.present.HUD], push: 0, blend: .Premultiplied }
+}
+
+fn Offscreen.draw(mut offscreen: Offscreen, frame: aion.core.Frame, mut light: [u8]) needs { Live, std.tasks.Tasks } fails { Error } {
+    if light.len() > offscreen.readback.bytes {
+        fail Error.Frame("read of ${light.len()} bytes runs past a ${offscreen.readback.bytes} byte picture")
+    }
+    try { offscreen.render(frame)? } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+    aion.gpu.vk.Memory.get_bytes(mut light, offscreen.readback.at, size(light.len()))
+}
+
+fn Offscreen.render(mut offscreen: Offscreen, frame: aion.core.Frame) needs { Live, std.tasks.Tasks } fails { aion.gpu.vk.Refused, Error } {
+    offscreen.upload(frame)?
+    let painted = offscreen.scene.record(mut offscreen.gpu, frame, offscreen.target, offscreen.smoothers.view_linear()) { _ => {} }?
+    let work = offscreen.gpu.record(offscreen.runner.raw)?
+    work = offscreen.cover(work)
+    let color = mips(aion.gpu.vk.ImageAspectFlags.COLOR, 0, 1)
+    let picture = offscreen.target.resolve.raw
+    if offscreen.scene.inks(frame) {
+        work.barrier(picture, color, COLOR, SAMPLED)
+        picture = offscreen.sealed.view_linear()[0].picture.raw
+        work.barrier(picture, color, FRESH, COLOR)
+        work = offscreen.seal(work, frame)
+    }
+    work.barrier(picture, color, COLOR, COPY)
+    work.download(picture, offscreen.target.extent, offscreen.readback)
+    offscreen.gpu.submit([painted, work.finish()?], [], offscreen.runner.done)?
+    offscreen.gpu.wait(offscreen.runner.done)?
+}
+
+fn Offscreen.upload(mut offscreen: Offscreen, frame: aion.core.Frame) needs { Live, std.tasks.Tasks } fails { aion.gpu.vk.Refused, Error } {
+    if offscreen.scene.upload(mut offscreen.gpu, offscreen.runner, frame, mut offscreen.target, false)? is .Some(overlay) {
+        offscreen.joined[0].hang(mut offscreen.gpu, aion.core.shaders.present.HUD, overlay)
+    }
+}
+
+fn Offscreen.cover(mut offscreen: Offscreen, move work: Recording) -> Recording needs { Live } {
+    if !offscreen.scene.overlaid() { return work }
+    let joined = offscreen.joined.view_linear()[0]
+    let pass = work.over(mut offscreen.gpu, offscreen.target, joined.layout)
+    pass.view(upward(below(offscreen.target.extent, 0)))
+    pass.use(joined.pipeline)
+    pass.show(joined.set)
+    pass.draw(3, 1, 0)
+    pass.end()
+}
+
+fn Offscreen.seal(mut offscreen: Offscreen, move work: Recording, frame: aion.core.Frame) -> Recording needs { Live } {
+    let sealed: view Sealed = offscreen.sealed.view_linear()[0]
+    let scene: view Scene = offscreen.scene
+    let mode = if frame.engine.ink.bright { aion.core.shaders.present.LIGHT } else { aion.core.shaders.present.CLAMPED }
+    let area = below(offscreen.target.extent, 0)
+    offscreen.gpu.stack.clear()
+    sealed.composite.cover_under(mut offscreen.gpu, work, sealed.composite.set, sealed.picture.view, area, [mode, 0, 0, 0]) { mut pass =>
+        scene.scribe(mut pass, frame, COLOR_FORMAT, area, false)
+    }
+}
+
+fn Offscreen.release(move offscreen: Offscreen) needs { Live } {
+    let Offscreen { gpu, runner, scene, target, joined, smoothers, sealed, readback } = offscreen
+    closing(try gpu.device.wait_idle())
+    readback.release(gpu)
+    joined.drain_with() { move each => each.release(gpu) }
+    smoothers.drain_with() { move each => each.release(gpu) }
+    sealed.drain_with() { move each => each.release(gpu) }
+    target.release(gpu)
+    scene.release(gpu)
+    runner.release(gpu)
+    gpu.close()
+}

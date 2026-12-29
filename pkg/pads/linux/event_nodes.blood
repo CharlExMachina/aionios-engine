@@ -1,0 +1,292 @@
+namespace aion.pads.linux
+
+priv const EV_SYN: u16 = 0
+priv const EV_KEY: u16 = 1
+priv const EV_ABS: u16 = 3
+priv const SYN_DROPPED: u16 = 3
+
+priv const NO_ADDRESS: i32 = 6
+priv const NO_DEVICE: i32 = 19
+
+priv const BATCH: u64 = 64
+
+priv const STICK_X: u64 = 0
+priv const STICK_Y: u64 = 1
+priv const HAT_X: u64 = 2
+priv const HAT_Y: u64 = 3
+priv const L2: u64 = 4
+priv const R2: u64 = 5
+priv const RIGHT_X: u64 = 6
+priv const RIGHT_Y: u64 = 7
+
+priv const PULLED: i64 = 30
+priv const WHOLE_PULL: i64 = 255
+
+priv const AT_REST: AxisState = AxisState { value: 0, least: 0, most: 0, fuzz: 0, flat: 0, resolution: 0 }
+
+priv fn leaning(a: AxisState) -> f32 {
+    if a.least == a.most { return 0.0 }
+    let (value, least, most) = (a.value.to_f64(), a.least.to_f64(), a.most.to_f64())
+    (2.0 * (value - least) / (most - least) - 1.0).to_f32()
+}
+
+priv fn before_reports(a: AxisState) -> AxisState {
+    if a.value == a.least { AxisState { value: a.least / 2 + a.most / 2, ..a } } else { a }
+}
+
+priv fn pressure(a: AxisState, digital: bool) -> f32 {
+    if a.least == a.most { return if digital { 1.0 } else { 0.0 } }
+    ((a.value.to_f64() - a.least.to_f64()) / (a.most.to_f64() - a.least.to_f64())).to_f32()
+}
+
+priv fn is_pulled(a: AxisState) -> bool {
+    let (value, least, most) = (a.value.to_i64(), a.least.to_i64(), a.most.to_i64())
+    (value - least) * WHOLE_PULL > (most - least) * PULLED
+}
+
+priv linear struct Node {
+    motor: Option<Motor>
+    file: std.os.Fd
+    number: u64
+    inputs: aion.input.engine.Inputs
+    present: u64
+    by_position: bool
+    has_hat: bool
+    codes: [u64; 8]
+    axes: [AxisState; 8]
+    pressed: u32
+    lost: bool
+    state: aion.input.engine.Pad
+}
+
+priv fn Node.pad(n: Node) -> aion.input.engine.Pad {
+    let stick = (leaning(n.axes[STICK_X]), -leaning(n.axes[STICK_Y]))
+    let pulled = (if is_pulled(n.axes[L2]) { aion.input.engine.Pad.L2 } else { 0 }) | (if is_pulled(n.axes[R2]) { aion.input.engine.Pad.R2 } else { 0 })
+    let hat: (f32, f32) = if n.has_hat { (n.axes[HAT_X].value.to_f32(), -n.axes[HAT_Y].value.to_f32()) } else { (0.0, 0.0) }
+    let pad = aion.pads.pad_of(stick, hat, n.pressed | pulled)
+    if n.inputs.right_stick { pad.right_stick(leaning(n.axes[RIGHT_X]), leaning(n.axes[RIGHT_Y])) }
+    if n.inputs.triggers {
+        pad.triggers(pressure(n.axes[L2], n.pressed & aion.input.engine.Pad.L2 != 0), pressure(n.axes[R2], n.pressed & aion.input.engine.Pad.R2 != 0))
+    }
+    pad
+}
+
+priv fn Node.count(n: Node) -> u64 { if n.inputs.right_stick { 8 } else { 6 } }
+
+priv fn Node.ask(mut n: Node) needs { Nodes } fails { std.os.Errno } {
+    let held = Nodes.keys(n.file)?
+    n.pressed = 0
+    for code in BTN_SOUTH..=BTN_DPAD_RIGHT { if has(held.words, code) { n.pressed |= button(code, n.by_position) } }
+    for i in 0..n.count() {
+        if n.present >> n.codes[i] & 1 == 0 { continue }
+        let state = Nodes.axis(n.file, n.codes[i].to_u16())?
+        let is_new = n.axes[i].least == n.axes[i].most
+        n.axes[i] = if is_new && i is STICK_X | STICK_Y | RIGHT_X | RIGHT_Y { before_reports(state) } else { state }
+    }
+}
+
+priv fn Node.take(mut n: Node, event: InputEvent) {
+    if event.kind == EV_KEY {
+        let mask = button(event.code.to_u64(), n.by_position)
+        n.pressed = if event.value == 0 { n.pressed & ~mask } else { n.pressed | mask }
+    } else if event.kind == EV_ABS {
+        for i in 0..n.count() { if n.codes[i] == event.code.to_u64() { n.axes[i].value = event.value } }
+    }
+}
+
+priv fn Node.hear(mut n: Node, slot: u64, batch: [InputEvent], now_us: u64, mut events: Vec<aion.input.engine.PadEvent>) {
+    for event in batch {
+        if event.kind == EV_SYN && event.code == SYN_DROPPED { n.lost = true }
+        if n.lost { continue }
+        if event.kind == EV_SYN {
+            let age_us = now_us.saturating_sub(event.seconds * 1_000_000 + event.micros)
+            aion.pads.report(mut n.state, slot, aion.pads.Queued { pad: n.pad(), age_us, lost_history: false }, mut events)
+        } else {
+            n.take(event)
+        }
+    }
+}
+
+priv fn Node.drain(
+    mut n: Node,
+    slot: u64,
+    mut batch: [InputEvent],
+    mut events: Vec<aion.input.engine.PadEvent>,
+) needs { Nodes } fails { std.os.Errno } {
+    let count = batch.len()
+    while count == batch.len() {
+        count = Nodes.read(n.file, mut batch) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { fail std.os.Errno { code } }
+        }
+        n.hear(slot, batch[0..count], Nodes.now_us(), mut events)
+    }
+    if n.lost {
+        n.ask()?
+        n.lost = false
+        aion.pads.report(mut n.state, slot, aion.pads.Queued { pad: n.pad(), age_us: 0, lost_history: true }, mut events)
+    }
+}
+
+priv linear struct Controllers {
+    priv inputs: aion.input.engine.Inputs
+    priv group: std.os.Fd
+    priv folder: std.os.Fd
+    priv slots: Vec<Option<Node>>
+    priv batch: Vec<InputEvent>
+    priv is_stale: bool
+}
+
+priv fn Controllers.open(slots: u64, inputs: aion.input.engine.Inputs) -> Controllers needs { Nodes } fails { std.os.Errno } {
+    let folder = Nodes.follow()?
+    errdefer Nodes.close(move folder)
+    let group = Nodes.gather()?
+    errdefer Nodes.close(move group)
+    Nodes.join(group, folder)?
+    let empty: Vec<Option<Node>> = Vec.with_capacity(slots)
+    for _ in 0..slots { empty.push(.None) }
+    let nothing = InputEvent { seconds: 0, micros: 0, kind: 0, code: 0, value: 0 }
+    Controllers { inputs, group, folder, slots: empty, batch: Vec.filled(BATCH, nothing), is_stale: true }
+}
+
+priv fn is_node(node: Node, number: u64) -> bool { node.number == number }
+
+priv fn Controllers.hold(mut c: Controllers, slot: u64, move next: Option<Node>) needs { Nodes } {
+    let held = std.mem.replace(mut c.slots[slot], move next)
+    if move held is .Some(node) { node.close() }
+}
+
+priv fn Controllers.connect(
+    mut c: Controllers,
+    slot: u64,
+    number: u64,
+    found: Description,
+    mut events: Vec<aion.input.engine.PadEvent>,
+) needs { Nodes } fails { std.os.Errno } {
+    let (left, right) = triggers(found)
+    let (rx, ry) = right_stick(found)
+    let node = Node {
+        motor: .None
+        file: Nodes.open(number)?
+        number
+        inputs: c.inputs
+        present: found.axes[0]
+        by_position: is_by_position(found)
+        has_hat: has_hat(found)
+        codes: [ABS_X, ABS_Y, ABS_HAT_X, ABS_HAT_Y, left, right, rx, ry]
+        axes: [AT_REST; 8]
+        pressed: 0
+        lost: true
+        state: aion.input.engine.Pad.default()
+    }
+    errdefer node.close()
+    Nodes.join(c.group, node.file)?
+    let before = events.len()
+    node.drain(slot, mut c.batch, mut events)?
+    events.truncate(before)
+    events.push(.Connected { slot, state: node.state, queued: true })
+    c.hold(slot, .Some(node))
+}
+
+priv fn Node.close(move n: Node) needs { Nodes } {
+    let Node { file, motor, .. } = n
+    if move motor is .Some(held) {
+        let Motor { file: output, .. } = held
+        Nodes.close(move output)
+    }
+    Nodes.close(move file)
+}
+
+priv fn Controllers.scan(mut c: Controllers, mut events: Vec<aion.input.engine.PadEvent>) -> Option<str> needs { Nodes } {
+    let numbers = Nodes.list() catch { std.sys.IoError { kind, .. } => return .Some("$FOLDER cannot be listed: ${kind.message()}") }
+    let refused: Vec<str> = []
+    for number in numbers {
+        let .Some(slot) = aion.pads.vacancy(c.slots, number, is_node) else { continue }
+        let .Some(found) = Nodes.describe(number) else { continue }
+        if !is_gamepad(found) { continue }
+        c.connect(slot, number, found, mut events) catch {
+            std.os.Errno { code } => {
+                let is_gone = code == std.os.ENOENT || code == NO_DEVICE || code == NO_ADDRESS
+                if !is_gone { refused.push("${found.name} ($FOLDER/event$number) cannot be read: ${std.os.Errno { code }.message()}") }
+            }
+        }
+    }
+    if refused.is_empty() { .None } else { .Some(std.text.join(refused, "; ")) }
+}
+
+priv fn Controllers.poll(mut c: Controllers, mut events: Vec<aion.input.engine.PadEvent>, mut trouble: Option<str>) needs { Nodes } {
+    if !c.is_stale && !Nodes.is_stirred(c.group) { return () }
+    if Nodes.is_noticed(c.folder) { c.is_stale = true }
+    for slot in 0..c.slots.len() {
+        let .Some(node) = c.slots[slot].take() else { continue }
+        let outcome = try node.drain(slot, mut c.batch, mut events)
+        c.hold(slot, .Some(node))
+        if outcome is .Err(_) {
+            c.hold(slot, .None)
+            events.push(.Disconnected { slot })
+            c.is_stale = true
+        }
+    }
+    if c.is_stale {
+        c.is_stale = false
+        trouble = c.scan(mut events)
+    }
+}
+
+priv fn Controllers.pulse(mut c: Controllers, slot: u64, strength: f32, ms: u16) -> Option<str> needs { Nodes } {
+    let .Some(node) = c.slots[slot].take() else { return .None }
+    let reason = Nodes.pulse(node.file, mut node.motor, strength, ms)
+    c.hold(slot, .Some(node))
+    reason
+}
+
+priv fn Controllers.close(move c: Controllers) needs { Nodes } {
+    let Controllers { group, folder, slots, .. } = c
+    for slot in move slots { if move slot is .Some(node) { node.close() } }
+    Nodes.close(move folder)
+    Nodes.close(move group)
+}
+
+priv linear struct Held {
+    open: Vec<Controllers>
+    trouble: Option<str> = .None
+}
+
+priv fn release(move held: std.sync.Mutex<Held>) needs { Nodes } {
+    let Held { open, .. } = std.sync.Mutex.into_inner(held)
+    for c in move open { c.close() }
+}
+
+priv layer Connected: aion.input.engine.Pads needs { Nodes } {
+    let held: std.sync.Mutex<Held> = std.sync.Mutex.new(Held { open: Vec.new_linear() })
+    defer release(move held)
+    fn open(inputs: aion.input.engine.Inputs) {
+        held.with() { mut h =>
+            h.open.push(Controllers.open(aion.pads.SLOTS, inputs)) catch {
+                std.os.Errno { code } => h.trouble = .Some("$FOLDER cannot be watched: ${std.os.Errno { code }.message()}")
+            }
+        }
+    }
+    fn poll(mut events: Vec<aion.input.engine.PadEvent>) {
+        held.with() { mut h => if !h.open.is_empty() { h.open[0].poll(mut events, mut h.trouble) } }
+    }
+    fn pulse(slot: u32, strength: f32, ms: u16) -> Option<str> {
+        held.with() { mut h =>
+            if h.open.is_empty() { .None } else { h.open[0].pulse(slot.to_u64(), strength, ms) }
+        }
+    }
+    fn wakes() -> Option<i32> {
+        held.with() { mut h =>
+            if h.open.is_empty() { .None } else { .Some(raw(h.open[0].group)) }
+        }
+    }
+    fn trouble() -> Option<str> { held.with() { mut h => h.trouble.clone() } }
+    fn close() {
+        let open = held.with() { mut h =>
+            h.trouble = .None
+            std.mem.replace(mut h.open, Vec.new_linear())
+        }
+        for c in move open { c.close() }
+    }
+}
+
+pub bundle Live = { Evdev, Kernel, Connected }

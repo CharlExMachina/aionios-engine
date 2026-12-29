@@ -1,0 +1,145 @@
+namespace aion.core.engine
+
+@derive(Eq)
+priv enum Action {
+    List
+    Save(str)
+    Load { name: str, previous: bool }
+}
+
+priv fn Action.is_answered_by(action: Action, reply: SaveReply) -> bool {
+    match reply {
+        .Listed(_) => action is .List
+        .Written(slot) => action is .Save(name) && name == slot.name
+        .Read(_) => action is .Load { .. }
+        .Failed { name: slot, .. } => match action {
+            .List => slot.is_empty()
+            .Save(name) | .Load { name, .. } => name == slot
+        }
+    }
+}
+
+@derive(Default)
+priv struct Autosave {
+    priv name: str
+    priv last: (u64, u64)
+    priv blocked: bool
+}
+
+pub struct Saves {
+    pub menu: aion.core.SaveSlots
+    priv unlisted: bool
+    priv loaded: bool
+    priv autosave: Autosave
+    priv recovered: Option<str>
+    priv pending: Option<Action>
+    priv active: Vec<Action>
+}
+
+impl std.Default for Saves {
+    fn default() -> Self {
+        Saves { menu: std.Default.default(), unlisted: false, loaded: false, autosave: std.Default.default(), recovered: .None, pending: .Some(.List), active: [] }
+    }
+}
+
+priv fn Saves.choose<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden: bool, status: Status) -> Option<Action> {
+    let action = Running.save_game(mut run, s.menu)
+    if action is .Save(name) | .Load(name) | .LoadPrevious(name) | .ResumeAndAutosave(name) && (name.is_empty() || name.len() > 96) {
+        s.menu.problem = .Some("Choose a save name of 1 to 96 UTF-8 bytes.")
+        return .None
+    }
+    if leaving && action is .Load(_) | .LoadPrevious(_) { return .None }
+    let name = match move action {
+        .None => return .None
+        .Save(name) => return .Some(.Save(name))
+        .Load(name) => return .Some(.Load { name, previous: false })
+        .LoadPrevious(name) => return .Some(.Load { name, previous: true })
+        .ResumeAndAutosave(name) => name
+    }
+    let loaded = std.mem.replace(mut s.loaded, false)
+    if s.autosave.name != name {
+        s.autosave = Autosave { name: name.clone(), last: (0, 0), blocked: s.unlisted }
+        if !loaded && s.menu.slots.any({ slot => slot.name == name }) { return .Some(.Load { name, previous: false }) }
+    }
+    let (tick, edits) = (Running.tick(run), Running.edits(run))
+    if s.autosave.blocked || s.autosave.last == (tick, edits) { return .None }
+    let interval = Running.identity(run).hz.to_u64() * 10
+    if !leaving && !hidden && !status.paused && tick / interval == s.autosave.last.0 / interval { return .None }
+    .Some(.Save(name))
+}
+
+pub fn Interactive.request<R: Running>(mut i: Interactive<R>, leaving: bool) -> Option<aion.core.engine.Storage> {
+    if !Running.saves<R>() { return .None }
+    i.saves.request(mut i.run, leaving, i.hidden, i.status)
+}
+
+priv fn Saves.request<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden: bool, status: Status) -> Option<Storage> {
+    if !s.active.is_empty() && !(leaving && s.active[0] is .Save(_)) { return .None }
+    let action = s.pending.take() ?? s.choose(mut run, leaving, hidden, status)?
+    if action is .Load { .. } && (leaving || hidden || !(status.phase is .Live)) {
+        s.pending = .Some(action)
+        return .None
+    }
+    s.active.retain { other => other != action }
+    s.active.push(action.clone())
+    if !(action is .Load { name, previous: true } && s.autosave.name == name) { s.menu.problem = .None }
+    match move action {
+        .List => .Some(.List)
+        .Load { name, previous } => .Some(.Load { name, previous })
+        .Save(name) => {
+            if s.autosave.name == name { s.autosave.last = (Running.tick(run), Running.edits(run)) }
+            let recovered = s.recovered is .Some(slot) && slot == name
+            .Some(.Save { name, recovered, snapshot: Running.snapshot(run) })
+        }
+    }
+}
+
+fn Saves.is_saving(s: Saves, job: Storage) -> bool { job is .Save { name, .. } && s.active.contains(.Save(name.clone())) }
+
+fn Saves.failed(mut s: Saves, action: Action, reason: str) {
+    let message = match action {
+        .List => {
+            s.unlisted = true
+            "Cannot list saves. $reason"
+        }
+        .Save(name) => "Cannot save $name. $reason"
+        .Load { name, previous } => {
+            let automatic = s.autosave.name == name
+            if automatic { s.autosave.blocked = true }
+            let offer = !previous && s.menu.slots.any({ slot => slot.name == name && slot.previous })
+            let retry = offer && automatic
+            if retry { s.pending = .Some(.Load { name: name.clone(), previous: true }) }
+            let next = if !offer { "" } else if retry { " Trying the previous save." } else { " The previous save is available." }
+            "Cannot load $name. $reason.$next"
+        }
+    }
+    s.menu.problem = .Some(message)
+}
+
+fn Saves.receive(mut s: Saves, move reply: SaveReply, live: bool) -> Option<(Vec<u8>, Action)> from {} {
+    let .Some(at) = s.active.find_index({ action => action.is_answered_by(reply) }) else { return .None }
+    let action = s.active[at].clone()
+    s.active.retain { other => other != action }
+    match move reply {
+        .Listed(slots) => { s.menu.slots = slots }
+        .Written(slot) => {
+            if s.autosave.name == slot.name { s.autosave.blocked = false }
+            if s.recovered is .Some(name) && name == slot.name { s.recovered = .None }
+            s.menu.slots.retain() { other => other.name != slot.name }
+            s.menu.slots.push(slot)
+        }
+        .Read(bytes) => {
+            if live { return .Some((move bytes, action)) }
+            s.pending = .Some(action)
+        }
+        .Failed { reason, .. } => { s.failed(action, reason) }
+    }
+    .None
+}
+
+fn Saves.loaded(mut s: Saves, action: Action) {
+    if action is .Load { name, previous: true } { s.recovered = .Some(name.clone()) }
+    s.loaded = true
+    s.menu.problem = .None
+    if !s.unlisted || action is .Load { name, .. } && s.autosave.name == name { s.autosave.blocked = false }
+}

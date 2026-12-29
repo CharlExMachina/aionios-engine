@@ -1,0 +1,119 @@
+namespace aion.look
+
+priv const UNKEPT: str = "The render graph lists a kernel, and this build leaves out the code that runs kernels. Put the kernel into the game's own shaders."
+
+priv fn collisions(paints: [aion.core.render.Pipeline], mut told: Vec<str>) {
+    for i in 0..paints.len() {
+        let p = paints[i]
+        let shader = if p.fragment.is_empty() { aion.core.engine.vertex_path(p) } else { "${p.shader_namespace}.${p.fragment}" }
+        let who = "Pipeline $i (`$shader`)"
+        if p.textures.len() > aion.core.engine.MOST_ART {
+            told.push("$who takes ${p.textures.len()} textures, so move some to another pass to keep at most ${aion.core.engine.MOST_ART}.")
+        }
+        for j in 0..p.textures.len() {
+            let piece = p.textures[j]
+            for other in p.textures[..j] {
+                if piece.slot == other.slot { told.push("$who uses texture slot ${piece.slot} twice, so give `${piece.name}` and `${other.name}` separate slots.") }
+            }
+        }
+        for j in 0..p.uniforms.len() {
+            let block = p.uniforms[j]
+            for other in p.uniforms[..j] {
+                if block.slot == other.slot { told.push("$who uses uniform slot ${block.slot} twice, so give `${block.name}` and `${other.name}` separate slots.") }
+            }
+        }
+    }
+}
+
+pub fn faults(assets: aion.core.RenderAssets, readers: [aion.core.engine.shade.Reader]) -> Vec<str> needs { aion.core.engine.build.Kind, aion.core.engine.Kernels } {
+    let _ = aion.core.engine.Geometry.new(assets) catch { aion.core.Error { reason } => return ["$reason."] }
+    let told = lost_movers(assets.instance_shaders, readers)
+    let .Some(look) = assets.render_graph else {
+        told.append_move(gaps(assets.meshes))
+        return told
+    }
+    collisions(look.pipelines, mut told)
+    if look.taa_route is .Some(route) { collisions(route.pipelines, mut told) }
+    told.append_move(stray_depths(look))
+    told.append_move(stray_numbers(look))
+    if !told.is_empty() { return told }
+    if aion.core.engine.computes(look) && !aion.core.engine.Kernels.are_kept() { return [UNKEPT] }
+    let _ = aion.core.engine.outline(look, assets.textures.len(), assets.meshes.view_of()) catch { aion.core.Error { reason } => return ["$reason."] }
+    for i in 0..look.pipelines.len() {
+        for fault in misfits(look, look.pipelines[i], readers) { told.push("Pipeline $i of the render graph. $fault") }
+    }
+    for kernel in look.kernels { for fault in unfit(look, kernel, readers) { told.push("Kernel `${kernel.name}` of the render graph. $fault") } }
+    told
+}
+
+priv const NEED: str = "+ "
+
+priv struct Report { priv told: Vec<str>, priv lines: Vec<str>, priv press: aion.core.engine.thin.Press, priv presses: bool }
+
+priv fn mesh_lists(look: aion.core.render.Graph) -> bool {
+    aion.core.engine.reads_meshes(look.pipelines, look.kernels) || look.taa_route is .Some(route) && aion.core.engine.reads_meshes(route.pipelines, route.kernels)
+}
+
+priv fn Report.add(mut r: Report, title: str, assets: aion.core.RenderAssets, readers: [aion.core.engine.shade.Reader]) needs { aion.core.engine.build.Kind, aion.core.engine.Kernels, std.tasks.Tasks } {
+    if r.presses { r.press.keep(std.tasks.par_map_dynamic(r.press.fresh(assets.meshes), 1) { one => aion.core.engine.thin.pressed(one.0, assets.meshes[one.1]) }) }
+    for fault in faults(assets, readers) {
+        if r.told.contains(fault) { continue }
+        r.lines.push("$title. $fault")
+        r.told.push(fault.clone())
+    }
+    if assets.render_graph is .Some(look) {
+        if aion.core.engine.computes(look) && !r.lines.contains("= kernels") { r.lines.push("= kernels") }
+        if (look.kernels.any({ k => k.ray_queries != .Off }) || look.taa_route is .Some(route) && route.kernels.any({ k => k.ray_queries != .Off })) && !r.lines.contains("= rays") { r.lines.push("= rays") }
+        if mesh_lists(look) && !r.lines.contains("= meshes") { r.lines.push("= meshes") }
+    }
+    let needs = aion.web.page.needs(assets)
+    for mover in assets.instance_shaders { for reader in readers { if reader.path.starts_with("$mover.takes_") { needs.push(reader.path.clone()) } } }
+    for need in needs {
+        let line = "$NEED$need"
+        if !r.lines.contains(line) { r.lines.push(line) }
+    }
+}
+
+priv fn report<X, R, T: aion.core.engine.Roster<X, R>>(scenes: T, stage: X, shaders: aion.core.engine.shade.Tree, spaces: [str], presses: bool) -> Report needs { aion.core.engine.build.Kind, aion.core.engine.Kernels, std.tasks.Tasks } {
+    let report = Report { told: [], lines: [], press: aion.core.engine.thin.Press.new(), presses }
+    if aion.core.engine.Roster.scenes(scenes) == 1 { report.lines.push("= single") }
+    if aion.core.engine.Kernels.miss_rays() { report.lines.push("= sky") }
+    for at in 0..aion.core.engine.Roster.scenes(scenes) {
+        let title = aion.core.engine.Roster.info(scenes, at).title.clone()
+        aion.core.engine.Roster.offer(scenes, at, stage) { assets =>
+            match (try wanted(assets, shaders, spaces)) {
+                .Ok(readers) => report.add(title, assets, readers)
+                .Err(fault) => report.lines.push(fault.text())
+            }
+        }
+        if (try aion.core.engine.Roster.open(scenes, at, stage, .Live)) is .Err(problem) { report.lines.push("$title does not open. ${problem.reason}") }
+    }
+    report
+}
+
+priv fn opened<X, R, T: aion.core.engine.Roster<X, R>>(
+    move scenes: Result<T, aion.core.Error>,
+    names: [str],
+    stage: (mut aion.core.Files) -> Result<X, aion.core.Error>,
+    lists: Option<str>,
+) -> Vec<str> needs { aion.core.engine.build.Kind, aion.core.engine.Kernels, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { aion.core.Error } {
+    let scenes = move scenes?
+    let (shaders, spaces) = inspected()?
+    let Report { lines, press, .. } = report(scenes, aion.system.load_assets(names, stage)?, shaders, spaces, lists.is_some())
+    if press.bound() is .Some(bytes) && lists is .Some(place) {
+        std.sys.Fs.write(place, bytes) catch { problem => fail aion.core.Error { reason: "The LOD data of its meshes cannot be written. $problem" } }
+    }
+    lines
+}
+
+pub fn run<X, R, T: aion.core.engine.Roster<X, R>>(
+    move scenes: Result<T, aion.core.Error>,
+    names: [str],
+    stage: (mut aion.core.Files) -> Result<X, aion.core.Error>,
+    lists: Option<str>,
+) -> u8 needs { aion.core.engine.build.Kind, aion.core.engine.Kernels, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let told: Result<Vec<str>, aion.core.Error> = try opened(move scenes, names, stage, lists)
+    let lines: Vec<str> = match move told { .Ok(lines) => lines, .Err(problem) => ["The game does not open. ${problem.reason}"] }
+    let printed = try std.sys.Stdio.write_out(std.text.join(["$line\n" for line in lines], ""))
+    if printed.is_ok() { 0 } else { 1 }
+}

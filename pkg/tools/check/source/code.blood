@@ -1,0 +1,161 @@
+namespace aion.tools.check
+
+@derive(Copy)
+pub struct Code {
+    text: [u8]
+    tokens: [Token]
+}
+
+pub fn Code.len(c: Code) -> u64 { c.tokens.len() }
+
+priv fn after_namespace(c: Code) -> u64 {
+    if !c.ident(0, "namespace") { return 0 }
+    let k = 2u64
+    while c.punct(k, '.') { k += 2 }
+    k
+}
+
+pub fn Code.spelling(c: Code, k: u64) -> [u8] from { c } {
+    let t = c.tokens[k]
+    c.text[t.lo.to_u64()..t.hi.to_u64()]
+}
+
+pub fn Code.kind(c: Code, k: u64, kind: TokenKind) -> bool { k < c.len() && c.tokens[k].kind == kind }
+
+pub fn Code.punct(c: Code, k: u64, mark: u8) -> bool {
+    k < c.len() && c.tokens[k].kind is .Punct && c.text[c.tokens[k].lo.to_u64()] == mark
+}
+
+pub fn Code.ident(c: Code, k: u64, name: [u8]) -> bool {
+    c.kind(k, .Ident) && c.spelling(k).eq(name)
+}
+
+pub fn Code.line(c: Code, k: u64) -> u32 { c.tokens[k].line }
+
+pub fn Code.joined(c: Code, k: u64) -> bool { k > 0 && k < c.len() && c.tokens[k - 1].hi == c.tokens[k].lo }
+
+pub fn Code.literal(c: Code, k: u64) -> [u8] from { c } {
+    let body = c.spelling(k)
+    if c.tokens[k].kind is .Segment { return body }
+    let from = std.bytes.find_byte(body, 0, body.len(), '"')
+    let hashes = if from > 0 { from - 1 } else { 0u64 }
+    let quotes: u64 = if hashes == 0 && body.len() >= 6 && body.starts_with("\"\"\"") { 3 } else { 1 }
+    body[from + quotes..body.len() - quotes - if body[0] == 'r' { hashes } else { 0 }]
+}
+
+priv fn pairs(c: Code) -> Vec<u32> {
+    let out: Vec<u32> = [k.to_u32() for k in 0..c.len()]
+    let open: Vec<u32> = []
+    for k in 0..c.len() {
+        if !(c.tokens[k].kind is .Punct) { continue }
+        let mark = c.text[c.tokens[k].lo.to_u64()]
+        if mark == '(' || mark == '[' || mark == '{' { open.push(k.to_u32()) }
+        if mark == ')' || mark == ']' || mark == '}' {
+            if (try open.pop()).ok() is .Some(from) {
+                out[from.to_u64()] = k.to_u32()
+                out[k] = from
+            }
+        }
+    }
+    out
+}
+
+fn source_names(path: str, fields: Set<str>, members: [str], globals: [str], mut found: Set<str>) needs { std.sys.Fs } fails { Error } {
+    let name = base_name(path)
+    if name.eq("package.blood") || name.eq("workspace.blood") { return }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), kind }
+        std.Malformed { .. } => fail .Encoding { path: path.clone() }
+    }
+    let lexed = lex(text) catch { Unlexed { line } => fail .Lex { path: path.clone(), line } }
+    let c = Code { text, tokens: lexed.tokens }
+    let partners = pairs(c)
+    let t = Tree { code: c, pairs: partners, clocks: [] }
+    let space = ""
+    let k = 0u64
+    while k < c.len() {
+        if c.ident(k, "namespace") && c.kind(k + 1, .Ident) {
+            k += 1
+            space = owned(c.spelling(k))
+            while c.punct(k + 1, '.') && c.kind(k + 2, .Ident) {
+                k += 2
+                space.push(".${owned(c.spelling(k))}")
+            }
+            k += 1
+            continue
+        }
+        if opens_test(c, k) {
+            while k < c.len() && !c.punct(k, '{') { k += 1 }
+            if k < c.len() { k = t.after(k) }
+            continue
+        }
+        if c.kind(k, .Ident) {
+            let word = owned(c.spelling(k))
+            if among(globals, word) && k > 0 && among(DECLARES, c.spelling(k - 1)) && !c.punct(k + 1, '.') && enclosing(t, k) is .None {
+                if k > 1 && c.ident(k - 2, "pub") && c.ident(k - 1, "fn") { found.insert("$space.$word") }
+                else { found.insert("$path:$space.$word") }
+            }
+            if is_member(c, k) && among(members, word) || fields.contains(word) && field_use(t, k) { found.insert(move word) }
+        }
+        k += 1
+    }
+}
+
+priv fn container(t: Tree, k: u64) -> u64 {
+    let c = t.code
+    let open = k
+    while open > 0 {
+        open -= 1
+        if any_mark(c, open, ")]}") { open = t.close(open) }
+        else if any_mark(c, open, "([{") { break }
+    }
+    open
+}
+
+priv fn path_start(c: Code, k: u64) -> u64 {
+    let start = k
+    while ends_path(c, start) && !is_keyword(c, start - 2) { start -= 2 }
+    start
+}
+
+priv fn field_use(t: Tree, k: u64) -> bool {
+    let c = t.code
+    if any_mark(c, k + 1, ":=") && c.punct(k + 2, '.') && c.ident(k + 3, "None") {
+        let end = k + 4
+        if any_mark(c, end, ",;})") || goes_on(c, end) || c.punct(k + 1, ':') && c.punct(end, '.') && c.punct(end + 1, '.') { return false }
+    }
+    if is_member(c, k) {
+        if k > 1 && c.punct(k - 2, '.') || is_called(c, k) { return false }
+        if c.punct(k + 1, '<') && type_arguments(t, k + 1) is .Some(end) { return !c.punct(end + 1, '(') }
+        let next = k
+        while c.punct(next + 1, '.') && c.kind(next + 2, .Ident) {
+            next += 2
+            if is(c.spelling(next)[0], UPPER) { return false }
+        }
+        return true
+    }
+    if k == 0 || !any_mark(c, k - 1, "{(,") && c.line(k) == c.line(k - 1) { return false }
+    if k + 1 == c.len() || !any_mark(c, k + 1, ":,}") && c.line(k) == c.line(k + 1) { return false }
+    let open = container(t, k)
+    if open == 0 || c.punct(open, '[') { return false }
+    let name = open - 1
+    if c.punct(name, '.') { return c.punct(open, '{') }
+    if c.punct(name, '>') {
+        if name > 0 && any_mark(c, name - 1, "=-") { return false }
+        let depth = 1u64
+        while name > 0 && depth > 0 {
+            name -= 1
+            if c.punct(name, '<') { depth -= 1 }
+            if c.punct(name, '>') && name > 0 && !c.punct(name - 1, '-') { depth += 1 }
+        }
+        if name == 0 { return false }
+        name -= 1
+    }
+    if !c.kind(name, .Ident) { return false }
+    let start = path_start(c, name)
+    if c.punct(open, '(') {
+        if start > 0 && (c.ident(start - 1, "fn") || c.ident(start - 1, "layer") || is_attribute(c, start)) { return false }
+        return c.punct(k + 1, ':') && !is_keyword(c, name)
+    }
+    is(c.spelling(name)[0], UPPER) && (start == 0 || !c.ident(start - 1, "struct"))
+}

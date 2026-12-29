@@ -1,0 +1,242 @@
+namespace aion.graphics
+
+priv const PLAYED: u32 = BENT + LAMPLIT + 1
+priv const RATE: f32 = 30.0
+
+pub struct Clip {
+    priv seconds: f32
+    priv loops: bool
+    priv joints: u32
+    priv bones: Vec<aion.core.render.Bone>
+    priv times: Vec<f32> = []
+    priv like: Option<u32> = .None
+    priv still: Option<u32> = .None
+}
+
+pub fn Clip.looping(seconds: f32, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip fails { aion.core.Error } { Clip.record(seconds, true, pose)? }
+
+pub fn Clip.one_shot(seconds: f32, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip fails { aion.core.Error } { Clip.record(seconds, false, pose)? }
+
+priv fn Clip.record(seconds: f32, loops: bool, pose: (f32) -> Vec<aion.core.Matrix>) -> Clip fails { aion.core.Error } {
+    if !(seconds > 0.0 && seconds.is_finite()) { fail aion.core.Error { reason: "A clip cannot last $seconds seconds. Give a positive, finite duration in seconds" } }
+    if seconds * RATE >= std.u64.MAX.to_f32() { fail aion.core.Error { reason: "A clip of $seconds seconds has too many poses to record. Use a shorter clip" } }
+    let steps = (seconds * RATE).round().max(1.0).to_u64()
+    let moments: Vec<Vec<aion.core.Matrix>> = [pose(0.0)]
+    let joints = moments[0].len()
+    if joints == 0 || joints > 256 { fail aion.core.Error { reason: "The first pose has $joints joints. Give each pose between 1 and 256 joint matrices" } }
+    for i in 1..=steps {
+        let next = pose(if loops && i == steps { 0.0 } else { seconds * i.to_f32() / steps.to_f32() })
+        if next.len() != joints { fail aion.core.Error { reason: "Pose $i has ${next.len()} joints. Give it $joints joint matrices to match pose 0" } }
+        moments.push(next)
+    }
+    let bones: Vec<aion.core.render.Bone> = []
+    for joint in 0..joints {
+        for moment in moments {
+            let c = moment[joint].cells
+            bones.push(aion.core.render.Bone { rows: [across(c, 0).to_array(), across(c, 1).to_array(), across(c, 2).to_array()] })
+        }
+    }
+    Clip { seconds, loops, joints: joints.to_u32(), bones }
+}
+
+priv fn Clip.ball(c: Clip, reach: Vec<[f32; 4]>) -> [f32; 4] {
+    let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for i in 0..c.bones.len() {
+        let (rows, ball) = (c.bones[i].rows, reach[i / (c.bones.len() / c.joints.to_u64())])
+        if ball[3] < 0.0 { continue }
+        for k in 0u64..3 {
+            let at = rows[k][0] * ball[0] + rows[k][1] * ball[1] + rows[k][2] * ball[2] + rows[k][3]
+            let wide = (rows[k][0] * rows[k][0] + rows[k][1] * rows[k][1] + rows[k][2] * rows[k][2]).sqrt() * ball[3]
+            low[k] = low[k].min(at - wide)
+            high[k] = high[k].max(at + wide)
+        }
+    }
+    let off = sum(high, low, -1.0)
+    row(sum(sum([0.0; 3], low, 0.5), high, 0.5), dot(off, off).sqrt() * 0.5)
+}
+
+fn Clip.film(c: Clip) -> aion.core.render.Clip from { c } { aion.core.render.Clip { joints: c.joints, bones: c.bones.view_of(), engine: aion.core.engine.ClipHints { still: c.still } } }
+
+priv fn playing(paint: aion.core.render.Pipeline) -> aion.core.render.Pipeline {
+    aion.core.render.Pipeline {
+        vertex: if paint.pass == SCENE { "aion.graphics.light.played_lit_vertex" } else { "played_cast_vertex" }
+        mesh: .Some(aion.core.render.MeshBinding {
+            vertices: BufferSlot.Points.slot()
+            instances: .Some(BufferSlot.Chosen.slot())
+            instance_data: .Some(.Animated { influences: BufferSlot.Influences.slot(), animated_instances: BufferSlot.Actors.slot(), clips: BufferSlot.Clips.slot() })
+        })
+        ..paint.clone()
+    }
+}
+
+fn World.rehearse(mut w: World, forms: Vec<Mesh>) {
+    let clip: u16 = 0
+    for form in forms {
+        let cast = aion.core.engine.Cast { full: form.keep_full_detail, roles: [], x: [], y: [], z: [], size: [], actors: [] }
+        if form.skin is .Some(skin) {
+            let reach = w.troupes[w.casts.len()].reach.clone()
+            if aion.graphics.features.BLEND_SHAPES {
+                for face in w.playing.blend_shapes.items[0].faces {
+                    if face.form.to_u64() != w.casts.len() { continue }
+                    for ball in mut reach { if ball[3] >= 0.0 { ball[3] += face.reach } }
+                }
+            }
+            for k in 0..skin.clips.len() {
+                let each = skin.clips[k]
+                if each.joints != skin.joints {
+                    w.refuse("Clip $k of mesh ${w.casts.len()} has ${each.joints} joints. Record every pose with the skin's ${skin.joints} joints")
+                    break
+                }
+                if each.like is .Some(lead) && forms[lead.to_u64()].skin is .Some(other) {
+                    cast.roles.push(aion.core.engine.Motion { ball: other.clips[k].ball(reach), ..w.casts[lead.to_u64()].roles[k] })
+                    continue
+                }
+                cast.roles.push(aion.core.engine.Motion { clip, ball: each.ball(reach), pace: 1.0 / each.seconds, loops: each.loops })
+                w.beats.learn(each.times)
+                clip += 1
+            }
+        }
+        w.casts.push(cast)
+    }
+}
+
+@derive(Copy)
+pub struct Animation {
+    pub weight: f32 = 1.0
+    pub receiver: u8 = 0
+}
+
+pub fn World.draw_animated(
+    mut w: World,
+    mesh: u32,
+    transform: aion.core.Transform,
+    clips: [(u32, f32)],
+    animation: Animation = Animation {},
+) {
+    let (weight, receiver) = (animation.weight, animation.receiver)
+    if clips.is_empty() { return w.refuse("Mesh $mesh was given no clips. Give at least one clip and its time in seconds") }
+    if !weight.is_finite() { return w.refuse("Mesh $mesh was given weight $weight. Use a finite blend weight") }
+    if weight < 1.0 && clips.len < 2 { return w.refuse("Mesh $mesh needs two clips to blend. Give a second clip or omit the weight") }
+    let .Some(cast) = w.casts.get_view(mesh.to_u64()) else { return w.refuse("Mesh $mesh has no clips to play. Choose a mesh with clips in its skin") }
+    for (clip, seconds) in clips {
+        if clip.to_u64() >= cast.roles.len() { return w.refuse("Mesh $mesh has ${cast.roles.len()} clips and no clip $clip. Choose a clip from its skin, starting at 0") }
+        if !seconds.is_finite() { return w.refuse("Clip $clip of mesh $mesh was played at $seconds seconds. Give a finite time in seconds") }
+    }
+    let (to, time) = clips[clips.len - 1]
+    let (ball, actor) = if weight < 1.0 {
+        let (from, start) = clips[clips.len - 2]
+        w.mingle(transform, cast.roles[from.to_u64()], start, cast.roles[to.to_u64()], time, weight)
+    } else {
+        w.cue(transform, cast.roles[to.to_u64()], time)
+    }
+    if receiver != 0 && !w.bear_on(mesh, w.acting(mesh.to_u64()), receiver, transform) { return }
+    w.act(mesh, ball, actor, receiver)
+}
+
+@inline(always) fn World.cue(w: World, place: aion.core.Transform, role: aion.core.engine.Motion, seconds: f32) -> ([f32; 4], aion.core.render.AnimatedInstance) {
+    (bounds(role.ball, place), aion.core.render.AnimatedInstance { transform: place, clips: [role.clip, role.clip], phases: [w.phase(role, seconds), 0.0], blend: 0.0 })
+}
+
+@inline(always)
+fn World.mingle(w: World, place: aion.core.Transform, one: aion.core.engine.Motion, here: f32, two: aion.core.engine.Motion, there: f32, share: f32) -> ([f32; 4], aion.core.render.AnimatedInstance) {
+    let (part, ball) = (share.clamp(0.0, 1.0), one.ball)
+    for k in 0u64..4 { ball[k] += (two.ball[k] - ball[k]) * part }
+    (bounds(ball, place), aion.core.render.AnimatedInstance { transform: place, clips: [one.clip, two.clip], phases: [w.phase(one, here), w.phase(two, there)], blend: part })
+}
+
+@inline(always) priv fn World.phase(w: World, role: aion.core.engine.Motion, seconds: f32) -> f32 {
+    let t = seconds * role.pace
+    let share = if role.loops { t - t.floor() } else { t.clamp(0.0, 1.0) }
+    w.beats.phase(role.clip, share)
+}
+
+@inline(always) fn World.act(mut w: World, form: u32, ball: [f32; 4], move actor: aion.core.render.AnimatedInstance, receiver: u8) {
+    if aion.graphics.features.DECALS { actor.transform = w.worn_by(w.acting(form.to_u64()), ball, actor.transform, receiver) }
+    w.casts[form.to_u64()].actors.push(w.actors.len().to_u32())
+    seat(mut w.casts[form.to_u64()], ball)
+    w.actors.push(actor)
+}
+
+@inline priv fn seat(mut c: aion.core.engine.Cast, ball: [f32; 4]) {
+    c.x.push(ball[0])
+    c.y.push(ball[1])
+    c.z.push(ball[2])
+    c.size.push(ball[3])
+}
+
+priv fn seat_at(c: aion.core.engine.Cast, i: u64) -> [f32; 4] { [c.x[i], c.y[i], c.z[i], c.size[i]] }
+
+fn World.enter(mut w: World, mut out: aion.core.Frame) {
+    std.mem.swap(mut w.actors, mut out.animated_instances)
+    for cast in mut w.casts { while cast.x.len() % WIDE != 0 { seat(mut cast, [0.0; 4]) } }
+}
+
+fn World.leave_stage(mut w: World) {
+    for cast in mut w.casts {
+        cast.x.clear()
+        cast.y.clear()
+        cast.z.clear()
+        cast.size.clear()
+        cast.actors.clear()
+    }
+}
+
+@inline(always)
+priv fn seats(c: aion.core.engine.Cast, at: u64, eye: [f32; 3]) -> Balls {
+    Balls { x: eight(c.x, at) - all(eye[0]), y: eight(c.y, at) - all(eye[1]), z: eight(c.z, at) - all(eye[2]), size: eight(c.size, at) }
+}
+
+priv fn near_seats(c: aion.core.engine.Cast, level: Level, light: Rays, fall: Fall, mut room: [u32]) -> u64 {
+    let (count, at) = (0u64, 0u64)
+    while at < c.actors.len() {
+        let near = within(seats(c, at, [0.0; 3]).near(level, light), c.actors.len() - at)
+        if near != 0 { near &= fall.reaches(seats(c, at, fall.eye)) }
+        while near != 0 {
+            room[count] = c.actors[at + near.trailing_zeros().to_u64()]
+            count += 1
+            near &= near - 1
+        }
+        at += WIDE
+    }
+    count
+}
+
+priv fn seats_before(c: aion.core.engine.Cast, sight: Sight, mut queue: Queue, mut room: [u32]) -> u64 {
+    let at: u64 = 0
+    while at < c.actors.len() {
+        let ball = seats(c, at, sight.eye)
+        let seen = sight.visible(ball, c.actors.len() - at)
+        queue.join(at.to_u32(), seen, ball.off(sight.ahead))
+        at += WIDE
+    }
+    queue.line_up()
+    for i in 0..queue.order.len() { room[i] = c.actors[queue.order[i].to_u64()] }
+    queue.order.len()
+}
+
+fn World.cast_actors(w: World, on: Sheet, fall: Fall, mut out: aion.core.Frame) -> bool {
+    let any = false
+    for form in 0..w.casts.len() {
+        let cast: view aion.core.engine.Cast = w.casts[form]
+        if cast.actors.is_empty() || w.coats[w.acting(form).to_u64()].sides > 0 { continue }
+        let chosen = out.write_instance_indices(cast.actors.len()) { mut room => near_seats(cast, on.level, on.light, fall, mut room) }
+        if chosen.count == 0 { continue }
+        shed(on, w.coats[w.acting(form).to_u64()].caster, [on.block], .AnimatedInstances { mesh: form.to_u32(), instance_indices: chosen }, mut out)
+        any = true
+    }
+    any
+}
+
+fn World.acting(w: World, form: u64) -> u32 { (w.troupes.len() * 2 + form).to_u32() }
+
+fn World.model_actors(mut w: World, sight: Sight, stuff: u32, tracks: bool, mut out: aion.core.Frame) {
+    for form in 0..w.casts.len() {
+        if w.casts[form].actors.is_empty() { continue }
+        let chosen = out.write_instance_indices(w.casts[form].actors.len()) { mut room => seats_before(w.casts[form], sight, mut w.queue, mut room) }
+        let coat = w.coats[w.acting(form).to_u64()]
+        if aion.graphics.features.DECALS && w.may_shine(coat) && w.casts[form].actors.any({ i => out.animated_instances[i.to_u64()].transform.tint[3] != 0 }) { coat.sleek = .Some(0.0) }
+        if tracks && chosen.count > 0 && coat.sides == 0 { w.past.played.push((form.to_u32(), chosen)) }
+        let part = aion.core.render.Part.AnimatedInstances { mesh: form.to_u32(), instance_indices: chosen }
+        w.dress(Dressed { coat, stuff: stuff + form.to_u32() * aion.graphics.light.KINDS, numbers: .None, part, far: if chosen.count > 0 { sight.far(seat_at(w.casts[form], w.queue.order[0].to_u64())) } else { 0.0 } })
+    }
+}

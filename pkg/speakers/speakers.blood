@@ -1,0 +1,160 @@
+namespace aion.speakers
+
+pub bundle Live = { Bell, CoreAudio, Counts, Memory }
+
+pub bundle Wired = { Alsa, Bell, Counts, Memory, Threads }
+
+linear struct Speakers {
+    output: Output
+    board: Board
+    device: aion.sound.engine.Device
+    current: u64
+}
+
+linear struct Line {
+    pcm: u64
+    thread: u64
+    door: u64
+    since: u64
+    board: Board
+    ahead: u64
+    device: aion.sound.engine.Device
+    wish: aion.core.AudioOutput
+    delay_error: i32 = 0
+}
+
+fn Speakers.open(files: [str]) -> Speakers needs { aion.sound.engine.Formats, Live, Seats, std.sys.Fs, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    let board = Board.new(files)
+    errdefer board.close()
+    let output = Output.open()?
+    errdefer output.close()
+    let current = if Seats.turns() { output.frames(CURRENT) } else { 0 }
+    let device = output.device(current)
+    if Seats.turns() { board.look(device, .Device) }
+    output.begin(board.deck, device.channels)?
+    Speakers { output, board, device, current }
+}
+
+fn Speakers.follow(mut s: Speakers, wish: aion.core.AudioOutput) needs { Live, Seats, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    if !Seats.turns() { return }
+    let current = s.output.frames(CURRENT)
+    if current == 0 || std.mem.replace(mut s.current, current) == current { return s.board.look(s.device, wish) }
+    let sides = s.device.channels
+    s.device = s.output.device(current)
+    if s.device.channels == sides { return s.board.look(s.device, wish) }
+    s.output.halt()
+    s.board.look(s.device, wish)
+    s.output.begin(s.board.deck, s.device.channels)?
+}
+
+fn Speakers.close(move s: Speakers) needs { Live, std.sys.Stdio } {
+    let Speakers { output, board, .. } = s
+    output.close()
+    board.close()
+}
+
+fn led(board: Board, pcm: u64) -> u64 needs { Seats, Wired, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    errdefer closed(Alsa.close(pcm), "snd_pcm_close")
+    write(board.cells, PCM, pcm)
+    let thread: u64 = 0
+    granted(-Threads.begin(mut thread, 0, Seats.work(), board.deck), "pthread_create")?
+    thread
+}
+
+fn Line.open(files: [str], ahead: u64) -> Line needs { aion.sound.engine.Formats, Seats, Wired, std.sys.Fs, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    let line = Line { pcm: 0, thread: 0, door: 0, since: 0, board: Board.new(files), ahead, device: aion.sound.engine.Device {}, wish: .Device }
+    errdefer line.close()
+    line.knock()?
+    line
+}
+
+fn Line.halt(mut l: Line) needs { Wired, std.sys.Stdio } {
+    if l.pcm == 0 { return }
+    post(l.board.cells, STOPPED)
+    closed(Alsa.drop(l.pcm), "snd_pcm_drop")
+    closed(-Threads.join(l.thread, 0), "pthread_join")
+    for cell in [STOPPED, FAULT] { let _ = take(l.board.cells, cell) }
+    closed(Alsa.close(l.pcm), "snd_pcm_close")
+    l.pcm = 0
+}
+
+fn Line.knock(mut l: Line) needs { Wired, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    l.halt()
+    let door = made(DOOR * CELL + NUMBER, 1)
+    ready(door, [0u32; 7])
+    errdefer cleared(door, DOOR)
+    for (cell, number) in [(HELD, l.ahead), (SIDES, aion.sound.engine.Device.whole(l.wish).channels), (DOOR, door)] { write(door, cell, number) }
+    granted(-Threads.begin(mut l.thread, 0, Threads.open_proc().raw(), door + DOOR * CELL), "pthread_create")?
+    l.door = door
+}
+
+fn Line.opened(mut l: Line) -> (u64, aion.sound.engine.Device) needs { Wired, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    let joined = Threads.join(l.thread, 0)
+    let (pcm, why, device) = (read(l.door, WAY), read(l.door, WHY), placed(read(l.door, SIDES), read(l.door, MAP)))
+    closed(-read(l.door, CLOSING).to_i32(), "snd_pcm_close")
+    cleared(std.mem.replace(mut l.door, 0), DOOR)
+    if pcm == 0 {
+        closed(-joined, "pthread_join")
+        fail aion.core.engine.audio.Refused { reason: "ALSA's device 'default' failed to open with error ${cause(why.to_i32())}" }
+    }
+    if joined != 0 {
+        closed(Alsa.close(pcm), "snd_pcm_close")
+        fail failing("pthread_join", joined)
+    }
+    (pcm, device)
+}
+
+fn Line.enter(mut l: Line) needs { Seats, Wired, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    if !take(l.door, OPENED) { return }
+    let (pcm, device) = l.opened()?
+    l.device = device
+    if Seats.turns() { l.board.look(l.device, l.wish) }
+    l.since = l.board.counted(BLOCKS)
+    l.thread = led(l.board, pcm)?
+    l.pcm = pcm
+}
+
+fn Line.follow(mut l: Line, wish: aion.core.AudioOutput) needs { Seats, Wired, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    if l.door != 0 || !Seats.turns() || std.mem.replace(mut l.wish, wish) == wish { return }
+    if aion.sound.engine.Device.whole(wish).channels == l.device.channels { return l.board.look(l.device, wish) }
+    l.knock()?
+}
+
+fn Line.close(move l: Line) needs { Wired, std.sys.Stdio } {
+    if l.door != 0 {
+        if take(l.door, OPENED) {
+            match try l.opened() {
+                .Ok((pcm, _)) => closed(Alsa.close(pcm), "snd_pcm_close"),
+                .Err(problem) => std.sys.Stdio.eprintln(problem.reason),
+            }
+        } else {
+            std.sys.Stdio.eprintln("The sound waited for a device until the end.")
+        }
+    }
+    l.halt()
+    let Line { board, .. } = l
+    board.close()
+}
+
+fn Line.delay(mut l: Line) -> u64 needs { Wired, std.sys.Stdio } {
+    if l.pcm == 0 { return 0 }
+    let frames: i64 = 0
+    let status = Alsa.delay(l.pcm, mut frames)
+    let last = std.mem.replace(mut l.delay_error, status)
+    if status < 0 {
+        if last != status { std.sys.Stdio.eprintln("Audio delay unavailable. ${failing("snd_pcm_delay", -status).reason}.") }
+        return 0
+    }
+    std.num.max(frames, 0).to_u64()
+}
+
+fn Line.plays(mut l: Line) needs { Seats, Wired, std.sys.Stdio } fails { aion.core.engine.audio.Refused } {
+    if l.door != 0 { return l.enter()? }
+    if !take(l.board.cells, FAULT) { return }
+    let code = read(l.board.cells, FAULT).to_i32()
+    if code == 0 { fail aion.core.engine.audio.Refused { reason: "ALSA's device 'default' took $UNPACED blocks of sound without a wait" } }
+    let problem = failing(if read(own_at(l.board.cells), FAULT) != 0 { "snd_pcm_prepare" } else { "snd_pcm_writei" }, code)
+    if l.board.counted(BLOCKS) - l.since <= l.ahead { fail problem }
+    std.sys.Stdio.eprintln("The sound stopped. ${problem.reason}. It goes on when the device opens again.")
+    l.knock()?
+}

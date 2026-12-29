@@ -1,0 +1,120 @@
+namespace aion.web
+
+@derive(Copy)
+struct Step { paper: aion.web.wasm.Ref, group: aion.web.wasm.Ref }
+
+@derive(Copy, Eq)
+struct Kind { colors: bool, holes: bool }
+
+@derive(Copy)
+struct Fresh { image: aion.web.wasm.Ref, size: (u32, u32), kind: Kind }
+
+fn Fresh.at(f: Fresh, level: u32) -> (u32, u32) { (std.num.max(f.size.0 >> level, 1), std.num.max(f.size.1 >> level, 1)) }
+
+@derive(Copy)
+struct Brushes { halve: u64 = 0, gather: u64 = 0, spread: u64 = 0 }
+
+struct Levels {
+    brushes: [Brushes; 2]
+    kinds: Vec<Kind>
+    halving: u64
+    soften: Vec<(Grain, u64)>
+    softening: u64
+    soft: aion.web.wasm.Ref
+    fresh: Vec<Fresh>
+    unpack: Option<u64>
+}
+
+fn levels(size: (u32, u32)) -> u32 { 32 - std.num.max(size.0, size.1).leading_zeros() }
+
+fn Levels.new() -> Levels { Levels { brushes: [Brushes {}; 2], kinds: [], halving: 0, soften: [], softening: 0, soft: aion.web.wasm.NOTHING, fresh: [], unpack: .None } }
+
+fn shrinking(fragment: str, into: Grain, layout: u64) -> Recipe { Recipe { vertex: "aion.core.shaders.upload.upload_vertex", fragment: fragment.clone(), into: .Some(into), groups: [layout, 0, 0, 0] } }
+
+fn Levels.open(mut l: Levels, mut stock: Stock, mut works: Works, pictures: [aion.core.render.Target], kinds: [Kind], unpacks: bool) needs { aion.web.wasm.Browser, aion.core.engine.Kernels } fails { aion.web.wasm.Thrown } {
+    let slot = aion.core.shaders.upload.ABOVE.to_u32()
+    l.halving = works.layouts.find(mut stock, [.Picture { slot, sort: .Exact, readers: .Pixels }])?
+    for kind in kinds { if !l.kinds.contains(kind) { l.kinds.push(kind) } }
+    let grains: Vec<Grain> = [native(picture.format) for picture in pictures if picture.extra_mip_levels > 0]
+    if !grains.is_empty() || l.kinds.any({ kind => kind.holes }) {
+        l.soft = stock.lens(aion.core.render.Sampler { slot: aion.core.shaders.upload.SOFT }, true)?
+        l.softening = works.layouts.find(mut stock, [.Picture { slot, sort: .Smooth, readers: .Pixels }, .Lens { slot: aion.core.shaders.upload.SOFT.to_u32(), sort: .Smooth, readers: .Pixels }])?
+    }
+    for grain in grains {
+        if !l.soften.any({ each => each.0 == grain }) { l.soften.push((grain, works.plan(shrinking("aion.core.shaders.upload.shrink_fragment", grain, l.softening)))) }
+    }
+    if aion.core.engine.Kernels.traces() && unpacks { l.unpack = .Some(works.plan(shrinking("aion.core.shaders.upload.upload_fragment", .Color, l.halving))) }
+    for kind in l.kinds {
+        let (at, into): (u64, Grain) = if kind.colors { (1, .Lit) } else { (0, .Color) }
+        if kind.holes {
+            l.brushes[at].gather = works.plan(shrinking("aion.core.shaders.bleed.gather_fragment", into, l.halving))
+            l.brushes[at].spread = works.plan(shrinking("aion.core.shaders.bleed.spread_fragment", into, l.softening))
+        } else {
+            l.brushes[at].halve = works.plan(shrinking(if kind.colors { "aion.core.shaders.upload.halve_light_fragment" } else { "aion.core.shaders.upload.halve_fragment" }, into, l.halving))
+        }
+    }
+}
+
+fn Levels.wanted(l: Levels) -> Vec<u64> {
+    let wanted: Vec<u64> = [each.1 for each in l.soften]
+    if l.unpack is .Some(work) { wanted.push(work) }
+    for kind in l.kinds {
+        let brushes = l.brush(kind)
+        if kind.holes { for work in [brushes.gather, brushes.spread] { wanted.push(work) } } else { wanted.push(brushes.halve) }
+    }
+    wanted
+}
+
+fn Levels.brush(l: Levels, kind: Kind) -> Brushes { if kind.colors { l.brushes[1] } else { l.brushes[0] } }
+
+fn Levels.refresh(mut l: Levels, image: aion.web.wasm.Ref, size: (u32, u32), kind: Kind) { if levels(size) > 1 { l.fresh.push(Fresh { image, size, kind }) } }
+
+fn Levels.softener(l: Levels, grain: Grain) -> u64 { l.soften[l.soften.find_index({ each => each.0 == grain }) ?? 0].1 }
+
+fn step(gpu: Gpu, layout: aion.web.wasm.Ref, from: aion.web.wasm.Ref, into: aion.web.wasm.Ref, soft: aion.web.wasm.Ref) -> Step needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let parts: Vec<(u32, aion.web.wasm.Arg)> = [(aion.core.shaders.upload.ABOVE.to_u32(), .Of(from))]
+    if !soft.is_none() { parts.push((aion.core.engine.shade.FIRST_SAMPLER + aion.core.shaders.upload.SOFT.to_u32(), .Of(soft))) }
+    let sheet = painted(into, aion.web.wasm.NOTHING, [0.0; 4])?
+    Step { group: grouped(gpu, layout, parts)?, paper: keep(aion.web.wasm.record([(.colorAttachments, listed_of([.Of(sheet)])?)])?) }
+}
+
+fn steps(gpu: Gpu, layout: aion.web.wasm.Ref, image: aion.web.wasm.Ref, count: u32, soft: aion.web.wasm.Ref, format: aion.web.wasm.Ref = aion.web.wasm.NOTHING) -> Vec<Step> needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let made: Vec<Step> = []
+    for level in 1..count { made.push(step(gpu, layout, levels_of(image, level - 1, 1, format)?, levels_of(image, level, 1, format)?, soft)?) }
+    made
+}
+
+fn forget_steps(mut steps: Vec<Step>) needs { aion.web.wasm.Browser } {
+    for step in steps { for each in [step.paper, step.group] { aion.web.wasm.Browser.free(each) } }
+    steps.clear()
+}
+
+fn descend(encoder: aion.web.wasm.Ref, pipeline: aion.web.wasm.Ref, steps: [Step]) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    for step in steps {
+        let pass = encoder.call(.beginRenderPass, [.Of(step.paper)])?
+        act(pass, .setPipeline, [.Of(pipeline)])?
+        act(pass, .setBindGroup, [.Num(aion.core.engine.shade.ART_GROUP.to_f64()), .Of(step.group)])?
+        act(pass, .draw, [.Num(3.0)])?
+        act(pass, .end, [])?
+    }
+}
+
+fn Desk.shrink(mut d: Desk, encoder: aion.web.wasm.Ref, each: Fresh) -> aion.web.wasm.Ref needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let Kind { colors, holes } = each.kind
+    let (brushes, format, count) = (d.levels.brush(each.kind), if colors { d.gpu.lit } else { aion.web.wasm.NOTHING }, levels(each.size))
+    let made = steps(d.gpu, d.works.layouts.made[d.levels.halving], each.image, count, aion.web.wasm.NOTHING, format)?
+    descend(encoder, d.works.at(if holes { brushes.gather } else { brushes.halve }), made)?
+    forget_steps(mut made)
+    if !holes { return aion.web.wasm.NOTHING }
+    let sheet = d.stock.image(.Color, each.size, count - 1, 1, DRAWN + LIFTED, colors)?
+    for back in 2..count + 1 {
+        let level = count - back
+        made.push(step(d.gpu, d.works.layouts.made[d.levels.softening], levels_of(each.image, level, 2, format)?, levels_of(sheet, level, 1, format)?, d.levels.soft)?)
+        descend(encoder, d.works.at(brushes.spread), made)?
+        forget_steps(mut made)
+        let size = each.at(level)
+        let (from, into) = (made_of([(.texture, .Of(sheet)), (.mipLevel, .Num(level.to_f64()))])?, made_of([(.texture, .Of(each.image)), (.mipLevel, .Num(level.to_f64()))])?)
+        act(encoder, .copyTextureToTexture, [from, into, listed_of([.Num(size.0.to_f64()), .Num(size.1.to_f64())])?])?
+    }
+    sheet
+}

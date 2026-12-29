@@ -1,0 +1,201 @@
+namespace aion.measure.debug.swarm
+
+priv const HELP: str = "usage: aion.measure.debug.swarm crowd|chip|single MODELS PICTURES [ASIDE [WIDTH HEIGHT]] | picture crowd|chip|single MODELS FILE | count MODELS"
+priv const WIDTH: u32 = 1920
+priv const HEIGHT: u32 = 1080
+priv const VIEW: [f32; 4] = [0.0, 0.0, 34.0, 19.125]
+priv const WARM: u64 = 10
+priv const RATE: f64 = 120.0
+priv const SHARE: u64 = 16384
+
+@derive(Copy, Eq)
+priv enum Way { Crowd, Chip, Single }
+
+@derive(Copy)
+priv struct Tally {
+    moving: u64 = 0
+    drawing: u64 = 0
+}
+
+priv fn way(name: str) -> Way fails { aion.core.Error } {
+    match name {
+        "crowd" => .Crowd
+        "chip" => .Chip
+        "single" => .Single
+        _ => fail aion.core.Error { reason: HELP.clone() }
+    }
+}
+
+priv fn Way.name(w: Way) -> view str {
+    match w {
+        .Crowd => "crowd"
+        .Chip => "chip"
+        .Single => "single"
+    }
+}
+
+priv fn matrix(p: aion.core.Transform) -> aion.core.Matrix {
+    let stance = aion.core.engine.rotation_scale(p)
+    let (x, y, z) = (stance.put([1.0, 0.0, 0.0]), stance.put([0.0, 1.0, 0.0]), stance.put([0.0, 0.0, 1.0]))
+    aion.core.Matrix { cells: [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, p.position[0], p.position[1], p.position[2], 1.0] }
+}
+
+priv fn gathered(way: Way, models: u64) -> Flock { Flock.new(if way == Way.Chip { 0 } else { models }) }
+
+priv fn pose(way: Way, models: u64, aside: f32, flock: Flock, picture: u64, mut places: Vec<aion.core.Transform>, mut frame: aion.core.Frame) needs { std.tasks.Tasks } {
+    let t = 3.0 + picture.to_f64() / RATE
+    frame.begin(aion.core.Viewport { width: WIDTH, height: HEIGHT, full_redraw: false }, picture, [VIEW[0] + aside, VIEW[1], VIEW[2], VIEW[3]])
+    match way {
+        .Crowd => {
+            let room = frame.draw_instances(0, flock.count)
+            std.tasks.par_for_chunks_mut(mut room, SHARE) { share, mut own => flock.fly(t, share * SHARE, mut own) }
+        }
+        .Chip => frame.draw_animated_instances(0, models, 0, [t.to_f32(), aion.samples.swarm.size(models)])
+        .Single => {
+            flock.fly(t, 0, mut places)
+            for i in 0..places.len() { frame.draw_model(i.to_u32(), 0, matrix(places[i])) }
+        }
+    }
+}
+
+priv fn median(mut values: Vec<u64>) -> u64 {
+    values.sort()
+    if values.is_empty() { 0 } else { values[values.len() / 2] }
+}
+
+priv fn ms(nanoseconds: u64, pictures: u64) -> f64 { nanoseconds.to_f64() / pictures.to_f64() / 1e6 }
+
+priv fn pause(word: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$word\n")?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut line)?
+}
+
+priv fn stage(way: Way) -> aion.gpu.metal.player.Offscreen needs {
+    aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, aion.core.engine.build.Kind, aion.core.engine.build.Dev
+} fails { aion.core.Error } {
+    let ready = aion.system.texture.Feed.new()
+    defer ready.release()
+    ready.close()
+    aion.gpu.metal.player.Offscreen.new(aion.core.RenderAssets {
+        meshes: [aion.core.Mesh { texture: .None, vertices: aion.samples.swarm.BIRD_VERTICES, skin: .None, indices: aion.samples.swarm.BIRD_INDICES, double_sided: true }],
+        instance_shaders: if way == Way.Chip { [aion.samples.swarm.FLY.clone()] } else { [] },
+    }, ready, WIDTH, HEIGHT, .Msaa4)?
+}
+
+priv fn picture(way: Way, models: u64, path: str) needs {
+    aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, aion.core.engine.build.Kind, aion.core.engine.build.Dev, std.sys.Fs, std.tasks.Tasks
+} fails { aion.core.Error, std.sys.IoError } {
+    let stage = stage(way)?
+    defer stage.release()
+    let places: Vec<aion.core.Transform> = Vec.filled(models, aion.core.Transform { position: [0.0; 3], tint: [0; 4], stance: [0; 4] })
+    let frame = aion.core.Frame.default()
+    pose(way, models, 0.0, gathered(way, models), 0, mut places, mut frame)
+    let light: Vec<u8> = Vec.filled(WIDTH.to_u64() * HEIGHT.to_u64() * 8, 0)
+    stage.draw(frame, mut light)?
+    std.sys.Fs.write(path, light)?
+}
+
+priv fn apart(models: u64) -> aion.core.Frame {
+    let pixel = VIEW[2] / WIDTH.to_f32()
+    let frame = aion.core.Frame.default()
+    frame.begin(aion.core.Viewport { width: WIDTH, height: HEIGHT, full_redraw: false }, 0, VIEW)
+    let room = frame.draw_instances(0, models)
+    let half: f32 = 0.70710677
+    for i in 0..models {
+        let (column, row) = (i % WIDTH.to_u64(), i / WIDTH.to_u64())
+        let x = (column.to_f32() + 0.375) * pixel - VIEW[2] * 0.5
+        let y = VIEW[3] * 0.5 - (row.to_f32() + 0.125) * pixel
+        room[i] = aion.core.Transform.new([x, y, 0.0], [half, 0.0, 0.0, half], pixel * 0.1, [255; 4])
+    }
+    frame
+}
+
+priv fn count(models: u64) needs {
+    aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, aion.core.engine.build.Kind, aion.core.engine.build.Dev, std.sys.Stdio
+} fails { aion.core.Error, std.sys.IoError } {
+    let pixels = WIDTH.to_u64() * HEIGHT.to_u64()
+    if models >= pixels { fail aion.core.Error { reason: "at most ${pixels - 1} models have a pixel of their own" } }
+    let stage = stage(.Crowd)?
+    defer stage.release()
+    let light: Vec<u8> = Vec.filled(pixels * 8, 0)
+    stage.draw(apart(models), mut light)?
+    let own: u64 = 0
+    let stray: u64 = 0
+    for i in 0..pixels - 1 {
+        if light[i * 8..i * 8 + 8] == light[(pixels - 1) * 8..] { continue }
+        if i < models { own += 1 } else { stray += 1 }
+    }
+    std.sys.Stdio.write_out("{\"models\":$models,\"onTheirOwnPixel\":$own,\"elsewhere\":$stray}\n")?
+}
+
+priv fn measure(way: Way, models: u64, pictures: u64, aside: f32 = 0.0, width: u32 = WIDTH, height: u32 = HEIGHT) needs {
+    aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, aion.core.engine.build.Kind, aion.core.engine.build.Dev, std.sys.Stdio, std.tasks.Tasks
+} fails { aion.core.Error, std.sys.IoError } {
+    let ready = aion.system.texture.Feed.new()
+    defer ready.release()
+    ready.close()
+    let race = aion.gpu.metal.player.Race.new(aion.core.RenderAssets {
+        meshes: [aion.core.Mesh { texture: .None, vertices: aion.samples.swarm.BIRD_VERTICES, skin: .None, indices: aion.samples.swarm.BIRD_INDICES, double_sided: true }],
+        instance_shaders: if way == Way.Chip { [aion.samples.swarm.FLY.clone()] } else { [] },
+    }, ready, width, height)?
+    defer race.release()
+    let flock = gathered(way, models)
+    let places: Vec<aion.core.Transform> = if way == Way.Single { Vec.filled(models, aion.core.Transform { position: [0.0; 3], tint: [0; 4], stance: [0; 4] }) } else { [] }
+    let frame = aion.core.Frame.default()
+    let chip: Vec<u64> = Vec.with_capacity(pictures + WARM)
+    for picture in 0..WARM {
+        race.wait(1, mut chip)?
+        pose(way, models, aside, flock, picture, mut places, mut frame)
+        race.draw(frame)?
+    }
+    race.wait(0, mut chip)?
+    chip.clear()
+    pause("begin")?
+    let tally = Tally {}
+    let start = std.perf.now_ns()
+    for picture in WARM..WARM + pictures {
+        let from = std.perf.now_ns()
+        pose(way, models, aside, flock, picture, mut places, mut frame)
+        tally.moving += std.perf.now_ns() - from
+        race.wait(1, mut chip)?
+        from = std.perf.now_ns()
+        race.draw(frame)?
+        tally.drawing += std.perf.now_ns() - from
+    }
+    race.wait(0, mut chip)?
+    let wall = std.perf.now_ns() - start
+    let drawn = frame.engine.models.len() + aion.core.engine.places(frame).len()
+    for herd in frame.engine.herds { drawn += herd.count }
+    pause("{\"way\":\"${way.name()}\",\"models\":$drawn,\"aside\":$aside,\"width\":$width,\"height\":$height,\"pictures\":$pictures,\"wallMs\":${ms(wall, pictures)},\"moveMs\":${ms(tally.moving, pictures)},\"drawMs\":${ms(tally.drawing, pictures)},\"chipMs\":${ms(median(mut chip), 1)},\"timed\":${chip.len()}}")?
+}
+
+pub fn main() -> u8 {
+    provide { aion.objc.Blocks, aion.gpu.metal.Mtl, aion.measure.debug.metal.MetalWarnings, aion.core.engine.Kernels.LeftOut, std.sys.Host, std.tasks.PoolTasks, aion.build.debug.Debug } {
+        let args = std.os.args()
+        let fault = try {
+            let tree = aion.look.read(["pkg/core/shaders", "samples/swarm/shaders"])?
+            provide { aion.core.engine.shade.Shaders.Source(tree) } {
+                match args.len() {
+                    2 if args[0] == "count" => count(std.text.parse_u64(args[1])?)?
+                    3 => measure(way(args[0])?, std.text.parse_u64(args[1])?, std.text.parse_u64(args[2])?)?
+                    4 if args[0] == "picture" => picture(way(args[1])?, std.text.parse_u64(args[2])?, args[3])?
+                    4 => measure(way(args[0])?, std.text.parse_u64(args[1])?, std.text.parse_u64(args[2])?, std.num.parse_f64(args[3])?.to_f32())?
+                    6 => {
+                        let (width, height) = (std.text.parse_u64(args[4])?.to_u32(), std.text.parse_u64(args[5])?.to_u32())
+                        measure(way(args[0])?, std.text.parse_u64(args[1])?, std.text.parse_u64(args[2])?, std.num.parse_f64(args[3])?.to_f32(), width, height)?
+                    }
+                    _ => fail aion.core.Error { reason: HELP.clone() }
+                }
+            }
+            return 0
+        } catch {
+            aion.core.Error { reason } => reason
+            aion.core.engine.shade.Error { path, line, column, message } => aion.core.engine.shade.Error { path, line, column, message }.text()
+            std.sys.IoError { .. } => "a file or a line could not be read or written"
+            std.Malformed { .. } | std.Overflow { .. } => HELP
+        }
+        std.sys.Stdio.eprintln(fault)
+        1
+    }
+}

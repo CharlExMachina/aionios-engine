@@ -1,0 +1,120 @@
+namespace aion.gpu.vulkan
+
+const SMOOTH_VERTEX: str = "aion.core.shaders.edges.smooth_vertex"
+const SIGNAL_WORDS: u32 = 16
+const BRIGHTEST: f32 = 65504.0
+
+linear struct Smoother {
+    judge: Composite
+    onto_light: Composite
+    onto_display: Composite
+    picture: Image
+    format: aion.gpu.vk.Format
+    blank: Image
+}
+
+fn judges() -> Finish {
+    Finish { vertex: SMOOTH_VERTEX, fragment: "aion.core.shaders.edges.judged_fragment", art: [aion.core.shaders.edges.PICTURE], push: SIGNAL_WORDS, blend: .Off }
+}
+
+fn smooths() -> Finish {
+    Finish {
+        vertex: SMOOTH_VERTEX
+        fragment: "aion.core.shaders.edges.smooth_fragment"
+        art: [aion.core.shaders.edges.PICTURE, aion.core.shaders.edges.HUD]
+        push: SIGNAL_WORDS
+        blend: .Off
+    }
+}
+
+fn judged_in(deep: bool) -> aion.gpu.vk.Format { if deep { COLOR_FORMAT } else { aion.gpu.vk.Format.R8G8B8A8_UNORM } }
+
+fn Gpu.smoother(mut gpu: Gpu, runner: Runner, deep: bool) -> Smoother needs { Live, aion.core.engine.shade.Shaders } fails { aion.gpu.vk.Refused, Error } {
+    let format = judged_in(deep)
+    let judge = gpu.composite(judges())?
+    errdefer judge.release(gpu)
+    judge.adapt(gpu, format)?
+    let onto_light = gpu.composite(smooths())?
+    errdefer onto_light.release(gpu)
+    onto_light.adapt(gpu, COLOR_FORMAT)?
+    let onto_display = gpu.composite(smooths())?
+    errdefer onto_display.release(gpu)
+    let staging = gpu.stream(4, aion.gpu.vk.BufferUsageFlags.TRANSFER_SRC)?
+    defer staging.release(gpu)
+    let clear: [u8; 4] = [0; 4]
+    let blank = gpu.texture(runner, staging, clear, aion.gpu.vk.Extent2D { width: 1, height: 1 }, PRINT)?
+    onto_light.hang(mut gpu, aion.core.shaders.edges.HUD, blank.view)
+    onto_display.hang(mut gpu, aion.core.shaders.edges.HUD, blank.view)
+    Smoother { judge, onto_light, onto_display, picture: Image.empty(), format, blank }
+}
+
+fn Smoother.release(move smoother: Smoother, gpu: Gpu) needs { Live } {
+    let Smoother { judge, onto_light, onto_display, picture, blank, .. } = smoother
+    judge.release(gpu)
+    onto_light.release(gpu)
+    onto_display.release(gpu)
+    picture.release(gpu)
+    blank.release(gpu)
+}
+
+fn Smoother.judge_in(mut smoother: Smoother, gpu: Gpu, deep: bool) needs { Live, aion.core.engine.shade.Shaders } fails { aion.gpu.vk.Refused, Error } {
+    if smoother.format == judged_in(deep) { return }
+    smoother.format = judged_in(deep)
+    smoother.judge.adapt(gpu, smoother.format)?
+    std.mem.replace(mut smoother.picture, Image.empty()).release(gpu)
+}
+
+fn Smoother.is_bare(smoother: Smoother) -> bool { smoother.picture.raw.raw == 0 }
+
+fn Smoother.fit(mut smoother: Smoother, mut gpu: Gpu, target: Canvas) needs { Live } fails { aion.gpu.vk.Refused, Error } {
+    let usage = aion.gpu.vk.ImageUsageFlags.COLOR_ATTACHMENT.with(aion.gpu.vk.ImageUsageFlags.SAMPLED)
+    let picture = gpu.image(target.extent, Make { format: smoother.format, usage })?
+    std.mem.replace(mut smoother.picture, picture).release(gpu)
+    smoother.judge.hang(mut gpu, aion.core.shaders.edges.PICTURE, target.resolve.view)
+    smoother.onto_light.hang(mut gpu, aion.core.shaders.edges.PICTURE, smoother.picture.view)
+    smoother.onto_display.hang(mut gpu, aion.core.shaders.edges.PICTURE, smoother.picture.view)
+}
+
+fn Smoother.word(smoother: Smoother, mut gpu: Gpu, overlay: Option<aion.gpu.vk.ImageView>) needs { Live } {
+    smoother.onto_display.hang(mut gpu, aion.core.shaders.edges.HUD, overlay ?? smoother.blank.view)
+}
+
+fn Smoother.signal(smoother: Smoother) -> [u32; 4] {
+    let (least, most): (f32, f32) = if smoother.format == COLOR_FORMAT { (-BRIGHTEST, BRIGHTEST) } else { (0.0, 1.0) }
+    [aion.core.shaders.present.JUDGED, 0, least.to_bits(), most.to_bits()]
+}
+
+fn Smoother.open(smoother: Smoother, work: Recording) needs { Live } {
+    work.barrier(smoother.picture.raw, mips(aion.gpu.vk.ImageAspectFlags.COLOR, 0, 1), DEFINED, COLOR)
+}
+
+fn Smoother.close(smoother: Smoother, work: Recording) needs { Live } {
+    work.barrier(smoother.picture.raw, mips(aion.gpu.vk.ImageAspectFlags.COLOR, 0, 1), COLOR, SAMPLED)
+}
+
+fn Smoother.look_at(smoother: Smoother, mut gpu: Gpu, move work: Recording, target: Canvas) -> Recording needs { Live } {
+    smoother.open(work)
+    work = smoother.judge.cover(mut gpu, work, smoother.judge.set, smoother.picture.view, below(target.extent, 0), smoother.signal())
+    smoother.close(work)
+    work
+}
+
+fn Smoother.lighten(smoother: Smoother, mut gpu: Gpu, move work: Recording, target: Canvas) -> Recording needs { Live } {
+    let color = mips(aion.gpu.vk.ImageAspectFlags.COLOR, 0, 1)
+    work.barrier(target.resolve.raw, color, COLOR, SAMPLED)
+    work = smoother.look_at(mut gpu, work, target)
+    work.barrier(target.resolve.raw, color, SAMPLED, COLOR)
+    smoother.onto_light.cover(mut gpu, work, smoother.onto_light.set, target.resolve.view, below(target.extent, 0), [aion.core.shaders.present.LIGHT, 0, 0, 0])
+}
+
+fn Smoother.show(
+    smoother: Smoother,
+    mut gpu: Gpu,
+    move work: Recording,
+    view: aion.gpu.vk.ImageView,
+    area: aion.gpu.vk.Rect2D,
+    light: aion.core.engine.color.View,
+    over: (mut Pass) -> (),
+) -> Recording needs { Live } {
+    smoother.onto_display.cover_under(mut gpu, work, smoother.onto_display.set, view, area, signal(light)) { mut pass => over(mut pass) }
+}

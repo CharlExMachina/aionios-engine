@@ -1,0 +1,435 @@
+namespace aion.core.engine
+
+priv const QUEUE: u64 = 2_048
+priv const SOURCES: u64 = 18
+priv const LIVE_ONLY: str = "scripted play cannot accept live input"
+
+priv struct Presented<X, S, C, P, J> {
+    priv presenter: P
+    priv cues: Vec<aion.core.Event>
+    priv orders: Vec<(u64, aion.core.AudioCommand)>
+    priv diary: J
+    priv recorder: Option<aion.core.engine.sim.Recorder<S, C>>
+}
+
+impl<X, S: bind.Pack + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Storable, P: aion.core.Presenter<X, S, E>, J: Diary<E>> aion.core.engine.session.Hooks<S, C, E> for Presented<X, S, C, P, J> {
+    fn committed(mut h: Self, tick: u64, commands: [C], state: S, events: [E], _last: bool) {
+        if Diary.records(h.diary) { observe(mut h.recorder, commands, state, events) }
+        let orders = show<X, S, E, P, J>(mut h.presenter, mut h.diary, mut h.cues, state, tick, events)
+        for order in move orders { h.orders.push((tick, move order)) }
+    }
+}
+
+priv fn show<X, S, E, P: aion.core.Presenter<X, S, E>, J: Diary<E>>(
+    mut presenter: P,
+    mut diary: J,
+    mut cues: Vec<aion.core.Event>,
+    state: S,
+    tick: u64,
+    events: [E],
+) -> Vec<aion.core.AudioCommand> {
+    aion.core.Presenter.on_tick(mut presenter, state, tick, events)
+    for event in events {
+        let cue = aion.core.Presenter.describe(presenter, state, event).at(tick)
+        Diary.event(mut diary, cue, event)
+        cues.push(cue)
+    }
+    let orders = aion.core.Presenter.take_audio_commands(mut presenter)
+    Diary.heard(mut diary, tick, orders)
+    orders
+}
+
+pub struct Run<X, G, S, C, E, B, P, J, D> {
+    priv session: aion.core.engine.session.Session<G, S, C, E, B, Presented<X, S, C, P, J>>
+    priv wishes: Vec<aion.core.Request>
+    priv script: aion.core.replay.Tape<C>
+    priv scripted: bool
+    priv help: Option<bool>
+    priv canvas: Option<aion.core.Canvas>
+    priv words: Vec<(u64, str)>
+    priv edits: u64 = 0
+}
+
+pub trait Running {
+    fn inputs(_r: Self) -> aion.input.engine.Inputs { aion.input.engine.Inputs {} }
+    fn identity(r: Self) -> view Identity from { r };
+    fn tick(r: Self) -> u64;
+    fn submitted(mut _r: Self, _now: u64) {}
+    fn next_tick_time(_r: Self) -> Option<u64> { .None }
+    fn cues(r: Self) -> [aion.core.Event] from { r };
+    fn opening_event(r: Self) -> Option<aion.core.Event> from {};
+    fn cut(r: Self) -> bool;
+    fn outcome(r: Self) -> aion.core.Outcome;
+    fn place(r: Self, crowd: u64, first: u64, mut places: [aion.core.Transform]);
+    fn inherit(mut _r: Self, mut _from: Self) {}
+    fn start_clock(mut _r: Self, _now: u64) {}
+    fn answered(mut _r: Self, _report: aion.core.present.CapabilityReport) {}
+    fn saves() -> bool { false }
+    fn fields(_r: Self) -> Vec<(u64, str)> from {} { [] }
+    fn edits(_r: Self) -> u64 { 0 }
+    fn save_game(mut _r: Self, _menu: aion.core.SaveSlots) -> aion.core.SaveAction from {} { .None }
+    fn snapshot(_r: Self) -> Vec<u8> from {} { [] }
+    fn keeps() -> bool { false }
+    fn keep(mut _r: Self) -> Option<str> { .None }
+    fn restore_language(mut _p: Self, _read: () -> str) {}
+    fn pause_label(_r: Self, paused: bool) -> view str from { _r } { if paused { "Continue" } else { "Pause" } }
+    fn label(_r: Self, control: aion.input.Control) -> str from {} { control.label.clone() }
+    fn take_language(mut _p: Self) -> Option<str> { .None }
+    fn written(mut _r: Self, _field: u64, move _words: str) {}
+    fn remarks(_r: Self) -> Vec<str> { [] }
+}
+
+pub trait Shown<X> {
+    fn frame(mut r: Self, stage: X, view: aion.core.Viewport, sign: str, mut out: aion.core.Frame);
+}
+
+pub fn fill<R: Running>(run: R, mut out: aion.core.Frame) {
+    for i in 0..out.engine.shared.len() {
+        let crowd = out.engine.shared[i]
+        Running.place(run, crowd, 0, mut crowd_mut(mut out, crowd))
+    }
+}
+
+pub struct Before {
+    priv tick: u64
+    priv epoch: aion.core.engine.Epoch
+    priv pause: Option<aion.core.engine.session.Pause>
+    priv help: Option<bool>
+}
+
+pub trait Playing<X> {
+    fn begin(mut r: Self) -> Before fails { aion.core.Error };
+    fn obey(mut r: Self, stage: X, move command: aion.core.engine.Command) -> (bool, Option<aion.input.engine.Shortcut>) fails { aion.core.Error };
+    fn status(mut r: Self, stage: X, before: Before, accepted: bool) -> aion.core.engine.Status;
+}
+
+@derive(Copy)
+pub struct RunStance {
+    priv board: Option<[f32; 2]>
+    priv pause_reason: Option<aion.core.PauseReason>
+    pub paused: bool
+}
+
+pub fn RunStance.seen(t: RunStance, view: aion.core.Viewport) -> aion.core.Viewport { aion.core.Viewport { canvas_size: t.board, pause_reason: t.pause_reason, ..view } }
+
+pub fn accept_canvas(view: aion.core.Viewport, mut out: aion.core.Frame) -> bool {
+    if view.canvas_size is .Some(size) {
+        let (width, height) = (size[0], size[1])
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            out.refuse("canvas_size must return a width and a height that are finite and greater than zero")
+            return false
+        }
+    }
+    true
+}
+
+pub trait LentRun<X, S, P> {
+    fn lend(mut r: Self, take: (mut P, S, u64) -> ());
+    fn stance(r: Self) -> RunStance;
+    fn controls(r: Self, stage: X) -> [aion.input.Control] from { stage };
+    fn hint(r: Self) -> Option<view str> from { r };
+}
+
+pub trait Guided<X, C> {
+    fn grant(mut r: Self, wish: aion.core.Request, at: u64, now: u64) -> Option<aion.input.engine.Shortcut> fails { aion.core.Error };
+    fn order(mut r: Self, order: C, now: u64) fails { aion.core.Error };
+    fn spare(mut r: Self, stage: X, move input: aion.input.engine.Event, at: u64, now: u64) -> (bool, Option<aion.input.engine.Shortcut>) fails { aion.core.Error };
+}
+
+priv fn obey<X, R: Playing<X>>(mut run: R, stage: X, move command: aion.core.engine.Command) -> (aion.core.engine.Status, Option<aion.input.engine.Shortcut>) fails { aion.core.Error } {
+    let before = Playing.begin(mut run)?
+    let (accepted, shortcut) = Playing.obey(mut run, stage, move command)?
+    (Playing.status(mut run, stage, before, accepted), shortcut)
+}
+
+priv fn halted(problem: aion.core.engine.session.Refused) -> aion.core.Error {
+    if problem is .Fault(halt) { refuse(halt.reason) } else { refuse("$problem") }
+}
+
+priv fn role(controls: [aion.input.Control], input: aion.input.engine.Event, paused: bool) -> Option<aion.input.Role> {
+    let .Key { code, .. } = input else { return .None }
+    let .Some(at) = controls.find_index({ control => aion.input.engine.key(control, code).is_some() }) else { return .None }
+    match controls[at].role? {
+        .Left | .Right | .Up | .Down => .None,
+        .Resume => if paused { .Some(.Resume) } else { .None },
+        other => .Some(other),
+    }
+}
+
+priv fn source(input: aion.input.engine.Event) -> u64 {
+    match input {
+        .Key { .. } | .Repeat(_) | .Text(_) | .Paste(_) | .Compose(_) | .Wheel(_) | .MouseMotion { .. } | .Pointer { .. } | .CanvasPointer { .. } => 0,
+        .Connected(pad) | .Changed(pad) => pad.slot.to_u64() + 1,
+        .Disconnected { slot } => slot.to_u64() + 1,
+    }
+}
+
+priv fn closes(chosen: Option<aion.input.Role>, plays: bool) -> bool {
+    match chosen {
+        .Some(.Help | .Pause) => true,
+        .Some(.Resume) => !plays,
+        _ => false,
+    }
+}
+
+priv fn Run.navigate<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, role: aion.input.Role, at: u64, now: u64) -> Option<aion.input.engine.Shortcut> fails { aion.core.engine.session.Refused } {
+    match role {
+        .Restart => return .Some(.Restart),
+        .Next => return .Some(.Next),
+        .Help => if r.session.paused().is_none() {
+            let _ = r.session.pause(.Player, at)?
+            r.help = .Some(true)
+        } else {
+            r.help = .Some(false)
+        },
+        .Pause => if r.session.paused().is_none() {
+            let _ = r.session.pause(.Player, at)?
+        } else {
+            let _ = r.session.unpause(now)
+        },
+        .Sound => r.wishes.push(.Sound),
+        .Hdr => r.wishes.push(.Hdr),
+        _ => { let _ = r.session.unpause(now) }
+    }
+    .None
+}
+
+priv fn Run.close_help<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, now: u64) {
+    if r.help == .Some(true) { let _ = r.session.unpause(now) }
+    r.help = .None
+}
+
+priv fn Run.wake<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, move input: aion.input.engine.Event, now: u64) -> Option<aion.input.engine.Shortcut> {
+    let unused: aion.input.engine.Commands<C> = aion.input.engine.Commands.new()
+    let _ = aion.input.engine.Mapper.map(mut r.session.input, move input, mut unused)
+    let found: Option<aion.input.engine.Shortcut> = .None
+    while aion.input.engine.Bindings.shortcut(mut r.session.input) is .Some(edge) {
+        if edge is .Pause | .Resume { let _ = r.session.unpause(now) } else { found = .Some(edge) }
+    }
+    found
+}
+
+priv fn Run.deliver<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, stage: X, move input: aion.input.engine.Event, at: u64, now: u64) -> (bool, Option<aion.input.engine.Shortcut>) fails { aion.core.engine.session.Refused } {
+    if !r.session.gate().accepts_input() || at < r.session.input_epoch_us() { return (false, .None) }
+    let paused = r.session.paused().is_some()
+    let controls = aion.input.engine.Bindings.controls<B>(aion.core.Stage.bindings(stage, r.session.scene()))
+    if input is .Pointer { id, at: share, phase } {
+        if r.canvas is .Some(canvas) {
+            input = .CanvasPointer { id, at: canvas_point(canvas, share), phase }
+        } else if aion.core.Presenter.canvas_size(r.session.hooks.presenter, r.session.state()).is_some() { return (false, .None) }
+    }
+    let is_known = aion.input.engine.Bindings.accepts<B>(r.session.input, input)
+    if r.help.is_some() && input is .Key { down, cancel, .. } {
+        if down && !cancel && closes(role(controls, input, paused), is_known) { r.close_help(now) }
+        return (true, .None)
+    }
+    if role(controls, input, paused) is .Some(chosen) {
+        if input is .Key { down: true, cancel: false, .. } { return (true, r.navigate(chosen, at, now)?) }
+        return (true, .None)
+    }
+    if !is_known { return (false, .None) }
+    if paused {
+        if input is .Connected(_) | .Changed(_) | .Disconnected { .. } { return (true, r.wake(move input, now)) }
+        if input is .Key { down: true, cancel: false, .. } && !controls.any({ each => each.role is .Some(.Pause | .Resume) }) { let _ = r.session.unpause(now) }
+        return (true, .None)
+    }
+    r.session.push(source(input), at, now, move input) catch { problem => {
+        if problem is .Fault(_) { fail problem }
+        return (false, .None)
+    } }
+    (true, .None)
+}
+
+priv fn Run.advance<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, now: u64) -> Option<aion.input.engine.Shortcut> fails { aion.core.engine.session.Refused } {
+    let _ = r.session.start_clock(now)
+    let found: Option<aion.input.engine.Shortcut> = .None
+    while r.session.gate().accepts_input() && r.session.paused().is_none() {
+        let stopped = r.session.advance(now)?.stopped
+        while aion.input.engine.Bindings.shortcut(mut r.session.input) is .Some(edge) {
+            match edge {
+                .Pause => { let _ = r.session.pause(.Player, stopped ?? now)? }
+                .Resume => {}
+                other => { found = .Some(other) }
+            }
+        }
+        if stopped.is_none() || found.is_some() { break }
+    }
+    found
+}
+
+priv fn Run.suspend<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, now: u64, at: u64) fails { aion.core.engine.session.Refused } {
+    if r.session.paused().is_some() || !r.session.gate().accepts_input() { return }
+    let _ = r.session.interrupt(at, now) catch {
+        aion.core.engine.session.Refused.OldEpoch => r.session.pause(.Focus, now)?,
+        problem => fail problem,
+    }
+}
+
+priv fn Run.lose<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, epoch: u64, now: u64) -> bool fails { aion.core.engine.session.Refused } {
+    r.session.lost(aion.core.engine.Epoch { id: epoch }, now) catch { problem => {
+        if problem is .Fault(_) { fail problem }
+        return false
+    } }
+    true
+}
+
+priv fn Run.follow<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, stage: X, move command: aion.core.engine.Command) -> (bool, Option<aion.input.engine.Shortcut>) fails { aion.core.engine.session.Refused } {
+    match move command {
+        .Input { now, event } => r.deliver(stage, move event.input, std.num.min(event.time_us, now), now)?,
+        .Advance { now } => (true, r.advance(now)?),
+        .Suspend { now, time_us } => {
+            r.suspend(now, time_us)?
+            (true, .None)
+        }
+        .Focus { now } => {
+            if r.session.paused() is .Some(.Focus) { let _ = r.session.unpause(now) }
+            (true, .None)
+        }
+        .Lost { now, epoch } => (r.lose(epoch, now)?, .None),
+        .FrameReady { epoch, tick } => (r.session.frame_ready(aion.core.engine.Epoch { id: epoch }, tick), .None),
+        .Resume { now, epoch } => (r.session.resume(aion.core.engine.Epoch { id: epoch }, now), .None),
+        .Keys(_) => (true, .None),
+    }
+}
+
+priv fn Run.submit<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(mut r: Run<X, G, S, C, E, B, P, J, D>, order: C, now: u64) fails { aion.core.engine.session.Refused } {
+    if !r.session.gate().accepts_input() { return }
+    if r.session.paused().is_some() { let _ = r.session.unpause(now) }
+    r.session.submit(order.clone()) catch { problem => if problem is .Fault(_) { fail problem } }
+}
+
+priv fn Run.stance<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>>(r: Run<X, G, S, C, E, B, P, J, D>) -> RunStance {
+    let pause_reason: Option<aion.core.PauseReason> = match r.session.paused() {
+        .None => .None,
+        .Some(.Stall) => .Some(.Interrupted),
+        .Some(_) => .Some(if r.help.is_some() { .Help } else { .Paused }),
+    }
+    RunStance { board: aion.core.Presenter.canvas_size(r.session.hooks.presenter, r.session.state()), pause_reason, paused: pause_reason.is_some() && r.help != .Some(true) }
+}
+
+impl<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>> Playing<X> for Run<X, G, S, C, E, B, P, J, D> {
+    fn begin(mut r: Self) -> Before fails { aion.core.Error } {
+        if r.scripted { fail refuse(LIVE_ONLY) }
+        r.session.hooks.cues.clear()
+        r.session.hooks.orders.clear()
+        r.wishes.clear()
+        Before { tick: r.session.tick(), epoch: r.session.gate().epoch(), pause: r.session.paused(), help: r.help }
+    }
+    fn obey(mut r: Self, stage: X, move command: aion.core.engine.Command) -> (bool, Option<aion.input.engine.Shortcut>) fails { aion.core.Error } {
+        r.follow(stage, move command) catch { problem => fail halted(problem) }
+    }
+    fn status(mut r: Self, stage: X, before: Before, accepted: bool) -> aion.core.engine.Status {
+        let (tick, gate, pause) = (r.session.tick(), r.session.gate(), r.session.paused())
+        if pause.is_none() { r.help = .None }
+        aion.core.Presenter.on_settle(mut r.session.hooks.presenter, stage)
+        aion.core.engine.Status {
+            tick,
+            epoch: gate.epoch().id,
+            path: gate.path(),
+            phase: gate.phase(),
+            paused: pause.is_some(),
+            changed: before.tick != tick && aion.core.Presenter.changed_since(r.session.hooks.presenter, r.session.state(), before.tick) || before.epoch != gate.epoch() || before.pause != pause || before.help != r.help,
+            accepted,
+            wishes: r.wishes.clone(),
+            events: r.session.hooks.cues.clone(),
+            orders: std.mem.take(mut r.session.hooks.orders),
+        }
+    }
+}
+
+impl<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>> Guided<X, C> for Run<X, G, S, C, E, B, P, J, D> {
+    fn grant(mut r: Self, wish: aion.core.Request, at: u64, now: u64) -> Option<aion.input.engine.Shortcut> fails { aion.core.Error } {
+        if !r.session.gate().accepts_input() { return .None }
+        let role: aion.input.Role = match wish {
+            .Resume => .Resume,
+            .Pause => .Pause,
+            .Restart => .Restart,
+            .Next => .Next,
+            .Help => {
+                if r.help.is_some() {
+                    r.close_help(now)
+                    return .None
+                }
+                .Help
+            }
+            .Sound => .Sound,
+            .Hdr => .Hdr,
+            .Quit | .Quality(_) | .Antialiasing(_) | .Vsync(_) | .Fullscreen(_) | .Volume { .. } | .Vibration(_) => {
+                r.wishes.push(wish)
+                return .None
+            }
+        }
+        r.navigate(role, at, now) catch { problem => fail halted(problem) }
+    }
+    fn order(mut r: Self, order: C, now: u64) fails { aion.core.Error } {
+        let own: Vec<C> = []
+        own.append_copy([order])
+        r.submit(own[0], now) catch { problem => fail halted(problem) }
+    }
+    fn spare(mut r: Self, stage: X, move input: aion.input.engine.Event, at: u64, now: u64) -> (bool, Option<aion.input.engine.Shortcut>) fails { aion.core.Error } {
+        if !r.session.gate().accepts_input() { return (false, .None) }
+        let paused = r.session.paused().is_some()
+        if role(aion.input.engine.Bindings.controls<B>(aion.core.Stage.bindings(stage, r.session.scene())), input, paused) is .Some(chosen) {
+            return (true, r.navigate(chosen, at, now) catch { problem => fail halted(problem) })
+        }
+        if paused && input is .Changed(_) { return (true, r.wake(move input, now)) }
+        (false, .None)
+    }
+}
+
+impl<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E> + std.Storable, J: Diary<E>, D: Progress<S>> LentRun<X, S, P> for Run<X, G, S, C, E, B, P, J, D> {
+    fn lend(mut r: Self, take: (mut P, S, u64) -> ()) { take(mut r.session.hooks.presenter, r.session.runtime.state(), r.session.runtime.tick()) }
+    fn stance(r: Self) -> RunStance { r.stance() }
+    fn controls(r: Self, stage: X) -> [aion.input.Control] { aion.input.engine.Bindings.controls<B>(aion.core.Stage.bindings(stage, r.session.scene())) }
+    fn hint(r: Self) -> Option<view str> { aion.input.engine.Bindings.hint(r.session.input) }
+}
+
+impl<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>> Running for Run<X, G, S, C, E, B, P, J, D> {
+    fn inputs(r: Self) -> aion.input.engine.Inputs { aion.input.engine.Bindings.inputs(r.session.input) }
+    fn identity(r: Self) -> view Identity { r.session.scene().identity() }
+    fn tick(r: Self) -> u64 { r.session.tick() }
+    fn next_tick_time(r: Self) -> Option<u64> { r.session.next_tick_time() }
+    fn cues(r: Self) -> [aion.core.Event] { r.session.hooks.cues.view_of() }
+    fn cut(r: Self) -> bool { aion.core.Presenter.is_camera_cut(r.session.hooks.presenter, r.session.state()) }
+    fn opening_event(r: Self) -> Option<aion.core.Event> { aion.core.Presenter.opening_event(r.session.hooks.presenter, r.session.state()) }
+    fn outcome(r: Self) -> aion.core.Outcome { aion.core.Presenter.outcome(r.session.hooks.presenter, r.session.state()) }
+    fn place(r: Self, crowd: u64, first: u64, mut places: [aion.core.Transform]) { aion.core.Presenter.fill_instances(r.session.hooks.presenter, r.session.state(), crowd, first, mut places) }
+    fn start_clock(mut r: Self, now: u64) { let _ = r.session.start_clock(now) }
+    fn answered(mut r: Self, report: aion.core.present.CapabilityReport) { aion.core.Presenter.on_capabilities(mut r.session.hooks.presenter, report) }
+    fn saves() -> bool { Progress.enabled<D>() }
+    fn fields(r: Self) -> Vec<(u64, str)> { r.words.clone() }
+    fn edits(r: Self) -> u64 { r.edits }
+    fn save_game(mut r: Self, menu: aion.core.SaveSlots) -> aion.core.SaveAction {
+        aion.core.Presenter.save_game(mut r.session.hooks.presenter, r.session.runtime.state(), menu)
+    }
+    fn snapshot(r: Self) -> Vec<u8> { Progress.snapshot<D>(r.identity(), r.session.tick(), r.session.state(), r.words) }
+    fn keeps() -> bool { Diary.keeps<J>() }
+    fn keep(mut r: Self) -> Option<str> {
+        if !Diary.keeps<J>() { return .None }
+        let state = aion.core.engine.sim.packed<S>(r.session.state())
+        Diary.look(mut r.session.hooks.diary, state.view_of())
+    }
+    fn written(mut r: Self, field: u64, move words: str) {
+        let tick = r.session.tick()
+        if Progress.enabled<D>() {
+            r.words.retain { entry => entry.0 != field }
+            r.words.push((field, words.clone()))
+            r.edits += 1
+        }
+        Diary.written(mut r.session.hooks.diary, tick, field, move words)
+    }
+    fn remarks(r: Self) -> Vec<str> { Diary.remarks(r.session.hooks.diary) }
+}
+
+impl<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Copy + std.Storable, E: bind.Pack + std.Clone + std.Storable, B: aion.input.engine.Bindings + aion.input.engine.Mapper<aion.input.engine.Event, C>, P: aion.core.Presenter<X, S, E>, J: Diary<E>, D: Progress<S>> Shown<X> for Run<X, G, S, C, E, B, P, J, D> {
+    fn frame(mut r: Self, stage: X, view: aion.core.Viewport, _sign: str, mut out: aion.core.Frame) {
+        let seen = r.stance().seen(view)
+        if !accept_canvas(seen, mut out) { return }
+        seen.hz = Running.identity(r).hz
+        let before = begun(out)
+        aion.core.Presenter.frame(mut r.session.hooks.presenter, stage, r.session.runtime.state(), r.session.runtime.tick(), seen, mut out)
+        require_begin(mut out, before)
+        r.canvas = if seen.canvas_size.is_some() { .Some(out.canvas) } else { .None }
+        out.engine.full_redraw = view.full_redraw
+    }
+}

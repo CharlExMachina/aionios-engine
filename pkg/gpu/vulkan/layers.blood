@@ -1,0 +1,245 @@
+namespace aion.gpu.vulkan
+
+bundle Driver = { aion.gpu.vk.Live, Upload }
+bundle Live = { Driver, std.sys.Stdio, aion.core.engine.Kernels }
+bundle Plugged = { Driver, Client, Raw, Keymaps }
+pub bundle Windowing = { Plugged, aion.core.engine.Kernels, std.sys.Poll, std.sys.Stdio }
+
+pub bundle Production = { std.sys.Env.Snapshot, Plugged, Inspect.Production, Gauge.Production }
+pub bundle Development = { std.sys.Env.Snapshot, Plugged, Inspect.Development, Gauge.Development }
+
+bundle Playing = {
+    Windowing, Inspect, Gauge, aion.core.engine.shade.Shaders, aion.core.engine.build.Kind, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+}
+
+linear struct Pane {
+    live: SceneWindow
+    scene: Option<SceneResources>
+    lost: bool
+    full: bool
+}
+
+service Backstage { priv fn look(act: |mut SceneWindow| -> ()) }
+
+fn worded(problem: Error) -> aion.core.Error { aion.core.Error { reason: problem.format() } }
+
+fn Pane.refused(mut p: Pane, problem: Error) -> aion.core.Error {
+    p.lost = Loss.of(problem).is_some()
+    worded(problem)
+}
+
+fn Pane.stopped(mut p: Pane, problem: Error) -> aion.core.Error {
+    p.full = problem.is_full()
+    p.refused(problem)
+}
+
+fn Pane.open(
+    app_id: str,
+    title: str,
+    size: (u32, u32),
+    wishes: aion.core.Options,
+    shutdown: Option<i32>,
+    started: () -> Result<Start, Error>,
+) -> Pane needs { Playing } fails { aion.core.Error } {
+    let live = SceneWindow.open(app_id, title, size, wishes, started) catch { problem => fail worded(problem) }
+    live.window.shutdown = shutdown
+    Pane { live, scene: .None, lost: false, full: false }
+}
+
+fn Pane.close(move p: Pane) needs { Windowing, std.sys.Fs } {
+    let Pane { live, .. } = p
+    live.close()
+}
+
+fn Pane.prepare(
+    mut p: Pane,
+    assets: aion.core.RenderAssets,
+    ready: aion.system.texture.Feed,
+) needs { Playing } fails { aion.core.Error } {
+    p.scene = .Some(p.live.prepare(assets, ready) catch { problem => fail p.stopped(problem) })
+    p.lost = false
+}
+
+fn Pane.smooth(mut p: Pane, chosen: Option<aion.core.present.Antialiasing>) -> bool needs { Playing } fails { aion.core.Error } {
+    let renews = p.live.wish(p.live.edges.choose(chosen)) catch { problem => fail p.refused(problem) }
+    if renews { p.scene = .None }
+    renews
+}
+
+fn Pane.step_down(mut p: Pane) -> bool needs { Playing } fails { aion.core.Error } {
+    if !std.mem.replace(mut p.full, false) { return false }
+    let steps = p.live.step_down() catch { problem => fail p.refused(problem) }
+    if steps { p.scene = .None }
+    steps
+}
+
+fn Pane.extend(mut p: Pane, meshes: [aion.core.Mesh]) needs { Playing } fails { aion.core.Error } {
+    p.live.extend(meshes) catch { problem => fail p.refused(problem) }
+}
+
+fn Pane.wait(mut p: Pane, wake: aion.desktop.screen.Wake, external: [i32], mut events: Vec<aion.core.engine.present.WindowEvent>) -> bool needs { Playing } fails { aion.core.Error } {
+    p.live.wait(wake, external) { move event => events.push(event) } catch { problem => {
+        if !p.live.disconnected() { fail p.stopped(problem) }
+        events.push(.Quit)
+        false
+    } }
+}
+
+fn Pane.present(mut p: Pane, frame: aion.core.Frame) -> bool needs { Windowing, Gauge, std.tasks.Tasks } fails { aion.core.Error } {
+    let .Some(scene) = p.scene else { return false }
+    p.live.present(scene, frame) catch { problem => {
+        if p.live.disconnected() { return false }
+        fail p.stopped(problem)
+    } }
+}
+
+fn strike(move held: std.sync.Mutex<Vec<Offscreen>>) needs { Live } {
+    std.sync.Mutex.into_inner(held).drain_with() { move easel => easel.release() }
+}
+
+fn shut(move held: std.sync.Mutex<Vec<Pane>>) needs { Windowing, std.sys.Fs } {
+    std.sync.Mutex.into_inner(held).drain_with() { move pane => pane.close() }
+}
+
+fn quench(move held: std.sync.Mutex<Vec<Start>>) needs { Live } {
+    std.sync.Mutex.into_inner(held).drain_with() { move start => start.close() }
+}
+
+fn send(orders: std.sync.Channel<Baking>, move baking: Baking) {
+    match move orders.send(baking) {
+        .Ok(_) => (),
+        .Err(.Closed { item } | .Full { item }) => item.release(),
+    }
+}
+
+fn dismiss(orders: std.sync.Channel<Baking>) {
+    orders.close()
+    let left: Vec<Baking> = Vec.new_linear()
+    let _ = orders.drain(mut left)
+    left.drain_with() { move baking => baking.release() }
+}
+
+fn clear(move orders: std.sync.Channel<Baking>) { orders.close_drain() { move baking => baking.release() } }
+
+fn begun(mut starts: Vec<Start>) -> Start needs { Live } fails { Error } {
+    starts.pop() catch { _ => Start.windowed()? }
+}
+
+pub layer Drawn: aion.desktop.screen.Easels needs { aion.core.engine.build.Kind, Live, aion.core.engine.shade.Shaders, aion.core.engine.build.Dev, std.tasks.Tasks } {
+    let held: std.sync.Mutex<Vec<Offscreen>> = std.sync.Mutex.new(Vec.new_linear())
+    defer strike(move held)
+    fn open(assets: aion.core.RenderAssets, ready: aion.system.texture.Feed, width: u32, height: u32) fails { aion.core.Error } {
+        let easel = Offscreen.new(assets, ready, width, height, aion.desktop.screen.DRAWN) catch { problem => fail worded(problem) }
+        held.with() { mut easels => easels.push_linear(easel) }
+    }
+    fn traces() -> bool { aion.core.engine.Kernels.traces() && held.with() { mut easels => easels[0].scene.traces() } }
+    fn grows() -> bool { aion.core.engine.Kernels.traces() }
+    fn plant(move trees: aion.core.engine.rays.Grown) -> bool { aion.core.engine.Kernels.traces() && held.with() { mut easels => easels[0].scene.plant(trees, true) } }
+    fn culls() -> bool { held.with() { mut easels => easels[0].gpu.limits.resolves_farthest } }
+    fn draw(frame: aion.core.Frame, mut light: Vec<u8>) fails { aion.core.Error } {
+        held.with() { mut easels => easels[0].draw(frame, mut light) catch { problem => fail worded(problem) } }
+    }
+    fn close() {
+        held.with() { mut easels => std.mem.replace(mut easels, Vec.new_linear()) }.drain_with() { move easel => easel.release() }
+    }
+}
+
+pub layer Shown(shutdown: Option<i32>): aion.desktop.screen.Renderer, aion.desktop.screen.Windows, aion.desktop.screen.Workshop, Backstage needs { Playing } {
+    let started: std.sync.Mutex<Vec<Start>> = std.sync.Mutex.new(Vec.new_linear())
+    let held: std.sync.Mutex<Vec<Pane>> = std.sync.Mutex.new(Vec.new_linear())
+    let orders: std.sync.Channel<Baking> = std.sync.Channel.new(0)
+    defer quench(move started)
+    defer shut(move held)
+    defer clear(move orders)
+    fn name() -> str { "vulkan" }
+    fn start() {
+        started.with() { mut starts => {
+            let Result.Ok(start) = try Start.windowed() else { return }
+            starts.push_linear(start)
+        } }
+    }
+    fn open(app_id: str, title: str, width: u32, height: u32, wishes: aion.core.Options) fails { aion.core.Error } {
+        let pane = Pane.open(app_id, title, (width, height), wishes, shutdown, { => started.with() { mut starts => try begun(mut starts) } })?
+        held.with() { mut panes => panes.push_linear(pane) }
+    }
+    fn prepare(assets: aion.core.RenderAssets, ready: aion.system.texture.Feed) fails { aion.core.Error } {
+        held.with() { mut panes => panes[0].prepare(assets, ready)? }
+    }
+    fn extend(meshes: [aion.core.Mesh]) fails { aion.core.Error } { held.with() { mut panes => panes[0].extend(meshes)? } }
+    fn wait(wake: aion.desktop.screen.Wake, external: [i32], mut events: Vec<aion.core.engine.present.WindowEvent>) -> bool fails { aion.core.Error } {
+        held.with() { mut panes => panes[0].wait(wake, external, mut events)? }
+    }
+    fn answers(wishes: aion.core.Options, tier: aion.core.Quality, mut seen: u64) -> Option<aion.core.present.CapabilityReport> {
+        held.with() { mut panes => panes[0].live.answers(wishes, tier, mut seen) }
+    }
+    fn smoothing() -> aion.core.engine.present.Smoothing { held.with() { mut panes => panes[0].live.smoothing() } }
+    fn edge_settings() -> (u32, aion.core.AntialiasingChoice) { held.with() { mut panes => aion.desktop.screen.edge_settings(panes[0].live.stages.view_linear()[0].smoothing) } }
+    fn smooth(chosen: Option<aion.core.present.Antialiasing>) -> bool fails { aion.core.Error } { held.with() { mut panes => panes[0].smooth(chosen)? } }
+    fn step_down() -> bool fails { aion.core.Error } { held.with() { mut panes => panes[0].step_down()? } }
+    fn is_making() -> bool { held.with() { mut panes => panes[0].live.is_making() } }
+    fn traces() -> bool { aion.core.engine.Kernels.traces() && held.with() { mut panes => panes[0].live.traces() } }
+    fn grows() -> bool { aion.core.engine.Kernels.traces() }
+    fn plant(move trees: aion.core.engine.rays.Grown) -> bool { aion.core.engine.Kernels.traces() && held.with() { mut panes => panes[0].live.stages[0].plant(trees) } }
+    fn spent() -> Vec<aion.core.engine.rays.Crate> { if aion.core.engine.Kernels.traces() { held.with() { mut panes => panes[0].live.spent() } } else { [] } }
+    fn late() -> Vec<u32> { held.with() { mut panes => panes[0].live.late() } }
+    fn culls() -> bool { held.with() { mut panes => panes[0].live.culls() } }
+    fn ready() -> bool { held.with() { mut panes => panes[0].live.ready() } }
+    fn size() -> (u32, u32) { held.with() { mut panes => panes[0].live.size() } }
+    fn lost() -> bool { held.with() { mut panes => panes[0].lost } }
+    fn folder() -> Option<str> { held.with() { mut panes => panes[0].live.settings.folder() } }
+    fn data(app_id: str) -> Option<str> { aion.system.data(app_id) }
+    fn kept(name: str) -> Option<str> { held.with() { mut panes => panes[0].live.settings.word(name) } }
+    fn keep(name: str, word: str) fails { aion.core.Error } { held.with() { mut panes => panes[0].live.keep(name, word)? } }
+    fn toggle_bright() fails { aion.core.Error } { held.with() { mut panes => panes[0].live.toggle_bright()? } }
+    fn offers_bright() -> bool { held.with() { mut panes => panes[0].live.window.colors.offers() } }
+    fn wants_bright() -> bool { held.with() { mut panes => panes[0].live.window.colors.wish.hdr } }
+    fn toggle_fullscreen() fails { aion.core.Error } { held.with() { mut panes => panes[0].live.toggle_fullscreen() } }
+    fn is_full() -> Option<bool> { held.with() { mut panes => .Some(panes[0].live.window.state.filling) } }
+    fn vsync() -> Option<bool> { held.with() { mut panes => .Some(panes[0].live.vsync()) } }
+    fn set_vsync(on: bool) { held.with() { mut panes => panes[0].live.set_vsync(on) } }
+    fn present(frame: aion.core.Frame) -> bool fails { aion.core.Error } {
+        held.with() { mut panes =>
+            let shown = panes[0].present(frame)?
+            if move panes[0].live.asks(frame) is .Some(baking) { send(orders, baking) }
+            shown
+        }
+    }
+    fn make() -> bool {
+        let baking = orders.recv() catch { std.sync.ChannelClosed { .. } => return false }
+        baking.run()
+        true
+    }
+    fn close() {
+        dismiss(orders)
+        held.with() { mut panes => std.mem.replace(mut panes, Vec.new_linear()) }.drain_with() { move pane => pane.close() }
+    }
+    fn look(act: |mut SceneWindow| -> ()) { held.with() { mut panes => act(mut panes[0].live) } }
+}
+
+pub layer Watched: aion.desktop.screen.Watch needs { Backstage, aion.core.engine.build.Dev, std.sys.Fs } {
+    fn last_submission() -> Option<u64> {
+        let last: u64 = 0
+        Backstage.look() { mut live =>
+            aion.core.engine.build.Dev.only()
+            last = live.schedule.latest
+        }
+        .Some(last)
+    }
+    fn feedback(mut shown: Vec<aion.core.engine.present.Timing>) {
+        Backstage.look() { mut live =>
+            aion.core.engine.build.Dev.only()
+            for timing in live.window.state.events.feedback { shown.push(timing) }
+        }
+    }
+    fn gear() -> Option<aion.desktop.screen.Gear> {
+        let gear: Option<aion.desktop.screen.Gear> = .None
+        Backstage.look() { mut live => gear = live.gear() }
+        gear
+    }
+    fn times(mut measured: Vec<aion.core.engine.present.FrameTime>) {
+        Backstage.look() { mut live =>
+            aion.core.engine.build.Dev.only()
+            if live.stages.len() > 0 && live.stages[0].time.take() is .Some(time) { measured.push(time) }
+        }
+    }
+}

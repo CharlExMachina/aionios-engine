@@ -1,0 +1,139 @@
+namespace aion.web
+
+priv const SLOTS: u64 = 4
+
+@derive(Copy, Eq)
+enum Access { Unavailable, Available, Blocked }
+
+@derive(Copy)
+struct Seat {
+    id: aion.web.wasm.Ref
+    state: aion.input.engine.Pad
+    refresh: bool = false
+    removed: bool = false
+}
+
+struct Pads {
+    rumble: aion.input.engine.Rumble
+    motor: aion.web.wasm.Ref
+    vibration: aion.core.present.FeatureStatus = .Off
+    priv seats: [Option<Seat>; 4]
+    priv navigator: aion.web.wasm.Ref
+    priv access: Access
+    priv connected: u32
+    priv unsupported: u32
+}
+
+fn Pads.open() -> Pads needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    Pads {
+        rumble: aion.input.engine.Rumble.new(),
+        motor: aion.web.wasm.NOTHING,
+        seats: [.None; 4],
+        navigator: keep(aion.web.wasm.GLOBAL.get(.navigator)?),
+        access: .Unavailable,
+        connected: 0,
+        unsupported: 0,
+    }
+}
+
+fn Pads.reset(mut p: Pads) {
+    for i in 0..SLOTS {
+        if p.seats[i] is .Some(seat) { p.seats[i] = .Some(Seat { refresh: true, ..seat }) }
+    }
+}
+
+fn Pads.gone(mut p: Pads, pad: aion.web.wasm.Ref) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let index = pad.number(.index)?
+    if !(index >= 0.0 && index < SLOTS.to_f64()) { return }
+    let i = index.to_u64()
+    let .Some(seat) = p.seats[i] else { return }
+    if pad.get(.id)?.equals(.Of(seat.id))? { p.seats[i] = .Some(Seat { removed: true, ..seat }) }
+}
+
+fn Pads.look(mut p: Pads) -> aion.web.wasm.Ref needs { aion.web.wasm.Browser } {
+    p.connected = 0
+    p.unsupported = 0
+    let states = p.states() catch {
+        aion.web.wasm.Thrown { .. } => {
+            p.access = .Blocked
+            return aion.web.wasm.NOTHING
+        }
+    }
+    p.access = if states.is_none() { .Unavailable } else { .Available }
+    states
+}
+
+fn Pads.states(p: Pads) -> aion.web.wasm.Ref needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    if p.navigator.get(.getGamepads)?.is_none() { return aion.web.wasm.NOTHING }
+    p.navigator.call(.getGamepads, [])?
+}
+
+fn Pads.poll(mut p: Pads, states: aion.web.wasm.Ref, i: u64, now: u64, mut out: Vec<aion.input.engine.Stamped>, inputs: aion.input.engine.Inputs = aion.input.engine.Inputs {}) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let slot = i.to_u32()
+    let pad = if states.is_none() { states } else { states.at(i)? }
+    if !pad.is_none() && !pad.flag(.connected)? { pad = aion.web.wasm.NOTHING }
+    if !pad.is_none() && !pad.get(.mapping)?.equals(.Word(.standard))? {
+        p.unsupported += 1
+        pad = aion.web.wasm.NOTHING
+    }
+    if p.seats[i] is .Some(seat) {
+        if seat.removed || pad.is_none() || !pad.get(.id)?.equals(.Of(seat.id))? {
+            aion.web.wasm.Browser.free(seat.id)
+            p.seats[i] = .None
+            out.push(aion.input.engine.Stamped { time_us: now, input: .Disconnected { slot } })
+        }
+    }
+    if pad.is_none() { return }
+    p.connected += 1
+    let axes = pad.get(.axes)?
+    let buttons = pad.get(.buttons)?
+    let sample = aion.input.engine.Pad.new(axis(axes, 0)?, axis(axes, 1)?, buttons_of(buttons)?)
+    if inputs.right_stick { sample.right_stick(axis(axes, 2)?, axis(axes, 3)?) }
+    if inputs.triggers { sample.triggers(pressure(buttons, 6)?, pressure(buttons, 7)?) }
+    let before = if p.seats[i] is .Some(seat) && !seat.refresh { seat.state.buttons } else { sample.buttons }
+    let state = aion.input.engine.Controller.from_pad(slot, sample, before)
+    match p.seats[i] {
+        .Some(seat) => {
+            if !seat.refresh && seat.state == sample { return }
+            p.seats[i] = .Some(Seat { id: seat.id, state: sample })
+            out.push(aion.input.engine.Stamped { time_us: now, input: if seat.refresh { .Connected(state) } else { .Changed(state) } })
+        }
+        .None => {
+            p.seats[i] = .Some(Seat { id: keep(pad.get(.id)?), state: sample })
+            out.push(aion.input.engine.Stamped { time_us: now, input: .Connected(state) })
+        }
+    }
+}
+
+fn axis(axes: aion.web.wasm.Ref, i: u64) -> f32 needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let v = aion.web.wasm.Browser.number(axes.at(i)?)
+    if v == v { v.to_f32() } else { 0.0 }
+}
+
+fn pressure(buttons: aion.web.wasm.Ref, i: u64) -> f32 needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let button = buttons.at(i)?
+    if button.is_none() { 0.0 } else { button.number(.value)?.to_f32() }
+}
+
+fn buttons_of(buttons: aion.web.wasm.Ref) -> u32 needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let count = buttons.number(.length)?.min(16.0).to_u64()
+    let mask: u32 = 0
+    for i in 0..count {
+        if buttons.at(i)?.flag(.pressed)? { mask |= 1u32 << i.to_u32() }
+    }
+    mask
+}
+
+fn Pads.line(p: Pads) -> str {
+    match p.access {
+        .Blocked => "Gamepad access is blocked."
+        .Unavailable => "Gamepads are unavailable in this browser."
+        .Available => if p.unsupported > 0 {
+            "A controller needs a standard gamepad mapping."
+        } else if p.connected > 0 {
+            "Connected gamepads · ${p.connected}"
+        } else {
+            "Press a button on a standard gamepad to connect."
+        }
+    }
+}

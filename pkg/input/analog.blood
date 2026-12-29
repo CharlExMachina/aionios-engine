@@ -1,0 +1,192 @@
+namespace aion.input
+
+priv const DEAD_ZONE: f32 = 0.15
+
+@derive(Copy)
+pub struct Stick { pub x_right: f32, pub y_down: f32 }
+
+@derive(Copy)
+pub struct StickSettings { pub dead_zone: f32 = DEAD_ZONE }
+
+pub trait Analog {
+    fn bind(mut controls: Axes<Self>);
+}
+
+pub struct Axes<C> {
+    priv left: Option<fn(move Stick) -> C> = .None
+    priv right: Option<fn(move Stick) -> C> = .None
+    priv l2: Option<fn(f32) -> C> = .None
+    priv r2: Option<fn(f32) -> C> = .None
+    priv mouse: Option<fn(f32, f32) -> C> = .None
+    priv zones: [f32; 2] = [DEAD_ZONE; 2]
+}
+
+pub fn Axes.left_stick<C>(mut a: Axes<C>, command: fn(move Stick) -> C, settings: StickSettings = StickSettings {}) {
+    a.left = .Some(command)
+    a.zones[0] = settings.dead_zone
+}
+
+pub fn Axes.right_stick<C>(mut a: Axes<C>, command: fn(move Stick) -> C, settings: StickSettings = StickSettings {}) {
+    a.right = .Some(command)
+    a.zones[1] = settings.dead_zone
+}
+
+pub fn Axes.left_trigger<C>(mut a: Axes<C>, command: fn(f32) -> C) { a.l2 = .Some(command) }
+
+pub fn Axes.right_trigger<C>(mut a: Axes<C>, command: fn(f32) -> C) { a.r2 = .Some(command) }
+
+pub fn Axes.mouse_look<C>(mut a: Axes<C>, command: fn(f32, f32) -> C) { a.mouse = .Some(command) }
+
+priv fn axes<C: Analog>() -> Axes<C> {
+    let bindings: Axes<C> = Axes {}
+    Analog.bind<C>(mut bindings)
+    bindings
+}
+
+priv struct StickState {
+    priv right: bool
+    priv dead_zone: f32
+    priv held: [[f32; 2]; 4] = [[0.0; 2]; 4]
+    priv value: [f32; 2] = [0.0; 2]
+    priv entry: Option<u64> = .None
+}
+
+priv struct Trigger {
+    priv right: bool
+    priv held: [f32; 4] = [0.0; 4]
+    priv value: f32 = 0.0
+    priv entry: Option<u64> = .None
+}
+
+pub struct AnalogActions<C> {
+    priv actions: Actions<C>
+    priv inputs: aion.input.engine.Inputs
+    priv sticks: Vec<StickState>
+    priv triggers: Vec<Trigger>
+    priv motion: [f32; 2] = [0.0; 2]
+}
+
+pub fn Actions.analog<C: Analog>(move a: Actions<C>) -> AnalogActions<C> {
+    let bindings = axes<C>()
+    for zone in bindings.zones {
+        if !(zone >= 0.0 && zone < 1.0) {
+            refuse(mut a, "The stick dead zone was $zone but must be at least 0 and less than 1")
+            return AnalogActions { actions: a, inputs: aion.input.engine.Inputs {}, sticks: [], triggers: [] }
+        }
+    }
+    let sticks: Vec<StickState> = []
+    let triggers: Vec<Trigger> = []
+    if bindings.left.is_some() {
+        a.stick_buttons = false
+        sticks.push(StickState { right: false, dead_zone: bindings.zones[0] })
+    }
+    if bindings.right.is_some() { sticks.push(StickState { right: true, dead_zone: bindings.zones[1] }) }
+    if bindings.l2.is_some() { triggers.push(Trigger { right: false }) }
+    if bindings.r2.is_some() { triggers.push(Trigger { right: true }) }
+    let inputs = aion.input.engine.Inputs { right_stick: bindings.right.is_some(), triggers: !triggers.is_empty(), mouse_look: bindings.mouse.is_some() }
+    AnalogActions { actions: a, inputs, sticks, triggers }
+}
+
+priv fn squared(v: [f32; 2]) -> f32 { v[0] * v[0] + v[1] * v[1] }
+
+priv fn radial(v: [f32; 2], dead_zone: f32) -> [f32; 2] {
+    let length = squared(v).sqrt()
+    if length <= dead_zone { return [0.0; 2] }
+    let scale = (length.min(1.0) - dead_zone) / ((1.0 - dead_zone) * length)
+    [v[0] * scale, v[1] * scale]
+}
+
+priv fn set<C: std.Copy + std.Storable>(mut entry: Option<u64>, command: C, mut commands: aion.input.engine.Commands<C>) {
+    if entry is .Some(at) && at < commands.view_of().len() {
+        commands.replace(at, command.clone())
+    } else {
+        entry = .Some(commands.view_of().len())
+        aion.input.engine.push_copy(mut commands, command)
+    }
+}
+
+priv fn AnalogActions.sample<C: Analog + std.Copy + std.Storable>(mut a: AnalogActions<C>, pad: aion.input.engine.Controller, mut commands: aion.input.engine.Commands<C>) {
+    let bindings = axes<C>()
+    let slot = pad.slot.to_u64()
+    for stick in mut a.sticks {
+        let (raw, send) = if stick.right { (pad.right_stick, bindings.right) } else { ([pad.x, pad.y], bindings.left) }
+        stick.held[slot] = radial(raw, stick.dead_zone)
+        let next = stick.held[0]
+        for v in stick.held { if squared(v) > squared(next) { next = v } }
+        if next == stick.value { continue }
+        stick.value = next
+        if send is .Some(command) { set(mut stick.entry, command(Stick { x_right: next[0], y_down: next[1] }), mut commands) }
+    }
+    for trigger in mut a.triggers {
+        let (value, send) = if trigger.right { (pad.right_trigger, bindings.r2) } else { (pad.left_trigger, bindings.l2) }
+        trigger.held[slot] = value
+        let next = 0.0f32
+        for held in trigger.held { next = next.max(held) }
+        if next == trigger.value { continue }
+        trigger.value = next
+        if send is .Some(command) { set(mut trigger.entry, command(next), mut commands) }
+    }
+}
+
+priv fn flush_motion<C: Analog>(mut motion: [f32; 2], mut commands: aion.input.engine.Commands<C>) {
+    if motion == [0.0; 2] { return }
+    if axes<C>().mouse is .Some(command) { commands.push(command(motion[0], motion[1])) }
+    motion = [0.0; 2]
+}
+
+impl<C> aion.input.engine.Bindings for AnalogActions<C> {
+    fn controls(a: Self) -> [Control] { aion.input.engine.Bindings.controls(a.actions) }
+    fn mistake(a: Self) -> Option<str> { aion.input.engine.Bindings.mistake(a.actions) }
+    fn inputs(a: Self) -> aion.input.engine.Inputs { a.inputs }
+    fn accepts(a: Self, input: aion.input.engine.Event) -> bool {
+        if input is .MouseMotion { .. } { a.inputs.mouse_look } else { aion.input.engine.Bindings.accepts(a.actions, input) }
+    }
+}
+
+impl<C: Analog + std.Copy + std.Storable> aion.input.engine.Mapper<aion.input.engine.Event, C> for AnalogActions<C> {
+    fn deferred(a: Self) -> u64 { aion.input.engine.Mapper.deferred(a.actions) }
+    fn begin_tick(mut a: Self, mut commands: aion.input.engine.Commands<C>) {
+        for stick in mut a.sticks { stick.entry = .None }
+        for trigger in mut a.triggers { trigger.entry = .None }
+        aion.input.engine.Mapper.begin_tick(mut a.actions, mut commands)
+    }
+    fn end_tick(mut a: Self, mut commands: aion.input.engine.Commands<C>) { flush_motion(mut a.motion, mut commands) }
+    fn map(mut a: Self, move change: aion.input.engine.Event, mut commands: aion.input.engine.Commands<C>) -> aion.input.engine.Flow {
+        match change {
+            .MouseMotion { dx, dy } => {
+                a.motion[0] += dx
+                a.motion[1] += dy
+                return .Continue
+            }
+            .Connected(pad) | .Changed(pad) => a.sample(pad, mut commands)
+            .Disconnected { slot } => a.sample(aion.input.engine.Controller.new(slot, 0.0, 0.0, 0, 0), mut commands)
+            _ => {}
+        }
+        let motion = a.motion
+        apply(mut a.actions, change) { command =>
+            flush_motion(mut motion, mut commands)
+            aion.input.engine.push_copy(mut commands, command)
+        }
+        a.motion = motion
+        .Continue
+    }
+    fn reset(mut a: Self, which: aion.input.engine.Reset, mut out: Vec<C>) {
+        aion.input.engine.Mapper.reset(mut a.actions, which, mut out)
+        let bindings = axes<C>()
+        for stick in mut a.sticks {
+            if which is .All || which is .Held && stick.value != [0.0; 2] {
+                let send = if stick.right { bindings.right } else { bindings.left }
+                if send is .Some(command) { out.push(command(Stick { x_right: 0.0, y_down: 0.0 })) }
+            }
+            stick = StickState { right: stick.right, dead_zone: stick.dead_zone }
+        }
+        for trigger in mut a.triggers {
+            if which is .All || which is .Held && trigger.value != 0.0 {
+                let send = if trigger.right { bindings.r2 } else { bindings.l2 }
+                if send is .Some(command) { out.push(command(0.0)) }
+            }
+            trigger = Trigger { right: trigger.right }
+        }
+        a.motion = [0.0; 2]
+    }
+}

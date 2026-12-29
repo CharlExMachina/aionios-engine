@@ -1,0 +1,158 @@
+namespace aion.pads.linux
+
+priv const BLOCKLESS: i32 = 0x800
+priv const CLOSE_ON_EXEC: i32 = 0x80000
+priv const READABLE: u32 = 1
+priv const ADD: i32 = 1
+priv const NOTICES: u32 = 0x4 | 0x100 | 0x200
+priv const MONOTONIC: i32 = 1
+
+priv const FAMILY: u64 = 'E'
+priv const FROM_KERNEL: u64 = 2
+priv const TO_KERNEL: u64 = 1
+priv const KEYS_HELD: u64 = 0x18
+priv const AXIS: u64 = 0x40
+priv const CLOCK: u64 = 0xa0
+
+@derive(Copy)
+@repr(C)
+priv struct InputEvent {
+    priv seconds: u64
+    priv micros: u64
+    priv kind: u16
+    priv code: u16
+    priv value: i32
+}
+
+@derive(Copy)
+@repr(C)
+priv struct AxisState {
+    priv value: i32
+    priv least: i32
+    priv most: i32
+    priv fuzz: i32
+    priv flat: i32
+    priv resolution: i32
+}
+
+@repr(C)
+priv struct KeyBits { priv words: [u64; 12] }
+
+@repr(C)
+priv struct Notices { priv words: [u64; 64] }
+
+priv shareable extern service Evdev {
+    priv fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open";
+    priv fn close(file: i32) -> i32 fails { std.os.Errno } = "close";
+    priv fn read_events(file: i32, @ptr mut into: [InputEvent], bytes: u64) -> i64 fails { std.os.Errno } = "read";
+    priv fn read_notices(file: i32, mut into: Notices, bytes: u64) -> i64 fails { std.os.Errno } = "read";
+    priv fn read_effects(file: i32, request: u64, ...mut into: Effects) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn upload(file: i32, request: u64, ...mut effect: Effect) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn play(file: i32, @ptr events: [InputEvent], bytes: u64) -> i64 fails { std.os.Errno } = "write";
+    priv fn read_keys(file: i32, request: u64, ...mut into: KeyBits) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn read_axis(file: i32, request: u64, ...mut into: AxisState) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn set_clock(file: i32, request: u64, ...mut clock: i32) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn inotify(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
+    priv fn follow(notices: i32, @ptr folder: [u8], events: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
+    priv fn epoll(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
+    priv fn join(group: i32, act: i32, file: i32, interest: std.os.EpollEntry) -> i32 fails { std.os.Errno } = "epoll_ctl";
+    priv fn ready(group: i32, mut found: std.os.EpollEntry, most: i32, wait_ms: i32) -> i32 = "epoll_wait";
+    priv fn now(clock: i32, mut time: std.os.Timespec) -> i32 fails { std.os.Errno } = "clock_gettime";
+}
+
+priv fn request(direction: u64, bytes: u64, number: u64) -> u64 { direction << 30 | bytes << 16 | FAMILY << 8 | number }
+
+priv fn raw(file: std.os.Fd) -> i32 { file.borrow().raw_fd() }
+
+priv shareable service Nodes {
+    fn list() -> Vec<u64> fails { std.sys.IoError }
+    fn describe(number: u64) -> Option<Description>
+    fn gather() -> std.os.Fd fails { std.os.Errno }
+    fn join(group: std.os.Fd, member: std.os.Fd) fails { std.os.Errno }
+    fn is_stirred(group: std.os.Fd) -> bool
+    fn follow() -> std.os.Fd fails { std.os.Errno }
+    fn is_noticed(folder: std.os.Fd) -> bool
+    fn open(number: u64) -> std.os.Fd fails { std.os.Errno }
+    fn read(node: std.os.Fd, mut into: [InputEvent]) -> u64 fails { std.os.Errno }
+    fn pulse(node: std.os.Fd, mut motor: Option<Motor>, strength: f32, ms: u16) -> Option<str>
+    fn keys(node: std.os.Fd) -> KeyBits fails { std.os.Errno }
+    fn axis(node: std.os.Fd, code: u16) -> AxisState fails { std.os.Errno }
+    fn now_us() -> u64
+    fn close(move file: std.os.Fd)
+}
+
+priv fn shut(move file: std.os.Fd) needs { Evdev, std.sys.Stdio } {
+    if (try Evdev.close(std.os.into_raw(move file))) is .Err(problem) {
+        std.sys.Stdio.eprintln("Could not close the controller descriptor. ${problem.message()}")
+    }
+}
+
+priv fn followed(folder: str) -> std.os.Fd needs { Evdev, std.sys.Stdio } fails { std.os.Errno } {
+    let notices = std.os.from_raw(Evdev.inotify(BLOCKLESS | CLOSE_ON_EXEC)?)
+    errdefer shut(move notices)
+    let _ = Evdev.follow(raw(notices), "$folder\0", NOTICES)?
+    notices
+}
+
+priv fn opened(path: str) -> std.os.Fd needs { Evdev, std.sys.Stdio } fails { std.os.Errno } {
+    let node = std.os.from_raw(Evdev.open("$path\0", BLOCKLESS | CLOSE_ON_EXEC)?)
+    errdefer shut(move node)
+    let clock = MONOTONIC
+    let _ = Evdev.set_clock(raw(node), request(TO_KERNEL, std.mem.size_of<i32>(), CLOCK), mut clock)?
+    node
+}
+
+priv layer Kernel: Nodes needs { Evdev, std.sys.Fs, std.sys.Stdio } {
+    fn list() -> Vec<u64> fails { std.sys.IoError } { listed()? }
+    fn describe(number: u64) -> Option<Description> {
+        described(number) catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    }
+    fn gather() -> std.os.Fd fails { std.os.Errno } { std.os.from_raw(Evdev.epoll(CLOSE_ON_EXEC)?) }
+    fn join(group: std.os.Fd, member: std.os.Fd) fails { std.os.Errno } {
+        let _ = Evdev.join(raw(group), ADD, raw(member), std.os.EpollEntry { words: [READABLE, 0, 0, 0] })?
+    }
+    fn is_stirred(group: std.os.Fd) -> bool {
+        let found = std.os.EpollEntry { words: [0, 0, 0, 0] }
+        Evdev.ready(raw(group), mut found, 1, 0) > 0
+    }
+    fn follow() -> std.os.Fd fails { std.os.Errno } { followed(FOLDER)? }
+    fn is_noticed(folder: std.os.Fd) -> bool {
+        let notices = Notices { words: [0; 64] }
+        let bytes = Evdev.read_notices(raw(folder), mut notices, std.mem.size_of<Notices>()) catch {
+            std.os.Errno { .. } => 0
+        }
+        bytes > 0
+    }
+    fn open(number: u64) -> std.os.Fd fails { std.os.Errno } { opened("$FOLDER/event$number")? }
+    fn read(node: std.os.Fd, mut into: [InputEvent]) -> u64 fails { std.os.Errno } {
+        let size = std.mem.size_of<InputEvent>()
+        Evdev.read_events(raw(node), mut into, into.len() * size)?.to_u64() / size
+    }
+    fn pulse(node: std.os.Fd, mut motor: Option<Motor>, strength: f32, ms: u16) -> Option<str> {
+        drive(node, mut motor, strength, ms) catch { reason => .Some(reason.message()) }
+    }
+    fn keys(node: std.os.Fd) -> KeyBits fails { std.os.Errno } {
+        let held = KeyBits { words: [0; 12] }
+        let _ = Evdev.read_keys(raw(node), request(FROM_KERNEL, std.mem.size_of<KeyBits>(), KEYS_HELD), mut held)?
+        held
+    }
+    fn axis(node: std.os.Fd, code: u16) -> AxisState fails { std.os.Errno } {
+        let state = AxisState { value: 0, least: 0, most: 0, fuzz: 0, flat: 0, resolution: 0 }
+        let number = AXIS + code.to_u64()
+        let _ = Evdev.read_axis(raw(node), request(FROM_KERNEL, std.mem.size_of<AxisState>(), number), mut state)?
+        state
+    }
+    fn now_us() -> u64 {
+        let time = std.os.Timespec { sec: 0, nsec: 0 }
+        if (try Evdev.now(MONOTONIC, mut time)) is .Err(problem) {
+            std.sys.Stdio.eprintln("Controller input has no timestamp. clock_gettime failed. ${problem.message()}")
+            return 0
+        }
+        time.sec.to_u64() * 1_000_000 + time.nsec.to_u64() / 1_000
+    }
+    fn close(move file: std.os.Fd) { shut(move file) }
+}

@@ -1,0 +1,196 @@
+namespace aion.core.render
+
+@derive(Eq)
+pub struct StorageTexture {
+    pub name: str
+    pub slot: u64
+    pub render_target: u32
+    pub level: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RayQueries { Off, ReducedTextures, FullTextures }
+
+@derive(Eq)
+pub struct Kernel {
+    pub before_pass: u32
+    pub shader_namespace: str
+    pub name: str
+    pub workgroup_size: [u32; 2] = [8, 8]
+    pub uniforms: Vec<UniformBinding> = []
+    pub textures: Vec<TextureBinding> = []
+    pub read_buffers: Vec<StorageBufferBinding> = []
+    pub write_buffers: Vec<StorageBufferBinding> = []
+    pub storage_textures: Vec<StorageTexture> = []
+    pub ray_queries: RayQueries = .Off
+    pub mesh: Option<KernelMeshBinding> = .None
+    pub instances: Option<u64> = .None
+    pub independent_dispatches: bool = false
+    pub engine: aion.core.engine.KernelProfile = aion.core.engine.KernelProfile {}
+}
+
+@derive(Copy, Eq)
+pub struct KernelMeshBinding { pub vertices: u64, pub indices: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Grid {
+    Threads { x: u32, y: u32 }
+    RenderTarget(u32)
+    Indirect(IndirectArguments)
+}
+
+fn Target.levels(p: Target, screen: (u32, u32)) -> u32 {
+    let (width, height) = aion.core.engine.size_on(p.size, screen)
+    std.num.min(p.extra_mip_levels + 1, 32 - std.num.max(width, height).leading_zeros())
+}
+
+fn Graph.are_twins(l: Graph, a: Kernel, b: Kernel) -> bool {
+    if aion.core.engine.kernel_path(a) != aion.core.engine.kernel_path(b) || a.mesh != b.mesh || a.instances != b.instances || (a.ray_queries != .Off) != (b.ray_queries != .Off) || a.workgroup_size != b.workgroup_size || a.uniforms != b.uniforms || a.textures.len() != b.textures.len() || a.storage_textures.len() != b.storage_textures.len() { return false }
+    for i in 0..a.textures.len() {
+        let one = a.textures[i]
+        let two = b.textures[i]
+        if one.slot != two.slot || one.sampler != two.sampler || one.reads != two.reads || one.from != two.from && !l.are_alike(one.from, two.from) { return false }
+    }
+    for i in 0..a.storage_textures.len() {
+        let one = a.storage_textures[i]
+        let two = b.storage_textures[i]
+        if one.slot != two.slot || l.render_targets[one.render_target.to_u64()].format != l.render_targets[two.render_target.to_u64()].format { return false }
+    }
+    [binding.slot for binding in a.read_buffers] == [binding.slot for binding in b.read_buffers] && [binding.slot for binding in a.write_buffers] == [binding.slot for binding in b.write_buffers]
+}
+
+priv fn Graph.are_alike(l: Graph, a: TextureSource, b: TextureSource) -> bool {
+    let (.RenderTarget(one) | .PreviousFrame(one) | .MipLevel { render_target: one, .. }, .RenderTarget(two) | .PreviousFrame(two) | .MipLevel { render_target: two, .. }) = (a, b) else { return false }
+    let format = l.render_targets[one.to_u64()].format
+    one == two || format != Format.Depth32Float && format == l.render_targets[two.to_u64()].format
+}
+
+priv fn Graph.can_run(l: Graph, at: u64, textures: u64) -> Option<str> needs { aion.core.engine.build.Kind, aion.core.engine.Kernels } {
+    let k = l.kernels[at]
+    if k.before_pass.to_u64() >= l.passes.len() { return bad() { "runs before pass ${k.before_pass}, and the render graph has ${l.passes.len()}, counted from 0" } }
+    if at > 0 && l.kernels[at - 1].before_pass > k.before_pass { return bad() { "runs before pass ${k.before_pass} and stands behind one that runs before pass ${l.kernels[at - 1].before_pass}. List kernels in the order they run" } }
+    if k.workgroup_size[0] == 0 || k.workgroup_size[1] == 0 || k.workgroup_size[0].to_u64() * k.workgroup_size[1].to_u64() > aion.core.engine.MOST_IN_GROUP.to_u64() {
+        return bad() { "has groups of ${k.workgroup_size[0]} times ${k.workgroup_size[1]} threads, and a group holds 1 to ${aion.core.engine.MOST_IN_GROUP}" }
+    }
+    if k.write_buffers.is_empty() && k.storage_textures.is_empty() { return bad() { "writes nothing. Give it a buffer in `write_buffers` or a render target in `storage_textures`" } }
+    let (buffer_count, storage_textures) = (k.read_buffers.len() + k.write_buffers.len(), k.storage_textures.len())
+    buffer_count += (if k.mesh.is_some() { 2u64 } else { 0 }) + (if k.instances.is_some() { 1 } else { 0 })
+    if buffer_count > aion.core.engine.MOST_LISTS { return bad() { "takes $buffer_count buffers, and ${aion.core.engine.MOST_LISTS} is the most" } }
+    if storage_textures > aion.core.engine.MOST_CANVASES { return bad() { "writes $storage_textures textures, and ${aion.core.engine.MOST_CANVASES} is the most" } }
+    if k.uniforms.len() > aion.core.engine.MOST_BLOCKS { return bad() { "takes at most ${aion.core.engine.MOST_BLOCKS} uniform bindings" } }
+    let slots = [uniform.slot for uniform in k.uniforms]
+    for binding in k.read_buffers { slots.push(binding.slot) }
+    for binding in k.write_buffers { slots.push(binding.slot) }
+    if k.mesh is .Some(mesh) {
+        slots.push(mesh.vertices)
+        slots.push(mesh.indices)
+    }
+    if k.instances is .Some(slot) { slots.push(slot) }
+    if k.ray_queries != .Off && slots.any({ slot => slot >= 26 && slot <= 29 }) { return bad() { "uses one of slots 26 through 29, which belong to the scene when a kernel asks rays" } }
+    if aion.core.engine.doubled(slots) is .Some(slot) { return bad() { "gives slot $slot to two of its uniform bindings and buffers" } }
+    let seen = [texture.slot for texture in k.textures]
+    for storage_texture in k.storage_textures { seen.push(storage_texture.slot) }
+    if aion.core.engine.doubled(seen) is .Some(slot) { return bad() { "gives slot $slot to two of its textures" } }
+    let done = aion.core.engine.Done { passes: k.before_pass.to_u64(), kernels: at }
+    if k.textures.len() > aion.core.engine.MOST_ART { return bad() { "reads ${k.textures.len()} textures, and ${aion.core.engine.MOST_ART} is the most" } }
+    for texture in k.textures {
+        if texture.from is .MipLevel { render_target, level } && l.can_climb(k, render_target, level, done) is .Some(why) { return .Some(why) }
+        if l.texture_error(texture, done, textures, true) is .Some(why) { return bad() { "cannot read `${texture.name}`. $why" } }
+    }
+    for i in 0..k.read_buffers.len() + k.write_buffers.len() {
+        let buffer = if i < k.read_buffers.len() { k.read_buffers[i].buffer } else { k.write_buffers[i - k.read_buffers.len()].buffer }
+        if buffer.to_u64() >= l.buffers.len() { return bad() { "takes buffer $buffer, and the render graph has ${l.buffers.len()}, counted from 0" } }
+    }
+    for i in 0..k.write_buffers.len() {
+        let buffer = k.write_buffers[i].buffer
+        if k.read_buffers.any({ binding => binding.buffer == buffer }) || k.write_buffers[0..i].any({ binding => binding.buffer == buffer }) { return bad() { "takes buffer $buffer twice. A buffer in `write_buffers` can be read as well, so name it only there" } }
+        if l.buffers[buffer.to_u64()].dynamic || l.buffers[buffer.to_u64()].streamed_bytes > 0 { return bad() { "writes buffer $buffer, which the game fills. Give the kernel a buffer of its own" } }
+    }
+    for i in 0..k.engine.queue_counters.len() {
+        let queue = k.engine.queue_counters[i]
+        if !k.write_buffers.any({ binding => binding.buffer == queue.buffer }) { return bad() { "reports a queue in buffer ${queue.buffer} without writing it" } }
+        if queue.slots == 0 || queue.name.is_empty() || k.engine.queue_counters[0..i].any({ prior => prior.name == queue.name }) { return bad() { "needs a distinct name and at least one word per queue" } }
+    }
+    for storage_texture in k.storage_textures {
+        let (at, level) = (storage_texture.render_target, storage_texture.level)
+        let render_target = l.render_targets.get_cloned(at.to_u64()) ?? return bad() { "writes render target $at, and the render graph has ${l.render_targets.len()}" }
+        if !(render_target.format is .Rgba16Float | .Rgba32Uint) { return bad() { "writes render target $at, which is a ${render_target.format} render target. A kernel writes only `Rgba16Float` and `Rgba32Uint` render targets: draw into this one" } }
+        if level > render_target.highest() { return bad() { "writes level $level of render target $at, ${render_target.mip_range()}" } }
+        if k.textures.any({ texture => texture.from == .RenderTarget(at) }) { return bad() { if render_target.extra_mip_levels > 0 { "reads all of render target $at while it writes level $level of it. Name the one level it reads: `.MipLevel { render_target, level }`" } else { "reads render target $at while it writes it. Read another one, or its `PreviousFrame`" } } }
+        if k.storage_textures.count({ other => other.render_target == at }) > 1 { return bad() { "writes render target $at twice. Give each level a kernel of its own" } }
+        let (first, other) = (k.storage_textures[0].render_target, k.storage_textures[0].level)
+        if level != other || level > 0 && render_target.size != l.render_targets[first.to_u64()].size { return bad() { "writes level $other of render target $first and level $level of render target $at. In a small window one of them can be missing: write the same level of render targets of one size, or use two kernels" } }
+    }
+    .None
+}
+
+priv fn Graph.can_climb(l: Graph, k: Kernel, at: u32, level: u32, done: aion.core.engine.Done) -> Option<str> needs { aion.core.engine.build.Kind, aion.core.engine.Kernels } {
+    let render_target = l.render_targets.get_cloned(at.to_u64()) ?? return bad() { "reads a level of render target $at, and the render graph has ${l.render_targets.len()}" }
+    if level > render_target.highest() { return bad() { "reads level $level of render target $at, ${render_target.mip_range()}" } }
+    if k.storage_textures.any({ storage_texture => storage_texture.render_target == at && storage_texture.level == level }) { return bad() { "reads level $level of render target $at and writes it in the same run. Write another level, or another render target" } }
+    if !l.is_written(at, level, done) { return bad() { "reads level $level of render target $at before anything writes it. List it behind the kernel that does" } }
+    .None
+}
+
+priv fn Target.highest(p: Target) -> u32 { if p.size is .Fixed { .. } { p.levels((1, 1)) - 1 } else { p.extra_mip_levels } }
+
+priv fn Target.mip_range(p: Target) -> str {
+    let most = p.highest()
+    if most < p.extra_mip_levels { "whose size ends at level $most" } else if most == 0 { "which has only level 0. Give it `extra_mip_levels`, the number of levels above it" } else { "which has levels 0 to $most. Raise its `extra_mip_levels`" }
+}
+
+priv fn Graph.is_written(l: Graph, render_target: u32, level: u32, done: aion.core.engine.Done) -> bool needs { aion.core.engine.Kernels } {
+    if !aion.core.engine.graph_climbs(l, render_target) { return l.is_ready(render_target, done) }
+    if level == 0 && l.passes[0..done.passes].any({ pass => pass.target == .RenderTarget(render_target) }) { return true }
+    l.kernels[0..done.kernels].any({ kernel => kernel.storage_textures.any({ storage_texture => storage_texture.render_target == render_target && storage_texture.level == level }) })
+}
+
+priv fn Graph.is_climbed(l: Graph, render_target: u32, done: aion.core.engine.Done) -> bool needs { aion.core.engine.Kernels } {
+    for level in 0..l.render_targets[render_target.to_u64()].highest() + 1 { if !l.is_written(render_target, level, done) { return false } }
+    true
+}
+
+priv fn Graph.can_climb_all(l: Graph) needs { aion.core.engine.build.Kind, aion.core.engine.Kernels } fails { aion.core.Error } {
+    let done = aion.core.engine.Done { passes: l.passes.len(), kernels: l.kernels.len() }
+    for i in 0u32..l.render_targets.len().to_u32() {
+        if !aion.core.engine.graph_climbs(l, i) { continue }
+        let render_target = l.render_targets[i.to_u64()]
+        for level in 0..render_target.highest() + 1 {
+            if !l.is_written(i, level, done) { fail aion.core.engine.Outline.reject("Render target $i") { "Nothing writes level $level of render target $i. A kernel writes a level of it, so the engine makes none: list a kernel for each level, or lower its `extra_mip_levels`" } }
+        }
+        for k in 0..l.pipelines.len() {
+            let pipeline = l.pipelines[k]
+            if pipeline.textures.any({ texture => texture.from == .RenderTarget(i) }) && !l.is_climbed(i, aion.core.engine.Done { passes: pipeline.pass.to_u64(), kernels: l.kernels.count({ kernel => kernel.before_pass <= pipeline.pass }) }) { fail aion.core.engine.Outline.reject("Pipeline $k") { "Pipeline $k reads render target $i before every level of it is written. Run the kernels that write its levels before pass ${pipeline.pass}" } }
+        }
+        for k in 0..l.kernels.len() {
+            let kernel = l.kernels[k]
+            if kernel.textures.any({ texture => texture.from == .RenderTarget(i) }) && !l.is_climbed(i, aion.core.engine.Done { passes: kernel.before_pass.to_u64(), kernels: k }) { fail aion.core.engine.Outline.reject("Kernel `${kernel.name}`") { "Kernel `${kernel.name}` reads all of render target $i before every level of it is written. Name the one level it reads, `.MipLevel { render_target, level }`, or list it after the kernels that write them" } }
+        }
+    }
+}
+
+fn Graph.drills(l: Graph, textures: u64, mut rows: Vec<UniformRows>) -> Vec<aion.core.engine.Drill> needs { aion.core.engine.build.Kind, aion.core.engine.Kernels } fails { aion.core.Error } {
+    let drills: Vec<aion.core.engine.Drill> = []
+    if !aion.core.engine.Kernels.are_kept() { return drills }
+    for i in 0..l.kernels.len() {
+        let kernel = l.kernels[i]
+        if l.can_run(i, textures) is .Some(why) { fail aion.core.Error { reason: "Kernel `${kernel.name}` $why" } }
+        let before = kernel.before_pass.to_u64()
+        let early: Option<u64> = if before > 0 && l.passes[before - 1].target is .Depth && l.passes[before - 1].depth_target is .Some(p) && aion.core.engine.sees(kernel, p) { .Some(before - 1) } else { .None }
+        drills.push(aion.core.engine.Drill { early, group: kernel.workgroup_size, blocks: Span { start: rows.len(), count: kernel.uniforms.len() }, mesh: kernel.mesh.is_some() })
+        for uniform in kernel.uniforms { rows.push(uniform.rows) }
+    }
+    l.can_climb_all()?
+    drills
+}
+
+fn Graph.turning(l: Graph) -> Vec<aion.core.engine.Turning> needs { aion.core.engine.Kernels } {
+    let turning: Vec<aion.core.engine.Turning> = []
+    if !aion.core.engine.Kernels.are_kept() { return turning }
+    for i in 0..l.render_targets.len() {
+        if !l.render_targets[i].keeps_previous_frame || l.passes.any({ pass => pass.target == .RenderTarget(i.to_u32()) }) { continue }
+        let kernels = [k.to_u32() for k in 0..l.kernels.len() if aion.core.engine.paints(l.kernels[k], i.to_u32())]
+        if !kernels.is_empty() { turning.push(aion.core.engine.Turning { render_target: i, kernels }) }
+    }
+    turning
+}

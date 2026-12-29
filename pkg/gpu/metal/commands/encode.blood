@@ -1,0 +1,717 @@
+namespace aion.gpu.metal
+
+pub linear struct Encoder {
+    priv recorder: Recorder
+    priv beside: Option<aion.objc.Ref<MTL4CommandQueue>> = .None
+    priv owner: u64
+    priv serial: u64
+    priv door: aion.objc.Ref<NSMutableArray>
+    priv order: Order
+    priv part: Option<Share> = .None
+    priv first_barrier: Option<StreamBarrier> = .None
+    priv draws: DrawLog = DrawLog {}
+}
+
+pub struct Pass {
+    color: Color
+    motion: Option<view Texture> = .None
+    depth: Option<view Depth> = .None
+    relief: Option<view Texture> = .None
+    reversed: bool = false
+    continues: bool = false
+    resolve_farthest: bool = false
+}
+
+@derive(Copy)
+struct Cast {
+    relief: view Texture
+    load: Lay
+    clamps: bool = false
+    resolve: Option<view Texture> = .None
+    resolve_farthest: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Lay { Flat(f64), Keep }
+
+@derive(Copy, Eq)
+struct Target {
+    format: Option<Format>
+    width: u32
+    height: u32
+    samples: u32
+    depth: Option<Format>
+    motion: Option<Format> = .None
+}
+
+pub struct RenderPass {
+    priv observed: Option<(u64, u64)> = .None
+    priv dependency: Option<(u64, u64, u64)> = .None
+    priv raw: aion.objc.Ref<MTL4RenderCommandEncoder>
+    priv vertex_table: aion.objc.Ref<MTL4ArgumentTable>
+    priv fragment_table: aion.objc.Ref<MTL4ArgumentTable>
+    priv owner: u64
+    priv order: Order
+    priv target: Target
+    priv pipeline: Option<aion.objc.Ref<MTLRenderPipelineState>> = .None
+    priv depth_state: Option<aion.objc.Ref<MTLDepthStencilState>> = .None
+    priv hides: u64 = CULL_NONE
+    priv hidden: u64 = CULL_NONE
+    priv area: Option<[u32; 4]> = .None
+    priv clipped: Option<[u32; 4]> = .None
+    priv vertex: Stage = Stage {}
+    priv fragment: Stage = Stage {}
+    priv vertex_bound: Bound = Bound {}
+    priv fragment_bound: Bound = Bound {}
+    priv vertex_held: Held = Held {}
+    priv fragment_held: Held = Held {}
+}
+
+@derive(Copy)
+struct StreamBarrier { kernel: u32, slot: u64, writes: bool }
+
+fn Encoder.first_barrier(encoder: Encoder) -> Option<StreamBarrier> { encoder.first_barrier }
+
+struct ComputePass {
+    priv writers: Vec<(u64, Writer)> = []
+    priv watch_streams: bool
+    priv first_barrier: Option<StreamBarrier> = .None
+    priv raw: aion.objc.Ref<MTL4ComputeCommandEncoder>
+    priv table: aion.objc.Ref<MTL4ArgumentTable>
+    priv owner: u64
+    priv order: Order
+    priv settled: u64
+    priv waits: bool = false
+    priv apart: bool = false
+    priv threads: u64 = 0
+    priv holes: Option<aion.objc.Ref<MTLIntersectionFunctionTable>> = .None
+    priv stage: Stage = Stage {}
+    priv bound: Bound = Bound {}
+}
+
+const LOAD: u64 = 1
+const CLEAR: u64 = 2
+const DISCARD: u64 = 0
+const STORE: u64 = 1
+const RESOLVE: u64 = 2
+const STORE_AND_RESOLVE: u64 = 3
+const LOWEST: u64 = 1
+const COUNTER_CLOCKWISE: u64 = 1
+const CULL_BACK: u64 = 2
+const CULL_FRONT: u64 = 1
+const CULL_NONE: u64 = 0
+const CLAMP: u64 = 1
+const INDEX_U16: u64 = 0
+const INDEX_U32: u64 = 1
+
+pub fn Encoder.render(
+    mut encoder: Encoder,
+    pass: Pass,
+    body: (mut RenderPass) -> () fails E,
+) needs { Live } fails { E, Error } {
+    let shape = pass.color.target.shape
+    encoder.fits(pass)?
+    encoder.order.advance()
+    encoder.order.writes(pass.color.target)
+    let descriptor = Mtl.new_descriptor(Mtl.pass_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    let raw = aion.objc.pooled() {
+        let color = Mtl.attachment_at(Mtl.colors(d), 0)
+        Mtl.set_target(color, pass.color.target.raw.borrow())
+        if pass.color.resolve is .Some(into) {
+            encoder.order.writes(into)
+            Mtl.set_resolve(color, into.raw.borrow())
+        }
+        match pass.color.load {
+            .Clear(c) => {
+                Mtl.set_load(color, CLEAR)
+                Mtl.set_clear_color(color, ClearColor { red: c[0], green: c[1], blue: c[2], alpha: c[3] })
+            }
+            .Keep => Mtl.set_load(color, LOAD)
+        }
+        Mtl.set_store(color, if pass.color.keep { STORE } else { RESOLVE })
+        if pass.motion is .Some(into) {
+            encoder.order.writes(into)
+            blacken(Mtl.attachment_at(Mtl.colors(d), 1), into.raw.borrow())
+        }
+        if pass.depth is .Some(depth) {
+            let at = Mtl.depth_attachment(d)
+            encoder.order.writes(depth.texture)
+            Mtl.set_target(at, depth.texture.raw.borrow())
+            Mtl.set_load(at, if pass.continues { LOAD } else { CLEAR })
+            Mtl.set_clear_depth(at, if pass.reversed { 0.0 } else { 1.0 })
+            Mtl.set_store(at, DISCARD)
+            if pass.relief is .Some(into) {
+                encoder.order.writes(into)
+                if shape.samples == 1 { Mtl.set_target(at, into.raw.borrow()) } else { Mtl.set_resolve(at, into.raw.borrow()) }
+                Mtl.set_store(at, if shape.samples == 1 { STORE } else { RESOLVE })
+                if pass.resolve_farthest { Mtl.set_depth_resolve(at, LOWEST) }
+            }
+        }
+        encoder.start(d)?
+    }
+    let target = Target {
+        format: .Some(shape.format)
+        width: shape.width
+        height: shape.height
+        samples: shape.samples
+        depth: if pass.depth is .Some(_) { .Some(.Depth32Float) } else { .None }
+        motion: if pass.motion is .Some(into) { .Some(into.shape.format) } else { .None }
+    }
+    encoder.fill(raw, target, body)?
+}
+
+fn Encoder.cast(
+    mut encoder: Encoder,
+    cast: Cast,
+    body: (mut RenderPass) -> () fails E,
+) needs { Live } fails { E, Error } {
+    owned(encoder.owner, cast.relief.owner)?
+    let shape = cast.relief.shape
+    if !shape.format.is_depth() { fail Error { text: "a ${shape.format.name()} texture takes no cast" } }
+    if cast.resolve is .Some(into) {
+        owned(encoder.owner, into.owner)?
+        if shape.samples == 1 || into.shape != (Shape { samples: 1, ..shape }) { fail Error { text: "the resolve texture does not match the multisampled depth target" } }
+    }
+    encoder.order.advance()
+    encoder.order.writes(cast.relief)
+    let descriptor = Mtl.new_descriptor(Mtl.pass_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    let raw = aion.objc.pooled() {
+        let at = Mtl.depth_attachment(d)
+        Mtl.set_target(at, cast.relief.raw.borrow())
+        match cast.load {
+            .Flat(depth) => {
+                Mtl.set_load(at, CLEAR)
+                Mtl.set_clear_depth(at, depth)
+            }
+            .Keep => Mtl.set_load(at, LOAD)
+        }
+        Mtl.set_store(at, STORE)
+        if cast.resolve is .Some(into) {
+            encoder.order.writes(into)
+            Mtl.set_resolve(at, into.raw.borrow())
+            if cast.resolve_farthest { Mtl.set_depth_resolve(at, LOWEST) }
+            Mtl.set_store(at, STORE_AND_RESOLVE)
+        }
+        encoder.start(d)?
+    }
+    let target = Target { format: .None, width: shape.width, height: shape.height, samples: shape.samples, depth: .Some(shape.format) }
+    if cast.clamps { Mtl.use_clip(raw, CLAMP) }
+    encoder.fill(raw, target, body)?
+}
+
+fn Encoder.start(
+    mut encoder: Encoder,
+    descriptor: aion.objc.Ref<Descriptor>,
+) -> aion.objc.Ref<MTL4RenderCommandEncoder> needs { Live } fails { Error } {
+    let .Some(raw) = Mtl.render_encoder(encoder.recorder.commands, descriptor) else {
+        fail Error { text: "Metal refused a render pass" }
+    }
+    let _ = Mtl.retain(raw.any())
+    raw
+}
+
+fn Encoder.fill(
+    mut encoder: Encoder,
+    raw: aion.objc.Ref<MTL4RenderCommandEncoder>,
+    target: Target,
+    body: (mut RenderPass) -> () fails E,
+) needs { Live } fails { E, Error } {
+    defer Mtl.release(raw.any())
+    defer end_draws(raw)
+    Mtl.use_winding(raw, COUNTER_CLOCKWISE)
+    let (vertex_table, fragment_table) = (encoder.recorder.vertex, encoder.recorder.fragment)
+    Mtl.use_render_table(raw, vertex_table, VERTEX)
+    Mtl.use_render_table(raw, fragment_table, FRAGMENT)
+    let open = RenderPass { raw, vertex_table, fragment_table, owner: encoder.owner, order: encoder.order, target }
+    body(mut open)?
+    encoder.draws.note(open)
+}
+
+fn Encoder.compute(
+    mut encoder: Encoder,
+    is_drawn: bool = true,
+    body: (mut ComputePass) -> () fails E,
+) needs { Live } fails { E, Error } {
+    let raw = aion.objc.pooled() {
+        let .Some(raw) = Mtl.compute_encoder(encoder.recorder.commands) else {
+            fail Error { text: "Metal refused a compute pass" }
+        }
+        let _ = Mtl.retain(raw.any())
+        raw
+    }
+    defer Mtl.release(raw.any())
+    defer end_dispatches(raw, is_drawn)
+    encoder.order.advance()
+    Mtl.use_compute_table(raw, encoder.recorder.vertex)
+    let open = ComputePass { watch_streams: encoder.part.is_some() && encoder.first_barrier.is_none(), raw, table: encoder.recorder.vertex, owner: encoder.owner, order: encoder.order, settled: encoder.order.now }
+    std.mem.swap(mut encoder.draws.writers, mut open.writers)
+    body(mut open)?
+    std.mem.swap(mut encoder.draws.writers, mut open.writers)
+    encoder.order.now = open.order.now
+    if open.first_barrier.is_some() { encoder.first_barrier = open.first_barrier }
+}
+
+fn Encoder.abandon(move encoder: Encoder) -> Recorder needs { Live } {
+    let Encoder { recorder, .. } = encoder
+    Mtl.end(recorder.commands)
+    recorder
+}
+
+fn Encoder.clear(mut encoder: Encoder, texture: Texture, level: u32) needs { Live } {
+    let descriptor = clearing(texture.raw.borrow(), level)
+    defer descriptor.release()
+    aion.objc.pooled() { encoder.empty_pass(descriptor.borrow(), texture) }
+}
+
+fn clearing(target: aion.objc.Ref<MTLTexture>, level: u32) -> aion.objc.Retained<Descriptor> needs { Live } {
+    let descriptor = Mtl.new_descriptor(Mtl.pass_class())
+    aion.objc.pooled() {
+        let color = Mtl.attachment_at(Mtl.colors(descriptor.borrow()), 0)
+        Mtl.set_level(color, level.to_u64())
+        blacken(color, target)
+    }
+    descriptor
+}
+
+fn blacken(color: aion.objc.Ref<Attachment>, target: aion.objc.Ref<MTLTexture>) needs { Live } {
+    Mtl.set_target(color, target)
+    Mtl.set_load(color, CLEAR)
+    Mtl.set_clear_color(color, ClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 })
+    Mtl.set_store(color, STORE)
+}
+
+fn Encoder.flatten(mut encoder: Encoder, relief: Texture) needs { Live } {
+    let descriptor = Mtl.new_descriptor(Mtl.pass_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    aion.objc.pooled() {
+        let at = Mtl.depth_attachment(d)
+        Mtl.set_target(at, relief.raw.borrow())
+        Mtl.set_load(at, CLEAR)
+        Mtl.set_clear_depth(at, 0.0)
+        Mtl.set_store(at, STORE)
+        encoder.empty_pass(d, relief)
+    }
+}
+
+fn Encoder.empty_pass(mut encoder: Encoder, descriptor: aion.objc.Ref<Descriptor>, fresh: Texture) needs { Live } {
+    encoder.order.advance()
+    encoder.order.writes(fresh)
+    if Mtl.render_encoder(encoder.recorder.commands, descriptor) is .Some(raw) { end_draws(raw) }
+}
+
+fn Encoder.fits(encoder: Encoder, pass: Pass) fails { Error } {
+    let color = pass.color.target
+    owned(encoder.owner, color.owner)?
+    if pass.color.resolve is .Some(into) {
+        owned(encoder.owner, into.owner)?
+        if color.shape.samples == 1 { fail Error { text: "only a multisampled target resolves" } }
+        if into.shape != (Shape { samples: 1, mips: 1, ..color.shape }) {
+            fail Error { text: "resolve target does not match its multisampled target" }
+        }
+    }
+    if pass.motion is .Some(into) {
+        owned(encoder.owner, into.owner)?
+        if into.shape != (Shape { format: .Rgba16Float, mips: 1, ..color.shape }) { fail Error { text: "motion target does not match its color target" } }
+    }
+    if pass.depth is .Some(depth) {
+        owned(encoder.owner, depth.texture.owner)?
+        if depth.texture.shape != (Shape { format: .Depth32Float, mips: 1, ..color.shape }) {
+            fail Error { text: "depth target does not match its color target" }
+        }
+        if depth.texture.passing && pass.continues && !(color.shape.samples == 1 && pass.relief is .Some(_)) { fail Error { text: "loading depth from the previous pass requires a stored depth texture" } }
+    }
+    if pass.relief is .Some(into) {
+        owned(encoder.owner, into.owner)?
+        if pass.depth is .None { fail Error { text: "a depth resolve requires a depth test" } }
+        if into.shape != (Shape { format: .Depth32Float, samples: 1, mips: 1, ..color.shape }) {
+            fail Error { text: "the depth resolve texture does not match its depth target" }
+        }
+    }
+}
+
+fn owned(owner: u64, other: u64) fails { Error } {
+    if owner != other { fail Error { text: "a Metal object of one Gpu was bound in another Gpu's pass" } }
+}
+
+fn readable(texture: Texture) fails { Error } {
+    if !texture.shape.is_readable() {
+        fail Error { text: "only single-sample textures bind for reading" }
+    }
+}
+
+pub fn RenderPass.pipeline(mut pass: RenderPass, pipeline: RenderPipeline) needs { Live } fails { Error } {
+    owned(pass.owner, pipeline.owner)?
+    if !pipeline.fits(pass.target) {
+        let (p, t) = (pipeline.target, pass.target)
+        fail Error {
+            text: "pipeline for ${p.line()} does not fit a pass for ${t.line()}"
+        }
+    }
+    if replaced(mut pass.pipeline, pipeline.raw.borrow()) {
+        Mtl.use_render_pipeline(pass.raw, pipeline.raw.borrow())
+        pass.vertex = pipeline.vertex.clone()
+        pass.fragment = pipeline.fragment.clone()
+    }
+    if replaced(mut pass.depth_state, pipeline.depth_state.borrow()) {
+        Mtl.use_depth_state(pass.raw, pipeline.depth_state.borrow())
+    }
+    pass.hide_back(pipeline.cull_back)
+}
+
+fn RenderPass.hide_back(mut pass: RenderPass, hides: bool) { pass.hides = if hides { CULL_BACK } else { CULL_NONE } }
+
+fn RenderPass.hide_front(mut pass: RenderPass) { pass.hides = CULL_FRONT }
+
+fn RenderPass.settle(mut pass: RenderPass) needs { Live } {
+    if pass.hidden == pass.hides { return }
+    pass.hidden = pass.hides
+    Mtl.use_cull(pass.raw, pass.hides)
+}
+
+pub fn RenderPass.vertex_buffer<T>(
+    mut pass: RenderPass,
+    slot: Slot,
+    buffer: Buffer<T>,
+    first: u64,
+) needs { Live } fails { Error } {
+    owned(pass.owner, buffer.owner)?
+    let offset = pass.vertex_bound.buffer(slot, buffer.bytes(), first.saturating_mul(std.mem.size_of<T>()))?
+    let at: u64 = slot
+    let address = buffer.now.address + offset
+    if changed(mut pass.vertex_held.buffers[at], address) {
+        pass.order.vertices_wait(buffer.read_by_vertices(pass.order.now), pass.raw)
+        Mtl.put_address(pass.vertex_table, address, slot)
+    }
+}
+
+pub fn RenderPass.fragment_buffer<T>(
+    mut pass: RenderPass,
+    slot: Slot,
+    buffer: Buffer<T>,
+    first: u64,
+) needs { Live } fails { Error } {
+    owned(pass.owner, buffer.owner)?
+    buffer.shared()?
+    let offset = pass.fragment_bound.buffer(slot, buffer.bytes(), first.saturating_mul(std.mem.size_of<T>()))?
+    let at: u64 = slot
+    let address = buffer.now.address + offset
+    if changed(mut pass.fragment_held.buffers[at], address) {
+        pass.order.pixels_wait(buffer.marks.reads(pass.order.now), pass.raw)
+        Mtl.put_address(pass.fragment_table, address, slot)
+    }
+}
+
+pub fn RenderPass.fragment_texture(
+    mut pass: RenderPass,
+    slot: Slot,
+    texture: Texture,
+) needs { Live } fails { Error } {
+    owned(pass.owner, texture.owner)?
+    readable(texture)?
+    let at: u64 = slot
+    if changed(mut pass.fragment_held.textures[at], texture.id.raw) {
+        let _ = pass.order.reads(texture)
+        Mtl.put_texture(pass.fragment_table, texture.id, slot)
+    }
+    pass.fragment_bound.texture(slot, texture.shape.format.is_depth())
+}
+
+fn RenderPass.vertex_texture(
+    mut pass: RenderPass,
+    slot: Slot,
+    texture: Texture,
+) needs { Live } fails { Error } {
+    owned(pass.owner, texture.owner)?
+    readable(texture)?
+    let at: u64 = slot
+    if changed(mut pass.vertex_held.textures[at], texture.id.raw) {
+        let since = pass.order.reads(texture)
+        if pass.order.corners_wait(since, pass.raw) && pass.observed is .Some((_, draw)) {
+            pass.dependency = .Some((draw, at, since))
+        }
+        Mtl.put_texture(pass.vertex_table, texture.id, slot)
+    }
+    pass.vertex_bound.texture(slot, texture.shape.format.is_depth())
+}
+
+fn RenderPass.vertex_sampler(
+    mut pass: RenderPass,
+    slot: SamplerSlot,
+    sampler: Sampler,
+) needs { Live } fails { Error } {
+    owned(pass.owner, sampler.owner)?
+    let at: u64 = slot
+    if changed(mut pass.vertex_held.samplers[at], sampler.id.raw) { Mtl.put_sampler(pass.vertex_table, sampler.id, slot) }
+    pass.vertex_bound.samplers = pass.vertex_bound.samplers | (1u32 << slot.to_u32())
+}
+
+pub fn RenderPass.fragment_sampler(
+    mut pass: RenderPass,
+    slot: SamplerSlot,
+    sampler: Sampler,
+) needs { Live } fails { Error } {
+    owned(pass.owner, sampler.owner)?
+    let at: u64 = slot
+    if changed(mut pass.fragment_held.samplers[at], sampler.id.raw) { Mtl.put_sampler(pass.fragment_table, sampler.id, slot) }
+    pass.fragment_bound.samplers = pass.fragment_bound.samplers | (1u32 << slot.to_u32())
+}
+
+fn RenderPass.viewport(mut pass: RenderPass, x: u32, y: u32, width: u32, height: u32) needs { Live } fails { Error } {
+    if !inside(x, width, pass.target.width) || !inside(y, height, pass.target.height) {
+        fail Error {
+            text: "viewport ${x},${y} ${width}x${height} is not inside the ${pass.target.width}x${pass.target.height} target"
+        }
+    }
+    let area = [x, y, width, height]
+    if pass.area != .Some(area) {
+        pass.area = .Some(area)
+        Mtl.use_viewport(pass.raw, Viewport { x: x.to_f64(), y: y.to_f64(), width: width.to_f64(), height: height.to_f64() })
+    }
+    pass.clip(area)
+}
+
+fn RenderPass.clip(mut pass: RenderPass, area: [u32; 4]) needs { Live } {
+    if pass.clipped == .Some(area) { return }
+    pass.clipped = .Some(area)
+    Mtl.use_scissor(pass.raw, Scissor { x: area[0].to_u64(), y: area[1].to_u64(), width: area[2].to_u64(), height: area[3].to_u64() })
+}
+
+fn RenderPass.scissor(mut pass: RenderPass, x: u32, y: u32, width: u32, height: u32) needs { Live } fails { Error } {
+    if !inside(x, width, pass.target.width) || !inside(y, height, pass.target.height) {
+        fail Error {
+            text: "scissor ${x},${y} ${width}x${height} is not inside the ${pass.target.width}x${pass.target.height} target"
+        }
+    }
+    pass.clip([x, y, width, height])
+}
+
+pub fn RenderPass.draw(mut pass: RenderPass, vertices: u32, instances: u32) needs { Live } fails { Error } {
+    pass.primitives(TRIANGLES, vertices, instances)?
+}
+
+fn RenderPass.quads(mut pass: RenderPass, instances: u32) needs { Live } fails { Error } {
+    pass.primitives(TRIANGLE_STRIP, 4, instances)?
+}
+
+fn RenderPass.primitives(mut pass: RenderPass, kind: u64, vertices: u32, instances: u32) needs { Live } fails { Error } {
+    pass.check(vertices.to_u64(), instances.to_u64())?
+    if vertices > 0 && instances > 0 {
+        pass.settle()
+        Mtl.draw(pass.raw, kind, 0, vertices.to_u64(), instances.to_u64())
+    }
+}
+
+pub fn RenderPass.draw_indexed(mut pass: RenderPass, indices: Indices, instances: u32) needs { Live } fails { Error } {
+    owned(pass.owner, indices.owner)?
+    pass.check(indices.vertices.to_u64(), instances.to_u64())?
+    let (kind, bytes) = indices.width()
+    let count = indices.count.to_u64()
+    if instances > 0 {
+        pass.settle()
+        Mtl.draw_indexed(pass.raw, TRIANGLES, count, kind, indices.address, count * bytes, instances.to_u64())
+    }
+}
+
+fn RenderPass.draw_indexed_told(
+    mut pass: RenderPass,
+    indices: Indices,
+    told: Buffer<u32>,
+    first: u64,
+    most: u32,
+) needs { Live } fails { Error } {
+    owned(pass.owner, indices.owner)?
+    owned(pass.owner, told.owner)?
+    pass.check(indices.vertices.to_u64(), most.to_u64())?
+    if first > told.count || told.count - first < aion.core.engine.TOLD {
+        fail Error { text: "an indexed indirect draw needs ${aion.core.engine.TOLD} words starting at word $first in a buffer of ${told.count} words" }
+    }
+    pass.order.vertices_wait(told.read_by_vertices(pass.order.now), pass.raw)
+    let (kind, bytes) = indices.width()
+    pass.settle()
+    Mtl.draw_indexed_told(pass.raw, TRIANGLES, kind, indices.address, indices.count.to_u64() * bytes, told.now.address + first * 4)
+}
+
+fn RenderPass.draw_listed(mut pass: RenderPass, indices: Buffer<u32>, told: Buffer<u32>, first: u64, vertices: u32) needs { Live } fails { Error } {
+    owned(pass.owner, indices.owner)?
+    owned(pass.owner, told.owner)?
+    pass.check(vertices.to_u64(), 1)?
+    if first > told.count || told.count - first < aion.core.engine.TOLD { fail Error { text: "an indexed indirect draw needs ${aion.core.engine.TOLD} words starting at word $first in a buffer of ${told.count} words" } }
+    pass.order.vertices_wait(indices.read_by_vertices(pass.order.now), pass.raw)
+    pass.order.vertices_wait(told.read_by_vertices(pass.order.now), pass.raw)
+    pass.settle()
+    Mtl.draw_indexed_told(pass.raw, TRIANGLES, INDEX_U32, indices.now.address, indices.bytes(), told.now.address + first * 4)
+}
+
+fn RenderPass.draw_indexed_part(
+    mut pass: RenderPass,
+    indices: Indices,
+    first: u32,
+    count: u32,
+) needs { Live } fails { Error } {
+    owned(pass.owner, indices.owner)?
+    pass.check(indices.vertices.to_u64(), 1)?
+    if !inside(first, count, indices.count) {
+        fail Error { text: "${count} indices from ${first} are not inside the ${indices.count} of this buffer" }
+    }
+    let (kind, bytes) = indices.width()
+    pass.settle()
+    Mtl.draw_indexed(pass.raw, TRIANGLES, count.to_u64(), kind, indices.address + first.to_u64() * bytes, count.to_u64() * bytes, 1)
+}
+
+fn Indices.width(indices: Indices) -> (u64, u64) { if indices.short { (INDEX_U16, 2) } else { (INDEX_U32, 4) } }
+
+fn RenderPass.check(pass: RenderPass, vertices: u64, instances: u64) fails { Error } {
+    if pass.pipeline is .None { fail Error { text: "draw before a pipeline was bound" } }
+    let counts = Counts { vertices, instances }
+    pass.vertex.check(pass.vertex_bound, counts, "vertex function: ")?
+    pass.fragment.check(pass.fragment_bound, counts, "fragment function: ")?
+}
+
+fn Target.line(t: Target) -> str {
+    let color = match t.format { .Some(format) => format.name(), .None => "no color" }
+    let depth = match t.depth { .Some(format) => format.name(), .None => "no depth" }
+    let motion = if t.motion is .Some(format) { ", ${format.name()} motion" } else { "" }
+    "$color$motion and $depth at ${t.samples} samples"
+}
+
+fn inside(at: u32, length: u32, limit: u32) -> bool { length > 0 && at <= limit && length <= limit - at }
+
+fn ComputePass.wait(mut pass: ComputePass, since: u64) needs { Live } {
+    if since >= pass.settled { pass.waits = true } else { pass.order.dispatches_wait(since, pass.raw) }
+}
+
+fn ComputePass.pipeline(mut pass: ComputePass, pipeline: ComputePipeline) needs { Live } fails { Error } {
+    owned(pass.owner, pipeline.owner)?
+    Mtl.use_compute_pipeline(pass.raw, pipeline.raw.borrow())
+    pass.stage = pipeline.stage.clone()
+    pass.threads = pipeline.threads
+    pass.bound.buffers = 0
+    pass.holes = pipeline.holes
+    if pass.holes is .Some(holes) && pass.stage.holes is .Some(slot) { Mtl.put_resource(pass.table, Mtl.holes_id(holes), slot) }
+}
+
+fn ComputePass.world<T>(mut pass: ComputePass, slot: Slot, crowds: [Option<view Crowd>; 2], masks: Buffer<T>) needs { Live } fails { Error } {
+    owned(pass.owner, masks.owner)?
+    let .Some(holes) = pass.holes else { fail Error { text: "a world was bound before the pipeline that asks it" } }
+    pass.wait(masks.marks.reads(pass.order.now))
+    Mtl.put_masks(holes, masks.now.raw, 0, 0)
+    for k in 0u64..2 {
+        let id = match crowds[k] {
+            .Some(crowd) => {
+                owned(pass.owner, crowd.owner)?
+                Mtl.solid_id(crowd.raw)
+            }
+            .None => NOBODY
+        }
+        Mtl.put_resource(pass.table, id, slot + k)
+        pass.bound.worlds = pass.bound.worlds | (1u32 << (slot + k).to_u32())
+    }
+}
+
+fn ComputePass.reads<T>(mut pass: ComputePass, buffer: Buffer<T>) needs { Live } fails { Error } {
+    owned(pass.owner, buffer.owner)?
+    pass.wait(buffer.marks.reads(pass.order.now))
+}
+
+fn ComputePass.indices(mut pass: ComputePass, slot: Slot, indices: Indices) needs { Live } fails { Error } {
+    owned(pass.owner, indices.owner)?
+    Mtl.put_address(pass.table, indices.address, slot)
+    let _ = pass.bound.buffer(slot, if indices.short { (indices.count.to_u64() + 1) / 2 * 4 } else { indices.count.to_u64() * 4 }, 0)?
+}
+
+fn ComputePass.buffer<T>(
+    mut pass: ComputePass,
+    slot: Slot,
+    buffer: Buffer<T>,
+    first: u64,
+    kernel: Option<u32> = .None,
+) needs { Live } fails { Error } {
+    owned(pass.owner, buffer.owner)?
+    buffer.shared()?
+    if pass.threads == 0 { fail Error { text: "a buffer was bound before the pipeline that says whether it is written" } }
+    let offset = pass.bound.buffer(slot, buffer.bytes(), first.saturating_mul(std.mem.size_of<T>()))?
+    let (writes, now) = (pass.stage.written & (1u32 << slot.to_u32()) != 0, pass.order.now)
+    let since = if writes { buffer.marks.writes(now) } else { buffer.marks.reads(now) }
+    let waited = pass.order.waited
+    pass.wait(since)
+    if pass.watch_streams && !waited && pass.order.waited && since >> PASSES < now >> PASSES && kernel is .Some(index) {
+        pass.first_barrier = .Some(StreamBarrier { kernel: index, slot: slot.to_u32().to_u64(), writes })
+        pass.watch_streams = false
+    }
+    Mtl.put_address(pass.table, buffer.now.address + offset, slot)
+}
+
+fn ComputePass.texture(mut pass: ComputePass, slot: Slot, texture: Texture) needs { Live } fails { Error } {
+    owned(pass.owner, texture.owner)?
+    readable(texture)?
+    pass.wait(pass.order.reads(texture))
+    Mtl.put_texture(pass.table, texture.id, slot)
+    pass.bound.texture(slot, texture.shape.format.is_depth())
+}
+
+fn ComputePass.canvas(mut pass: ComputePass, slot: Slot, texture: Texture) needs { Live } fails { Error } {
+    owned(pass.owner, texture.owner)?
+    if !texture.written { fail Error { text: "a kernel can write only to storage textures" } }
+    pass.wait(texture.marks.with() { marks => marks.writes(pass.order.now) })
+    Mtl.put_texture(pass.table, texture.id, slot)
+    pass.bound.canvas(slot)
+}
+
+fn ComputePass.sampler(mut pass: ComputePass, slot: SamplerSlot, sampler: Sampler) needs { Live } fails { Error } {
+    owned(pass.owner, sampler.owner)?
+    Mtl.put_sampler(pass.table, sampler.id, slot)
+    pass.bound.samplers = pass.bound.samplers | (1u32 << slot.to_u32())
+}
+
+fn ComputePass.dispatch(mut pass: ComputePass, grid: [u32; 2], group: [u32; 2]) needs { Live } fails { Error } {
+    if pass.threads == 0 { fail Error { text: "dispatch before a pipeline was bound" } }
+    let threads = group[0].to_u64() * group[1].to_u64()
+    if threads == 0 || threads > pass.threads {
+        fail Error {
+            text: "threadgroups of ${group[0]}x${group[1]} threads: this kernel takes 1 to ${pass.threads}"
+        }
+    }
+    let count = grid[0].to_u64() * grid[1].to_u64()
+    if count == 0 { fail Error { text: "an empty ${grid[0]}x${grid[1]} grid" } }
+    pass.stage.check(pass.bound, Counts { threads: count }, "")?
+    pass.follow()
+    Mtl.dispatch(
+        pass.raw,
+        Extent { width: grid[0].to_u64(), height: grid[1].to_u64() },
+        Extent { width: group[0].to_u64(), height: group[1].to_u64() },
+    )
+    if !pass.apart { pass.order.now += 1 }
+}
+
+fn ComputePass.follow(mut pass: ComputePass) needs { Live } {
+    if pass.waits {
+        Mtl.dispatch_after(pass.raw, DISPATCH, DISPATCH, DEVICE)
+        pass.settled = pass.order.now
+        pass.waits = false
+    }
+}
+
+fn ComputePass.dispatch_told(mut pass: ComputePass, told: Buffer<u32>, first: u64, group: [u32; 2]) needs { Live } fails { Error } {
+    owned(pass.owner, told.owner)?
+    if pass.threads == 0 { fail Error { text: "dispatch before a pipeline was bound" } }
+    let threads = group[0].to_u64() * group[1].to_u64()
+    if threads == 0 || threads > pass.threads { fail Error { text: "threadgroups of ${group[0]}x${group[1]} threads: this kernel takes 1 to ${pass.threads}" } }
+    if first > told.count || told.count - first < 3 { fail Error { text: "an indirect dispatch needs 3 words starting at word $first in a buffer of ${told.count} words" } }
+    pass.stage.check(pass.bound, Counts { threads }, "")?
+    pass.wait(told.marks.reads(pass.order.now))
+    pass.follow()
+    Mtl.dispatch_told(pass.raw, told.now.address + first * 4, Extent { width: group[0].to_u64(), height: group[1].to_u64() })
+    if !pass.apart { pass.order.now += 1 }
+}
+
+fn ComputePass.side_by_side(mut pass: ComputePass, body: (mut ComputePass) -> () fails E) needs { Live } fails { E, Error } {
+    pass.apart = true
+    body(mut pass)?
+    pass.apart = false
+    pass.order.now += 1
+}

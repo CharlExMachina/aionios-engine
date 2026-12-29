@@ -1,0 +1,164 @@
+namespace aion.tools.build
+
+const STARTS_WITH: [str; 1] = ["libc.so.6"]
+const PLAYS_WITH: [str; 6] = [
+    "libasound.so.2", "libc.so.6", "libm.so.6", "libvulkan.so.1", "libwayland-client.so.0", "libxkbcommon.so.0"
+]
+const GLIBC: str = "2.38"
+const DATED: i64 = 315_532_800
+const PROGRAMS: [str; 4] = ["--x86", "--lzma2=preset=6,lc=4", "--block-size=7MiB", "--threads=0"]
+const FILES: [str; 3] = ["--lzma2=preset=0", "--block-size=1MiB", "--threads=0"]
+const LOAD: u64 = 4 << 20
+
+struct Parcel { path: str, app_id: str }
+
+fn Parcel.layout(p: Parcel) -> aion.system.start.Layout { aion.system.start.Layout.of(p.path, p.app_id) }
+
+fn Parcel.game(p: Parcel) -> str { "${p.path}/libexec/${p.app_id}" }
+
+fn launcher(game: aion.tools.pack.Game) -> str {
+    let menu = if game.category is .Some(name) { "$name;" } else { "" }
+    "[Desktop Entry]
+Type=Application
+Name=${game.title}
+Comment=${game.summary}
+Exec=${game.executable}
+Icon=${game.executable}
+Categories=Game;$menu
+"
+}
+
+fn Parcel.lay(p: Parcel, shop: Shop) needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let menu = "${p.path}/share/applications"
+    let icons = "${p.path}/share/icons/hicolor/${aion.tools.pack.EMBLEM}x${aion.tools.pack.EMBLEM}/apps"
+    for folder in ["${p.path}/bin", p.game(), menu.clone(), icons.clone()] { std.sys.Fs.make_dir_all(folder)? }
+    aion.tools.pack.put("$menu/${p.app_id}.desktop", launcher(shop.game), aion.tools.pack.PUBLIC)?
+    aion.tools.pack.put("$icons/${p.app_id}.png", aion.tools.pack.emblem("${shop.root}/${shop.game.icon}")?, aion.tools.pack.PUBLIC)?
+    aion.tools.pack.place(shop.files, p.game())?
+}
+
+fn Parcel.runnable(p: Parcel) needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let programs: Vec<str> = []
+    for entry in std.fs_ops.walk_dir(p.path)? {
+        if !entry.is_dir && std.sys.Fs.stat(entry.path)?.mode & aion.tools.pack.RUNNABLE != 0 { programs.push(entry.path.clone()) }
+    }
+    let layout = p.layout()
+    if programs != [layout.starter.clone(), layout.player.clone()] {
+        fail aion.tools.pack.refuse("Expected the starter and the game to be the only programs, found ${std.text.join(programs, ", ")}")
+    }
+}
+
+fn known(program: str, libraries: [str], system: [str]) fails { aion.system.project.Refused } {
+    for library in libraries {
+        if !system.any({ name => name == library }) { fail aion.tools.pack.refuse("Unexpected library in $program: $library") }
+    }
+}
+
+fn promised(program: str, glibc: str) fails { aion.system.project.Refused } {
+    if binfmt.compare_versions(glibc, GLIBC) is .Some(.Greater) { fail aion.tools.pack.refuse("$program needs glibc $glibc, newer than the promised $GLIBC") }
+}
+
+fn linked(program: str, system: [str]) needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(program)?
+    let .Some(file) = binfmt.parse_elf64(bytes) else { fail aion.tools.pack.refuse("$program is not a Linux program") }
+    let .Some(links) = binfmt.dynamic_info(bytes, file) else { fail aion.tools.pack.refuse("$program does not say what it links") }
+    let .Some(glibc) = binfmt.glibc_needs(bytes, file) else { fail aion.tools.pack.refuse("$program does not say which glibc it needs") }
+    known(program, links.needed, system)?
+    promised(program, glibc.max)?
+}
+
+fn Parcel.prove(p: Parcel, build: aion.tools.pack.Build) needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    p.runnable()?
+    let layout = p.layout()
+    linked(layout.starter, STARTS_WITH)?
+    linked(layout.player, PLAYS_WITH)?
+    aion.tools.pack.honest(layout.player, build)?
+}
+
+struct Leaf { path: str, name: str, mode: u32 }
+
+struct Cargo { folders: Vec<str>, programs: Vec<Leaf>, files: Vec<Leaf> }
+
+fn Parcel.cargo(p: Parcel) -> Cargo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.file_name(p.path) ?? p.app_id
+    let cargo = Cargo { folders: [root.clone()], programs: [], files: [] }
+    for entry in std.fs_ops.walk_dir(p.path)? {
+        let (path, name) = (entry.path.clone(), "$root/${std.path.relative(p.path, entry.path)}")
+        if entry.is_dir {
+            cargo.folders.push(name)
+        } else if std.sys.Fs.stat(path)?.mode & aion.tools.pack.RUNNABLE == 0 {
+            cargo.files.push(Leaf { path, name, mode: aion.tools.pack.PUBLIC })
+        } else {
+            cargo.programs.push(Leaf { path, name, mode: aion.tools.pack.PROGRAM })
+        }
+    }
+    cargo
+}
+
+fn fold(mut writer: tar.Writer, name: str, mut into: std.sys.IoChild) fails { std.sys.IoError, tar.Error } {
+    let out: Vec<u8> = []
+    writer.write_entry(tar.Header { mtime: DATED, ..tar.Header.dir(name) }, [], mut out)?
+    into.write_all(out)?
+}
+
+fn finish(mut writer: tar.Writer, mut into: std.sys.IoChild) fails { std.sys.IoError, tar.Error } {
+    let out: Vec<u8> = []
+    std.mem.replace(mut writer, tar.Writer.new()).finish(mut out)?
+    into.write_all(out)?
+}
+
+fn Leaf.pour(leaf: Leaf, mut writer: tar.Writer, mut into: std.sys.IoChild) needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let file = std.sys.Fs.open(leaf.path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let (size, at, out): (u64, u64, Vec<u8>) = (std.sys.Fs.stat(leaf.path)?.len, 0, [])
+    writer.begin_entry(tar.Header { mode: leaf.mode, mtime: DATED, ..tar.Header.file(leaf.name, size) }, mut out)?
+    into.write_all(out)?
+    while at < size {
+        let load = std.sys.Fs.read_exact_at(file, at, std.num.min(LOAD, size - at))?
+        into.write_all(writer.pass_data(load)?)?
+        at += load.len()
+    }
+    out.clear()
+    writer.end_entry(mut out)?
+    into.write_all(out)?
+}
+
+fn Cargo.pour(c: Cargo, starts: bool, mut writer: tar.Writer, mut into: std.sys.IoChild) needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    try {
+        if starts { for folder in c.folders { fold(mut writer, folder, mut into)? } }
+        for leaf in if starts { c.programs } else { c.files } { leaf.pour(mut writer, mut into)? }
+        if !starts { finish(mut writer, mut into)? }
+    } catch {
+        std.sys.IoError { kind, path } => fail aion.tools.pack.refuse("${std.sys.IoError { kind, path }}")
+        problem => fail aion.tools.pack.refuse("$problem")
+    }
+}
+
+fn Parcel.press(p: Parcel) -> str needs { aion.tools.pack.Tools, std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let (archive, writer, cargo) = ("${p.path}.tar.xz", tar.Writer.new(), p.cargo()?)
+    aion.tools.pack.Tools.run_into("xz", PROGRAMS, archive) { mut into => try cargo.pour(true, mut writer, mut into) }?
+    aion.tools.pack.Tools.run_into("xz", FILES, archive) { mut into => try cargo.pour(false, mut writer, mut into) }?
+    archive
+}
+
+fn Parcel.whole(p: Parcel) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let layout = p.layout()
+    std.sys.Fs.exists(layout.starter)? && std.sys.Fs.exists(layout.player)?
+}
+
+fn Parcel.publish(p: Parcel, archive: str, folder: str) -> str needs { std.sys.Fs } fails { aion.system.project.Refused, std.sys.IoError } {
+    let standing = Parcel { path: "$folder/${std.path.file_name(p.path) ?? p.app_id}", app_id: p.app_id.clone() }
+    if std.sys.Fs.exists(standing.path)? && !standing.whole()? { fail aion.tools.pack.refuse("${standing.path} is not a packaged game") }
+    aion.tools.pack.settle(p.path, standing.path)?
+    std.sys.Fs.rename(archive, "${standing.path}.tar.xz")?
+    let place = std.sys.Fs.resolve(standing.path)?
+    "$place\n$place.tar.xz"
+}
+
+fn Parcel.close_up(p: Parcel, build: aion.tools.pack.Build, folder: str) -> str needs { aion.tools.pack.Tools, std.sys.Fs } fails {
+    aion.system.project.Refused,
+    std.sys.IoError,
+} {
+    p.prove(build)?
+    p.publish(p.press()?, folder)?
+}

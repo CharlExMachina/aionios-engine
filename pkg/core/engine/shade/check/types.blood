@@ -1,0 +1,875 @@
+namespace aion.core.engine.shade
+
+@derive(Copy, Eq)
+priv enum Stage { Vertex, Fragment, Kernel }
+
+@derive(Copy, Eq)
+priv enum Built { VertexIndex, InstanceIndex, Position, Thread, Grid }
+
+@derive(Copy, Eq)
+priv enum Role { Built(Built), Slot(u32), Stage, Fixed }
+
+@derive(Copy, Eq)
+priv enum Origin { Value, Running, Bound, Input(u32) }
+
+@derive(Copy, Eq)
+priv enum Sense { Plain, Running, Input(u32), Const(u32), Word(u32), Body(u32), Swizzle, Cut(u32) }
+
+struct Local { priv name: str, priv type: Type, priv origin: Origin }
+
+struct Marks { priv first: u64, priv types: Vec<Type>, priv senses: Vec<Sense>, priv cuts: Vec<Node> }
+
+@derive(Copy, Eq, Hash)
+priv enum Of { Function(u32), Constant(u32) }
+
+@derive(Copy, Eq)
+priv enum Follow { Record(u32), Family(u32) }
+
+@derive(Copy, Eq, Hash)
+priv enum Use { Fetches, Read(u32), List(u32), Compares(u32), Says(u32) }
+
+priv struct Refused { priv when: u32, priv refusal: Refusal }
+
+priv struct Family { priv of: Of, priv params: Vec<Local>, priv pieces: Vec<u32>, priv refused: Vec<Refused>, priv covered: u32, priv symbol: u32 }
+
+priv struct Piece { priv family: u32, priv result: Type, priv marks: Marks, priv when: u32, priv follows: Vec<Follow>, priv uses: Vec<Use>, priv sees: Vec<Type> = [], priv ports: Vec<u32> = [] }
+
+priv struct Member { priv name: str, priv type: Type, priv centroid: bool, priv flat: bool, priv sealed: bool, priv when: u32, priv port: u32 }
+
+priv struct Record { priv decl: u64, priv turn: u64, priv space: str, priv name: str, priv varying: bool, priv fixed: bool, priv kit: bool, priv fields: Vec<Member>, priv symbol: u32 }
+
+priv struct Port { priv name: str, priv type: Type, priv role: Role }
+
+priv struct Input { priv name: str, priv called: str, priv type: Type, priv role: Role, priv idle: bool, priv listed: bool, priv at: At, priv port: u32, priv when: u32 }
+
+priv struct Entry { priv decl: u32, priv name: str, priv stage: Stage, priv inputs: Vec<Input>, priv body: u32, priv when: u32, priv refused: Vec<Refused> }
+
+struct Unit {
+    priv nested: Vec<Type> = []
+    priv records: Vec<Record> = []
+    priv ports: Vec<Port> = []
+    priv families: Vec<Family> = []
+    priv pieces: Vec<Piece> = []
+    priv entries: Vec<Entry> = []
+    priv made: Made
+    priv switches: Switches
+    priv all: Vec<Entry> = []
+    priv sums: Vec<Vec<(Use, u32)>> = []
+    priv symbols: Map<str, u32> = Map.new()
+    priv assigns: Map<u32, Vec<Assigned>> = Map.new()
+    priv shown: Shown = Shown {}
+    priv guises: Map<Vec<u32>, u32> = Map.new()
+    priv pictures: Map<u32, Pictures> = Map.new()
+}
+
+@derive(Copy, Eq)
+priv enum Made { Library, Entry, Whole }
+
+priv struct Frame {
+    priv split: Split
+    priv space: str
+    priv locals: Vec<Local>
+    priv marks: Marks
+    priv result: Option<Type> = .None
+    priv turns: u64 = 0
+    priv follows: Vec<Follow> = []
+    priv uses: Vec<Use> = []
+}
+
+priv struct Checker { priv unit: Unit, priv frame: Frame, priv active: Vec<u32>, priv family_of: Map<Of, Vec<u32>>, priv record_of: Map<u64, u32>, priv telling: Vec<bool> }
+
+fn Marks.type(m: Marks, e: u64) -> Type { m.types[e - m.first] }
+
+fn Marks.sense(m: Marks, e: u64) -> Sense { m.senses[e - m.first] }
+
+fn Marks.node(m: Marks, t: Tree, e: u64) -> view Node from { m, t } { if m.sense(e) is .Cut(i) { m.cuts[i] } else { t.nodes[e] } }
+
+fn Marks.given(m: Marks, base: Option<u64>, args: Vec<u64>) -> Vec<u64> {
+    let given: Vec<u64> = []
+    if base is .Some(b) && m.type(b) != .Unit { given.push(b) }
+    given.append_copy(args)
+    given
+}
+
+priv fn stage_of(name: str) -> Option<Stage> {
+    if name.ends_with("_vertex") { return .Some(.Vertex) }
+    if name.ends_with("_fragment") { return .Some(.Fragment) }
+    if name.ends_with("_kernel") { .Some(.Kernel) } else { .None }
+}
+
+fn Tree.entry(t: Tree, path: str) -> u64 fails { Refusal } {
+    for i in 0..t.fns.len() {
+        if t.fns[i].path == path { return i }
+    }
+    let space = path[..path.rfind(".") ?? 0]
+    t.counts(space)?
+    t.lacks<u64>(space, "`${path.strip_prefix("$space.") ?? path}`")?
+}
+
+fn Tree.lacks<T>(t: Tree, space: str, what: str) -> T fails { Refusal } {
+    for f in t.fns { if f.space == space { return refuse<T>(At { file: f.at.file, offset: 0 }, "`$space` has no function $what")? } }
+    refuse<T>(NOWHERE, "no shader folder holds a function of `$space`. A shader file begins with `namespace $space`")?
+}
+
+fn Tree.entries(t: Tree, space: str) -> Vec<u64> {
+    [i for i in 0..t.fns.len() if t.fns[i].space == space && stage_of(t.fns[i].name) is .Some(_)]
+}
+
+pub fn Tree.computes(t: Tree, space: str) -> bool { t.fns.any({ f => f.space == space && stage_of(f.name) == .Some(.Kernel) }) }
+
+fn Tree.unit(t: Tree, entries: Vec<(u64, u32)>, move switches: Switches, made: Made) -> Unit {
+    let blank = Frame { split: Split { when: NEVER }, space: "", locals: [], marks: Marks { first: 0, types: [], senses: [], cuts: [] } }
+    let c = Checker { unit: Unit { made, switches }, frame: blank, active: [], family_of: Map.new(), record_of: Map.new(), telling: [tells(word.name) for word in WORDS] }
+    for (decl, when) in entries { if when != NEVER { c.enters(t, decl, when) } }
+    c.unit.sum_up()
+    c.unit.rest()
+    c.unit
+}
+
+priv fn tells(name: str) -> bool { reads(name) || is_neighborly(name) || name == USES || name == "shade.is_bare" || name == "shade.is_tint" }
+
+priv fn refuse<T>(at: At, message: str) -> T fails { Refusal } { fail Refusal { at, message: message.clone() } }
+
+priv fn Checker.enters(mut c: Checker, t: Tree, decl: u64, when: u32) {
+    let f = t.fns[decl]
+    let entry = Entry { decl: decl.to_u32(), name: f.name.clone(), stage: stage_of(f.name) ?? .Vertex, inputs: [], body: UNSEEN, when, refused: [] }
+    c.frame.split = Split { when }
+    c.frame.space = f.space.clone()
+    let args = c.inputs(t, f, mut entry) catch { Refusal { at, message } => {
+        entry.refused.push(Refused { when, refusal: Refusal { at, message } })
+        c.unit.all.push(entry)
+        return
+    } }
+    entry.body = c.family(.Function(decl.to_u32()), args, f.symbol())
+    c.cover(t, entry.body, when)
+    for refused in c.unit.families[entry.body].refused {
+        if c.unit.switches.whens.meet(refused.when, when) { entry.refused.push(Refused { when: refused.when, refusal: refused.refusal.clone() }) }
+    }
+    for p in c.unit.families[entry.body].pieces {
+        if !c.unit.switches.whens.meet(c.unit.pieces[p].when, when) { continue }
+        let given = c.gives(t, f, entry, c.unit.pieces[p].result)
+        if given is .Err(refusal) { entry.refused.push(Refused { when: c.unit.pieces[p].when, refusal }) }
+    }
+    c.unit.all.push(entry)
+}
+
+priv fn Checker.inputs(mut c: Checker, t: Tree, f: FnDecl, mut entry: Entry) -> Vec<Local> fails { Refusal } {
+    if stage_of(f.name).is_none() { refuse<()>(f.at, "an entry point ends in _vertex, _fragment or _kernel")? }
+    let args: Vec<Local> = []
+    for p in f.params {
+        let spelled = c.spelled(t, f.space, p.spelled, p.at)?
+        if spelled is .Kit(k) {
+            args.push(Local { name: p.name.clone(), type: spelled, origin: .Value })
+            for m in c.unit.records[k].fields {
+                let when = c.unit.switches.whens.both(m.when, entry.when)
+                if when != NEVER { entry.inputs.push(Input { name: m.name.clone(), called: part(p.name, m.name), type: m.type, role: c.unit.ports[m.port].role, idle: c.unit.made != .Library, listed: false, at: p.at, port: m.port, when }) }
+            }
+            continue
+        }
+        let role = c.role(t, p, spelled)?
+        if !supplies(entry.stage, role) { refuse<()>(p.at, "`${p.name}` does not exist in this stage")? }
+        let type = if role == .Built(.Thread) || role == .Built(.Grid) { U2 } else { sealed(spelled, p.writable) }
+        let port = c.port(p.name, type, role)
+        let origin: Origin = match role {
+            .Slot(_) | .Fixed => if c.unit.made == .Library { .Bound } else { .Input(port) }
+            .Built(.VertexIndex) | .Built(.InstanceIndex) => .Running
+            _ => .Value
+        }
+        args.push(Local { name: p.name.clone(), type, origin })
+        entry.inputs.push(Input { name: p.name.clone(), called: p.name.clone(), type, role, idle: false, listed: false, at: p.at, port, when: entry.when })
+    }
+    if entry.stage != .Kernel { for input in entry.inputs { if input.type is .World { refuse<()>(input.at, "`${f.name}` draws, and rays take twice as long there: ask in a compute pass")? } } }
+    args
+}
+
+priv fn Checker.gives(mut c: Checker, t: Tree, f: FnDecl, entry: Entry, result: Type) -> Result<(), Refusal> {
+    try {
+        let fits = match entry.stage {
+            .Vertex => result == F4 || result is .Record(r) && c.unit.records[r].varying || result == .Unit && entry.inputs.any({ input => input.type is .Slice { writable: true, .. } })
+            .Fragment => result == .Unit || result == U4 || c.unit.colors(result) > 0 || result is .Record(r) && c.unit.is_mask(r)
+            .Kernel => result == .Unit
+        }
+        if !fits { refuse<()>(f.at, "`${f.name}` gives ${result.show(c.unit)}, which its stage cannot return")? }
+        t.closes(c.unit, f, result)?
+    }
+}
+
+priv fn part(kit: str, field: str) -> str { "${kit}_$field" }
+
+fn Unit.colors(u: Unit, result: Type) -> u64 {
+    if result.when(false) == F4 { return 1 }
+    let .Record(r) = result else { return 0 }
+    let fields = u.records[r].fields.len()
+    if !u.records[r].varying && fields <= 2 && u.records[r].fields.all({ field => field.type == F4 }) { fields } else { 0 }
+}
+
+fn Unit.moves(u: Unit, result: Type) -> bool { result is .Record(r) && u.colors(result) == 2 && u.records[r].fields[1].name == "motion" }
+
+priv fn Unit.leaves(u: Unit, r: u32) -> bool { u.entries.any({ entry => entry.stage == .Fragment && u.piece(entry.body).result == .Record(r) }) }
+
+fn Unit.painted(u: Unit, r: u32) -> u64 { if u.leaves(r) { u.colors(.Record(r)) } else { 0 } }
+
+fn Unit.masks(u: Unit, r: u32) -> bool { u.leaves(r) && u.is_mask(r) }
+
+fn Unit.is_mask(u: Unit, r: u32) -> bool {
+    let record = u.records[r]
+    !record.varying && record.fields.len() == 1 && record.fields[0].name == "sample_mask" && record.fields[0].type == U1
+}
+
+priv fn supplies(stage: Stage, role: Role) -> bool {
+    match role {
+        .Built(.VertexIndex) | .Built(.InstanceIndex) => stage == .Vertex
+        .Built(.Position) | .Stage => stage == .Fragment
+        .Built(.Thread) | .Built(.Grid) => stage == .Kernel
+        .Slot(_) | .Fixed => true
+    }
+}
+
+priv fn sealed(type: Type, writable: bool) -> Type {
+    if type is .Slice { element, .. } { .Slice { element, writable } } else { type }
+}
+
+priv fn Checker.role(mut c: Checker, t: Tree, p: ParamDecl, type: Type) -> Role fails { Refusal } {
+    let built: Option<(Built, Type)> = match p.name {
+        "vertex_index" => .Some((.VertexIndex, U1))
+        "instance_index" => .Some((.InstanceIndex, U1))
+        "position" => .Some((.Position, F4))
+        "thread" => .Some((.Thread, U4))
+        "grid" => .Some((.Grid, U4))
+        _ => .None
+    }
+    if built is .Some((role, wanted)) {
+        if wanted != type { refuse<()>(p.at, "the GPU supplies `${p.name}` as ${wanted.show(c.unit)}, not ${type.show(c.unit)}")? }
+        return .Built(role)
+    }
+    if type is .Record(r) && c.unit.records[r].varying { return .Stage }
+    if type is .Record(r) && c.unit.records[r].fixed { return .Fixed }
+    .Slot(t.slot(c.frame.space, p.name, p.at)?)
+}
+
+fn Tree.slot(t: Tree, space: str, name: str, at: At) -> u32 fails { Refusal } {
+    let slot = name.upper()
+    let input = slot.replace("_", "")
+    for v in t.ordinals {
+        if v.input == input && (v.space == space || space.starts_with("${v.space}.")) { return v.number }
+    }
+    let k = t.find_const(space, slot) ?? refuse<u64>(at, "`$name` has no slot: declare `pub const $slot: u64` in $space")?
+    let .Int(n) = t.nodes[t.consts[k].value] else { return refuse<u32>(t.consts[k].at, "a slot is a whole number")? }
+    n
+}
+
+priv fn found(at: Map<str, u64>, space: str, name: str) -> Option<u64> {
+    match ((try at.get(name)).ok(), (try at.get("$space.$name")).ok()) {
+        (.Some(whole), .Some(near)) => .Some(std.num.min(whole, near)),
+        (.Some(i), .None) | (.None, .Some(i)) => .Some(i),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn Tree.find_fn(t: Tree, space: str, name: str) -> Option<u64> { found(t.fn_at, space, name) }
+
+fn Tree.find_const(t: Tree, space: str, name: str) -> Option<u64> { found(t.const_at, space, name) }
+
+fn Tree.find_record(t: Tree, space: str, name: str) -> Option<u64> { found(t.record_at, space, name) }
+
+priv fn Checker.nest(mut c: Checker, type: Type) -> u32 {
+    for i in 0..c.unit.nested.len() {
+        if c.unit.nested[i] == type { return i.to_u32() }
+    }
+    c.unit.nested.push(type)
+    c.unit.nested.len().to_u32() - 1
+}
+
+priv fn Checker.spelled(mut c: Checker, t: Tree, space: str, id: u64, at: At) -> Type fails { Refusal } {
+    match t.spelled[id] {
+        .Named(name) => match name {
+            "f32" => F1
+            "u32" => U1
+            "shade.Mat3" => .Matrix(3)
+            "shade.Mat4" => .Matrix(4)
+            "shade.Texture" => .Texture
+            "shade.Numbers" => .Numbers
+            "shade.Relief" => .Relief
+            "shade.Sampler" => .Sampler
+            "shade.Canvas" => .Canvas
+            "shade.NumberCanvas" => .NumberCanvas
+            "shade.Flag" => .Flag
+            "shade.Atomics" => .Atomics
+            "shade.World" => .World
+            _ => {
+                let r = t.find_record(space, name) ?? refuse<u64>(at, "a shader cannot hold a `$name`")?
+                let made = c.record(t, r, at)?
+                if t.records[r].kit { .Kit(made) } else { .Record(made) }
+            }
+        }
+        .Lanes { lane, width } => match lane {
+            "f32" => .Lanes { lane: .F32, width }
+            "u32" => .Lanes { lane: .U32, width }
+            _ => refuse<Type>(at, "a shader has no $lane lanes")?
+        }
+        .Fixed { element, length } => {
+            if length <= 4 && t.spelled[element] is .Named(name) {
+                if name == "f32" { return .Packed { lane: .F32, width: length } }
+                if name == "u8" { return .Packed { lane: .U8, width: length } }
+                if name == "u32" { return .Packed { lane: .U32, width: length } }
+            }
+            let inner = c.spelled(t, space, element, at)?
+            .Array { element: c.nest(inner), length }
+        }
+        .Slice(element) => {
+            let inner = c.spelled(t, space, element, at)?
+            .Slice { element: c.nest(inner), writable: false }
+        }
+    }
+}
+
+priv fn Checker.record(mut c: Checker, t: Tree, decl: u64, at: At) -> u32 fails { Refusal } {
+    if c.record_of.lookup(decl) is .Some(known) { return known }
+    let d = t.records[decl]
+    let fields: Vec<Member> = []
+    for f in d.fields {
+        let when = if t.find_const(d.space, f.only) is .Some(k) { c.unit.switches.constant(t, k).yes } else { ALWAYS }
+        let spelled = c.spelled(t, d.space, f.spelled, f.at)?
+        let type = if f.soft { spelled.when(c.unit.made == .Library) } else { spelled }
+        let port = if d.kit && when != NEVER { c.port(f.name, type, .Slot(t.slot(d.space, f.name, at)?)) } else { 0 }
+        fields.push(Member { name: f.name.clone(), type, centroid: f.centroid, flat: f.flat, sealed: f.sealed, when, port })
+    }
+    let next = c.unit.records.len().to_u32()
+    c.unit.records.push(Record { decl, turn: 0, space: d.space.clone(), name: d.name.clone(), varying: d.varying, fixed: d.fixed, kit: d.kit, fields, symbol: c.unit.symbol("struct ${d.name}") })
+    c.record_of.insert(decl, next)
+    next
+}
+
+priv fn Checker.port(mut c: Checker, name: str, type: Type, role: Role) -> u32 {
+    if c.unit.ports.find_index({ port => port.type == type && port.role == role && port.name == name }) is .Some(i) { return i.to_u32() }
+    c.unit.ports.push(Port { name: name.clone(), type, role })
+    c.unit.ports.len().to_u32() - 1
+}
+
+priv fn alike(a: Vec<Local>, b: Vec<Local>) -> bool {
+    for i in 0..a.len() {
+        if a[i].type != b[i].type || a[i].origin != b[i].origin { return false }
+    }
+    true
+}
+
+priv fn Unit.symbol(mut u: Unit, name: str) -> u32 {
+    let next = u.symbols.len().to_u32()
+    let symbol = u.symbols.lookup(name) ?? next
+    if symbol == next { u.symbols.insert(name.clone(), next) }
+    symbol
+}
+
+priv fn Checker.asks(mut c: Checker, when: u32) -> bool { c.unit.made == .Whole || c.frame.split.asks(mut c.unit.switches.whens, when) }
+
+priv fn Checker.settled(mut c: Checker, t: Tree, e: u64) -> Option<bool> {
+    if c.unit.made == .Whole { return .None }
+    let side = c.unit.switches.side(t, c.frame.space, e)
+    c.picked(side)
+}
+
+priv fn Checker.picked(mut c: Checker, side: Side) -> Option<bool> { if c.asks(side.yes) { .Some(true) } else if c.asks(side.no) { .Some(false) } else { .None } }
+
+priv fn Checker.family(mut c: Checker, of: Of, move params: Vec<Local>, name: str) -> u32 {
+    let known = c.family_of.lookup(of) ?? []
+    for k in known { if alike(c.unit.families[k].params, params) { return k } }
+    let next = c.unit.families.len().to_u32()
+    known.push(next)
+    c.family_of.insert(of, known)
+    let symbol = c.unit.symbol(if of is .Function(_) { "fn $name" } else { "const $name" })
+    c.unit.families.push(Family { of, params, pieces: [], refused: [], covered: NEVER, symbol })
+    next
+}
+
+priv fn Checker.cover(mut c: Checker, t: Tree, k: u32, wanted: u32) {
+    let left = c.unit.switches.whens.without(wanted, c.unit.families[k].covered)
+    if left == NEVER { return }
+    let of = c.unit.families[k].of
+    let (first, end, space) = match of {
+        .Function(d) => (t.fns[d].first, t.fns[d].end, t.fns[d].space.clone())
+        .Constant(d) => (t.consts[d].first, t.consts[d].end, t.consts[d].space.clone())
+    }
+    if of is .Function(d) && c.unit.made == .Entry { c.unit.assigned(t, d) }
+    let open: Vec<u32> = [left]
+    c.active.push(k)
+    while (try open.pop()).ok() is .Some(when) {
+        let marks = Marks { first, types: Vec.filled(end - first, Type.Unit), senses: Vec.filled(end - first, Sense.Plain), cuts: [] }
+        let inner = Frame { split: Split { when }, space: space.clone(), locals: c.unit.families[k].params.clone(), marks }
+        let outer = std.mem.replace(mut c.frame, inner)
+        let told = try c.result(t, of)
+        let done = std.mem.replace(mut c.frame, outer)
+        let holds = done.split.when
+        open.append_copy(done.split.later)
+        match told {
+            .Ok(result) => {
+                c.unit.families[k].pieces.push(c.unit.pieces.len().to_u32())
+                c.unit.pieces.push(Piece { family: k, result, marks: done.marks, when: holds, follows: done.follows, uses: done.uses })
+            }
+            .Err(refusal) => c.unit.families[k].refused.push(Refused { when: holds, refusal })
+        }
+    }
+    c.active.truncate(c.active.len() - 1)
+    c.unit.families[k].covered = c.unit.switches.whens.either(c.unit.families[k].covered, left)
+}
+
+priv fn Checker.result(mut c: Checker, t: Tree, of: Of) -> Type fails { Refusal } {
+    match of {
+        .Function(d) => {
+            let f = t.fns[d]
+            let tail = c.value(t, f.body)?
+            let early = c.frame.result ?? tail
+            if tail == .Unit { early } else { tail.beside(early) ?? refuse<Type>(f.at, "`${f.name}` returns ${early.show(c.unit)} and ends with ${tail.show(c.unit)}")? }
+        }
+        .Constant(d) => {
+            let e = t.consts[d].value
+            let side = c.unit.switches.constant(t, d.to_u64())
+            if c.unit.made == .Whole { return c.value(t, e)? }
+            let .Some(holds) = c.picked(side) else { return c.value(t, e)? }
+            c.cut(e, .Truth(holds))
+            c.frame.marks.types[e - c.frame.marks.first] = TRUTH
+            TRUTH
+        }
+    }
+}
+
+priv fn Checker.cut(mut c: Checker, e: u64, move node: Node) {
+    c.frame.marks.senses[e - c.frame.marks.first] = .Cut(c.frame.marks.cuts.len().to_u32())
+    c.frame.marks.cuts.push(node)
+}
+
+priv fn Checker.meets(mut c: Checker, t: Tree, k: u32) -> Type fails { Refusal } {
+    c.cover(t, k, c.frame.split.when)
+    let when = c.frame.split.when
+    let result: Option<Type> = .None
+    let same = NEVER
+    for p in c.unit.families[k].pieces {
+        let piece = c.unit.pieces[p]
+        if result is .Some(type) && type != piece.result || !c.unit.switches.whens.meet(piece.when, when) { continue }
+        result = .Some(piece.result)
+        same = c.unit.switches.whens.either(same, piece.when)
+    }
+    if result is .Some(type) {
+        let _ = c.asks(same)
+        c.follows(.Family(k))
+        return type
+    }
+    for refused in c.unit.families[k].refused { if c.unit.switches.whens.meet(refused.when, when) {
+        let inner = refused.refusal.clone()
+        let _ = c.asks(refused.when)
+        fail inner
+    } }
+    .Unit
+}
+
+priv fn Checker.follows(mut c: Checker, follow: Follow) { if !c.frame.follows.contains(follow) { c.frame.follows.push(follow) } }
+
+priv fn Checker.uses(mut c: Checker, use: Use) { if !c.frame.uses.contains(use) { c.frame.uses.push(use) } }
+
+priv fn Checker.constant(mut c: Checker, t: Tree, k: u64) -> (Type, Sense) fails { Refusal } {
+    let family = c.family(.Constant(k.to_u32()), [], t.consts[k].name)
+    (c.meets(t, family)?, .Const(family))
+}
+
+priv fn Checker.calls(mut c: Checker, t: Tree, decl: u64, move args: Vec<Local>, at: At) -> (Type, u32) fails { Refusal } {
+    let f = t.fns[decl]
+    if c.active.any({ k => c.unit.families[k].of == .Function(decl.to_u32()) }) { refuse<()>(at, "`${f.name}` calls itself, which no GPU allows")? }
+    let family = c.family(.Function(decl.to_u32()), args, f.symbol())
+    (c.meets(t, family)?, family)
+}
+
+priv fn Checker.local(c: Checker, name: str) -> Option<u64> {
+    for i in 0..c.frame.locals.len() {
+        if c.frame.locals[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Checker.declare(mut c: Checker, t: Tree, name: str, type: Type, at: At) fails { Refusal } {
+    if name.contains("__") { refuse<()>(at, "`$name` holds a double underscore, which Metal reserves")? }
+    if c.local(name) is .Some(_) { refuse<()>(at, "`$name` is already declared here")? }
+    if !(type is .Lanes { .. } | .Matrix(_) | .Record(_) | .Array { .. }) { refuse<()>(at, "`$name` cannot hold ${type.show(c.unit)}")? }
+    c.frame.locals.push(Local { name: name.clone(), type, origin: .Value })
+}
+
+priv fn Checker.value(mut c: Checker, t: Tree, e: u64) -> Type fails { Refusal } {
+    let (type, sense) = c.meaning(t, e)?
+    c.frame.marks.types[e - c.frame.marks.first] = type
+    if sense != .Plain { c.frame.marks.senses[e - c.frame.marks.first] = sense }
+    type
+}
+
+priv fn Checker.flat(mut c: Checker, t: Tree, e: u64, mut kept: Vec<u64>) {
+    match t.nodes[e] {
+        .Block(steps) => for step in steps {
+            c.flat(t, step, mut kept)
+            if kept.len() > 0 && t.nodes[kept[kept.len() - 1]] is .Return(_) { break }
+        }
+        .If { cond, yes, no } => match c.settled(t, cond) {
+            .Some(true) => c.flat(t, yes, mut kept)
+            .Some(false) => if no is .Some(other) { c.flat(t, other, mut kept) }
+            .None => kept.push(e)
+        }
+        _ => kept.push(e)
+    }
+}
+
+priv fn Checker.kept(mut c: Checker, t: Tree, e: u64, move kept: Vec<u64>) -> (Type, Sense) fails { Refusal } {
+    let outer = c.frame.locals.len()
+    let type: Type = .Unit
+    for step in kept { type = c.value(t, step)? }
+    c.frame.locals.truncate(outer)
+    if !(t.nodes[e] is .Block(steps) && steps == kept) { c.cut(e, .Block(kept)) }
+    (type, .Plain)
+}
+
+priv fn Unit.is_loose(u: Unit, t: Tree, m: Marks, e: u64) -> bool {
+    match t.nodes[e] {
+        .Float(_) => true
+        .Minus(inner) => u.is_loose(t, m, inner)
+        .Binary { left, right, .. } => u.is_loose(t, m, left) && u.is_loose(t, m, right)
+        .Name(_) | .Field { .. } => if m.sense(e) is .Const(k) { u.is_loose(t, u.piece(k).marks, u.value_of(t, k)) } else { false }
+        .Call { base, args, .. } => {
+            let .Word(w) = m.sense(e) else { return false }
+            let bare = if base is .Some(b) { m.type(b) == .Unit || u.is_loose(t, m, b) } else { true }
+            bare && WORDS[w].softens() && args.all({ a => u.is_loose(t, m, a) })
+        }
+        _ => false
+    }
+}
+
+fn Unit.is_soft(u: Unit, t: Tree, m: Marks, meeting: Vec<u64>) -> bool {
+    meeting.any({ e => m.type(e).is_soft() }) && meeting.all({ e => !m.type(e).floats() || m.type(e).is_soft() || u.is_loose(t, m, e) })
+}
+
+priv fn Checker.wants(mut c: Checker, t: Tree, e: u64, wanted: Type) fails { Refusal } {
+    let found = c.value(t, e)?
+    if found == wanted || found == wanted.when(true) || found == wanted.when(false) && c.unit.is_loose(t, c.frame.marks, e) { return }
+    c.differs(t, e, wanted, found)?
+}
+
+priv fn Checker.differs(c: Checker, t: Tree, e: u64, wanted: Type, found: Type) fails { Refusal } {
+    if wanted is .Packed { lane: .F32 | .Half, width } && found is .Array { .. } && (width == 3 || width == 4) {
+        let values = if width == 3 { "x, y, z" } else { "x, y, z, w" }
+        refuse<()>(t.places[e], "An array literal cannot make a packed ${wanted.show(c.unit)} in a shader. Write `shade.pack$width(shade.vec$width($values))`")?
+    }
+    refuse<()>(t.places[e], "expected ${wanted.show(c.unit)}, found ${found.show(c.unit)}${shorter(wanted, found)}")?
+}
+
+priv fn Checker.meaning(mut c: Checker, t: Tree, e: u64) -> (Type, Sense) fails { Refusal } {
+    let at = t.places[e]
+    match t.nodes[e] {
+        .Float(_) => (F1, .Plain)
+        .Int(_) => (U1, .Plain)
+        .Truth(_) => (TRUTH, .Plain)
+        .Name(name) => {
+            if c.local(name) is .Some(i) {
+                let sense: Sense = match c.frame.locals[i].origin {
+                    .Input(n) => .Input(n)
+                    .Running => .Running
+                    _ => .Plain
+                }
+                return (c.frame.locals[i].type, sense)
+            }
+            let k = t.find_const(c.frame.space, name) ?? refuse<u64>(at, "nothing here is called `$name`")?
+            c.constant(t, k)?
+        }
+        .Field { base, name } => {
+            if c.outside(t, e) is .Some(path) {
+                let k = t.find_const(c.frame.space, path) ?? refuse<u64>(at, "nothing here is called `$path`")?
+                return c.constant(t, k)?
+            }
+            let owner = c.value(t, base)?
+            let type = c.member(owner, name, at)?
+            let .Kit(k) = owner else { return (type, .Plain) }
+            let port = c.unit.records[k].fields[c.unit.place(owner, name)].port
+            c.uses(.Read(port))
+            (type, if c.unit.made == .Library { Sense.Plain } else { .Input(port) })
+        }
+        .Call { base, name, args } => c.call(t, base, name, args, at)?
+        .Index { base, index } => {
+            let owner = c.value(t, base)?
+            c.wants(t, index, U1)?
+            if c.frame.marks.sense(base) is .Input(n) && c.frame.marks.sense(index) != .Running { c.uses(.List(n)) }
+            if !(c.frame.marks.node(t, index) is .Int(_)) { c.uses(.Fetches) }
+            let type: Type = match owner {
+                .Array { element, .. } => c.unit.nested[element]
+                .Slice { element, .. } => c.unit.nested[element]
+                .Packed { lane: .F32 | .Half, .. } => F1.when(owner.is_soft())
+                .Packed { lane: .U32, .. } => U1
+                _ => refuse<Type>(at, "${owner.show(c.unit)} has no elements")?
+            }
+            (type, .Plain)
+        }
+        .Minus(inner) => {
+            let type = c.value(t, inner)?
+            if !(type is .Lanes { lane: .F32 | .Half, .. }) { refuse<()>(at, "a shader negates floats, not ${type.show(c.unit)}")? }
+            (type, .Plain)
+        }
+        .Not(inner) => {
+            c.wants(t, inner, TRUTH)?
+            (TRUTH, .Plain)
+        }
+        .Binary { op, left, right } => (c.binary(t, op, left, right, at)?, .Plain)
+        .If { cond, yes, no } => {
+            if c.settled(t, cond) is .Some(holds) {
+                let kept: Vec<u64> = []
+                if holds { c.flat(t, yes, mut kept) } else if no is .Some(other) { c.flat(t, other, mut kept) }
+                return c.kept(t, e, kept)?
+            }
+            c.wants(t, cond, TRUTH)?
+            let one = c.value(t, yes)?
+            let .Some(other) = no else { return (.Unit, .Plain) }
+            let two = c.value(t, other)?
+            (if one == two { one } else { Type.Unit }, .Plain)
+        }
+        .Block(steps) => {
+            let kept: Vec<u64> = []
+            if c.unit.made == .Whole { kept.append_copy(steps) } else { c.flat(t, e, mut kept) }
+            c.kept(t, e, kept)?
+        }
+        .Make { name, fields } => {
+            let decl = t.find_record(c.frame.space, name) ?? refuse<u64>(at, "no shader file declares `$name`")?
+            if t.records[decl].kit { refuse<()>(at, "`$name` is a kit, which only an entry point is given")? }
+            let r = c.record(t, decl, at)?
+            c.follows(.Record(r))
+            let worn: Vec<str> = []
+            let sided = false
+            for i in 0..c.unit.records[r].fields.len() {
+                let when = c.unit.records[r].fields[i].when
+                sided = sided || when != ALWAYS
+                if c.asks(when) { worn.push(c.unit.records[r].fields[i].name.clone()) }
+            }
+            let kept = [given.clone() for given in fields if worn.contains(given.name) || !c.unit.records[r].fields.any({ field => field.name == given.name })]
+            if kept.len() != worn.len() { refuse<()>(at, "`$name` needs a value for every field")? }
+            for f in kept {
+                let wanted = c.member(.Record(r), f.name, t.places[f.value])?
+                let found = c.value(t, f.value)?
+                if found.when(wanted.is_soft()) != wanted { c.differs(t, f.value, wanted, found)? }
+            }
+            if sided && kept.len() < fields.len() { c.cut(e, .Make { name: name.clone(), fields: kept }) }
+            (.Record(r), .Plain)
+        }
+        .List(items) => {
+            if items.len() == 0 { refuse<()>(at, "a shader array holds at least one value")? }
+            let first = c.value(t, items[0])?
+            for i in 1..items.len() { c.wants(t, items[i], first)? }
+            (.Array { element: c.nest(first), length: items.len().to_u32() }, .Plain)
+        }
+        .Fill { value, length } => {
+            if length == 0 { refuse<()>(at, "a shader array holds at least one value")? }
+            if !(t.nodes[value] is .Int(_) | .Float(_)) { refuse<()>(at, "a shader array is filled with a literal number")? }
+            let first = c.value(t, value)?
+            (.Array { element: c.nest(first), length }, .Plain)
+        }
+        .Let { name, value } => {
+            let type = c.value(t, value)?
+            c.declare(t, name, type, at)?
+            (.Unit, .Plain)
+        }
+        .Assign { op, place, value } => {
+            let wanted = c.value(t, place)?
+            c.writable(t, place)?
+            if op is .Some(o) {
+                let gives = c.binary(t, o, place, value, at)?
+                if gives != wanted { refuse<()>(at, "this turns ${wanted.show(c.unit)} into ${gives.show(c.unit)}")? }
+            } else {
+                c.wants(t, value, wanted)?
+            }
+            (.Unit, .Plain)
+        }
+        .For { name, from, to, body } => {
+            c.wants(t, from, U1)?
+            c.wants(t, to, U1)?
+            c.declare(t, name, U1, at)?
+            c.frame.turns += 1
+            c.value(t, body)?
+            c.frame.turns -= 1
+            c.frame.locals.truncate(c.frame.locals.len() - 1)
+            (.Unit, .Plain)
+        }
+        .Break => {
+            if c.frame.turns == 0 { refuse<()>(at, "`break` ends a loop, and none runs here")? }
+            (.Unit, .Plain)
+        }
+        .While { cond, body } => {
+            c.wants(t, cond, TRUTH)?
+            c.frame.turns += 1
+            c.value(t, body)?
+            c.frame.turns -= 1
+            (.Unit, .Plain)
+        }
+        .Return(value) => {
+            let type = c.value(t, value)?
+            c.frame.result = .Some(type.beside(c.frame.result ?? type) ?? refuse<Type>(at, "expected ${(c.frame.result ?? type).show(c.unit)}, found ${type.show(c.unit)}")?)
+            (.Unit, .Plain)
+        }
+    }
+}
+
+priv fn Checker.outside(c: Checker, t: Tree, e: u64) -> Option<str> {
+    let .Some(path) = path_of(t.nodes, e) else { return .None }
+    let root = path[0..path.find(".") ?? path.len()]
+    if c.local(root) is .Some(_) || t.find_const(c.frame.space, root) is .Some(_) { .None } else { .Some(path) }
+}
+
+priv fn Checker.writable(c: Checker, t: Tree, place: u64) fails { Refusal } {
+    match t.nodes[place] {
+        .Name(name) => {
+            if c.local(name) is .Some(i) && c.frame.locals[i].origin == .Value { return }
+            refuse<()>(t.places[place], "`$name` cannot be assigned")?
+        }
+        .Index { base, .. } => {
+            let is_ours = match c.frame.marks.type(base) {
+                .Slice { writable, .. } => writable
+                .Array { .. } => t.nodes[base] is .Name(name) && c.local(name) is .Some(i) && c.frame.locals[i].origin == .Value
+                _ => false
+            }
+            if !is_ours { refuse<()>(t.places[place], "only a `mut` slice or a local array can be written")? }
+        }
+        _ => refuse<()>(t.places[place], "only a local or an element of a `mut` slice or of a local array can be assigned")?
+    }
+}
+
+priv fn Checker.member(mut c: Checker, owner: Type, name: str, at: At) -> Type fails { Refusal } {
+    if owner is .Matrix(n) && column(name) is .Some(i) && i < n { return .Lanes { lane: .F32, width: n } }
+    let .Record(r) | .Kit(r) = owner else { return refuse<Type>(at, "${owner.show(c.unit)} has no field `$name`")? }
+    let place = c.unit.place(owner, name)
+    if place.to_u64() < c.unit.records[r].fields.len() && !c.asks(c.unit.records[r].fields[place].when) { refuse<()>(at, "`${c.unit.records[r].name}` has no field `$name`")? }
+    let record = c.unit.records[r]
+    for f in record.fields {
+        if f.name != name { continue }
+        if f.sealed && !record.kit && c.frame.space != record.space { refuse<()>(at, "`$name` of `${record.name}` is private. Only the functions of `${record.space}` make a `${record.name}` or read it")? }
+        return f.type
+    }
+    refuse<Type>(at, "`${record.name}` has no field `$name`")?
+}
+
+priv fn column(name: str) -> Option<u32> {
+    match name {
+        "x" => .Some(0)
+        "y" => .Some(1)
+        "z" => .Some(2)
+        "w" => .Some(3)
+        _ => .None
+    }
+}
+
+priv fn fits(taken: str, width: u32) -> bool {
+    for i in 0..taken.len() {
+        if column(taken[i..i + 1]) is .Some(lane) && lane < width { continue }
+        return false
+    }
+    taken.len() > 0
+}
+
+fn Tree.taken(t: Tree, name: str, args: Vec<u64>) -> str {
+    if name == "lane" && args.len() == 1 && t.nodes[args[0]] is .Int(n) && n < 4 { "xyzw"[n..n + 1].clone() } else { name.clone() }
+}
+
+priv fn compares(op: Op) -> bool { op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne }
+
+priv fn whole(op: Op) -> bool { op is .Shl | .Shr | .BitAnd | .BitOr | .BitXor | .Rem }
+
+priv fn Checker.binary(mut c: Checker, t: Tree, op: Op, left: u64, right: u64, at: At) -> Type fails { Refusal } {
+    let a = c.value(t, left)?
+    let b = c.value(t, right)?
+    let soft = c.unit.is_soft(t, c.frame.marks, [left, right])
+    let fits = a.when(false) is .Lanes { lane: one, width: wide } && b.when(false) is .Lanes { lane: two, width: narrow } && one == two && (wide == narrow || wide == 1 || narrow == 1)
+    let .Lanes { lane, width } = a.when(soft) else { return refuse<Type>(at, "${a.show(c.unit)} takes no operator: call a method")? }
+    let .Lanes { width: other, .. } = b else { return refuse<Type>(at, "${b.show(c.unit)} takes no operator: call a method")? }
+    let logical = op is .And | .Or
+    if !fits || logical && (lane != .Bool || width != 1) || !logical && !compares(op) && lane == .Bool || whole(op) && a.floats() {
+        refuse<()>(at, "${a.show(c.unit)} and ${b.show(c.unit)} do not meet in this operator${shorter(a, b)}")?
+    }
+    .Lanes { lane: if compares(op) { Lane.Bool } else { lane }, width: if width > other { width } else { other } }
+}
+
+priv fn Checker.call(mut c: Checker, t: Tree, base: Option<u64>, name: str, args: Vec<u64>, at: At) -> (Type, Sense) fails { Refusal } {
+    let path: Option<str> = if base is .Some(b) { c.outside(t, b) } else { .Some("") }
+    if path is .Some(space) {
+        let full = if space == "" { name.clone() } else { "$space.$name" }
+        if t.find_fn(c.frame.space, full) is .Some(decl) { return c.apply(t, decl, args, at)? }
+        if word_for(full, .None) is .Some(w) {
+            let type = c.speak(t, w, .Unit, args, args, at)?
+            if full == USES { let _ = c.unit.part(t, c.frame.marks, args[0])? }
+            return (type, .Word(w.to_u32()))
+        }
+        if args.len() == 0 || !full.starts_with("shade.") { return refuse<(Type, Sense)>(at, "a shader cannot call `$full`")? }
+        let owner = c.value(t, args[0])?
+        return c.method(t, full, name, owner, args, args[1..args.len()].to_vec(), at)?
+    }
+    let .Some(receiver) = base else { return refuse<(Type, Sense)>(at, "a shader cannot call `$name`")? }
+    let owner = c.value(t, receiver)?
+    if owner is .Record(r) {
+        let method = "${c.unit.records[r].name}.$name"
+        let decl = t.find_fn(t.records[c.unit.records[r].decl].space, method) ?? refuse<u64>(at, "no shader file declares `$method`")?
+        let given: Vec<u64> = [receiver]
+        given.append_copy(args)
+        return c.apply(t, decl, given, at)?
+    }
+    let given: Vec<u64> = [receiver]
+    given.append_copy(args)
+    c.method(t, name, t.taken(name, args), owner, given, args, at)?
+}
+
+priv fn Checker.method(mut c: Checker, t: Tree, name: str, taken: str, owner: Type, given: Vec<u64>, args: Vec<u64>, at: At) -> (Type, Sense) fails { Refusal } {
+    if owner is .Lanes { lane, width } && fits(taken, width) { return (.Lanes { lane, width: taken.len().to_u32() }, .Swizzle) }
+    let w = word_for(name, .Some(owner.when(false))) ?? refuse<u64>(at, c.unknown(name, owner))?
+    (c.speak(t, w, owner.when(false), given, args, at)?, .Word(w.to_u32()))
+}
+
+priv fn Checker.unknown(c: Checker, name: str, owner: Type) -> str {
+    if owner.when(false) == F4 && word_for(name, .Some(F3)) is .Some(_) { return "`$name` takes f32x3, found f32x4${shorter(F3, F4)}" }
+    "a shader cannot call `$name` on ${owner.show(c.unit)}"
+}
+
+priv fn shorter(a: Type, b: Type) -> str {
+    let (one, two) = (a.when(false), b.when(false))
+    if one == F3 && two == F4 || one == F4 && two == F3 { ". `shade.xyz` takes the first three of four" } else { "" }
+}
+
+priv fn within(t: Tree, name: str, at: At, inner: Refusal) -> Refusal {
+    if inner.at.file == at.file { return Refusal { at: inner.at, message: inner.message.clone() } }
+    Refusal { at, message: "in `$name`, ${locate(t.files, inner).text()}" }
+}
+
+priv fn Checker.apply(mut c: Checker, t: Tree, decl: u64, args: Vec<u64>, at: At) -> (Type, Sense) fails { Refusal } {
+    let f = t.fns[decl]
+    if args.len() != f.params.len() { refuse<()>(at, "`${f.name}` takes ${f.params.len()} values")? }
+    let given: Vec<Local> = []
+    for i in 0..args.len() {
+        let type = c.value(t, args[i])?
+        given.push(Local { name: f.params[i].name.clone(), type, origin: c.origin(t, args[i], type) })
+    }
+    let (type, family) = c.calls(t, decl, given, at) catch { Refusal { at: inner, message } => fail within(t, f.name, at, Refusal { at: inner, message }) }
+    (type, .Body(family))
+}
+
+priv fn Checker.origin(c: Checker, t: Tree, e: u64, type: Type) -> Origin {
+    if t.nodes[e] is .Name(name) && c.local(name) is .Some(i) { return c.frame.locals[i].origin }
+    if c.frame.marks.sense(e) is .Input(port) { return .Input(port) }
+    if type is .Sampler || t.nodes[e] is .Field { base, .. } && c.frame.marks.type(base) is .Kit(_) { .Bound } else { .Value }
+}
+
+priv fn Checker.speak(mut c: Checker, t: Tree, w: u64, owner: Type, given: Vec<u64>, args: Vec<u64>, at: At) -> Type fails { Refusal } {
+    let word = WORDS[w]
+    if c.telling[w] { c.uses(.Says(w.to_u32())) }
+    if word.name == "read" { c.uses(.Fetches) }
+    if args.len() != word.count { refuse<()>(at, "`${word.name}` takes ${word.count} values")? }
+    for i in 0..args.len() {
+        let wanted = match word.takes[i] {
+            .Same => owner
+            .Each => F1
+            .Is(type) => type
+        }
+        c.wants(t, args[i], wanted)?
+    }
+    if word.name == "lit" && c.frame.marks.sense(args[0]) is .Input(port) { c.uses(.Compares(port)) }
+    let soft = word.softens() && c.unit.is_soft(t, c.frame.marks, given)
+    match word.gives {
+        .Same => owner.when(soft)
+        .Is(type) => type.when(soft)
+        .Lane(lane) => if owner is .Lanes { width, .. } { .Lanes { lane: if c.unit.made != .Library { lane.when(false) } else { lane }, width } } else { owner }
+        .Packed(width) => .Packed { lane: Lane.F32.when(soft), width }
+    }
+}

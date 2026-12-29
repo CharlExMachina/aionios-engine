@@ -1,0 +1,174 @@
+namespace aion.gpu.mac
+
+const LEFT_MOUSE_DOWN: u64 = 1
+const LEFT_MOUSE_UP: u64 = 2
+const RIGHT_MOUSE_DOWN: u64 = 3
+const RIGHT_MOUSE_UP: u64 = 4
+const MOUSE_MOVED: u64 = 5
+const LEFT_MOUSE_DRAGGED: u64 = 6
+const RIGHT_MOUSE_DRAGGED: u64 = 7
+const KEY_DOWN: u64 = 10
+const KEY_UP: u64 = 11
+const FLAGS_CHANGED: u64 = 12
+const SCROLL_WHEEL: u64 = 22
+const OTHER_MOUSE_DOWN: u64 = 25
+const OTHER_MOUSE_UP: u64 = 26
+const OTHER_MOUSE_DRAGGED: u64 = 27
+const NOTCH_POINTS: f64 = 100.0
+
+fn is_player_control(window: Window, event: aion.core.engine.present.WindowEvent) -> bool needs { Kit } {
+    let listener = window.listener.borrow()
+    if listener.cell(ATTACHED).get() == 0 { return false }
+    if event is .Key { key, down, repeat, .. } && key == aion.core.engine.present.TOGGLE_KEY {
+        if down && !repeat { listener.cell(TOGGLED).set(1 - listener.cell(TOGGLED).get()) }
+        return true
+    }
+    false
+}
+
+fn typed_key(
+    window: Window,
+    event: aion.objc.Ref<NsEvent>,
+    down: bool,
+    emit: |move aion.core.engine.present.Timed<aion.core.engine.present.WindowEvent>| -> (),
+) needs { Kit } {
+    let typed = key_event(event, down)
+    if is_player_control(window, typed) || typed is .Fullscreen && AppKit.is_repeat(event).yes() { return }
+    emit(aion.core.engine.present.Timed { event: typed, at_us: micros(AppKit.timestamp(event)) })
+}
+
+fn shortcut(flags: u64, text: str) -> Option<aion.core.engine.present.WindowEvent> {
+    match text {
+        "q" | "w" if flags & COMMAND != 0 => .Some(.Quit)
+        "f" if flags & COMMAND != 0 && flags & CONTROL != 0 => .Some(.Fullscreen)
+        _ => .None
+    }
+}
+
+fn spelled(characters: Option<aion.objc.Ref<aion.objc.NsString>>) -> str needs { aion.objc.Strings } {
+    if characters is .Some(text) { aion.objc.text_of(text) } else { "" }
+}
+
+fn key_event(event: aion.objc.Ref<NsEvent>, down: bool) -> aion.core.engine.present.WindowEvent needs { AppKit, aion.objc.Strings } {
+    let flags = AppKit.modifier_flags(event)
+    if down && shortcut(flags, spelled(AppKit.plain_characters(event))) is .Some(asked) { return asked }
+    let code = AppKit.key_code(event)
+    .Key {
+        key: key_at(code) ?? .Unidentified
+        native: code.to_u32()
+        down
+        repeat: down && AppKit.is_repeat(event).yes()
+        text: if flags & (COMMAND | CONTROL) == 0 { spelled(AppKit.characters(event)) } else { "" }
+    }
+}
+
+fn pointer_event(
+    window: Window,
+    event: aion.objc.Ref<NsEvent>,
+    phase: aion.input.engine.PointerPhase,
+) -> aion.core.engine.present.WindowEvent needs { Kit } {
+    let at = AppKit.location(event)
+    let (_, height) = window.points()
+    .Pointer { x: at.x, y: height - at.y, phase }
+}
+
+fn is_over(window: Window, event: aion.objc.Ref<NsEvent>) -> bool needs { Kit } {
+    let (at, (width, height)) = (AppKit.location(event), window.points())
+    at.x >= 0.0 && at.y >= 0.0 && at.x < width && at.y < height
+}
+
+fn Window.mouse_look(mut window: Window, enabled: bool) needs { AppKit, aion.gpu.metal.Warnings } {
+    window.mouse_look = enabled
+    if !enabled { window.unlock() }
+}
+
+fn Window.unlock(mut window: Window) needs { AppKit, aion.gpu.metal.Warnings } {
+    if !window.locked { return }
+    if AppKit.associate_mouse(1) != 0 { aion.gpu.metal.Warnings.tell("macOS could not restore the mouse connection.") }
+    AppKit.show_cursor(AppKit.cursor_class())
+    window.locked = false
+}
+
+fn Window.lock(mut window: Window, event: aion.objc.Ref<NsEvent>) needs { Kit } {
+    if !window.mouse_look || window.locked || !window.focused() || !is_over(window, event) { return }
+    if AppKit.associate_mouse(0) != 0 { aion.gpu.metal.Warnings.tell("macOS declined pointer lock."); return }
+    AppKit.hide_cursor(AppKit.cursor_class())
+    window.locked = true
+}
+
+fn focus_change(mut window: Window, emit: |move aion.core.engine.present.Timed<aion.core.engine.present.WindowEvent>| -> ()) needs { Kit } {
+    let focused = window.focused()
+    if focused == window.focused { return }
+    window.focused = focused
+    if !focused {
+        window.unlock()
+        window.modifiers = Modifiers.released()
+    }
+    emit(aion.core.engine.present.Timed { event: .Focus(focused), at_us: host_time_us() })
+}
+
+fn translate(
+    mut window: Window,
+    event: aion.objc.Ref<NsEvent>,
+    emit: |move aion.core.engine.present.Timed<aion.core.engine.present.WindowEvent>| -> (),
+) -> bool needs { Kit } {
+    let at_us = micros(AppKit.timestamp(event))
+    let kind = AppKit.event_type(event)
+    if window.locked && kind is MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED {
+        let dx = AppKit.delta_x(event).to_f32()
+        let dy = AppKit.delta_y(event).to_f32()
+        if dx != 0.0 || dy != 0.0 { emit(aion.core.engine.present.Timed { event: .MouseMotion { dx, dy }, at_us }) }
+        return true
+    }
+    match kind {
+        KEY_DOWN => {
+            if key_at(AppKit.key_code(event)) == .Some(.Escape) { window.unlock() }
+            if !Typing.key(mut window, event, emit) { typed_key(window, event, true, emit) }
+            return true
+        }
+        KEY_UP => { typed_key(window, event, false, emit); return true }
+        FLAGS_CHANGED => {
+            window.modifiers.flags_changed(AppKit.key_code(event), AppKit.modifier_flags(event)) { edge =>
+                emit(aion.core.engine.present.Timed { event: edge.event(), at_us })
+            }
+        }
+        LEFT_MOUSE_DOWN => {
+            window.lock(event)
+            emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Down(.Primary)), at_us })
+        }
+        MOUSE_MOVED => emit(aion.core.engine.present.Timed { event: pointer_event(window, event, if is_over(window, event) { .Move } else { .Gone }), at_us })
+        RIGHT_MOUSE_DOWN => emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Down(.Secondary)), at_us })
+        RIGHT_MOUSE_UP => emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Up(.Secondary)), at_us })
+        OTHER_MOUSE_DOWN => if AppKit.button_number(event) == 2 { emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Down(.Middle)), at_us }) }
+        OTHER_MOUSE_UP => if AppKit.button_number(event) == 2 { emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Up(.Middle)), at_us }) }
+        LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Move), at_us })
+        LEFT_MOUSE_UP => emit(aion.core.engine.present.Timed { event: pointer_event(window, event, .Up(.Primary)), at_us })
+        SCROLL_WHEEL => {
+            let notches = AppKit.scrolling_delta(event) / if AppKit.is_precise(event).yes() { NOTCH_POINTS } else { 1.0 }
+            if notches != 0.0 && is_over(window, event) { emit(aion.core.engine.present.Timed { event: .Wheel(-notches.to_f32()), at_us }) }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn drain(mut window: Window, emit: |move aion.core.engine.present.Timed<aion.core.engine.present.WindowEvent>| -> ()) needs { Kit } {
+    focus_change(mut window, emit)
+    while next_event(window, true) is .Some(event) {
+        if translate(mut window, event, emit) { continue }
+        if window.screen is .Some(screen) { AppKit.send_event(screen.app, event) }
+        focus_change(mut window, emit)
+    }
+    focus_change(mut window, emit)
+    Typing.read(mut window, emit)
+    Label.fit(window)
+    if window.quits.take() { emit(aion.core.engine.present.Timed { event: .Quit, at_us: host_time_us() }) }
+    if window.open && !window.is_open() {
+        window.open = false
+        emit(aion.core.engine.present.Timed { event: .Quit, at_us: host_time_us() })
+    }
+}
+
+fn Window.poll(mut window: Window, emit: |move aion.core.engine.present.Timed<aion.core.engine.present.WindowEvent>| -> ()) needs { Kit } {
+    aion.objc.pooled() { drain(mut window, emit) }
+}

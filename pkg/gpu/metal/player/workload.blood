@@ -1,0 +1,414 @@
+namespace aion.gpu.metal.player
+
+fn Look.arguments(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, at: u64) -> (u64, u64, u64) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+    let bytes: [u8; 12] = [0; 12]
+    look.streams[stream].read(mut gpu, at * 4, mut bytes[0..])?
+    (std.bytes.load_u32_le(bytes, 0).to_u64(), std.bytes.load_u32_le(bytes, 4).to_u64(), std.bytes.load_u32_le(bytes, 8).to_u64())
+}
+
+struct Geometry { draws: Map<u64, aion.desktop.screen.MeshDraws> = Map.new() }
+
+fn Geometry.add(mut g: Geometry, submission: u64, job: u64, mesh: u32, count: u64, calls: u64, triangles: u64) {
+    if count == 0 || calls == 0 { return }
+    let key = job << 32 | mesh.to_u64()
+    let part = g.draws.lookup(key) ?? aion.desktop.screen.MeshDraws { submission, mesh }
+    part.calls += calls
+    part.triangles += triangles
+    part.instances += count
+    g.draws.insert(key, part)
+}
+
+fn direct(part: aion.core.render.Part) -> Option<(u32, u64)> {
+    match part {
+        .Instances { mesh, instances: places } => .Some((mesh, places.count)),
+        .SkinnedInstances { mesh, instances: figures } => .Some((mesh, figures.count)),
+        .PersistentInstances { mesh, instance_indices: chosen, .. } | .AnimatedInstances { mesh, instance_indices: chosen } => .Some((mesh, chosen.count)),
+        .ProceduralInstances { mesh, count } => .Some((mesh, count)),
+        _ => .None,
+    }
+}
+
+fn Meshes.cost(meshes: Meshes, mesh: u32) -> u64 {
+    let .Some(shape) = meshes.each[mesh.to_u64()] else { return 0 }
+    meshes.indices[shape.indices].count().to_u64() / 3
+}
+
+fn stage_span(span: Option<aion.gpu.metal.Interval>) -> Option<aion.desktop.screen.GpuSpan> {
+    if span is .Some(known) { .Some(aion.desktop.screen.GpuSpan { start_ns: known.start_ns, end_ns: known.end_ns }) } else { .None }
+}
+
+fn Look.completion_step(look: Look, times: [Option<aion.gpu.metal.Interval>], i: u64, end: u64) -> Option<aion.desktop.screen.CompletionStep> {
+    let jobs = look.passes.len() * 2
+    let floor = if i < jobs { 0 } else { jobs }
+    let prior = i
+    while prior > floor {
+        prior -= 1
+        let .Some(time) = times[prior] else { continue }
+        if time.end_ns > end { return .None }
+        let elapsed_ns = end - time.end_ns
+        if i < jobs {
+            return .Some(aion.desktop.screen.CompletionStep { previous_pass: prior / 2, previous_compute: prior % 2 == 0, elapsed_ns })
+        }
+        let pass = look.mills[prior - jobs].kernel.before_pass
+        if pass != look.mills[i - jobs].kernel.before_pass { return .None }
+        return .Some(aion.desktop.screen.CompletionStep { previous_pass: pass.to_u64(), previous_compute: true, previous_kernel_index: .Some((prior - jobs).to_u32()), elapsed_ns })
+    }
+    .None
+}
+
+fn Look.timeline(look: Look, id: u64, times: [Option<aion.gpu.metal.Interval>], now: aion.desktop.screen.Workload, mut all: aion.desktop.screen.Workload) {
+    let span: u64 = 0
+    for time in times { if time is .Some(at) { span = std.num.max(span, at.end_ns) } }
+    if span == 0 { return }
+    if all.longest is .Some(prior) && span <= prior.span_ns { return }
+    let trace = aion.desktop.screen.Timeline { submission: id, span_ns: span }
+    for item in now.work { trace.work.push(aion.desktop.screen.Work { active_frames: 1, ..item.clone() }) }
+    for i in 0..times.len {
+        let .Some(time) = times[i] else { continue }
+        let mark = aion.desktop.screen.Timed { pass: i / 2, stage: if i % 2 == 0 { "compute" } else { "draw" }, start_ns: time.start_ns, end_ns: time.end_ns }
+        if i >= look.stage_times(0) / 2 {
+            let stage = i - look.stage_times(0) / 2
+            mark.pass = stage / 2
+            mark.stage = if stage % 2 == 0 { "vertex" } else { "fragment" }
+        } else if i >= look.passes.len() * 2 {
+            let kernel: view aion.core.render.Kernel = look.mills[i - look.passes.len() * 2].kernel
+            mark.pass = kernel.before_pass.to_u64()
+            mark.stage = "kernel"
+            mark.kernel_index = .Some((i - look.passes.len() * 2).to_u32())
+            mark.kernel = .Some(kernel.name.clone())
+            mark.kernel_path = .Some(aion.core.engine.kernel_path(kernel))
+        }
+        if i < look.stage_times(0) / 2 { mark.completion_step = look.completion_step(times, i, time.end_ns) }
+        trace.events.push(mark)
+    }
+    trace.in_order()
+    all.longest = .Some(trace)
+}
+
+fn Mold.vertex_path(m: Mold) -> str { "${m.home}.${m.cut.vertex}" }
+
+fn Mold.fragment_path(m: Mold) -> str { "${m.fragments}.${m.cut.fragment}" }
+
+fn Mold.work(m: Mold, mut now: aion.desktop.screen.Workload, pass: u64) -> u64 {
+    if m.cut.fragment.is_empty() { return now.job(pass, m.cut.vertex, m.vertex_path()) }
+    now.job(pass, "${m.cut.vertex} ${m.cut.fragment}", "${m.vertex_path()} ${m.fragment_path()}")
+}
+
+fn Look.bindings(look: Look, stream: u32) -> Vec<str> {
+    let names: Vec<str> = []
+    for mill in look.mills {
+        for lane in mill.kernel.read_buffers { if lane.buffer == stream && !names.contains(lane.name) { names.push(lane.name.clone()) } }
+        for lane in mill.kernel.write_buffers { if lane.buffer == stream && !names.contains(lane.name) { names.push(lane.name.clone()) } }
+    }
+    names
+}
+
+fn Look.target_memory(look: Look, i: u64) -> aion.desktop.screen.TargetMemory needs { aion.gpu.metal.Live } {
+    let target = i.to_u32()
+    let texture: view aion.gpu.metal.Texture = look.easel.pictures[i]
+    let shape = texture.shape()
+    let passes: Vec<u32> = []
+    let writers: Vec<str> = []
+    let writer_paths: Vec<str> = []
+    for k in 0..look.passes.len() {
+        let pass = look.passes[k]
+        if pass.target == .RenderTarget(target) || pass.depth_target == .Some(target) || pass.motion_target == .Some(target) { passes.push(k.to_u32()) }
+    }
+    for k in 0..look.brushes.len() {
+        if !passes.contains(look.brushes[k].pass.to_u32()) { continue }
+        let cut: view Cut = look.molds[k].cut
+        let name: view str = if cut.fragment.is_empty() { cut.vertex } else { cut.fragment }
+        if !writers.contains(name) { writers.push(name.to_owned()) }
+        let path = if cut.fragment.is_empty() { look.molds[k].vertex_path() } else { look.molds[k].fragment_path() }
+        if !writer_paths.contains(path) { writer_paths.push(path) }
+    }
+    for mill in look.mills {
+        if !mill.kernel.storage_textures.any({ c => c.render_target == target }) { continue }
+        if !writers.contains(mill.kernel.name) { writers.push(mill.kernel.name.clone()) }
+        let path = aion.core.engine.kernel_path(mill.kernel)
+        if !writer_paths.contains(path) { writer_paths.push(path) }
+    }
+    let previous = if look.pictures[i].keeps_previous_frame { look.easel.before[look.behind(i)].allocated_bytes() } else { 0 }
+    aion.desktop.screen.TargetMemory { target, width: shape.width, height: shape.height, format: shape.format.name().clone(), mip_levels: shape.mips, allocated_bytes: texture.allocated_bytes(), previous_frame_bytes: previous, passes, writers, writer_paths }
+}
+
+fn Raised.allocated_bytes(raised: Raised) -> u64 needs { aion.gpu.metal.Live } {
+    raised.crowd.allocated_bytes() + raised.tints.allocated_bytes()
+}
+
+fn Rays.allocated_bytes(rays: Rays) -> u64 needs { aion.gpu.metal.Live } {
+    let total: u64 = 0
+    for i in 0..rays.bodies.len_linear() { total += rays.bodies[i].solid.allocated_bytes() }
+    for i in 0..rays.stands.len_linear() { total += rays.stands[i].allocated_bytes() }
+    for i in 0..rays.strays.len_linear() { total += rays.strays[i].allocated_bytes() }
+    for i in 0..rays.jobs.len_linear() {
+        let job: view Job = rays.jobs[i]
+        for k in 0..job.raised.len_linear() { total += job.raised[k].allocated_bytes() }
+    }
+    let troop: view Troop = rays.troop
+    for i in 0..troop.crews.len_linear() {
+        let crew: view Crew = troop.crews[i]
+        for j in 0..crew.limbs.len_linear() { total += crew.limbs[j].allocated_bytes() }
+    }
+    for i in 0..troop.postures.len_linear() { total += troop.postures[i].limb.allocated_bytes() }
+    total
+}
+
+fn SceneResources.memory(r: SceneResources, gpu: aion.gpu.metal.Gpu, id: u64, mut w: aion.desktop.screen.Workload) needs { aion.gpu.metal.Live } {
+    let bytes = gpu.allocated_bytes()
+    if w.peak_device_memory is .Some(peak) && peak.allocated_bytes >= bytes { return }
+    let peak = aion.desktop.screen.DeviceMemory { submission: id, allocated_bytes: bytes }
+    let look: view Look = r.look[0]
+    let meshes: view Meshes = r.stock.meshes
+    for i in 0..r.stock.textures.each.len_linear() { peak.texture_bytes += r.stock.textures.each[i].allocated_bytes() }
+    for i in 0..meshes.stores.len_linear() {
+        let store: view Store = meshes.stores[i]
+        peak.vertex_bytes += store.points.allocated_bytes() + store.weights.allocated_bytes()
+    }
+    for i in 0..meshes.live.len_linear() { peak.vertex_bytes += meshes.live[i].allocated_bytes() }
+    for i in 0..r.poses.len_linear() { peak.vertex_bytes += r.poses[i].allocated_bytes() }
+    for i in 0..meshes.indices.len_linear() { peak.index_bytes += meshes.indices[i].allocated_bytes() }
+    for i in 0..look.nets.len_linear() { peak.index_bytes += look.nets[i].allocated_bytes() }
+    for i in 0..r.stock.rays.len_linear() { peak.acceleration_structure_bytes += r.stock.rays[i].allocated_bytes() }
+    for i in 0..look.streams.len_linear() {
+        let buffer: view aion.gpu.metal.Buffer<u32> = look.streams[i]
+        peak.streams.push(aion.desktop.screen.StreamMemory { stream: i.to_u32(), bindings: look.bindings(i.to_u32()), buffer_bytes: buffer.bytes(), allocated_bytes: buffer.allocated_bytes() })
+    }
+    for i in 0..look.pictures.len() { peak.targets.push(look.target_memory(i)) }
+    w.peak_device_memory = .Some(move peak)
+}
+
+fn Look.storage(look: Look, frame: aion.core.Frame, id: u64, mut w: aion.desktop.screen.Workload) {
+    for (stream, words) in frame.engine.rooms {
+        let at = w.dynamic_streams.find_index({ r => r.stream == stream }) ?? w.dynamic_streams.len()
+        if at == w.dynamic_streams.len() {
+            w.dynamic_streams.push(aion.desktop.screen.DynamicStream { stream, bindings: look.bindings(stream), peak_submission: id })
+        }
+        let bytes = words * 4
+        if w.dynamic_streams[at].frames == 0 || w.dynamic_streams[at].peak_requested_bytes < bytes {
+            w.dynamic_streams[at].peak_requested_bytes = bytes
+            w.dynamic_streams[at].buffer_bytes_at_peak = look.streams[stream.to_u64()].bytes()
+            w.dynamic_streams[at].peak_submission = id
+        }
+        w.dynamic_streams[at].frames += 1
+    }
+}
+
+fn SceneResources.workload(r: SceneResources, mut gpu: aion.gpu.metal.Gpu, frame: aion.core.Frame, id: u64, mut w: aion.desktop.screen.Workload) needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+    if r.look.is_empty() { fail aion.gpu.metal.Error { text: "Workload counters need a render graph" } }
+    let look: view Look = r.look[0]
+    let meshes: view Meshes = r.stock.meshes
+    let spans = gpu.intervals()?
+    r.memory(gpu, id, mut w)
+    look.storage(frame, id, mut w)
+    let now = aion.desktop.screen.Workload {}
+    for launch in frame.engine.launches {
+        let kernel: view aion.core.render.Kernel = look.mills[launch.kernel.to_u64()].kernel
+        let job = now.job(kernel.before_pass.to_u64(), kernel.name, aion.core.engine.kernel_path(kernel), .Some(launch.kernel))
+        if launch.mesh is .Some(mesh) { now.work[job].bindings.push(aion.desktop.screen.BoundMesh { submission: id, mesh }) }
+        let (wide, high) = aion.core.engine.threads(kernel, launch.grid, look.pictures, look.easel.size)
+        let count = wide.to_u64() * high.to_u64()
+        if launch.grid is .Indirect(a) {
+            let (x, y, z) = look.arguments(mut gpu, a.buffer.to_u64(), a.first_word.to_u64())?
+            count *= x * y * z
+        }
+        now.work[job].calls += 1
+        now.work[job].threads += count
+        for queue in kernel.engine.queue_counters {
+            if now.work[job].queues_at_end.any({ entry => entry.name == queue.name }) { continue }
+            let stream: view aion.gpu.metal.Buffer<u32> = look.streams[queue.buffer.to_u64()]
+            let slots = queue.slots.to_u64()
+            let start = queue.first_word.to_u64() * 4
+            if start + slots * 4 > stream.bytes() { fail aion.gpu.metal.Error { text: "Queue ${queue.name} extends beyond buffer ${queue.buffer}" } }
+            let words: Vec<u8> = Vec.filled(slots * 4, 0)
+            stream.read(mut gpu, start, mut words[0..])?
+            now.work[job].queues_at_end.push(aion.desktop.screen.Occupancy.of(queue, words))
+        }
+    }
+    let dispatches = now.work.len()
+    let lamps: Map<(u64, aion.core.render.Tile), u64> = Map.new()
+    for face in frame.engine.shadow_faces {
+        let pass = look.brush(frame.engine.draws[face.first_draw]).pass
+        lamps.insert((pass, face.tile), now.lamp_faces.len())
+        now.lamp_faces.push(aion.desktop.screen.LampFace {
+            lamp: face.lamp
+            face: face.face
+            pass
+            side: face.tile.width
+            moved_frames: if face.moved { 1 } else { 0 }
+            peak_submission: id
+        })
+    }
+    let faces = Geometry {}
+    let tiles: Set<(u64, aion.core.render.Tile)> = Set.new()
+    let geometry = Geometry {}
+    let indirect = Geometry {}
+    let fallback = 0u64
+    for draw in frame.engine.draws {
+        let paint = look.fits.paint(draw)
+        let brush: view Brush = look.brushes[paint]
+        let job = look.molds[paint].work(mut now, brush.pass)
+        let (calls, culled) = (1u64, 0u64)
+        let own = direct(draw.part)
+        let triangles = 0u64
+        if own is .Some((mesh, count)) {
+            let total = meshes.cost(mesh) * count
+            let ranges = 0u64
+            let clipped = look.outline.shadow_ranges(frame, draw) { _first, corners =>
+                ranges += 1
+                triangles += corners.to_u64() / 3
+            }
+            if clipped {
+                calls = ranges
+                culled = total - triangles
+            } else { triangles = total }
+            geometry.add(id, job, mesh, count, calls, triangles)
+        }
+        now.work[job].calls += calls
+        now.work[job].culled_triangles += culled
+        let shadow: Option<u64> = .None
+        if draw.tile is .Some(tile) {
+            shadow = lamps.lookup((brush.pass, tile))
+            if shadow is .Some(index) {
+                now.lamp_faces[index].calls += calls
+                now.lamp_faces[index].culled_triangles += culled
+                if own is .Some((mesh, count)) { faces.add(id, index, mesh, count, calls, triangles) }
+            }
+            if calls == 0 { continue }
+            let area = tile.width.to_u64() * tile.height.to_u64()
+            now.work[job].tile_pixels += area * calls
+            if tiles.insert((job, tile)) {
+                now.work[job].distinct_tiles += 1
+                now.work[job].distinct_tile_pixels += area
+            }
+        }
+        if own.is_some() { continue }
+        match draw.part {
+            .IndexedIndirect { command: call, max_instances: most, index_buffer: net, mesh } => {
+                let .Some(stream) = brush.told else { continue }
+                let (indices, instances, _) = look.arguments(mut gpu, stream, call.to_u64() * aion.core.engine.TOLD)?
+                let triangles = indices / 3 * instances
+                now.work[job].indirect_triangles_at_end += triangles
+                if shadow is .Some(index) { now.lamp_faces[index].indirect_triangles_at_end += triangles }
+                if brush.generated is .Some(counts) && counts.index_buffer == net {
+                    let capacity = look.nets[net.to_u64()].count().to_u64() / 3 * most.to_u64()
+                    let at = call.to_u64() * aion.core.engine.TOLD + counts.totals_at.to_u64()
+                    let totals: [u8; 8] = [0; 8]
+                    look.streams[stream].read(mut gpu, at * 4, mut totals[0..])?
+                    let requested = std.bytes.load_u32_le(totals, 0).to_u64()
+                    let emitted = std.bytes.load_u32_le(totals, 4).to_u64()
+                    now.work[job].generated.push(aion.desktop.screen.Generated { submission: id, mesh, stream, call, requested, emitted, capacity })
+                    now.work[job].generated_triangle_capacity += capacity
+                    now.work[job].generated_triangles_requested += requested
+                    now.work[job].generated_triangles_dropped += requested - emitted
+                    if capacity > 0 && requested >= capacity { now.work[job].generated_draws_at_capacity += 1 }
+                }
+            },
+            .IndirectInstances { mesh, arguments, .. } | .IndirectIndexedInstances { mesh, arguments, .. } => {
+                let (indices, instances, _) = look.arguments(mut gpu, arguments.buffer.to_u64(), arguments.first_word.to_u64())?
+                let triangles = indices / 3 * instances
+                now.work[job].indirect_triangles_at_end += triangles
+                if shadow is .Some(index) { now.lamp_faces[index].indirect_triangles_at_end += triangles }
+                if triangles > 0 { indirect.add(id, job, mesh, instances, 1, triangles) }
+                if draw.part is .IndirectInstances { .. } && triangles > 0 {
+                    now.work[job].whole_mesh_draws += 1
+                    fallback += triangles
+                }
+            },
+            _ => {},
+        }
+    }
+    for (key, group) in faces.draws.entries() {
+        now.lamp_faces[key >> 32].count_mesh(group)
+    }
+    for (key, group) in geometry.draws.entries() {
+        now.work[key >> 32].count_mesh(group, meshes.cost(group.mesh))
+    }
+    for (key, group) in indirect.draws.entries() { now.work[key >> 32].indirect.push(group) }
+    look.timeline(id, spans.view_of(), now, mut w)
+    let jobs = look.passes.len() * 2
+    for k in 0..look.stage_times(0) / 2 {
+        let .Some(time) = spans[k] else { continue }
+        let sample = aion.desktop.screen.PassSample { submission: id, start_ns: time.start_ns, end_ns: time.end_ns, completion_step: look.completion_step(spans.view_of(), k, time.end_ns) }
+        if k < jobs {
+            if k % 2 == 0 {
+                w.record(k / 2, true, .None, .None, sample, now.work[..dispatches])
+            } else {
+                let at = look.stage_times(k / 2) / 2
+                sample.vertex = stage_span(spans[at])
+                sample.fragment = stage_span(spans[at + 1])
+                w.record(k / 2, false, .None, .None, sample, now.work[dispatches..])
+            }
+        } else {
+            let kernel: view aion.core.render.Kernel = look.mills[k - jobs].kernel
+            w.record(kernel.before_pass.to_u64(), true, .Some(kernel.name.clone()), .Some((k - jobs).to_u32()), sample, now.work[..dispatches], .Some(aion.core.engine.kernel_path(kernel)))
+        }
+    }
+    w.add(now)
+    w.frames += 1
+    if fallback > 0 { w.frames_with_fallback += 1 }
+    if fallback > w.largest_fallback_triangles {
+        w.largest_fallback_triangles = fallback
+        w.fallback_submission = .Some(id)
+    }
+}
+
+fn SceneWindow.measure(mut live: SceneWindow, frame: aion.core.Frame, id: u64, mut w: aion.desktop.screen.Workload) -> Option<str> needs { aion.gpu.metal.Live } {
+    let scene = live.scene.view_linear()
+    scene[0].workload(mut live.gpu, frame, id, mut w) catch { problem => return .Some(problem.text.clone()) }
+    .None
+}
+
+fn SceneWindow.first_barrier(live: SceneWindow, id: u64, mut all: Vec<aion.desktop.screen.StreamBarrier>) {
+    let .Some(event) = live.barrier else { return }
+    let kernel: view aion.core.render.Kernel = live.scene[0].look[0].mills[event.kernel.to_u64()].kernel
+    let lanes = if event.writes { kernel.write_buffers.view_of() } else { kernel.read_buffers.view_of() }
+    for lane in lanes {
+        if lane.slot != event.slot { continue }
+        for known in mut all {
+            if known.kernel_index == event.kernel && known.stream == lane.buffer && known.name == lane.name && known.writes == event.writes {
+                known.frames += 1
+                return
+            }
+        }
+        all.push(aion.desktop.screen.StreamBarrier { kernel: kernel.name.clone(), kernel_path: aion.core.engine.kernel_path(kernel), kernel_index: event.kernel, stream: lane.buffer, name: lane.name.clone(), writes: event.writes, first_submission: id })
+        return
+    }
+}
+
+fn SceneWindow.describe_barriers(live: SceneWindow, frame: aion.core.Frame, mut all: Vec<aion.desktop.screen.VertexTextureBarrier>) {
+    for event in live.vertex_barriers {
+        let look: view Look = live.scene[0].look[0]
+        let paint = look.fits.paint(frame.engine.draws[event.draw])
+        let brush: view Brush = look.brushes[paint]
+        let target: Option<u32> = .None
+        for piece in brush.art {
+            if piece.slot == event.slot && piece.from is .RenderTarget(i) | .PreviousFrame(i) { target = .Some(i); break }
+        }
+        let writer_pass: Option<u64> = .None
+        let writer_kernel: Option<str> = .None
+        let writer_kernel_path: Option<str> = .None
+        let writer_kernel_index: Option<u32> = .None
+        if event.writer is .Some(.Draw(i)) { writer_pass = .Some(i) }
+        if event.writer is .Some(.Kernel(i)) {
+            let kernel: view aion.core.render.Kernel = look.mills[i.to_u64()].kernel
+            writer_pass = .Some(kernel.before_pass.to_u64())
+            writer_kernel = .Some(kernel.name.clone())
+            writer_kernel_path = .Some(aion.core.engine.kernel_path(kernel))
+            writer_kernel_index = .Some(i)
+        }
+        all.push(aion.desktop.screen.VertexTextureBarrier {
+            pass: brush.pass
+            draw: event.draw
+            shader: look.molds[paint].cut.vertex.clone()
+            shader_path: look.molds[paint].vertex_path()
+            slot: event.slot
+            target
+            writer_pass
+            writer_kernel
+            writer_kernel_index
+            writer_kernel_path
+            earlier_command: event.earlier_command
+        })
+    }
+}
