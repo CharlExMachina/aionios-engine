@@ -1,41 +1,90 @@
 namespace aion.graphics.water
 
-priv fn visible(c: f32, spread: f32) -> f32 {
-    let a = c.max(0.0) / (spread.max(0.00000001) * (1.0 - c * c).max(0.00001)).sqrt()
-    if a >= 1.6 { 1.0 } else { (3.535 + 2.181 * a) * a / (1.0 + (2.276 + 2.577 * a) * a) }
-}
+priv const SUN_RADIUS: f32 = 0.00465
 
-priv fn joint(a: f32, b: f32) -> f32 { a * b / (a + b - a * b).max(0.00000001) }
+priv fn visible(c: f32, spread: f32) -> f32 {
+    if c * c >= 2.56 * spread { return 1.0 }
+    let a = c / spread.sqrt()
+    (3.535 + 2.181 * a) * a / (1.0 + (2.276 + 2.577 * a) * a)
+}
 
 priv fn tangent(v: simd<f32, 4>, n: simd<f32, 4>) -> simd<f32, 2> {
     axes(shade.xz(v) - shade.xz(n) * ((v.lane(1) + shade.dot(n, v)) / (1.0 + n.lane(1))))
 }
 
-priv fn glint(view: simd<f32, 4>, sun: simd<f32, 4>, waves: Wave, spread: f32) -> f32 {
+priv const CHORDS: [f32; 8] = [-0.96028986, -0.79666648, -0.52553241, -0.18343464, 0.18343464, 0.52553241, 0.79666648, 0.96028986]
+priv const WEIGHTS: [f32; 8] = [0.10122854, 0.22238103, 0.31370665, 0.36268378, 0.36268378, 0.31370665, 0.22238103, 0.10122854]
+
+priv fn erf(x: f32) -> f32 {
+    let t = x * x
+    shade.sign(x) * (1.0 - (-t * (4.0 / PI + 0.147 * t) / (1.0 + 0.147 * t)).exp()).sqrt()
+}
+
+priv fn sun_cover(x: f32, y: f32, area: f32, xy: f32, yy: f32) -> f32 {
+    let scale = yy.sqrt()
+    let low = ((y - SUN_RADIUS) / scale).max(-2.75)
+    let high = ((y + SUN_RADIUS) / scale).min(2.75)
+    if high <= low { return 0.0 }
+    let half = (high - low) * 0.5
+    let shear = xy / scale
+    let width = (area / yy).sqrt()
+    let sum: f32 = 0.0
+    for i in 0u32..8 {
+        let t = low + half * (CHORDS[i] + 1.0)
+        let center = x - t * shear
+        let reach = (square(SUN_RADIUS) - square(y - t * scale)).max(0.0).sqrt()
+        let through = erf((center + reach) / width) - erf((center - reach) / width)
+        sum += WEIGHTS[i] * (-t * t).exp() * through
+    }
+    sum * half * (0.5 / PI.sqrt())
+}
+
+priv fn glint(view: simd<f32, 4>, sun: simd<f32, 4>, waves: Wave, pixel: f32) -> f32 {
     let n = normal(waves.tilt)
-    let face = shade.dot(n, view).max(0.0001)
-    let m = shade.xyz(waves.covariance) + shade.vec3(waves.change, 0.0, waves.change)
-    let rough = spread + waves.change
-    let h = shade.normalize(view + sun)
-    let up = shade.dot(h, n).max(0.02)
-    let dir = tangent(h, n) / up
-    let det = (m.lane(0) * m.lane(2) - square(m.lane(1))).max(0.000000001)
-    let x = m.lane(2) * dir.lane(0) - m.lane(1) * dir.lane(1)
-    let y = m.lane(0) * dir.lane(1) - m.lane(1) * dir.lane(0)
-    let solve = shade.vec2(x, y) / det
-    let density = (-shade.dot2(dir, solve)).exp() / (PI * det.sqrt() * square(square(up)))
-    if density < 0.00001 { return 0.0 }
-    let unit = shade.vec3(1.0, 0.0, 1.0)
-    let residual = m - unit * rough
+    let m = shade.xyz(waves.covariance) - shade.vec3(waves.kept, 0.0, waves.kept)
+    let face = shade.dot(n, view)
+    let lit = shade.dot(n, sun)
+    if face <= 0.0 || lit <= 0.0 { return 0.0 }
+    let trace = m.lane(0) + m.lane(2)
+    if trace == 0.0 && pixel <= SUN_RADIUS {
+        let delta = shade.reflect(-view, n) - sun
+        let edge = SUN_RADIUS * pixel
+        let cover = shade.smoothstep(-edge, edge, square(SUN_RADIUS) - shade.dot(delta, delta))
+        return cover * fresnel(face) / (PI * square(SUN_RADIUS))
+    }
+    let ray = view + sun
+    let span = shade.dot(ray, ray)
+    let height = face + lit
+    let blur = square(pixel) / 6.0
+    let disc = square(SUN_RADIUS) * 0.5
+    if span * (span - square(height)) > 24.0 * square(height) * (span * trace + blur + disc) { return 0.0 }
     let eye = tangent(view, n)
     let beam = tangent(sun, n)
-    let a = visible(face, along(residual, eye))
-    let b = visible(shade.dot(n, sun), along(residual, beam))
-    let center = dir - solve * rough
-    let conditional = (unit - shade.vec3(m.lane(2), -m.lane(1), m.lane(0)) * (rough / det)) * rough
-    let norm = 1.0 / (1.0 + shade.dot2(center, center)).sqrt()
-    let facing = (shade.dot(n, view) + shade.dot2(center, eye)) * norm
-    let facing_sun = (shade.dot(n, sun) + shade.dot2(center, beam)) * norm
-    let total = joint(visible(facing, rough + along(conditional, eye).max(0.0)), visible(facing_sun, rough + along(conditional, beam).max(0.0)))
-    density * fresnel(shade.dot(h, view)) * joint(a, b) * total * 0.25 / face
+    let heading = eye - beam
+    let size = shade.length2(heading)
+    let axis = if size > 0.0 { heading / size } else { shade.vec2(1.0, 0.0) }
+    let side = shade.vec2(-axis.lane(1), axis.lane(0))
+    let length = span.sqrt()
+    let up = height / length
+    let slope = (eye + beam) / height
+    let x = 2.0 * shade.dot2(slope, axis)
+    let y = length * shade.dot2(slope, side)
+    let xx = 4.0 * projected(m, axis) + blur
+    let yy = span * projected(m, side) + blur
+    let xy = 2.0 * length * ((m.lane(2) - m.lane(0)) * axis.lane(0) * axis.lane(1) + m.lane(1) * (square(axis.lane(0)) - square(axis.lane(1))))
+    let area = 4.0 * span * (m.lane(0) * m.lane(2) - square(m.lane(1))).max(0.0) + blur * (xx + yy - blur)
+    let det = area + disc * (xx + yy + disc)
+    let offset = (yy + disc) * x * x + (xx + disc) * y * y - 2.0 * xy * x * y
+    if offset > 24.0 * det { return 0.0 }
+    let density: f32 = 0.0
+    if disc * (xx + yy) > 0.25 * area {
+        density = sun_cover(x, y, area, xy, yy) / (PI * square(SUN_RADIUS))
+    } else {
+        density = (-offset / det).exp() / (PI * det.sqrt())
+    }
+    let a = visible(face, projected(m, eye))
+    let b = visible(lit, projected(m, beam))
+    let joint = a * b / (a + b - a * b)
+    let incidence = shade.mix1(face, 0.5 * length, xx / (xx + disc))
+    density * fresnel(incidence) * joint * incidence / (face * square(square(up)))
 }
