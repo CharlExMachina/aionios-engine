@@ -43,6 +43,8 @@ priv fn Api.unit(mut api: Api, c: Code, name: u64, from: u64) {
     if (word.eq("seconds") || word.ends_with("_seconds")) && !c.ident(ty, "f32") || (word.eq("tick") || word.ends_with("_tick")) && !c.ident(ty, "u64") { api.hit(c, name, .WrongUnit) }
 }
 
+priv fn value_type(c: Code, k: u64) -> u64 { if c.ident(k, "view") { k + 1 } else { k } }
+
 priv fn path_end(c: Code, from: u64) -> u64 {
     let k = from
     while c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { k += 2 }
@@ -60,56 +62,39 @@ priv fn address(c: Code, space: u64, from: u64) -> u64 {
     key
 }
 
-priv fn Api.signature(mut api: Api, c: Code, from: u64, to: u64, engine_field: bool = false) {
-    for k in from..to {
-        if c.ident(k, "ensures") || c.ident(k, "requires") { break }
-        if !engine_field && c.ident(k, "engine") && c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { api.hit(c, k, .Exposed) }
-        if c.punct(k, '|') && c.punct(k + 1, '-') && c.punct(k + 2, '>') { api.hit(c, k, .Misnamed) }
-        if c.ident(k, "fails") && c.punct(k + 1, '{') {
-            let i = k + 2
-            while i < to && !c.punct(i, '}') {
-                if c.kind(i, .Ident) {
-                    api.errors.push(address(c, api.space, i))
-                    i = path_end(c, i)
-                }
-                i += 1
-            }
-        }
-    }
-}
-
-priv fn Api.fields_of(mut api: Api, t: Tree, name: u64, body: u64, author: bool) {
+priv fn Api.fields_of(mut api: Api, t: Tree, name: u64, body: u64, public: bool, mut ranges: Vec<(u64, u64)>) {
     let c = t.code
+    let record = c.ident(name - 1, "struct")
+    let author = public && api.place is .Author
     let key = address(c, api.space, name)
     let literal = true
     let reason = false
     let k = body + 1
     while k < t.close(body) {
-        if c.kind(k, .Ident) && c.punct(k + 1, ':') {
-            let public = c.ident(k - 1, "pub")
-            if !public && !c.ident(k - 1, "priv") { api.bare.push(Named { line: c.line(k), text: owned(c.spelling(k)) }) }
-            literal = literal && public
-            if author && public {
-                api.fields.push(under(key, word_of(c.spelling(k), HEAD)))
-                if c.ident(k, "reason") && c.ident(k + 2, "str") { reason = true }
-                api.unit(c, k, k + 2)
-                let (end, _) = type_end(t, k + 2, t.close(body))
-                api.signature(c, k + 2, end, c.ident(k, "engine"))
-            }
+        if !c.kind(k, .Ident) || !c.punct(k + 1, ':') { k = t.after(k); continue }
+        let open = !record || c.ident(k - 1, "pub")
+        if api.home != 0 && !open && !c.ident(k - 1, "priv") { api.bare.push(Named { line: c.line(k), text: owned(c.spelling(k)) }) }
+        literal = literal && open
+        let (end, _) = type_end(t, k + 2, t.close(body))
+        if public && open { ranges.push((k + 2, end)) }
+        if author && open {
+            api.unit(c, k, k + 2)
+            if record { api.fields.push(under(key, word_of(c.spelling(k), HEAD))) }
+            if c.ident(k, "reason") && c.ident(k + 2, "str") { reason = true }
         }
-        k = t.after(k)
+        k = end
     }
-    if author && literal { api.literals.push(key) }
-    if author && literal && !is_nothing(t, body) { api.fields.push(key) }
-    if author && !reason { api.records.push((key, c.line(name))) }
+    if !author || !record { return }
+    if literal { api.literals.push(key) }
+    if literal && !is_nothing(t, body) { api.fields.push(key) }
+    if !reason { api.records.push((key, c.line(name))) }
 }
 
 priv fn after_generics(t: Tree, from: u64) -> u64 {
     let c = t.code
-    if !c.punct(from, '<') { return from }
-    let k = from + 1
-    let depth = 1u64
-    while k < c.len() && depth > 0 {
+    let k = from
+    let depth = 0u64
+    while k < c.len() && (depth > 0 || c.punct(k, '<')) {
         if c.punct(k, '<') { depth += 1 }
         if c.punct(k, '>') && !c.punct(k - 1, '-') { depth -= 1 }
         k = t.after(k)
@@ -121,7 +106,7 @@ priv fn type_end(t: Tree, from: u64, end: u64) -> (u64, bool) {
     let c = t.code
     let k = from
     let arrow = false
-    while k < end && !any_mark(c, k, "=,}") && !c.punct(k + 1, ':') && !c.ident(k, "priv") && !c.ident(k, "pub") {
+    while k < end && !any_mark(c, k, "=,}@") && !c.punct(k + 1, ':') && !c.ident(k, "priv") && !c.ident(k, "pub") {
         if c.punct(k, '-') && c.punct(k + 1, '>') { arrow = true }
         if c.punct(k, '<') { k = after_generics(t, k) }
         else if c.punct(k, '|') {
@@ -133,7 +118,7 @@ priv fn type_end(t: Tree, from: u64, end: u64) -> (u64, bool) {
     (k, arrow)
 }
 
-priv fn Api.parameters(mut api: Api, t: Tree, name: u64, open: u64) -> (bool, Vec<u64>) {
+priv fn Api.parameters(mut api: Api, t: Tree, name: u64, open: u64, mut ranges: Vec<(u64, u64)>) -> (bool, Vec<u64>) {
     let c = t.code
     let args: Vec<u64> = []
     let end = t.close(open)
@@ -152,14 +137,17 @@ priv fn Api.parameters(mut api: Api, t: Tree, name: u64, open: u64) -> (bool, Ve
         while next < end && !c.punct(next, ',') {
             next = if c.punct(next, '<') && c.joined(next) { after_generics(t, next) } else { t.after(next) }
         }
-        let last = path_end(c, ty)
-        let receiver = k == open + 1 && (is_member(c, name) && c.ident(last, c.spelling(name - 2)) || c.ident(ty, "Self"))
+        ranges.push((ty, i))
+        k = next + 1
+        if !(api.place is .Author) { continue }
+        let start = value_type(c, ty)
+        let last = path_end(c, start)
+        let receiver = args.is_empty() && (is_member(c, name) && c.ident(last, c.spelling(name - 2)) || c.ident(start, "Self"))
         args.push(arg)
-        api.signature(c, ty, i)
         if !receiver {
             count += 1
-            if !arrow && c.ident(scalar(c, ty), "bool") && !c.ident(k, "mut") { flag = arg }
-            if c.ident(last, "Files") && last + 1 == i && (ty == last || follows_chain(c, ty, "aion.core.Files")) { files = true }
+            if !arrow && c.ident(scalar(c, ty), "bool") && !c.ident(arg - 1, "mut") { flag = arg }
+            if c.ident(last, "Files") && last + 1 == i && (start == last || follows_chain(c, start, "aion.core.Files")) { files = true }
         }
         api.unit(c, arg, ty)
         if optional < end && (!arrow || c.ident(ty, "fn") || next + 1 < end) { bad = true }
@@ -169,7 +157,6 @@ priv fn Api.parameters(mut api: Api, t: Tree, name: u64, open: u64) -> (bool, Ve
             bad = bad || optional < end || !literal
             optional = arg
         }
-        k = next + 1
     }
     if bad { api.hit(c, optional, .OptionalValue) }
     if count > 1 && flag < end { api.hit(c, flag, .FlagArgument) }
@@ -204,7 +191,7 @@ priv fn empties(t: Tree, receiver: u64, body: u64, named: bool) -> bool {
         }
         let word = c.spelling(k)
         let swap = named && word.eq("swap") && follows_chain(c, path_start(c, k), "std.mem.swap")
-        let pop = word.eq("pop") && is_member(c, k) && is_nothing(t, k + 1)
+        let pop = (word.eq("pop") || word.eq("pop_linear")) && is_member(c, k) && is_nothing(t, k + 1)
         if !swap && !pop && !among(["take", "replace", "clear"], word) && !word.starts_with("take_") { continue }
         let open = after_generics(t, k + 1)
         if !c.punct(open, '(') { continue }
@@ -216,8 +203,11 @@ priv fn empties(t: Tree, receiver: u64, body: u64, named: bool) -> bool {
         let target = if c.ident(open + 1, "mut") { open + 2 } else { start }
         if !c.ident(target, source) { continue }
         if named { return true }
-        if c.ident(start - 1, "try") { start -= 1 }
         let end = t.after(open)
+        if c.punct(end, '?') && !defaults(c, end) { end += 1 }
+        if c.ident(start - 1, "try") { start -= 1 }
+        while c.punct(start - 1, '(') && t.close(start - 1) == end && !(c.joined(start - 1) && c.kind(start - 2, .Ident)) { start -= 1; end += 1 }
+        if c.punct(end, '.') && c.ident(end + 1, "ok") && is_nothing(t, end + 2) { end += 4 }
         if returned(t, body, start, end) { return true }
         if !c.punct(start - 1, '=') || statement_end(t, start) != end { continue }
         let name = start - 2
@@ -267,7 +257,7 @@ priv fn Api.changes(mut api: Api, t: Tree, name: u64, args: Vec<u64>, body: u64)
     }
     if args.is_empty() { return }
     let receiver = c.spelling(args[0])
-    let key = address(c, api.space, args[0] + 2)
+    let key = address(c, api.space, value_type(c, args[0] + 2))
     let setter = api.setters.len()
     if c.spelling(name).starts_with("set_") {
         api.setters.push((.Some(under(key, word_of(c.spelling(name)[4..], HEAD))), [], line))
@@ -294,6 +284,7 @@ priv fn Api.changes(mut api: Api, t: Tree, name: u64, args: Vec<u64>, body: u64)
         if c.ident(k, receiver) || !args.any({ arg => c.ident(k, c.spelling(arg)) }) { return }
         let stop = statement_end(t, k)
         k += 1
+        while c.punct(k, '.') && (c.kind(k + 1, .Number) || c.kind(k + 1, .Ident) && !is_called(c, k + 1)) { k += 2 }
         if c.punct(k, '.') && (c.ident(k + 1, "clamp") || c.ident(k + 1, "clone")) && c.punct(k + 2, '(') { k = t.after(k + 2) }
         if k < stop && !c.punct(k, ',') { return }
         if any_mark(c, k, ",;") { k += 1 }
@@ -316,8 +307,10 @@ priv fn falls_through(t: Tree, call: u64, end: u64) -> bool {
         if c.punct(k, '}') {
             let open = t.close(k)
             let head = open
-            while head > 0 && !begins(c, head) { head -= 1 }
-            if c.ident(head, "for") || c.ident(head, "while") || c.ident(head, "loop") { return true }
+            while head > 0 && !begins(c, head) {
+                head -= 1
+                if c.ident(head, "for") || c.ident(head, "while") || c.ident(head, "loop") { return true }
+            }
             k = if answers(c, open - 2) { scope_end(t, k + 1) } else { k + 1 }
         } else if c.punct(k, ';') { k += 1 }
         else if is_shrug(t, k) { k = statement_end(t, k) }
@@ -329,28 +322,34 @@ priv fn falls_through(t: Tree, call: u64, end: u64) -> bool {
     false
 }
 
-priv fn opens_body(c: Code, k: u64) -> bool {
-    c.punct(k, '{') && !among(["needs", "fails", "from", "ensures"], c.spelling(k - 1))
-}
-
-priv fn Api.function(mut api: Api, t: Tree, at: u64, end: u64, operation: bool = false) -> u64 {
+priv fn Api.function(mut api: Api, t: Tree, at: u64, end: u64, mut ranges: Vec<(u64, u64)>, operation: bool = false) -> u64 {
     let c = t.code
     let name = path_end(c, at + 1)
     let open = after_generics(t, name + 1)
     if !c.punct(open, '(') { return at + 1 }
-    api.signature(c, at + 1, open)
-    let (files, args) = api.parameters(t, name, open)
-    let body = t.after(open)
-    if c.punct(body, '-') { api.unit(c, name, body + 2) }
+    ranges.push((at + 1, open))
+    let (files, args) = api.parameters(t, name, open, mut ranges)
+    let result = t.after(open)
+    let body = result
+    let from = result
     let trap = false
-    while body < end && !c.punct(body, ';') {
+    while body < end && !any_mark(c, body, "{;") {
         if c.ident(body, "fn") && c.kind(body + 1, .Ident) || c.ident(body, "pub") || c.ident(body, "priv") { break }
-        if opens_body(c, body) { break }
-        if c.ident(body, "requires") { trap = true }
-        body = t.after(body)
+        if c.ident(body, "from") || c.ident(body, "ensures") || c.ident(body, "requires") {
+            if c.ident(body, "requires") { trap = true }
+            ranges.push((from, body))
+            body += 1
+            if c.punct(body, '{') { body = t.after(body) }
+            else { while body < end && !any_mark(c, body, "{;") && !c.ident(body, "needs") && !c.ident(body, "fails") { body = t.after(body) } }
+            from = body
+        } else if (c.ident(body, "needs") || c.ident(body, "fails")) && c.punct(body + 1, '{') { body = t.after(body + 1) }
+        else { body = t.after(body) }
     }
-    api.signature(c, t.after(open), body)
+    ranges.push((from, body))
     let defined = body < end && c.punct(body, '{')
+    let next = if defined || c.punct(body, ';') { t.after(body) } else { body }
+    if !(api.place is .Author) { return next }
+    if c.punct(result, '-') { api.unit(c, name, result + 2) }
     let word = c.spelling(name)
     let wrong = files && !word.eq("load") && !word.starts_with("load_")
     if defined {
@@ -358,7 +357,7 @@ priv fn Api.function(mut api: Api, t: Tree, at: u64, end: u64, operation: bool =
             api.changes(t, name, args, body)
             let receiver = c.ident(open + 1, "mut") && (!is_member(c, name) || c.ident(path_end(c, open + 4), c.spelling(name - 2)))
             let named = word.starts_with("take_")
-            let drains = receiver && c.punct(t.after(open), '-') && !is_nothing(t, t.after(open) + 2) && empties(t, open + 2, body, named)
+            let drains = receiver && c.punct(result, '-') && !is_nothing(t, result + 2) && empties(t, open + 2, body, named)
             if named != drains && !word.eq("take") { wrong = true }
         }
         for k in body + 1..t.close(body) {
@@ -368,50 +367,60 @@ priv fn Api.function(mut api: Api, t: Tree, at: u64, end: u64, operation: bool =
     }
     if trap { api.hit(c, name, .Trap) }
     if wrong { api.hit(c, name, .Misnamed) }
-    if defined || c.punct(body, ';') { t.after(body) } else { body }
+    next
 }
 
-priv fn Api.operations(mut api: Api, t: Tree, body: u64) {
+priv fn public_ranges(mut n: Names, t: Tree, begin: u64, at: u64, end: u64, shaders: bool) -> Vec<(u64, u64)> {
     let c = t.code
-    let k = body + 1
-    while k < t.close(body) {
-        if c.ident(k, "fn") && c.kind(k + 1, .Ident) && !c.ident(k - 1, "priv") { k = api.function(t, k, t.close(body), true) }
-        else { k = t.after(k) }
-    }
-}
-
-priv fn check_declaration(mut api: Api, t: Tree, begin: u64, at: u64, end: u64) {
-    let c = t.code
-    if opens_test(c, at) || c.ident(at, "impl") { return }
+    if opens_test(c, at) || c.ident(at, "impl") { return [] }
     let public = is_open(c, begin, at)
-    if !public && api.home != 0 { visibility(mut api, t, begin, at) }
-    let author = public && api.place is .Author
+    let stage = shaders && c.ident(at, "fn") && ["_vertex", "_fragment", "_kernel"].any({ suffix => c.spelling(at + 1).ends_with(suffix) })
+    let native = stage || c_name(t, begin, at) is .Some(_) || c.ident(at, "service") && c.ident(at - 1, "extern")
+    if !public && n.api.home != 0 { visibility(mut n.api, t, begin, at) }
+    let record = c.ident(at, "struct")
+    let variant = c.ident(at, "enum")
+    if !public && !record && !native || c.ident(at, "layer") { return [] }
+    let ranges: Vec<(u64, u64)> = []
+    let name = at + 1
     if c.ident(at, "fn") {
-        if author { let _ = api.function(t, at, end) }
-        return
-    }
-    let body = after_generics(t, at + 2)
-    while body < end && !any_mark(c, body, "{=") { body = t.after(body) }
-    if author { api.signature(c, at + 1, if c.ident(at, "type") { end } else { body }) }
-    if body >= end || !c.punct(body, '{') { return }
-    if c.ident(at, "struct") {
-        api.fields_of(t, at + 1, body, author)
-    } else if author && (c.ident(at, "trait") || c.ident(at, "service")) {
-        api.operations(t, body)
-    } else if author && c.ident(at, "enum") {
-        let from = body + 1
-        for k in from..t.close(body) {
-            if !c.punct(k + 1, ':') { continue }
-            api.unit(c, k, k + 2)
-            if c.ident(k, "engine") {
-                api.signature(c, from, k)
-                let (until, _) = type_end(t, k + 2, t.close(body))
-                api.signature(c, k + 2, until, true)
-                from = until
+        let _ = n.api.function(t, at, end, mut ranges)
+    } else {
+        let body = if c.ident(at, "type") { end } else { after_generics(t, path_end(c, name) + 1) }
+        while body < end && !any_mark(c, body, "{=") { body = t.after(body) }
+        if public { ranges.push((name + 1, body)) }
+        if record && body < end && c.punct(body, '{') { n.api.fields_of(t, name, body, public, mut ranges) }
+        else if body < end && c.punct(body, '{') {
+            let k = body + 1
+            while k < t.close(body) {
+                if variant && c.punct(k, '(') && !is_attribute(c, k - 1) { ranges.push((k + 1, t.close(k))) }
+                if variant && c.punct(k, '{') { n.api.fields_of(t, name, k, public, mut ranges) }
+                if !variant && c.ident(k, "fn") && c.kind(k + 1, .Ident) && !c.ident(k - 1, "priv") { k = n.api.function(t, k, t.close(body), mut ranges, true) }
+                else { k = t.after(k) }
             }
         }
-        api.signature(c, from, t.close(body))
     }
+    if native {
+        for (lo, hi) in ranges {
+            for i in lo..hi { if c.kind(i, .Ident) && is(c.spelling(i)[0], UPPER) { select_type(mut n, c, i) } }
+        }
+    }
+    if !public { return [] }
+    if !(n.api.place is .Author) { return ranges }
+    for (from, to) in ranges {
+        let engine_field = (record || variant) && c.ident(from - 2, "engine") && c.punct(from - 1, ':')
+        for k in from..to {
+            if !engine_field && c.ident(k, "engine") && c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { n.api.hit(c, k, .Exposed) }
+            if c.punct(k, '|') && c.punct(k + 1, '-') && c.punct(k + 2, '>') { n.api.hit(c, k, .Misnamed) }
+            if c.ident(k, "fails") && c.punct(k + 1, '{') {
+                let i = k + 2
+                while i < t.close(k + 1) {
+                    if c.kind(i, .Ident) { n.api.errors.push(address(c, n.api.space, i)); i = path_end(c, i) }
+                    i += 1
+                }
+            }
+        }
+    }
+    ranges
 }
 
 priv fn conclude_api(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {

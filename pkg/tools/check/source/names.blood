@@ -14,6 +14,7 @@ priv const LOOSE: u64 = 3
 priv const CALLED: u64 = 4
 priv const BOUND: u64 = 5
 priv const QUOTED: u64 = 6
+priv const PUBLIC: u64 = 7
 priv const LINKS: u64 = 7
 priv const BINDERS: [str; 3] = ["for", "let", "mut"]
 priv const ROOT: u64 = 0x9e37_79b9_7f4a_7c15
@@ -32,7 +33,7 @@ priv struct Defined {
     role: Role
     scope: u32 = 0
     exported: bool = false
-    is_const: bool = false
+    is_type: bool = false
 }
 
 pub struct Names {
@@ -83,14 +84,11 @@ priv fn c_name(t: Tree, from: u64, to: u64) -> Option<u64> {
     .None
 }
 
-priv fn Names.path(mut n: Names, c: Code, from: u64, quoted: bool = false) -> u64 {
+priv fn Names.path(mut n: Names, c: Code, from: u64, mark: u64 = HEAD) -> u64 {
     let k = from
-    if c.ident(k, ELSEWHERE) {
-        while c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { k += 2 }
-        return k
-    }
+    if c.ident(k, ELSEWHERE) { return path_end(c, k) }
     let role = standing(c, k)
-    n.words.push(word_of(c.spelling(k), if quoted && role != BOUND { QUOTED } else { role }))
+    n.words.push(word_of(c.spelling(k), if role == BOUND || mark == HEAD { role } else { mark }))
     while c.punct(k + 1, '.') && c.kind(k + 2, .Ident) {
         k += 2
         n.words.push(word_of(c.spelling(k), NEXT))
@@ -192,7 +190,7 @@ priv fn Names.open(mut n: Names, t: Tree, begin: u64, at: u64, shaders: bool) {
     let last = word_of(c.spelling(k), HEAD)
     let alias = c_name(t, begin, at) ?? if shaders { word_of("\"${owned(c.spelling(k))}\"", HEAD) } else { 0 }
     let role: Role = if k == at + 1 && c.ident(k, START) { .Start } else if is_open(c, begin, at) { .Open } else { .Closed }
-    n.defined.push(Defined { address: under(place, last), alias, last, from, owner: n.words.len(), line, role, is_const: c.ident(at, "const") })
+    n.defined.push(Defined { address: under(place, last), alias, last, from, owner: n.words.len(), line, role, is_type: !c.ident(at, "const") && !c.ident(at, "fn") })
 }
 
 priv fn scope_of(n: Names, d: u64) -> [u64] from { n } {
@@ -217,6 +215,17 @@ priv fn Names.enter(mut n: Names, c: Code, start: u64, shader: bool) -> u64 {
     at + 1
 }
 
+priv fn type_parameter(t: Tree, open: u64, at: u64) -> bool {
+    let c = t.code
+    if !c.punct(open, '<') { return false }
+    let k = open + 1
+    while k < c.len() && !c.punct(k, '>') {
+        if any_mark(c, k - 1, "<,") && c.ident(k, c.spelling(at)) { return true }
+        k = if c.punct(k, '<') { after_generics(t, k) } else { t.after(k) }
+    }
+    false
+}
+
 priv fn note_names(t: Tree, path: str) -> Names {
     let c = t.code
     let n = Names {}
@@ -232,8 +241,7 @@ priv fn note_names(t: Tree, path: str) -> Names {
         while at < c.len() {
             if c.kind(at, .Ident) && (c.ident(at, "namespace") || opens_test(c, at) || c.ident(at, "impl") || among(DECLARES, c.spelling(at)) && c.kind(at + 1, .Ident)) {
                 starts.push((led(t, at), at))
-                at += 1
-                while c.punct(at + 1, '.') && c.kind(at + 2, .Ident) { at += 2 }
+                at = path_end(c, at + 1)
             }
             at = t.after(at)
         }
@@ -243,23 +251,25 @@ priv fn note_names(t: Tree, path: str) -> Names {
     let next: u64 = 0
     let pieces = Pieces {}
     let quote_end: u64 = 0
+    let ranges: Vec<(u64, u64)> = []
+    let part = 0u64
+    let method = 0u64
     let k = if generated { 0u64 } else if starts.is_empty() { c.len() } else { starts[0].0 }
     while k < c.len() {
         if next < starts.len() && k >= starts[next].0 {
             n.finish(std.mem.replace(mut pieces, Pieces {}))
-            if c.ident(starts[next].1, "namespace") {
-                k = n.enter(c, starts[next].1 + 1, shader)
-                next += 1
-                continue
-            }
-            n.open(t, starts[next].0, starts[next].1, shaders)
+            at = starts[next].1
+            next += 1
+            if c.ident(at, "namespace") { k = n.enter(c, at + 1, shader); continue }
+            n.open(t, k, at, shaders)
             let d = n.defined.len() - 1
             n.defined[d].scope = n.earlier.len().to_u32()
             n.defined[d].exported = n.api.place is .Engine && n.defined[d].role is .Open
-            let end = if next + 1 < starts.len() { starts[next + 1].0 } else { c.len() }
-            n.selections_of(t, k, starts[next].1, end, shaders)
-            if n.api.home != 0 || !(n.api.place is .Outside) { check_declaration(mut n.api, t, k, starts[next].1, end) }
-            next += 1
+            let end = if next < starts.len() { starts[next].0 } else { c.len() }
+            selections_of(mut n, t, k, at, end)
+            ranges = public_ranges(mut n, t, k, at, end, shaders)
+            part = 0
+            method = 0
         }
         if opens_test(c, k) {
             k += 1
@@ -267,7 +277,13 @@ priv fn note_names(t: Tree, path: str) -> Names {
             if c.ident(k, "quote") && c.punct(k + 1, '{') || c.ident(k, "deriver") && is_attribute(c, k) && c.punct(k + 1, '(') { quote_end = t.close(k + 1) }
             let joined = k > 0 && c.punct(k - 1, '.')
             let ranged = joined && k > 1 && c.punct(k - 2, '.') && c.joined(k - 1)
-            if joined && !ranged { n.words.push(word_of(c.spelling(k), MEMBER)) } else { k = n.path(c, k, k < quote_end) }
+            while part < ranges.len() && ranges[part].1 <= k { part += 1 }
+            let mark = if k < quote_end { QUOTED } else if part < ranges.len() && k >= ranges[part].0 { PUBLIC } else { HEAD }
+            if mark == PUBLIC {
+                if c.ident(k - 1, "fn") { method = path_end(c, k) + 1 }
+                if type_parameter(t, at + 2, k) || type_parameter(t, method, k) { k += 1; continue }
+            }
+            if joined && !ranged { n.words.push(word_of(c.spelling(k), MEMBER)) } else { k = n.path(c, k, mark) }
             if k >= quote_end && ends_path(c, k) { reference(mut n.api, c, k) }
         } else if c.kind(k, .Text) || c.kind(k, .Segment) {
             n.text(mut pieces, c, k)
