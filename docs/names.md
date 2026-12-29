@@ -19,9 +19,10 @@ Keep `aionios` and update its `rev` in `package.blood`. Edit game code, shaders 
 | `aion.core.Recording` | `aion.core.sim.Recording` |
 | `aion.core.Tape` | `aion.core.sim.Tape` |
 | `aion.session.` | `aion.core.session.` |
+| `aion.math.Error` | `aion.core.MathError` |
 | `aion.math.` | `aion.core.` |
 | `aion.linear.` | `aion.core.linear.` |
-| `aion.libm.` | `aion.scene.libm.` |
+| `aion.libm.` | `aion.core.libm.` |
 | `aion.player.Actions` | `aion.input.Actions` |
 | `aion.player.Analog` | `aion.input.Analog` |
 | `aion.player.Axes` | `aion.input.Axes` |
@@ -31,6 +32,7 @@ Keep `aionios` and update its `rev` in `package.blood`. Edit game code, shaders 
 | `aion.session.Mapper` | `aion.input.Mapper` |
 | `aion.session.Commands` | `aion.input.Commands` |
 | `aion.session.Flow` | `aion.input.Flow` |
+| `aion.scene.` | `aion.core.` |
 | `aion.scene.Input` | `aion.input.Event` |
 | `aion.scene.Sample` | `aion.input.Stamped` |
 | `aion.scene.Control` | `aion.input.Control` |
@@ -45,17 +47,17 @@ Keep `aionios` and update its `rev` in `package.blood`. Edit game code, shaders 
 | `aion.present.PointerButton` | `aion.input.PointerButton` |
 | `aion.present.PointerPhase` | `aion.input.PointerPhase` |
 | `aion.present.Composition` | `aion.input.Composition` |
-| `aion.present.` | `aion.scene.present.` |
+| `aion.present.` | `aion.core.present.` |
 | `actions.press(...)?`, `hold`, `menu`, `analog` | Drop `?` from all four. Binding errors surface at startup. |
 | `aion.world.uses.Grown` | `aion.graphics.Grown` |
 | `aion.world.uses.UvTransforms` | `aion.graphics.UvTransforms` |
 | `aion.world.` | `aion.graphics.` |
 | `aion.ui.` | `aion.graphics.ui.` |
 | `aion.land.` | `aion.graphics.land.` |
-| `aion.shaders.limb.` | `aion.scene.rays.limb.` |
-| `aion.shaders.` | `aion.scene.shaders.` |
-| `aion.color.` | `aion.scene.color.` |
-| `aion.font.` | `aion.scene.font.` |
+| `aion.shaders.limb.` | `aion.core.rays.limb.` |
+| `aion.shaders.` | `aion.core.shaders.` |
+| `aion.color.` | `aion.core.color.` |
+| `aion.font.` | `aion.core.font.` |
 | `aion.tune.` | `aion.core.tune.` |
 | `Environment {}`, `env.saturation = x` | `Environment.new()`, `env.set_saturation(x)`. Use `set_` for each field. |
 | `Mesh { vertices, indices, materials }` | `Mesh.new(move vertices, move indices, move materials)` |

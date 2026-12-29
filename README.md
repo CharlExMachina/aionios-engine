@@ -35,7 +35,7 @@ Package it with `aionios build` or `aionios build --web`.
 | [aion.graphics](pkg/graphics) | [Worlds](docs/World.md), [shaders](docs/Shaders.md) and UI |
 | [aion.sound](pkg/sound) | Music and effects |
 
-`aionios` brings all four. They share data in `aion.scene`. To omit sound in the first game, edit its `package.blood`. Set the dependency name to `aion.graphics` and path to `pkg/graphics`. Graphics brings core and input. Run `blood pkg lock`.
+`aionios` brings all four. To omit sound in the first game, edit its `package.blood`. Set the dependency name to `aion.graphics` and path to `pkg/graphics`. Graphics brings core and input. Run `blood pkg lock`.
 
 To upgrade, change `rev` in `package.blood` and follow the [name table](docs/names.md).
 

@@ -17,7 +17,7 @@ Run the checker with `-- --help` to list the rules. This file and the rules take
 No program sees these:
 
 - Fix a problem at its cause. Nothing hides a bug that sits elsewhere, handles a state that cannot occur or waits for a later use.
-- What a machine may lack is a `Feature` in `aion.scene.present`. Without it the game still runs.
+- What a machine may lack is a `Feature` in `aion.core.present`. Without it the game still runs.
 - A game asks for a capability, and the engine chooses the path on each platform.
 - Name features for outcomes and keep each vendor in one native folder.
 - A backend's first tuning goes in `tuning.blood`. Ask once at start and keep both paths for the same picture.
