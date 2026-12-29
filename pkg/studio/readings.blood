@@ -1,0 +1,76 @@
+namespace aion.studio.debug
+
+@derive(std.Json)
+priv struct Change {
+    priv path: str
+    priv before: std.json.Value
+    priv after: std.json.Value
+}
+
+priv fn changes(before: std.json.Value, after: std.json.Value, path: str, mut out: Vec<Change>) {
+    if before == after { return }
+    match (before, after) {
+        (.Object { keys: a, .. }, .Object { keys: b, .. }) if a == b => {
+            for name in a.view_of() {
+                let field = name.replace("~", "~0").replace("/", "~1")
+                changes(before.get(name) ?? .Null, after.get(name) ?? .Null, "$path/$field", mut out)
+            }
+        }
+        (.List { items: a }, .List { items: b }) if a.len() == b.len() => {
+            for i in 0..a.len() { changes(a[i], b[i], "$path/$i", mut out) }
+        }
+        _ => out.push(Change { path: path.clone(), before: before.clone(), after: after.clone() }),
+    }
+}
+
+@derive(std.Json)
+priv struct Rules {
+    priv ok: bool = true
+    priv tick: u64
+    priv changes: Vec<Change>
+    priv events: Vec<aion.core.engine.capture.Event>
+}
+
+fn rules<X, R: aion.core.engine.Kept<X>>(run: R, _stage: X) -> aion.core.engine.json.Canonical fails { aion.core.Error } {
+    let state = aion.core.engine.Kept.state(run)?
+    let diff: Vec<Change> = []
+    if state.tick > 0 { changes(aion.core.engine.Kept.previous(run)?.value, state.state.value, "", mut diff) }
+    let events = aion.core.engine.Kept.history(run).events.view_of()
+    let first = events.partition_point { e => e.tick < state.tick }
+    canonical(Rules { tick: state.tick, changes: diff, events: events[first..].to_vec() })?
+}
+
+@derive(std.Json)
+priv struct Audio {
+    priv ok: bool = true
+    priv tick: u64
+    priv voices: Vec<aion.core.engine.audio.Voice> = []
+    priv peak: f32 = 0.0
+    priv clipped: bool = false
+}
+
+fn audio<X, R: aion.core.engine.Running + aion.core.engine.Kept<X>>(run: R, _stage: X) -> aion.core.engine.json.Canonical needs { aion.core.engine.audio.Track } fails { aion.core.Error } {
+    let tick = aion.core.engine.Running.tick(run)
+    let hz = aion.core.engine.Running.identity(run).hz
+    let markers = aion.core.engine.Kept.history(run).markers.view_of()
+    if !markers.any({ m => m.action is .Audio { .. } }) { return canonical(Audio { tick })? }
+    require(!aion.core.engine.Kept.truncated(run), "incomplete sound history")?
+    aion.core.engine.audio.Track.open() catch { problem => fail noise(problem) }
+    defer aion.core.engine.audio.Track.close()
+    let pending = aion.core.engine.audio.Pending.new()
+    let strip = Strip.new(boundary_at(tick.saturating_sub(1), hz.to_u64())?, boundary_at(tick, hz.to_u64())?)
+    for marker in markers {
+        let .Audio { cue } = marker.action else { continue }
+        strip.until(boundary_at(marker.tick.saturating_sub(1), hz.to_u64())?, silent)?
+        let orders = aion.core.engine.orders(cue)?
+        for order in orders { aion.core.engine.audio.Track.obey(order, boundary_at(marker.tick, hz.to_u64())?) }
+        pending.add(marker.tick, hz, [(marker.tick, order.clone()) for order in orders], true)
+    }
+    pending.add(tick, hz, [], true)
+    let peak = 0.0f32
+    strip.until(strip.end) { bytes =>
+        for i in 0..bytes.len() / 4 { peak = peak.max(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)).abs()) }
+        .Ok(())
+    }?
+    canonical(Audio { tick, voices: pending.voices(), peak, clipped: peak > 1.0 })?
+}
