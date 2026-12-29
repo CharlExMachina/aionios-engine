@@ -157,6 +157,7 @@ linear struct Look {
     passes: Vec<aion.core.render.Pass>
     single: Vec<aion.core.render.PassTarget>
     brushes: Vec<Brush>
+    shaders: Vec<ShaderNames>
     presses: Vec<Press>
     mills: Vec<Mill>
     climbed: Vec<bool>
@@ -562,7 +563,7 @@ fn Look.new(
     samples: u32,
     mut recipes: Vec<Recipe>,
     mut stamps: Vec<Stamp>,
-) -> Look needs { Live, aion.core.engine.shade.Shaders } fails { aion.gpu.vk.Refused, Error } {
+) -> Look needs { Live, aion.core.engine.build.Kind, aion.core.engine.shade.Shaders } fails { aion.gpu.vk.Refused, Error } {
     let suits: Vec<Suit> = []
     for i in 0..look.pipelines.len() { suits.push(Suit.of(look, i)?) }
     let slots = slots(look)
@@ -713,6 +714,7 @@ fn Look.new(
         passes: aion.core.engine.sampled(look, samples)
         single: [pass.target for pass in look.passes if if pass.multisample { samples == 1 } else { pass.depth != .Off }]
         brushes
+        shaders: if aion.core.engine.build.Kind.dev() { [ShaderNames.of(p) for p in look.pipelines] } else { [] }
         mills
         presses
         climbed: [aion.core.engine.graph_climbs(look, i.to_u32()) for i in 0..look.render_targets.len()]
@@ -1157,13 +1159,16 @@ fn Look.reshape(look: Look, mesh: Mesh, start: u64, vertices: [aion.core.Vertex]
 
 fn Look.corners(look: Look, mesh: Mesh, still: aion.gpu.vk.Buffer) -> aion.gpu.vk.Buffer { if mesh.live { look.live.raw } else { still } }
 
-fn Look.repaint(look: Look, work: Recording, images: Vec<Image>, frame: aion.core.Frame) needs { Live } {
+fn Look.repaint(look: Look, gpu: Gpu, work: Recording, images: Vec<Image>, frame: aion.core.Frame) needs { Live, Gauge } {
     let at: u64 = 0
-    for repaint in frame.engine.repaints {
+    for i in 0..frame.engine.repaints.len() {
+        let repaint: view aion.core.engine.Repaint = frame.engine.repaints[i]
         let Leaflet { size: (width, height), lanes, .. } = look.sheets[repaint.sheet.to_u64()]
         let image = images.view_linear()[look.textures + repaint.sheet.to_u64()].raw
         let levels = sheet_levels((width, height), lanes)
+        Gauge.sample(work, gpu, .Repaint(i), true)
         work.print(image, SAMPLED, look.ink, sheets(aion.gpu.vk.Extent2D { width, height }, levels, lanes, at)[0..levels.to_u64()])
+        Gauge.sample(work, gpu, .Repaint(i), false)
         at = look.inked(at, repaint)
     }
     if frame.engine.repaints.len() > 0 { look.settle_sheets(work) }
@@ -1177,15 +1182,19 @@ fn Look.draw(
     meshes: Vec<Mesh>,
     frame: aion.core.Frame,
     target: Canvas,
-) -> Recording needs { Live } {
+) -> Recording needs { Live, Gauge } {
     let (smoothed, begun, cold) = (false, false, !look.is_primed())
     let shared: Option<Use> = .None
     look.depths_left.clear()
     for _ in look.plans { look.depths_left.push(.None) }
-    if cold { work = look.prime(mut gpu, work) }
+    if cold {
+        Gauge.sample(work, gpu, .Extra(.Prime), true)
+        work = look.prime(mut gpu, work)
+        Gauge.sample(work, gpu, .Extra(.Prime), false)
+    }
     for i in 0..look.passes.len() {
         let pass = look.passes[i]
-        look.launch(work, shelf.stores[0], frame, i, cold)
+        look.launch(gpu, work, shelf.stores[0], frame, i, cold)
         let continues = std.mem.replace(mut begun, false) || pass.load_previous_pass && pass.depth_target.is_some()
         if look.is_front(i) || look.rests(i) && look.is_seen(pass.target) { continue }
         let early = pass.target is .Depth
@@ -1249,10 +1258,12 @@ fn Look.draw(
         }
         smoothed = smoothed || pass.multisample && !early
         let area = below(extent, 0)
+        Gauge.sample(work, gpu, .Draw(i), true)
         let on = work.begin(look.layout, area, light, floor, if pass.motion_target is .Some(_) { 2 } else { 1 })
         on.view(upward(area))
         look.stroke_all(mut on, shelf, meshes, frame, i)
         work = on.end()
+        Gauge.sample(work, gpu, .Draw(i), false)
         let left = if look.settles[i] && pass.multisample { SETTLED } else { DEPTH_USE }
         if pass.multisample && pass.depth != .Off { shared = .Some(left) }
         if pass.depth_target is .Some(k) && (look.settles[i] || !pass.multisample) {
@@ -1272,7 +1283,9 @@ fn Look.draw(
             look.see(k, look.late)
             let levels = look.pictures.view_linear()[k.to_u64()].levels
             if levels > 1 && !look.climbed[k.to_u64()] {
+                Gauge.sample(work, gpu, .Mipmaps(i), true)
                 work.replay(look.halvings[k.to_u64()])
+                Gauge.sample(work, gpu, .Mipmaps(i), false)
                 continue
             }
         }
@@ -1332,20 +1345,23 @@ fn Look.show(
     area: aion.gpu.vk.Rect2D,
     direct: bool,
     over: (mut Pass) -> (),
-) -> Recording needs { Live } {
+) -> Recording needs { Live, Gauge } {
     gpu.stack.clear()
     let at = look.facing(frame)
     let (paint, bound) = (look.front.view_linear()[at].paint, look.front.view_linear()[at].bound)
     let last = look.brushes[paint].pass
     let run = look.runs[last]
     let light = aion.gpu.vk.RenderingAttachmentInfo.place([unwiped(look.passes[last], run.count > 0, wiped(view, [0.0, 0.0, 0.0, 1.0]))], mut gpu.stack)
+    Gauge.sample(work, gpu, .Draw(last), true)
     let on = work.begin(look.layout, area, light, aion.gpu.vk.RenderingAttachmentInfo.Ref {})
     on.view(upward(area))
     if direct { on.use(look.front.view_linear()[at].face) } else { on.use(look.pipelines.view_linear()[paint]) }
     if bound is .Some(at) { on.place(at, look.signal.to_u32()) }
     for draw in run.of(frame.engine.draws) { look.paint(mut on, shelf, meshes, frame, draw) }
     over(mut on)
-    on.end()
+    work = on.end()
+    Gauge.sample(work, gpu, .Draw(last), false)
+    work
 }
 
 fn draws_any(part: aion.core.render.Part, meshes: Vec<Mesh>) -> bool {
