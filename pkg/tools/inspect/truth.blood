@@ -1,0 +1,250 @@
+namespace aion.tools.inspect.truth
+
+const WIDTH: u64 = 320
+const HEIGHT: u64 = 180
+const INDEX: f64 = 1.34
+const ABSORPTION: [f64; 3] = [0.30, 0.05, 0.01]
+const INK: [[f64; 3]; 8] = [
+    [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3],
+    [0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.18; 3],
+]
+
+@derive(Copy, Eq)
+enum Card { Print, Wave }
+
+fn fresnel(air: f64, water: f64) -> f64 {
+    let s = (air - INDEX * water) / (air + INDEX * water)
+    let p = (INDEX * air - water) / (INDEX * air + water)
+    0.5 * (s * s + p * p)
+}
+
+fn ink(x: f64, z: f64) -> [f64; 3] {
+    if x < -0.6 || x >= 0.6 || z < -1.0 || z >= -0.2 { return [0.0; 3] }
+    if x < -0.4 || x >= 0.4 || z < -0.8 || z >= -0.4 { return [1.0; 3] }
+    INK[((x + 0.4) * 5.0).to_u64() + (if z < -0.6 { 0 } else { 4 })]
+}
+
+fn through(x: f64, y: f64) -> ([f64; 3], f64, f64) {
+    let u = (x - 160.0) / 360.0
+    let v = (90.0 - y) / 360.0
+    let down = (1.0 - v) * 0.5f64.sqrt()
+    let forward = (1.0 + v) * 0.5f64.sqrt()
+    let length = (1.0 + u * u + v * v).sqrt()
+    let air = down / length
+    let water = (1.0 - (1.0 - air * air) / (INDEX * INDEX)).sqrt()
+    let travel = 1.0 / down + 1.0 / (length * INDEX * water)
+    (ink(u * travel, 1.0 - forward * travel), air, water)
+}
+
+fn print_pixel(column: u64, row: u64) -> [f64; 3] {
+    let (x, y) = (column.to_f64(), row.to_f64())
+    let (color, air, water) = through(x + 0.5, y + 0.5)
+    if through(x, y).0 != color || through(x + 1.0, y).0 != color || through(x, y + 1.0).0 != color || through(x + 1.0, y + 1.0).0 != color {
+        color = [0.0; 3]
+        for j in 0u64..32 { for i in 0u64..32 {
+            let sample = through(x + (i.to_f64() + 0.5) / 32.0, y + (j.to_f64() + 0.5) / 32.0).0
+            for c in 0u64..3 { color[c] += sample[c] / 1024.0 }
+        } }
+    }
+    let mirror = fresnel(air, water)
+    let light = [mirror; 3]
+    for c in 0u64..3 { light[c] += color[c] * (1.0 - mirror) / (INDEX * INDEX) * aion.core.libm.exp(-ABSORPTION[c] / water) }
+    light
+}
+
+fn surface(q: f64) -> (f64, f64) {
+    let k = 4.0 * std.f64.PI
+    let (sine, cosine) = aion.core.libm.sin_cos(k * q)
+    let slope = -0.01 * k * sine
+    let air = 1.0 / (1.0 + slope * slope).sqrt()
+    let water = (1.0 - (1.0 - air * air) / (INDEX * INDEX)).sqrt()
+    let bend = slope * (INDEX * water - air) / (INDEX * water + slope * slope * air)
+    (q + (1.0 + 0.01 * cosine) * bend, 1.0 - fresnel(air, water))
+}
+
+fn incident(floor: f64) -> f64 {
+    let (lo, hi) = (-0.25f64, 0.25f64)
+    for _ in 0u64..48 {
+        let mid = (lo + hi) / 2.0
+        if surface(mid).0 < floor { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+fn wave() -> Vec<f32> {
+    let width = 0.5 / WIDTH.to_f64()
+    let flat = 1.0 - fresnel(1.0, 1.0)
+    let row: Vec<f32> = []
+    let left = -0.25f64
+    for x in 1..=WIDTH {
+        let right = incident(x.to_f64() * width - 0.25)
+        let flux = surface(left).1 + 4.0 * surface(0.5 * (left + right)).1 + surface(right).1
+        let light = (right - left) * flux / (6.0 * width * flat)
+        for _ in 0u64..3 { row.push(light.to_f32()) }
+        left = right
+    }
+    row
+}
+
+fn Card.reference(card: Card) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rgb = Vec.filled(WIDTH * HEIGHT * 3, 0.0f32)
+    if card == .Wave {
+        let row = wave()
+        for y in 0..HEIGHT { let _ = std.slice.copy_from(mut rgb[y * WIDTH * 3..(y + 1) * WIDTH * 3], row) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut rgb[0..], WIDTH * 3) { y, mut row =>
+            for x in 0..WIDTH {
+                let light = print_pixel(x, y)
+                for c in 0u64..3 { row[3 * x + c] = light[c].to_f32() }
+            }
+        }
+    }
+    rgb
+}
+
+fn candidate(path: str) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks } fails { aion.tools.inspect.Refusal, std.sys.IoError } {
+    let file = aion.tools.inspect.attach(path)?
+    defer aion.tools.unmap(move file)?
+    let rgb = Vec.filled(WIDTH * HEIGHT * 3, 0.0f32)
+    if path.ends_with(".f16") {
+        let light = aion.core.engine.capture.Light.framed(file.view_of(), WIDTH.to_u32(), HEIGHT.to_u32(), WIDTH.to_u32(), HEIGHT.to_u32()) catch { e => fail aion.tools.inspect.refuse(e.reason) }
+        for y in 0..HEIGHT { for x in 0..WIDTH {
+            let color = light.color(x, y)
+            for c in 0u64..3 { rgb[3 * (y * WIDTH + x) + c] = color[c].to_f32() }
+        } }
+    } else {
+        let frame = aion.tools.inspect.open_signal(file.view_of(), path, .Scene709)?
+        if frame.width.to_u64() != WIDTH || frame.height.to_u64() != HEIGHT { fail aion.tools.inspect.refuse("expected a $WIDTH x $HEIGHT frame") }
+        let scratch = aion.tools.inspect.Scratch.default()
+        frame.rgb(0, mut scratch, mut rgb) catch { e => fail aion.tools.inspect.refuse(e.reason()) }
+    }
+    if rgb.any({ value => !value.is_finite() }) { fail aion.tools.inspect.refuse("non-finite light in $path") }
+    rgb
+}
+
+fn edge(rgb: [f32], start: u64, stride: u64, size: u64, reverse: bool) -> Option<f64> {
+    let before = 0.0f64
+    for i in 0..size / 2 {
+        let at = start + (if reverse { size - i - 1 } else { i }) * stride
+        let value = rgb[3 * at + 1].to_f64()
+        if value >= 0.25 {
+            if i == 0 { return .None }
+            return .Some(i.to_f64() + (0.25 - before) / (value - before))
+        }
+        before = value
+    }
+    .None
+}
+
+fn displacement(reference: [f32], actual: [f32]) -> Option<f64> {
+    let worst = 0.0f64
+    for (offset, stride, size, first, end) in [(WIDTH, 1u64, WIDTH, 60u64, 135u64), (1, WIDTH, HEIGHT, 90, 230)] {
+        for line in first..end {
+            for reverse in [false, true] {
+                let .Some(a) = edge(reference, line * offset, stride, size, reverse) else { return .None }
+                let .Some(b) = edge(actual, line * offset, stride, size, reverse) else { return .None }
+                worst = worst.max((b - a).abs())
+            }
+        }
+    }
+    .Some(worst)
+}
+
+@derive(std.Json)
+struct Pattern {
+    contrast: f64
+    contrast_error_percent: f64
+    correlation: f64
+}
+
+fn columns(rgb: [f32]) -> Vec<f64> {
+    let result = Vec.filled(WIDTH, 0.0f64)
+    for y in 0..HEIGHT { for x in 0..WIDTH {
+        let i = 3 * (y * WIDTH + x)
+        result[x] += aion.core.engine.color.y709(aion.tools.inspect.wide(rgb[i..i + 3])) / HEIGHT.to_f64()
+    } }
+    result
+}
+
+fn pattern(reference: [f32], actual: [f32]) -> (Option<f64>, Pattern) {
+    let (a, b) = (columns(reference), columns(actual))
+    let (mean, found) = (0.0f64, 0.0f64)
+    for i in 0..WIDTH {
+        mean += a[i] - a[0]
+        found += b[i] - b[0]
+    }
+    mean = a[0] + mean / WIDTH.to_f64()
+    found = b[0] + found / WIDTH.to_f64()
+    let (aa, ab, bb, real, imaginary) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let step = std.f64.TAU / WIDTH.to_f64()
+    for i in 0..WIDTH {
+        let (x, y) = (a[i] - mean, b[i] - found)
+        aa += x * x
+        ab += x * y
+        bb += y * y
+        let (sine, cosine) = aion.core.libm.sin_cos(step * (i.to_f64() + 0.5) - std.f64.PI)
+        real += y * cosine
+        imaginary += y * sine
+    }
+    let contrast = if found > 0.0 { (bb / WIDTH.to_f64()).sqrt() / found } else { 0.0 }
+    let target = (aa / WIDTH.to_f64()).sqrt() / mean
+    let pixels: Option<f64> = if bb > 0.0 { .Some(aion.core.libm.atan2(imaginary, real).abs() / step) } else { .None }
+    (pixels, Pattern { contrast, contrast_error_percent: 100.0 * (contrast / target - 1.0).abs(), correlation: if bb > 0.0 { ab / (aa * bb).sqrt() } else { 0.0 } })
+}
+
+@derive(std.Json)
+struct Report {
+    light_error_percent: f64
+    mean_error_percent: f64
+    error_pixels: Option<f64>
+    pattern: Option<Pattern>
+}
+
+fn Card.compare(card: Card, reference: [f32], actual: [f32], out: str) -> Report needs { std.sys.Fs } fails { aion.tools.inspect.Refusal } {
+    let (light, error, bias) = (0.0f64, 0.0f64, 0.0f64)
+    let difference = Vec.zeroed_u8(actual.len())
+    for i in 0..actual.len() {
+        let delta = actual[i].to_f64() - reference[i].to_f64()
+        light += reference[i].to_f64()
+        error += delta.abs()
+        bias += delta
+        difference[i] = aion.tools.inspect.byte(10.0 * delta.abs())
+    }
+    aion.tools.inspect.store(out, "difference.png", aion.core.engine.raster.png.encode(WIDTH.to_u32(), HEIGHT.to_u32(), 3, difference))?
+    let (pixels, measure): (Option<f64>, Option<Pattern>) = match card {
+        .Print => (displacement(reference, actual), .None)
+        .Wave => {
+            let (shift, wave) = pattern(reference, actual)
+            (shift, .Some(wave))
+        }
+    }
+    Report { light_error_percent: 100.0 * error / light, mean_error_percent: 100.0 * bias.abs() / light, error_pixels: pixels, pattern: measure }
+}
+
+fn run(name: str, input: Option<str>, out: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { aion.tools.inspect.Refusal, std.sys.IoError } {
+    let card: Card = match name {
+        "print" => .Print
+        "wave" => .Wave
+        _ => fail aion.tools.inspect.refuse("expected print or wave")
+    }
+    let reference = card.reference()
+    let .Some(path) = input else {
+        let preview = Vec.zeroed_u8(reference.len())
+        let gain: f64 = if card == .Wave { 0.55 } else { 1.0 }
+        for i in 0..reference.len() { preview[i] = aion.tools.inspect.byte(aion.core.color.to_srgb(reference[i].to_f64() * gain)) }
+        aion.tools.inspect.save(out, [aion.tools.inspect.Map { name: "reference", file: aion.core.engine.raster.png.encode(WIDTH.to_u32(), HEIGHT.to_u32(), 3, preview) }])?
+        aion.tools.inspect.store(out, "reference.exr", aion.tools.inspect.exr.encode(WIDTH.to_u32(), HEIGHT.to_u32(), 3, reference))?
+        return true
+    }
+    std.sys.Fs.make_dir_all(out)?
+    let report = card.compare(reference, candidate(path)?, out)?
+    let failures: Vec<str> = []
+    aion.tools.inspect.beyond(mut failures, "light error (%)", .Some(report.light_error_percent), .Some(if card == .Wave { 5.0 } else { 2.0 }))
+    aion.tools.inspect.beyond(mut failures, "mean light error (%)", .Some(report.mean_error_percent), .Some(2.0))
+    aion.tools.inspect.beyond(mut failures, "position error (px)", report.error_pixels, .Some(1.0))
+    if report.pattern is .Some(wave) {
+        aion.tools.inspect.beyond(mut failures, "contrast error (%)", .Some(wave.contrast_error_percent), .Some(5.0))
+        if wave.correlation < 0.98 { failures.push("wave correlation below 0.98") }
+    }
+    aion.tools.inspect.finish(out, report, failures)?
+}
