@@ -1,29 +1,91 @@
 namespace aion.core.engine.inspect
 
-pub fn View.available(v: View) -> bool { v is .Shaded | .Depth | .Unshaded | .Normals | .Wireframe | .Triangles }
+pub fn View.available(v: View) -> bool { !(v is .AntialiasingOff | .AntialiasingDifference | .Water(_)) }
 
 priv fn View.geometry(v: View, mut p: aion.core.render.Pipeline) {
     if p.mode == .SampleMask { return }
-    if p.fragment == "sky_fragment" {
+    let space = SHADERS
+    if v == .Overdraw {
+        p.vertex = aion.core.engine.vertex_path(p)
+        p.fragment = "overdraw_fragment"
+        p.mode = .Standard
+        p.depth_test = false
+    } else if p.fragment == "sky_fragment" {
         p.vertex = aion.core.engine.vertex_path(p)
         p.fragment = "background_fragment"
     } else {
         p.vertex = "${aion.core.engine.vertex_home(p)}.inspect_${aion.core.engine.vertex_name(p)}"
         let mapped = p.textures.any({ t => t.from == .Mesh && t.slot == aion.core.shaders.views.BASE_COLOR_MAP })
-        p.fragment = if v == .Unshaded && !mapped { "color_fragment" } else { "${v.name()}_fragment" }
+        p.fragment = "${v.name()}_fragment"
+        if v == .Unshaded && !mapped { p.fragment = "color_fragment" }
+        if v == .WireframeOver { p.fragment = "strokes_fragment"; p.mode = .Standard }
+        if v is .Shadows | .Lights {
+            let frame = p.uniforms.any({ u => u.name == "frame" && u.slot == 4 })
+            let lights = p.uniforms.any({ u => u.name == "lamps" && u.slot == 5 })
+            if frame && (v == .Shadows || lights) { space = "aion.graphics.views" } else { p.fragment = "background_fragment" }
+        }
     }
-    p.shader_namespace = SHADERS
-    p.alpha_blend = false
+    p.shader_namespace = space
+    p.alpha_blend = v is .Overdraw | .WireframeOver
     p.write_motion = false
     if aion.core.engine.is_glass(p.mode) { p.mode = .Standard }
 }
 
-priv fn View.apply(v: View, passes: [aion.core.render.Pass], mut pipelines: Vec<aion.core.render.Pipeline>) {
-    for pass in passes {
-        let .RenderTarget(scene) = pass.target else { continue }
-        let .Some(depth) = pass.depth_target else { continue }
+priv fn scene(passes: [aion.core.render.Pass]) -> aion.core.render.PassTarget {
+    for pass in passes { if pass.target is .RenderTarget(_) && pass.depth_target.is_some() { return pass.target } }
+    .Screen
+}
+
+priv fn layered(p: aion.core.render.Pipeline, passes: [aion.core.render.Pass], target: aion.core.render.PassTarget) -> bool {
+    passes[p.pass].target == target && p.display.is_none() && p.fragment != "sky_fragment" && p.mode != .SampleMask
+}
+
+pub struct Strokes { priv extra: Vec<Option<u32>> = [] }
+
+pub fn Strokes.new() -> Strokes { Strokes {} }
+
+pub fn Strokes.of(assets: aion.core.RenderAssets) -> Strokes {
+    let result = Strokes {}
+    let .Some(graph) = assets.render_graph else { return result }
+    let target = scene(graph.passes)
+    let next = graph.pipelines.len().to_u32()
+    for p in graph.pipelines {
+        if layered(p, graph.passes, target) { result.extra.push(.Some(next)); next += 1 }
+        else { result.extra.push(.None) }
+    }
+    result
+}
+
+pub fn Strokes.draw(s: Strokes, mut frame: aion.core.Frame) {
+    for i in 0..frame.engine.draws.len() {
+        let draw = frame.engine.draws[i]
+        let .Some(paint) = s.extra[draw.paint.to_u64()] else { continue }
+        draw.paint = paint
+        frame.engine.draws.push(draw)
+    }
+}
+
+priv fn View.apply(v: View, mut passes: Vec<aion.core.render.Pass>, mut pipelines: Vec<aion.core.render.Pipeline>) {
+    let target = scene(passes)
+    if v == .WireframeOver {
+        for i in 0..pipelines.len() {
+            if !layered(pipelines[i], passes, target) { continue }
+            let over = pipelines[i].clone()
+            over.fallback_pipeline = .None
+            v.geometry(mut over)
+            pipelines.push(move over)
+        }
+    } else if !(v is .Depth | .HdrHeat) || target == .Screen {
         for p in mut pipelines {
-            if v != .Depth && passes[p.pass].target == pass.target { v.geometry(mut p) }
+            if passes[p.pass].target == target && p.display.is_none() { v.geometry(mut p) }
+        }
+    }
+    let .RenderTarget(color) = target else { return }
+    for pass in mut passes {
+        if pass.target != target { continue }
+        let .Some(depth) = pass.depth_target else { continue }
+        if v == .Overdraw { pass.clear = [0.0; 4] }
+        for p in mut pipelines {
             let .Some(display) = p.display else { continue }
             p.vertex = "aion.core.shaders.edges.smooth_vertex"
             p.shader_namespace = SHADERS
@@ -31,28 +93,26 @@ priv fn View.apply(v: View, passes: [aion.core.render.Pass], mut pipelines: Vec<
                 p.fragment = if pass.depth == .Reversed { "reversed_fragment" } else { "forward_fragment" }
                 p.textures = [aion.core.render.TextureBinding { name: "depth", slot: aion.core.shaders.views.DEPTH, from: .RenderTarget(depth) }]
             } else {
-                p.fragment = "display_fragment"
-                p.textures = [aion.core.render.TextureBinding { name: "picture", slot: aion.core.shaders.views.PICTURE, from: .RenderTarget(scene) }]
+                p.fragment = match v { .HdrHeat => "hdr_fragment", .Overdraw => "coverage_fragment", _ => "display_fragment" }
+                p.textures = [aion.core.render.TextureBinding { name: "picture", slot: aion.core.shaders.views.PICTURE, from: .RenderTarget(color) }]
             }
             p.display = .Some(aion.core.render.Display { uniforms: aion.core.shaders.views.SIGNAL, ..display })
         }
         return
     }
-    for p in mut pipelines {
-        if passes[p.pass].target == .Screen && p.display.is_none() { v.geometry(mut p) }
-    }
 }
 
 pub fn View.assets(v: View, assets: aion.core.RenderAssets) -> aion.core.RenderAssets from { assets } {
     if v != .Shaded && v.available() && assets.render_graph is .Some(source) {
+        let passes = source.passes.clone()
         let pipelines = source.pipelines.clone()
-        v.apply(source.passes, mut pipelines)
+        v.apply(mut passes, mut pipelines)
         let taa_route = source.taa_route.clone()
         if std.mem.take(mut taa_route) is .Some(route) {
-            v.apply(route.passes, mut route.pipelines)
+            v.apply(mut route.passes, mut route.pipelines)
             taa_route = .Some(route)
         }
-        return aion.core.RenderAssets { render_graph: .Some(aion.core.render.Graph { pipelines, taa_route, ..source.clone() }), ..assets.clone() }
+        return aion.core.RenderAssets { render_graph: .Some(aion.core.render.Graph { passes, pipelines, taa_route, ..source.clone() }), ..assets.clone() }
     }
     aion.core.RenderAssets { ..assets.clone() }
 }
