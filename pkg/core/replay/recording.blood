@@ -1,7 +1,6 @@
-namespace aion.core.engine.sim
+namespace aion.core.replay
 
-const MAX_HEADER: u64 = 8_192
-const STRIP: u64 = 64
+const BATCH_SIZE: u64 = 64
 
 @derive(Copy)
 priv struct Point {
@@ -19,23 +18,32 @@ pub struct Recording<S, C> {
     priv states: buf<u8>
 }
 
-priv fn empty_recording<S, C>(move identity: aion.core.engine.Identity, start: u64, ticks: u64) -> Recording<S, C> {
+fn empty_recording<S, C>(move identity: aion.core.engine.Identity, start: u64, ticks: u64, capacity: u64 = 0) -> Recording<S, C> {
+    let marks: buf<u8> = std.buf.new()
+    marks.reserve(capacity * Digest.LEN)
     Recording {
         identity,
         start,
         tape: Tape { ticks, commands: [], batches: [] },
-        marks: std.buf.new(),
+        marks,
         points: [],
         states: std.buf.new(),
     }
 }
 
-priv fn push_point<S, C>(mut r: Recording<S, C>, offset: u64, state: [u8], seal: Digest) {
-    push_bytes(mut r.states, state)
+fn Recording.append_digest<S, C>(mut r: Recording<S, C>, offset: u64, digest: Digest) {
+    r.tape.ticks = offset
+    aion.core.engine.sim.push_bytes(mut r.marks, digest.bytes)
+}
+
+fn push_point<S, C>(mut r: Recording<S, C>, offset: u64, state: [u8], seal: Digest) {
+    aion.core.engine.sim.push_bytes(mut r.states, state)
     r.points.push(Point { offset, end: r.states.len(), seal })
 }
 
-pub fn Recording.identity<S, C>(r: Recording<S, C>) -> view aion.core.engine.Identity { r.identity }
+pub fn Recording.scene<S, C>(r: Recording<S, C>) -> view str { r.identity.scene.path.text }
+
+pub fn Recording.rules_version<S, C>(r: Recording<S, C>) -> view str { r.identity.rules }
 
 @inline
 pub fn Recording.start<S, C>(r: Recording<S, C>) -> u64 { r.start }
@@ -67,9 +75,9 @@ priv fn Recording.state_at<S, C>(r: Recording<S, C>, point: u64) -> [u8] {
     r.states.slice(from, r.points[point].end)
 }
 
-pub fn Recording.initial<S: bind.Pack, C>(r: Recording<S, C>) -> S from {} fails { Error } { unpack_state(r.state_at(0))? }
+pub fn Recording.initial<S: bind.Pack, C>(r: Recording<S, C>) -> S from {} fails { Error } { aion.core.engine.sim.unpack_state(r.state_at(0))? }
 
-fn Recording.check_seal<S, C>(r: Recording<S, C>, point: u64, mut sealer: Sealer) fails { Error } {
+fn Recording.check_seal<S, C>(r: Recording<S, C>, point: u64, mut sealer: aion.core.engine.sim.Sealer) fails { Error } {
     let offset = r.points[point].offset
     if sealer.seal(r.start + offset, r.mark(offset), r.state_at(point)) != r.points[point].seal {
         fail .BadFile("checkpoint seal mismatch")
@@ -81,35 +89,35 @@ pub fn Recording.encode<S, C: bind.Pack>(r: Recording<S, C>) -> Vec<u8> fails { 
     r.identity.pack(mut header)
     r.start.pack(mut header)
     r.tape.ticks.pack(mut header)
-    if header.len() > MAX_HEADER { fail .BadFile("header size") }
+    if header.len() > aion.core.engine.sim.MAX_HEADER { fail .BadFile("header size") }
     let out: buf<u8> = std.buf.new()
     out.reserve(r.marks.len() + r.states.len() + r.points.len() * 48 + header.len() + 128)
-    out.push_str(MAGIC)
+    out.push_str(aion.core.engine.sim.MAGIC)
     out.push_le(header.len(), 2)
-    push_bytes(mut out, header.view_of())
+    aion.core.engine.sim.push_bytes(mut out, header.view_of())
     (r.tape.ticks + 1).pack(mut out)
-    push_bytes(mut out, r.marks.view_of())
-    push_bytes(mut out, r.state_at(0))
+    aion.core.engine.sim.push_bytes(mut out, r.marks.view_of())
+    aion.core.engine.sim.push_bytes(mut out, r.state_at(0))
     r.points[0].seal.pack(mut out)
     r.tape.batches().pack(mut out)
     r.tape.for_each_batch() { tick, commands => {
         tick.pack(mut out)
-        pack_all(commands, mut out)
+        aion.core.engine.sim.pack_all(commands, mut out)
     } }
     (r.points.len() - 1).pack(mut out)
     for point in 1..r.points.len() {
         r.points[point].offset.pack(mut out)
-        push_bytes(mut out, r.state_at(point))
+        aion.core.engine.sim.push_bytes(mut out, r.state_at(point))
         r.points[point].seal.pack(mut out)
     }
     let checksum = Digest.of(out.view_of())
-    push_bytes(mut out, checksum.bytes)
-    if out.len() > MAX_FILE_BYTES { fail .BadFile("recording too large") }
+    aion.core.engine.sim.push_bytes(mut out, checksum.bytes)
+    if out.len() > aion.core.engine.sim.MAX_FILE_BYTES { fail .BadFile("recording too large") }
     Vec { items: out }
 }
 
 pub fn Recording.decode<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E>(scene: aion.core.Scene<G>, bytes: [u8]) -> Recording<S, C> fails { Error } {
-    Envelope.open(bytes)?.decode(scene)?
+    aion.core.engine.sim.Envelope.open(bytes)?.decode(scene)?
 }
 
 pub fn Recording.seek<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
@@ -117,21 +125,21 @@ pub fn Recording.seek<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E:
     move scene: aion.core.Scene<G>,
     tick: u64,
 ) -> Playback<G, S, E> fails { Error } {
-    check_identity(r.identity, scene.identity)?
+    aion.core.engine.sim.check_identity(r.identity, scene.identity)?
     if tick < r.start || tick > r.end() { fail .OutsideRecording(tick) }
     let offset = tick - r.start
     let next = r.points.view_of().partition_point { point => point.offset <= offset }
     let point = next - 1
-    let sealer = Sealer.new(r.identity)
+    let sealer = aion.core.engine.sim.Sealer.new(r.identity)
     r.check_seal(point, mut sealer)?
-    let state: S = unpack_state(r.state_at(point))?
+    let state: S = aion.core.engine.sim.unpack_state(r.state_at(point))?
     let from = r.points[point].offset
     let digest = r.mark(from)
-    if r.start + from == 0 { expect(0, digest, initial_digest(r.identity, state))? }
+    if r.start + from == 0 { expect(0, digest, aion.core.engine.sim.initial_digest(r.identity, state))? }
     let p: Playback<G, S, E> = Playback {
         runtime: Runtime.from_checkpoint(move scene, r.start + from, move state),
         digest,
-        frame: Frame.new(),
+        frame: aion.core.engine.sim.Frame.new(),
         sealer,
         staged: [],
         batch: r.tape.first_after(from),
@@ -175,28 +183,28 @@ priv fn Recording.run<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E:
     mut p: Playback<G, S, E>,
     through: u64,
 ) fails { Error } {
-    let strip = Strip.new()
+    let batch = aion.core.engine.sim.DigestBatch.new()
     while p.runtime.tick < through {
         let from = p.runtime.tick - r.start
-        let end = std.num.min(from + STRIP, through - r.start)
+        let end = std.num.min(from + BATCH_SIZE, through - r.start)
         let sealed = p.point < r.points.len() && r.points[p.point].offset <= end
         if sealed { end = r.points[p.point].offset }
         let halted: Option<aion.core.Halt> = .None
-        strip.clear()
+        batch.clear()
         for offset in from + 1..=end {
             let commands = r.tape.next(mut p.batch, offset)
             if (try p.runtime.step(commands)) is .Err(stop) {
                 halted = .Some(stop)
                 break
             }
-            strip.push(r.mark(offset - 1), p.runtime.tick, commands, p.runtime.state, p.runtime.events.view_of())
+            batch.push(r.mark(offset - 1), p.runtime.tick, commands, p.runtime.state, p.runtime.events.view_of())
         }
-        strip.seal()
-        for i in 0..strip.len() { expect(r.start + from + 1 + i, r.mark(from + 1 + i), strip.digest(i))? }
+        batch.seal()
+        for i in 0..batch.len() { expect(r.start + from + 1 + i, r.mark(from + 1 + i), batch.digest(i))? }
         if halted is .Some(stop) { fail .Halted { tick: p.runtime.tick + 1, reason: stop.reason } }
         p.digest = r.mark(end)
         if sealed {
-            if p.sealer.seal(p.runtime.tick, p.digest, strip.last_state()) != r.points[p.point].seal {
+            if p.sealer.seal(p.runtime.tick, p.digest, batch.last_state()) != r.points[p.point].seal {
                 fail .BadFile("inconsistent checkpoint")
             }
             p.point += 1
@@ -223,11 +231,26 @@ pub fn Recording.verify<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, 
     r.replay(move scene, r.start, r.end())?
 }
 
+pub fn Recording.parts<S, C>(r: Recording<S, C>) -> u64 {
+    std.num.max(r.points.view_of().partition_point { point => point.offset < r.tape.ticks }, 1)
+}
+
+pub fn Recording.verify_part<G: aion.core.Game<S, C, E> + std.Clone, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    r: Recording<S, C>,
+    scene: aion.core.Scene<G>,
+    part: u64,
+) -> Runtime<G, S, E> fails { Error } {
+    let count = r.parts()
+    if part >= count { fail .InvalidInput { reason: "The recording has $count parts. Choose an index below $count" } }
+    let through = if part + 1 == count { r.end() } else { r.start + r.points[part + 1].offset }
+    r.replay(scene.clone(), r.start + r.points[part].offset, through)?
+}
+
 pub struct Playback<G, S, E> {
     priv runtime: Runtime<G, S, E>
     priv digest: Digest
-    priv frame: Frame
-    priv sealer: Sealer
+    priv frame: aion.core.engine.sim.Frame
+    priv sealer: aion.core.engine.sim.Sealer
     priv staged: Vec<E>
     priv batch: u64
     priv point: u64
