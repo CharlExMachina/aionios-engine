@@ -6,17 +6,29 @@ priv enum Action {
 }
 
 @derive(Default)
+priv enum Start {
+    @std.Default(default) New
+    Listing
+    Unlisted
+    Fresh
+    Loaded
+}
+
+@derive(Default)
+priv struct Autosave {
+    priv name: str
+    priv last: (u64, u64)
+    priv blocked: bool
+}
+
+@derive(Default)
 pub struct Saves {
     pub menu: aion.core.SaveSlots
+    priv start: Start
+    priv autosave: Autosave
     priv recovered: Option<str>
     priv pending: Option<Action>
     priv active: Option<Action>
-    priv listed: bool
-    priv ready: bool
-    priv autosave: Option<str>
-    priv blocked: bool
-    priv hasty: bool
-    priv last: u64
 }
 
 priv fn Saves.choose<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden: bool, status: Status) -> Option<Action> {
@@ -25,6 +37,7 @@ priv fn Saves.choose<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden
         s.menu.problem = .Some("Choose a save name of 1 to 96 UTF-8 bytes.")
         return .None
     }
+    if leaving && action is .Load(_) | .LoadPrevious(_) { return .None }
     let name = match move action {
         .None => return .None
         .Save(name) => return .Some(.Save(name))
@@ -32,48 +45,51 @@ priv fn Saves.choose<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden
         .LoadPrevious(name) => return .Some(.Load { name, previous: true })
         .ResumeAndAutosave(name) => name
     }
-    if !(s.autosave is .Some(current) && current == name) {
-        s.autosave = .Some(name.clone())
-        if s.menu.slots.any({ slot => slot.name == name }) { return .Some(.Load { name, previous: false }) }
+    let edits = Running.edits(run)
+    if s.autosave.name != name {
+        s.autosave = Autosave { name: name.clone(), last: (0, edits), blocked: s.start is .Unlisted }
+        if s.start is .Fresh && s.menu.slots.any({ slot => slot.name == name }) { return .Some(.Load { name, previous: false }) }
     }
     let tick = Running.tick(run)
+    if s.autosave.blocked || s.autosave.last == (tick, edits) { return .None }
     let interval = Running.identity(run).hz.to_u64() * 10
-    let rush = leaving && s.hasty && s.active is .Some(.Save(slot)) && slot == name
-    if s.blocked || tick == s.last && !Running.edited(run) && !rush { return .None }
-    if !leaving && !hidden && !status.paused && tick / interval == s.last / interval { return .None }
+    if !leaving && !hidden && !status.paused && tick / interval == s.autosave.last.0 / interval { return .None }
     .Some(.Save(name))
 }
 
-fn Saves.take<D: Progress<S>, S>(mut s: Saves, identity: Identity, tick: u64, state: S, words: Vec<(u64, str)>) -> Option<Storage> {
-    let .Some(action) = s.pending.take() else { return .None }
-    if !(action is .Load { name, previous: true } && s.autosave is .Some(slot) && slot == name) { s.menu.problem = .None }
+pub fn Interactive.request<R: Running>(mut i: Interactive<R>, leaving: bool) -> Option<aion.core.engine.Storage> {
+    if !Running.saves<R>() { return .None }
+    i.saves.request(mut i.run, leaving, i.hidden, i.status)
+}
+
+priv fn Saves.request<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden: bool, status: Status) -> Option<Storage> {
+    if s.start is .New {
+        s.start = .Listing
+        return .Some(.List)
+    }
+    if s.start is .Listing || s.active.is_some() && !(leaving && s.active is .Some(.Save(_))) { return .None }
+    let action = s.pending.take() ?? s.choose(mut run, leaving, hidden, status)?
+    if action is .Load { .. } && (leaving || hidden || !(status.phase is .Live)) {
+        s.pending = .Some(action)
+        return .None
+    }
     s.active = .Some(action.clone())
+    if !(action is .Load { name, previous: true } && s.autosave.name == name) { s.menu.problem = .None }
     match move action {
         .Load { name, previous } => .Some(.Load { name, previous })
         .Save(name) => {
-            s.last = tick
+            if s.autosave.name == name { s.autosave.last = (Running.tick(run), Running.edits(run)) }
             let recovered = s.recovered is .Some(slot) && slot == name
-            .Some(.Save { name, recovered, snapshot: Progress.snapshot<D>(identity, tick, state, words) })
+            .Some(.Save { name, recovered, snapshot: Running.snapshot(run) })
         }
     }
-}
-
-fn Saves.request<R: Running>(mut s: Saves, mut run: R, leaving: bool, hidden: bool, status: Status) -> Option<Storage> {
-    if !s.listed {
-        s.listed = true
-        return .Some(.List)
-    }
-    if !s.ready || s.active.is_some() && !(leaving && s.active is .Some(.Save(_))) { return .None }
-    if s.pending.is_none() { s.pending = .Some(s.choose(mut run, leaving, hidden, status)?) }
-    if s.pending is .Some(.Load { .. }) && (hidden || !(status.phase is .Live)) { return .None }
-    Running.request(mut run, mut s)
 }
 
 fn Saves.failed(mut s: Saves, active: Option<Action>, reason: str) {
     let message = match active {
         .Some(.Load { name, previous }) => {
-            let automatic = s.autosave is .Some(slot) && slot == name
-            if automatic { s.blocked = true }
+            let automatic = s.autosave.name == name
+            if automatic { s.autosave.blocked = true }
             let offer = !previous && s.menu.slots.any({ slot => slot.name == name && slot.previous })
             let retry = offer && automatic
             if retry { s.pending = .Some(.Load { name: name.clone(), previous: true }) }
@@ -82,8 +98,7 @@ fn Saves.failed(mut s: Saves, active: Option<Action>, reason: str) {
         }
         .Some(.Save(name)) => "Cannot save $name. $reason"
         .None => {
-            s.ready = true
-            s.blocked = true
+            s.start = .Unlisted
             "Cannot list saves. $reason"
         }
     }
@@ -95,9 +110,10 @@ fn Saves.receive(mut s: Saves, move reply: SaveReply, live: bool) -> Option<(Vec
     match move reply {
         .Listed(slots) => {
             s.menu.slots = slots
-            s.ready = true
+            s.start = .Fresh
         }
         .Written(slot) => {
+            if s.autosave.name == slot.name { s.autosave.blocked = false }
             if s.recovered is .Some(name) && name == slot.name { s.recovered = .None }
             s.menu.slots.retain() { other => other.name != slot.name }
             s.menu.slots.push(slot)
@@ -113,5 +129,7 @@ fn Saves.receive(mut s: Saves, move reply: SaveReply, live: bool) -> Option<(Vec
 
 fn Saves.loaded(mut s: Saves, active: Option<Action>) {
     if active is .Some(.Load { name, previous: true }) { s.recovered = .Some(name.clone()) }
-    s.blocked = false
+    s.start = .Loaded
+    s.menu.problem = .None
+    s.autosave.blocked = false
 }
