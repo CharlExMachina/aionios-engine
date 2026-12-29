@@ -33,8 +33,6 @@ pub fn Actions.new<C>(stick: Axis = Axis.DIRECTION) -> Actions<C> {
     Actions { pressed: Buttons.default(), rows: [], actions: [], sticks: [[stick; 2]; 4] }
 }
 
-pub fn Actions.view_of<C>(a: Actions<C>) -> [Control] { a.rows.view_of() }
-
 @inline
 pub fn Actions.buttons<C: std.Copy>(a: Actions<C>, show: (Control, C) -> ()) {
     for action in a.actions {
@@ -129,14 +127,18 @@ priv fn Binding.pad<C>(mut a: Binding<C>, pad: Controller, stick: (i8, i8), conn
     }
 }
 
-priv fn opposite(a: Button, b: Button) -> bool {
-    match a {
-        .Left => b == .Right
-        .Right => b == .Left
-        .Up => b == .Down
-        .Down => b == .Up
-        _ => false
+priv fn opposite(button: Button) -> Option<Button> {
+    match button {
+        .Left => .Some(.Right)
+        .Right => .Some(.Left)
+        .Up => .Some(.Down)
+        .Down => .Some(.Up)
+        _ => .None
     }
+}
+
+priv fn Buttons.opposes(pressed: Buttons, button: Button) -> bool {
+    if opposite(button) is .Some(other) { pressed.has(other) } else { false }
 }
 
 priv fn Actions.target<C>(a: Actions<C>, at: [f32; 2]) -> Option<u64> {
@@ -155,20 +157,19 @@ priv fn Actions.mouse_button<C>(a: Actions<C>, phase: PointerPhase) -> bool {
     }
 }
 
-priv fn Actions.send<C: std.Copy + std.Storable>(mut a: Actions<C>, edge: ActionEdge, emit: C -> ()) {
+priv fn Actions.send<C: std.Copy + std.Storable>(mut a: Actions<C>, edge: ActionEdge, emit: (C, bool) -> ()) {
     let button = a.actions[edge.action].button
-    let axis = match button { .Right => Button.Left, .Down => Button.Up, _ => button }
-    if a.pressed.has(axis) {
+    if a.pressed.has(button) || a.pressed.opposes(button) {
         a.deferred.push(edge)
     } else if edge.down {
-        a.pressed = a.pressed.with_button(axis)
-        emit(a.actions[edge.action].down)
-    } else if a.actions[edge.action].up is .Some(rest) { emit(rest) }
+        a.pressed = a.pressed.with_button(button)
+        emit(a.actions[edge.action].down, false)
+    } else if a.actions[edge.action].up is .Some(rest) { emit(rest, true) }
 }
 
-priv fn apply<C: std.Copy + std.Storable>(mut a: Actions<C>, change: Event, emit: C -> ()) {
+priv fn apply<C: std.Copy + std.Storable>(mut a: Actions<C>, change: Event, emit: (C, bool) -> ()) {
     if change is .CanvasPointer { phase: .Down(.Primary), at, .. } {
-        if a.target(at) is .Some(i) { emit(a.actions[i].down); return }
+        if a.target(at) is .Some(i) { emit(a.actions[i].down, false); return }
     }
     let stick = a.stick(change)
     for i in 0..a.actions.len() {
@@ -195,11 +196,11 @@ priv fn apply<C: std.Copy + std.Storable>(mut a: Actions<C>, change: Event, emit
         if a.actions[i].up.is_some() {
             let button = a.actions[i].button
             for other in mut a.actions {
-                if opposite(button, other.button) { other.active = false }
+                if opposite(button) == .Some(other.button) { other.active = false }
             }
             a.actions[i].active = true
             a.send(ActionEdge { action: i, down: true }, emit)
-        } else { emit(a.actions[i].down) }
+        } else { emit(a.actions[i].down, false) }
     }
     for i in 0..a.actions.len() {
         if !a.actions[i].active || a.actions[i].held() { continue }
@@ -207,7 +208,7 @@ priv fn apply<C: std.Copy + std.Storable>(mut a: Actions<C>, change: Event, emit
         let button = a.actions[i].button
         let next = ActionEdge { action: i, down: false }
         for j in 0..a.actions.len() {
-            if opposite(button, a.actions[j].button) && a.actions[j].up.is_some() && a.actions[j].held() {
+            if opposite(button) == .Some(a.actions[j].button) && a.actions[j].up.is_some() && a.actions[j].held() {
                 a.actions[j].active = true
                 next = ActionEdge { action: j, down: true }
             }
@@ -217,6 +218,7 @@ priv fn apply<C: std.Copy + std.Storable>(mut a: Actions<C>, change: Event, emit
 }
 
 impl<C> Bindings for Actions<C> {
+    fn controls(a: Self) -> [Control] { a.rows.view_of() }
     fn mistake(a: Self) -> Option<str> { a.mistake.clone() }
     fn inputs(_a: Self) -> Inputs {
         Inputs { right_stick: false, triggers: false }
@@ -238,26 +240,30 @@ impl<C: std.Copy + std.Storable> Mapper<Event, C> for Actions<C> {
         a.pressed = Buttons.default()
         if a.deferred.is_empty() { return }
         let edges = std.mem.take(mut a.deferred)
-        for edge in edges { a.send(edge) { command => push_copy(mut commands, command) } }
+        for edge in edges { a.send(edge) { command, release => push_copy(mut commands, command, release) } }
         if a.deferred.is_empty() {
             edges.clear()
             a.deferred = move edges
         }
     }
     fn map(mut a: Self, move change: Event, mut commands: Commands<C>) -> Flow {
-        apply(mut a, change) { command => push_copy(mut commands, command) }
+        apply(mut a, change) { command, release => push_copy(mut commands, command, release) }
         .Continue
     }
-    fn clear(mut a: Self) {
-        a.deferred.clear()
-        a.pressed = Buttons.default()
-        for stick in mut a.sticks { for axis in mut stick { axis.reset() } }
+    fn reset(mut a: Self, which: Reset, mut out: Vec<C>) {
         for action in mut a.actions {
+            if action.up is .Some(up) {
+                let down = a.pressed.has(action.button) || action.active && !a.pressed.opposes(action.button)
+                if which is .All || which is .Held && down { out.append_copy([up]) }
+            }
             action.pointer = .None
             action.active = false
             action.pads = 0
             action.blocked = 0
             for k in 0..action.keys.len() { action.keys[k] = false }
         }
+        a.deferred.clear()
+        a.pressed = Buttons.default()
+        for stick in mut a.sticks { for axis in mut stick { axis.reset() } }
     }
 }
