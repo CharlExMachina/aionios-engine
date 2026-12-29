@@ -103,49 +103,27 @@ priv fn Names.select(mut n: Names, name: [u8], kind: u64, owner: u64 = 0) {
     n.selections.push(Selection { word, source: (n.defined.len() - 1).to_u32() })
 }
 
-priv fn Names.select_type(mut n: Names, c: Code, k: u64, kind: u64) {
-    let start = k
-    while ends_path(c, start) { start -= 2 }
-    let place = if start == k { n.spaces[0] } else { ROOT }
-    while start <= k {
-        place = under(place, word_of(c.spelling(start), HEAD))
-        start += 2
-    }
-    n.selections.push(Selection { word: plain(place) | kind, source: (n.defined.len() - 1).to_u32() })
+priv fn select_type(mut n: Names, c: Code, k: u64) {
+    let key = address(c, n.spaces[0], path_start(c, k))
+    n.selections.push(Selection { word: plain(key) | WHOLE, source: (n.defined.len() - 1).to_u32() })
 }
 
-pub fn Names.selections_of(mut n: Names, t: Tree, from: u64, at: u64, to: u64, shaders: bool) {
+priv fn selections_of(mut n: Names, t: Tree, from: u64, at: u64, to: u64) {
     let c = t.code
     n.members_of(t, from, at)
-    let public = is_open(c, from, at)
-    let fields = public && c.ident(at, "struct")
-    let enumeration = public && c.ident(at, "enum")
-    let constant = public && c.ident(at, "const")
     let implementation = c.ident(at, "impl")
     let function = c.ident(at, "fn")
-    let api = enumeration || constant || public && (function || c.ident(at, "type"))
-    let operations = public && (c.ident(at, "trait") || c.ident(at, "service"))
-    let foreign = c.ident(at, "service") && c.ident(at - 1, "extern")
-    let stage = shaders && function && ["_vertex", "_fragment", "_kernel"].any({ suffix => c.spelling(at + 1).ends_with(suffix) })
-    let signature = stage || c_name(t, from, at) is .Some(_)
     for k in from..at {
         if c.ident(k, "attrs") && c.punct(k + 1, ':') {
-            let name = k + 2
-            while c.punct(name + 1, '.') { name += 2 }
-            if c.kind(name, .Ident) { n.select_type(c, name, WHOLE) }
+            let name = path_end(c, k + 2)
+            if c.kind(name, .Ident) { select_type(mut n, c, name) }
         }
     }
     let trait_at = after_generics(t, at + 1)
     let report = implementation && (follows_chain(c, trait_at, "std.Show") || follows_chain(c, trait_at, "std.Json"))
     let bindings: Vec<(u64, u64, u64)> = []
     let parameters = 0u64
-    let payload = if enumeration { after_generics(t, at + 2) } else { to }
     for k in from..to {
-        if k > parameters && opens_body(c, k) {
-            signature = false
-            api = enumeration
-        }
-        if (fields || constant) && c.punct(k, '=') { api = false }
         if c.punct(k + 1, '{') && (c.punct(k, '.') || c.kind(k, .Ident) && is(c.spelling(k)[0], UPPER) && !c.ident(k - 1, "struct")) {
             let owner = if c.punct(k, '.') { 0u64 } else { word_of(c.spelling(k), HEAD) }
             let kind = if in_pattern(t, k) { READ } else { WRITTEN }
@@ -156,22 +134,15 @@ pub fn Names.selections_of(mut n: Names, t: Tree, from: u64, at: u64, to: u64, s
             }
         }
         if !c.kind(k, .Ident) { continue }
-        if (function || implementation || operations) && c.ident(k, "fn") && c.kind(k + 1, .Ident) {
+        if (function || implementation) && c.ident(k, "fn") && c.kind(k + 1, .Ident) {
             let open = after_generics(t, path_end(c, k + 1) + 1)
             if c.punct(open, '(') { parameters = t.close(open) }
             bindings.clear()
-            if operations { api = !c.ident(k - 1, "priv") }
         }
-        if fields && c.punct(k + 1, ':') { api = c.ident(k - 1, "pub") }
-        let variant = k > payload
-        if variant && (c.punct(k + 1, '(') || c.punct(k + 1, '{')) { payload = t.close(k + 1) }
-        if api && !variant && is(c.spelling(k)[0], UPPER) { n.select_type(c, k, EXPOSED) }
-        if (signature || foreign) && is(c.spelling(k)[0], UPPER) { n.select_type(c, k, WHOLE) }
         if (function || implementation) && (c.ident(k - 1, "let") || k < parameters && c.punct(k + 1, ':')) {
             let name = word_of(c.spelling(k), HEAD)
-            let start = if c.ident(k + 2, "view") { k + 3 } else { k + 2 }
-            let ty = start
-            while c.punct(ty + 1, '.') && c.kind(ty + 2, .Ident) { ty += 2 }
+            let start = value_type(c, k + 2)
+            let ty = path_end(c, start)
             let typed = c.punct(k + 1, ':') || c.punct(k + 1, '=') && c.punct(ty + 1, '{')
             let known = typed && c.kind(ty, .Ident) && is(c.spelling(ty)[0], UPPER) && !c.ident(ty, "Self")
             let path = if known && start != ty { address(c, n.api.space, start) } else { 0u64 }
@@ -201,9 +172,8 @@ priv fn observed(used: Vec<Set<u64>>, readers: [u64], open: bool, owner: u64, ke
     false
 }
 
-priv fn conclude_members(world: World, facts: Vec<Facts>, live: [Reach], mut out: Vec<Finding>) {
+priv fn conclude_members(world: World, facts: Vec<Facts>, live: [Reach], move types: Set<u64>, mut out: Vec<Finding>) {
     let used: Vec<Set<u64>> = [Set.new<u64>() for _ in 0..world.packages.len() * 2]
-    let types: Set<u64> = Set.new()
     let variants: Set<u64> = Set.new()
     let base: u64 = 0
     for file in 0..facts.len() {
@@ -211,14 +181,12 @@ priv fn conclude_members(world: World, facts: Vec<Facts>, live: [Reach], mut out
         let start = base
         base += n.defined.len()
         let package = longest(world.packages, world.files.files[file].path)
-        let offered = is_offered(world, world.files.files[file].path)
         for s in n.selections {
             if link_of(s.word) == VARIANT { let _ = variants.insert(plain(s.word)); continue }
             let .Some(p) = package else { continue }
             let reader = match live[start + s.source.to_u64()] { .Never => continue, .Tried => world.packages.len() + p, .Shipped => p }
-            if link_of(s.word) == WHOLE || link_of(s.word) == EXPOSED {
-                if offered || link_of(s.word) == WHOLE { let _ = types.insert(s.word) }
-            } else { let _ = used[reader].insert(s.word) }
+            if link_of(s.word) == WHOLE { let _ = types.insert(s.word) }
+            else { let _ = used[reader].insert(s.word) }
         }
     }
     let readers: Vec<Vec<u64>> = [[p, world.packages.len() + p] for p in 0..world.packages.len()]
