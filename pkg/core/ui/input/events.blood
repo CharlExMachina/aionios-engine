@@ -1,0 +1,449 @@
+namespace aion.core.ui
+
+priv const PUSHED: f32 = 0.55
+priv const RESTS: f32 = 0.3
+priv const WAITS: f64 = 0.4
+priv const AGAIN: f64 = 0.07
+priv const STARTS: f32 = 4.0
+priv const TWICE_US: u64 = 400_000
+
+priv fn resting(slot: u32) -> aion.input.engine.Controller { aion.input.engine.Controller.new(slot, 0.0, 0.0, 0, 0) }
+
+fn Core.is_before(k: Core, at_us: u64) -> bool { at_us < k.now.from_us }
+
+fn Core.sight(k: Core, at_us: u64) -> view Sight from { k } { if k.is_before(at_us) { k.last } else { k.now } }
+
+@inline(never)
+fn Core.say_out(mut k: Core, at_us: u64, move what: aion.core.ui.engine.What) { k.out.push(aion.core.ui.engine.Heard { at_us, what }) }
+
+@inline(never)
+fn Core.pass(mut k: Core, id: u64, at: [f32; 2], phase: aion.input.engine.PointerPhase, at_us: u64) { k.say_out(at_us, .Pass(.Pointer { id, at: aion.input.engine.WindowFraction { x: at[X], y: at[Y] }, phase })) }
+
+fn Core.weigh(mut k: Core, move input: Option<aion.input.engine.Event>, at_us: u64) {
+    k.heard_us = std.num.max(k.heard_us, at_us)
+    match move input {
+        .Some(.CanvasPointer { id, at, phase }) => k.say_out(at_us, .Pass(.CanvasPointer { id, at, phase })),
+        .Some(.Pointer { id, at, phase }) => k.point(id, [at.x, at.y], phase, at_us),
+        .Some(.Key { code, down, cancel }) => k.strike(code, down, false, .Key { code: code.clone(), down, cancel }, at_us),
+        .Some(.Repeat(code)) => k.strike(code, true, true, .Repeat(code.clone()), at_us),
+        .Some(.Text(words)) => {
+            if k.typing(at_us) is .Some(target) { k.type_words(target, words) } else if k.room_at(1, at_us).is_none() { k.say_out(at_us, .Pass(.Text(words))) }
+        },
+        .Some(.Paste(words)) => k.paste(words, at_us),
+        .Some(.Compose(part)) => if k.typing(at_us) is .Some(target) { k.compose(target, part) },
+        .Some(.MouseMotion { dx, dy }) => if k.room_at(1, at_us).is_none() { k.say_out(at_us, .Pass(.MouseMotion { dx, dy })) },
+        .Some(.Wheel(notches)) => k.wheel(notches, at_us),
+        .Some(.Connected(pad)) => k.handle(pad, true, at_us),
+        .Some(.Changed(pad)) => k.handle(pad, false, at_us),
+        .Some(.Disconnected { slot }) => {
+            if slot.to_u64() < k.hands.len() { k.hands[slot.to_u64()] = Hand.new(slot) }
+            k.say_out(at_us, .Pass(.Disconnected { slot }))
+        },
+        .None => {
+            k.held = .None
+            k.drag = .None
+            k.mouse = .None
+            k.unmark()
+            k.is_shifted = false
+            k.is_led = false
+            k.is_worded = false
+            k.keys.clear()
+            k.fingers.clear()
+        },
+    }
+    k.light()
+}
+
+priv fn Core.under(k: Core, at: [f32; 2], at_us: u64) -> (Option<Target>, bool) {
+    let sight = k.sight(at_us)
+    let hit: Option<Target> = if sight.hit(at) is .Some(i) { .Some(sight.targets[i]) } else { .None }
+    (hit, !sight.rooms.is_empty())
+}
+
+fn Core.spot(k: Core, share: [f32; 2]) -> [f32; 2] { [share[X] * k.board.screen[X], share[Y] * k.board.screen[Y]] }
+
+priv fn Core.point(mut k: Core, id: u64, share: [f32; 2], phase: aion.input.engine.PointerPhase, at_us: u64) {
+    let at = k.spot(share)
+    let (hit, is_modal) = k.under(at, at_us)
+    let finger = k.fingers.find_index { f => f.id == id }
+    match phase {
+        .Move => {
+            k.mouse = .Some(share)
+            k.by_keys = false
+            if k.drag is .Some(drag) && drag.id == id {
+                k.pull(drag, at, at_us)
+                if k.held.is_none() { return }
+            }
+            if k.held is .Some(held) && held.id == id { return k.keep_hold(held, hit, at) }
+            if finger is .Some(f) { k.fingers[f].at = share } else if is_modal { return }
+            k.pass(id, share, phase, at_us)
+        },
+        .Down(.Secondary | .Middle) | .Up(.Secondary | .Middle) => {
+            if !is_modal { k.pass(id, share, phase, at_us) }
+        },
+        .Down(.Primary) => {
+            k.mouse = .Some(share)
+            k.by_keys = false
+            let _ = k.asks_no_more()
+            let pane = k.sight(at_us).pane_at(at)
+            if pane is .Some(p) && k.thumb_under(p, at) { return k.take_hold(id, at, at_us, p, true) }
+            let grasp = Grasp.Press
+            if hit is .Some(target) {
+                if !target.is_off && k.held.is_none() {
+                    grasp = target.grasp(at, k.board.unit, pane.is_some())
+                    let is_twice = grasp is .Write && k.is_twice(at, at_us)
+                    k.clicked = if is_twice { .None } else { .Some((at_us, at)) }
+                    k.held = .Some(Held { id, target, is_over: true, is_lost: false, grasp, from: at, is_twice })
+                    k.set_focus(target)
+                    if target.room == NOWHERE { k.loose = if target.kind is .Field | .Page { hit } else { .None } }
+                    if grasp is .Slide { k.slide(target, at) }
+                    if is_twice { k.do_edit(target, Edit { act: .Word }) } else if grasp is .Write { k.point_at(target, at, k.is_shifted) }
+                }
+            } else {
+                k.loose = .None
+                if !is_modal && pane.is_none() {
+                    k.fingers.push(Finger { id, at: share })
+                    k.pass(id, share, phase, at_us)
+                }
+            }
+            if pane is .Some(p) && k.drag.is_none() && grasp is .Press | .Wait { k.take_hold(id, at, at_us, p, false) }
+        },
+        .Up(.Primary) => {
+            if k.drag is .Some(drag) && drag.id == id { k.let_go(drag, at_us) }
+            if k.held is .Some(held) && held.id == id {
+                k.held = .None
+                let is_dead = held.is_lost && !k.is_before(at_us)
+                if !is_dead && held.is_over_same(hit) { k.release(held, at, at_us) }
+            }
+        },
+        .Gone => {
+            k.mouse = .None
+            if k.drag is .Some(drag) && drag.id == id { k.drag = .None }
+            if k.held is .Some(held) && held.id == id { k.held = .None }
+        },
+    }
+    if phase is .Up(.Primary) | .Gone && finger is .Some(_) {
+        k.fingers.retain { f => f.id != id }
+        k.pass(id, share, phase, at_us)
+    }
+}
+
+priv fn Target.grasp(t: Target, at: [f32; 2], unit: f32, is_in_pane: bool) -> Grasp {
+    match t.kind {
+        .Field | .Page => .Write,
+        .Slider => if at[0] < t.grip[0] - ASIDE * unit { .Press } else if is_in_pane { .Wait } else { .Slide },
+        _ => .Press,
+    }
+}
+
+priv fn Core.keep_hold(mut k: Core, held: Held, hit: Option<Target>, at: [f32; 2]) {
+    let next = Held { is_over: held.is_over_same(hit), ..held }
+    if held.grasp is .Wait && (at[0] - held.from[0]).abs() > STARTS * k.board.unit {
+        next.grasp = .Slide
+        k.drag = .None
+    }
+    k.held = .Some(next)
+    if next.is_lost { return }
+    if next.grasp is .Slide { k.slide(next.target, at) }
+    if next.grasp is .Write && !(held.is_twice && k.is_near(held.from, at)) { k.point_at(next.target, at, true) }
+}
+
+fn Core.is_near(k: Core, a: [f32; 2], b: [f32; 2]) -> bool { std.num.max((a[X] - b[X]).abs(), (a[Y] - b[Y]).abs()) <= STARTS * k.board.unit }
+
+priv fn Core.is_twice(k: Core, at: [f32; 2], at_us: u64) -> bool {
+    let .Some((before_us, before)) = k.clicked else { return false }
+    at_us.saturating_sub(before_us) < TWICE_US && k.is_near(before, at)
+}
+
+priv fn Core.release(mut k: Core, held: Held, at: [f32; 2], at_us: u64) {
+    let target = held.target
+    match held.grasp {
+        .Slide | .Write => {},
+        .Wait => k.slide(target, at),
+        .Press => match target.kind {
+            .Slider => {},
+            .Choice => k.give(.Step, target, if at[0] >= target.grip[0] && at[0] < target.grip[0] + target.grip[1] * 0.5 { -1.0 } else { 1.0 }),
+            _ => k.press(target, at_us),
+        },
+    }
+}
+
+@inline(never)
+fn Core.give(mut k: Core, task: Task, target: Target, amount: f32) {
+    k.due = .Some(Due { task, target: .Some(target), amount })
+    k.wants = true
+}
+
+fn Core.slide(mut k: Core, target: Target, at: [f32; 2]) { k.give(.Slide, target, std.num.min(std.num.max((at[0] - target.grip[0]) / std.num.max(target.grip[1], 1.0), 0.0), 1.0)) }
+
+priv fn Core.wheel(mut k: Core, notches: f32, at_us: u64) {
+    let pane: Option<u32> = if k.mouse is .Some(share) { k.now.pane_at(k.spot(share)) } else if k.room_at(1, at_us) is .Some(room) { k.pane_near(room, NOWHERE) } else { .None }
+    if pane is .Some(p) { let _ = k.roll_by(p, notches * NOTCH) } else if k.sight(at_us).rooms.is_empty() { k.say_out(at_us, .Pass(.Wheel(notches))) }
+}
+
+fn Held.is_over_same(h: Held, hit: Option<Target>) -> bool {
+    if hit is .Some(target) { target.key == h.target.key && !target.is_off } else { false }
+}
+
+priv fn Core.press(mut k: Core, target: Target, at_us: u64, task: Task = .Press) {
+    match target.kind {
+        .Slider | .Page => return,
+        .Field => return k.submit(target, at_us),
+        .Choice => return k.give(.Step, target, 1.0),
+        _ => {},
+    }
+    match target.key.act {
+        .Send(order) => k.say_out(at_us, .Order(order)),
+        .Ask(wish) => k.say_out(at_us, .Wish(wish)),
+        .Mine(_) => k.give(task, target, 0.0),
+        .Shut => if target.room != NOWHERE { k.shut(k.sight(at_us).rooms[target.room.to_u64()], at_us) },
+    }
+}
+
+fn Core.submit(mut k: Core, target: Target, at_us: u64) {
+    if target.room == NOWHERE { return k.loose = .None }
+    let from = k.sight(at_us).find(target.key) ?? return
+    let next: Option<Target> = .None
+    for i in from + 1..k.sight(at_us).targets.len() {
+        let t = k.sight(at_us).targets[i]
+        if next.is_none() && t.room == target.room && t.kind is .Button && t.is_open() { next = .Some(t) }
+    }
+    if next is .Some(button) { k.press(button, at_us) }
+}
+
+@inline(never)
+fn Core.set_focus(mut k: Core, target: Target) {
+    if target.room == NOWHERE { return }
+    let name = target.key.window
+    if k.foci.find_index({ f => f.name == name }) is .Some(i) {
+        k.foci[i] = Focus { name, target, is_gone: false }
+    } else {
+        k.foci.push(Focus { name, target, is_gone: false })
+    }
+}
+
+@inline(never)
+fn Core.room_at(k: Core, seat: u32, at_us: u64) -> Option<Room> {
+    let sight = k.sight(at_us)
+    if sight.top(seat) is .Some(r) { .Some(sight.rooms[r.to_u64()]) } else { .None }
+}
+
+@inline(never)
+fn Core.focused(k: Core, room: Room, at_us: u64) -> Option<Target> {
+    let sight = k.sight(at_us)
+    if k.foci.find_index({ f => f.name == room.name }) is .Some(f) {
+        let target = k.foci[f].target
+        if sight.like(target) is .Some(i) { return .Some(sight.targets[i]) }
+    }
+    let at = sight.rooms.find_index { r => r.name == room.name }
+    if at is .Some(r) && sight.first(r.to_u32()) is .Some(i) { .Some(sight.targets[i]) } else { .None }
+}
+
+priv fn Core.shut(mut k: Core, room: Room, at_us: u64) {
+    match room.closes {
+        .Never => {},
+        .Flag => {
+            k.due = .Some(Due { task: .Shut, name: room.name })
+            k.wants = true
+        },
+        .Ask(wish) => k.say_out(at_us, .Wish(wish)),
+    }
+}
+
+priv fn Core.turn(mut k: Core, room: Room, at_us: u64, way: Way) {
+    if k.asks is .Some(choice) && choice.who.window == room.name {
+        let next = choice
+        next.turn(way)
+        k.asks = .Some(next)
+        k.wants = true
+        return
+    }
+    let is_first = !k.by_keys && k.typing(at_us).is_none()
+    k.by_keys = true
+    let .Some(target) = k.focused(room, at_us) else { return k.nudge(room, NOWHERE, way) }
+    if is_first {
+        k.reveal(target)
+        return k.set_focus(target)
+    }
+    if way is .Left | .Right && target.kind is .Slider | .Choice && !target.is_off { return k.give(.Step, target, if way is .Left { -1.0 } else { 1.0 }) }
+    let from = k.sight(at_us).find(target.key)
+    let to: Option<u64> = if from is .Some(i) { k.sight(at_us).beside(i, way) } else { .None }
+    if to is .Some(i) {
+        let target = k.sight(at_us).targets[i]
+        k.reveal(target)
+        k.set_focus(target)
+    } else if way is .Left | .Right && target.kind is .Toggle {
+        if !target.is_off && k.board.is_on(target.node.to_u64()) != (way is .Right) { k.press(target, at_us) }
+    } else {
+        k.nudge(room, target.pane, way)
+    }
+}
+
+priv fn Core.nudge(mut k: Core, room: Room, pane: u32, way: Way) {
+    let distance = match way {
+        .Up => -NOTCH,
+        .Down => NOTCH,
+        _ => return,
+    }
+    if k.pane_near(room, pane) is .Some(p) { let _ = k.roll_by(p, distance) }
+}
+
+priv fn Core.leaf(mut k: Core, room: Room, target: Option<Target>, code: str) -> bool {
+    if target is .Some(t) && t.kind is .Slider && !t.is_off && (code == "Home" || code == "End") {
+        k.give(.Slide, t, if code == "Home" { 0.0 } else { 1.0 })
+        return true
+    }
+    let .Some(p) = k.pane_near(room, if target is .Some(t) { t.pane } else { NOWHERE }) else { return false }
+    let .Some(i) = k.roll_of(k.now.panes[p.to_u64()].name) else { return false }
+    let far = match code {
+        "PageUp" => -0.9 * k.rolls[i].view,
+        "PageDown" => 0.9 * k.rolls[i].view,
+        "Home" => -k.rolls[i].most,
+        "End" => k.rolls[i].most,
+        _ => return false,
+    }
+    let _ = k.roll_by(p, far)
+    true
+}
+
+fn Core.pane_near(k: Core, room: Room, pane: u32) -> Option<u32> {
+    if pane != NOWHERE { return .Some(pane) }
+    let i = k.now.panes.find_index { p => p.room != NOWHERE && k.now.rooms[p.room.to_u64()].name == room.name }?
+    .Some(i.to_u32())
+}
+
+priv fn Core.enter(mut k: Core, room: Room, at_us: u64, task: Task = .Press) {
+    k.by_keys = true
+    if k.focused(room, at_us) is .Some(target) && !target.is_off { k.press(target, at_us, task) }
+}
+
+@inline(never)
+priv fn Core.strike(mut k: Core, code: str, down: bool, repeat: bool, move input: aion.input.engine.Event, at_us: u64) {
+    match code {
+        "ShiftLeft" | "ShiftRight" => k.is_shifted = down,
+        "ControlLeft" | "ControlRight" | "MetaLeft" | "MetaRight" => k.is_led = down,
+        "AltLeft" | "AltRight" => k.is_worded = down,
+        _ => {},
+    }
+    let given = k.keys.find_index { key => key == code }
+    if !down {
+        if given is .Some(_) {
+            k.keys.retain { key => key != code }
+            k.say_out(at_us, .Pass(input))
+        }
+        return
+    }
+    if k.catch_key(code, repeat) { return }
+    if k.typing(at_us) is .Some(target) && k.type_key(target, code, repeat, at_us) { return }
+    let .Some(room) = k.room_at(1, at_us) else {
+        if given.is_none() { k.keys.push(code.clone()) }
+        return k.say_out(at_us, .Pass(input))
+    }
+    match code {
+        "ArrowUp" => k.turn(room, at_us, .Up),
+        "ArrowDown" => k.turn(room, at_us, .Down),
+        "ArrowLeft" => k.turn(room, at_us, .Left),
+        "ArrowRight" => k.turn(room, at_us, .Right),
+        "Tab" => k.turn(room, at_us, if k.is_shifted { .Back } else { .Next }),
+        "Enter" | "Space" => if !repeat { k.enter(room, at_us) },
+        "Escape" => if !repeat { k.shut(room, at_us) },
+        _ => {
+            if (code == "Home" || code == "End" || code == "PageUp" || code == "PageDown") && k.leaf(room, k.focused(room, at_us), code) { return }
+            k.say_out(at_us, .Spare(input))
+        },
+    }
+}
+
+priv fn Hand.new(slot: u32) -> Hand { Hand { state: resting(slot), given: resting(slot), deaf: aion.input.engine.Buttons.default(), is_numb: false, lean: .None, held: .None, since: .None } }
+
+fn Hand.leans(h: Hand, state: aion.input.engine.Controller) -> Option<Way> {
+    let (x, y) = (state.x, state.y)
+    let reach = std.num.max(x.abs(), y.abs())
+    if reach < RESTS { return .None }
+    if reach < PUSHED { return h.lean }
+    if x.abs() > y.abs() { .Some(if x > 0.0 { .Right } else { .Left }) } else { .Some(if y > 0.0 { .Down } else { .Up }) }
+}
+
+priv fn pressed(fresh: aion.input.engine.Buttons) -> Option<Way> {
+    if fresh.has(.Up) { .Some(.Up) }
+    else if fresh.has(.Down) { .Some(.Down) }
+    else if fresh.has(.Left) { .Some(.Left) }
+    else if fresh.has(.Right) { .Some(.Right) }
+    else { .None }
+}
+
+priv fn Core.handle(mut k: Core, state: aion.input.engine.Controller, is_new: bool, at_us: u64) {
+    let slot = state.slot.to_u64()
+    while k.hands.len() <= slot { k.hands.push(Hand.new(k.hands.len().to_u32())) }
+    let hand = k.hands[slot]
+    let fresh = state.buttons.without(hand.state.buttons)
+    let lean = hand.leans(state)
+    let .Some(room) = k.room_at(state.slot + 1, at_us) else {
+        let (deaf, is_numb) = (hand.deaf.common(state.buttons), hand.is_numb && lean.is_some())
+        if !is_new && fresh.has(.Start) {
+            k.by_keys = true
+            k.hands[slot] = Hand { state, deaf: deaf.with_button(.Start), ..hand }
+            return k.say_out(at_us, .Wish(.Pause))
+        }
+        let given = state.filtered(if is_new { state } else { hand.given }, deaf, !is_numb)
+        k.hands[slot] = Hand { state, given, deaf, is_numb, lean, held: .None, since: .None }
+        return k.say_out(at_us, .Pass(if is_new { .Connected(given) } else { .Changed(given) }))
+    }
+    let held: Option<Way> = if pressed(state.buttons) is .Some(way) { .Some(way) } else { lean }
+    k.hands[slot] = Hand { state, given: hand.given, deaf: state.buttons, is_numb: lean.is_some(), lean, held, since: if held == hand.held { hand.since } else { .None } }
+    if held.is_some() { k.wants = true }
+    if is_new { return k.say_out(at_us, .Pass(.Connected(resting(state.slot)))) }
+    if k.asks is .Some(choice) && choice.who.window == room.name {
+        if fresh.has(.East) {
+            let _ = k.asks_no_more()
+            return
+        }
+        if fresh.has(.South) {
+            if choice.preview { let _ = k.catch_key(choice.code(), false) } else { let _ = k.asks_no_more() }
+            return
+        }
+    }
+    let way: Option<Way> = if pressed(fresh) is .Some(way) { .Some(way) } else if lean != hand.lean { lean } else { .None }
+    if way is .Some(way) {
+        k.turn(room, at_us, way)
+    } else if fresh.has(.South) {
+        k.enter(room, at_us, .PadPress)
+    } else if fresh.has(.East) || fresh.has(.Start) && room.closes is .Ask(_) {
+        k.shut(room, at_us)
+    } else if fresh.any() {
+        k.say_out(at_us, .Spare(.Changed(state)))
+    }
+}
+
+fn Core.hold_on(mut k: Core) {
+    for slot in 0..k.hands.len() {
+        let hand = k.hands[slot]
+        let .Some(way) = hand.held else { continue }
+        let .Some(top) = k.now.top(slot.to_u32() + 1) else {
+            k.hands[slot].held = .None
+            continue
+        }
+        k.is_late = true
+        let since = hand.since ?? k.time + WAITS
+        let is_due = k.time >= since && k.due.is_none()
+        k.hands[slot].since = .Some(if is_due { k.time + AGAIN } else { since })
+        if !is_due { continue }
+        k.turn(k.now.rooms[top.to_u64()], ALWAYS, way)
+    }
+}
+
+fn Core.hush(mut k: Core) {
+    if k.now.rooms.is_empty() { return }
+    let at_us = k.heard_us
+    for f in std.mem.take(mut k.fingers) { k.pass(f.id, f.at, .Gone, at_us) }
+    if k.now.top(1).is_some() {
+        let codes = std.mem.take(mut k.keys)
+        for code in move codes { k.say_out(at_us, .Pass(.Key { code, down: false })) }
+    }
+    for slot in 0..k.hands.len() {
+        let (hand, rest) = (k.hands[slot], resting(slot.to_u32()))
+        if hand.given == rest || k.now.top(slot.to_u32() + 1).is_none() { continue }
+        k.hands[slot] = Hand { given: rest, deaf: hand.state.buttons, is_numb: hand.lean.is_some(), ..hand }
+        k.say_out(at_us, .Pass(.Changed(rest)))
+    }
+}
