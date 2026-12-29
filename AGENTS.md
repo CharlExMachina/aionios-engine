@@ -10,7 +10,9 @@ blood lint
 blood run aion.tools.check.tool.main -- . engine
 ```
 
-The last one checks the engine's rules. Each finding says what to do instead, and `-- --help` lists the rules. Where the Blood guide says otherwise, this file and the rules win.
+Run the checker with `-- --help` to list the rules. This file and the rules take precedence over the Blood guide.
+
+[Packages](pkg/tools/check/layout.blood) separate permissions, foreign code or optional parts. Use a folder for everything else.
 
 No program sees these:
 
@@ -23,7 +25,7 @@ No program sees these:
 - C code resizes or frees only a block that the same package took with the same C calls.
 - A clock measures and reports. It decides nothing, also where its reading arrives as an argument.
 - A test earns its place. It guards something that worked and that nobody may lose, most often because it broke once.
-- Only high signal tests have a place here. Red means that something is actually broken, every time. A test that can turn red on good code goes, and so does one that stays green when the thing it guards breaks.
+- Keep only tests that fail on the break they guard and pass on good code.
 - A test plays the real thing from start to end, and you saw it fail on the break it guards. One long test beats many short ones.
 - A feature brings no test by habit. A character that learns to jump does not bring ten tests of jumping. A test that nobody would miss goes.
 - A list in `pkg/tools/check` that allows something grows only when the owner says so.
