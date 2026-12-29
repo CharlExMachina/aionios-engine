@@ -1,0 +1,161 @@
+namespace aion.core
+
+@derive(Copy)
+priv struct Displacement {
+    priv volume: f64 = 0.0
+    priv area: f64 = 0.0
+    priv moment: linear.DVec3 = linear.DVec3.ZERO
+}
+
+priv fn ball_cut(r: f64, height: f64, up: linear.DVec3) -> Displacement {
+    let d = (height + r).clamp(0.0, 2.0 * r)
+    let width2 = d * (2.0 * r - d)
+    Displacement {
+        volume: std.f64.PI / 3.0 * d * d * (3.0 * r - d)
+        area: std.f64.PI * width2
+        moment: up.scale(-std.f64.PI * 0.25 * width2 * width2)
+    }
+}
+
+priv fn rectangle_cut(a: f64, b: f64, depth: f64) -> (f64, f64, f64, f64) {
+    if depth <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    if depth >= a + b { return (1.0, 0.0, 0.0, 0.0) }
+    if depth >= b && depth <= a {
+        let f = (depth - b * 0.5) / a
+        let slope = b / a
+        return (f, 1.0 / a, 0.5 * (f * f - f + slope * slope / 12.0), -slope / 12.0)
+    }
+    let d = if depth > a { a + b - depth } else { depth }
+    let area = d / (a * b)
+    let f = d * 0.5 * area
+    (if depth > a { 1.0 - f } else { f }, area, f * (d / (3.0 * a) - 0.5), f * (d / (3.0 * b) - 0.5))
+}
+
+priv fn box_cut(size: linear.DVec3, height: f64, up: linear.DVec3) -> Displacement {
+    let sides = size.to_array()
+    let n = up.to_array()
+    let span = [(n[0] * sides[0]).abs(), (n[1] * sides[1]).abs(), (n[2] * sides[2]).abs()]
+    let (i, j, k) = (0u64, 1u64, 2u64)
+    if span[i] < span[j] { std.mem.swap(mut i, mut j) }
+    if span[j] < span[k] { std.mem.swap(mut j, mut k) }
+    if span[i] < span[j] { std.mem.swap(mut i, mut j) }
+    let (a, b, c) = (span[i], span[j], span[k])
+    let volume = size.x * size.y * size.z
+    let depth = (a + b + c) * 0.5 - height.abs()
+    if depth <= 0.0 { return Displacement { volume: if height > 0.0 { volume } else { 0.0 } } }
+    let (fraction, area) = (0.0f64, 0.0f64)
+    let moment: [f64; 3] = [0.0; 3]
+    if depth >= b + c {
+        fraction = (depth - 0.5 * (b + c)) / a
+        area = 1.0 / a
+        moment[i] = 0.5 * (fraction * fraction - fraction + (b * b + c * c) / (12.0 * a * a))
+        moment[j] = -b / (12.0 * a)
+        moment[k] = -c / (12.0 * a)
+    } else if c == 0.0 {
+        let cut = rectangle_cut(a, b, depth)
+        fraction = cut.0
+        area = cut.1
+        moment[i] = cut.2
+        moment[j] = cut.3
+    } else {
+        let start = 0.0f64
+        for edge in [a, b, 0.0] {
+            let end = ((depth - edge) / c).min(1.0)
+            if end <= start { continue }
+            let weight = (end - start) * 0.5
+            for point in [-0.5773502691896258f64, 0.5773502691896258] {
+                let t = start + (1.0 + point) * weight
+                let (f, slice, x, y) = rectangle_cut(a, b, depth - c * t)
+                fraction += weight * f
+                area += weight * slice
+                moment[i] += weight * x
+                moment[j] += weight * y
+                moment[k] += weight * (t - 0.5) * f
+            }
+            start = end
+            if end == 1.0 { break }
+        }
+    }
+    for axis in 0u64..3 {
+        moment[axis] *= if n[axis] < 0.0 { -sides[axis] } else { sides[axis] }
+    }
+    Displacement {
+        volume: (if height > 0.0 { 1.0 - fraction } else { fraction }) * volume
+        area: area * volume
+        moment: linear.DVec3.from_array(moment).scale(volume)
+    }
+}
+
+priv fn small_arc(x: f64) -> f64 {
+    let t = x * x
+    x * (1.0 + t * (1.0 / 6.0 + t * (3.0 / 40.0 + t * (5.0 / 112.0 + t * (35.0 / 1152.0 + t * (63.0 / 2816.0 + t * (231.0 / 13312.0 + t * 143.0 / 10240.0)))))))
+}
+
+priv fn disk_cut(r2: f64, height: f64) -> (f64, f64, f64) {
+    let chord2 = r2 - height * height
+    if chord2 <= 0.0 { return (if height > 0.0 { std.f64.PI * r2 } else { 0.0 }, 0.0, 0.0) }
+    let chord = chord2.sqrt()
+    let x = height / r2.sqrt()
+    let angle = if x.abs() < 0.5 { 0.5 * std.f64.PI + small_arc(x) } else {
+        let end = 2.0 * small_arc((0.5 - 0.5 * x.abs()).sqrt())
+        if x < 0.0 { end } else { std.f64.PI - end }
+    }
+    (angle * r2 + height * chord, 2.0 * chord, -2.0 / 3.0 * chord * chord2)
+}
+
+priv fn capsule_cut(r: f64, half: f64, height: f64, up: linear.DVec3) -> Displacement {
+    let along = up.x.abs()
+    let across = (up.y * up.y + up.z * up.z).sqrt()
+    if across == 0.0 {
+        let axis = height.clamp(-half, half)
+        let ball = ball_cut(r, height - axis, up)
+        let area = std.f64.PI * r * r
+        let shift = if height > 0.0 { ball.volume - 4.0 / 3.0 * area * r } else { -ball.volume }
+        return Displacement {
+            volume: ball.volume + area * (axis + half)
+            area: ball.area
+            moment: ball.moment.add(up.scale(half * shift + area * (axis * axis - half * half) * 0.5))
+        }
+    }
+    let wet = Displacement {}
+    let side = 0.0f64
+    for part in [-1i32, 0, 1] {
+        let center = half * part.to_f64()
+        let lo = if part == 0 { -half } else if part < 0 { -r } else { 0.0 }
+        let hi = if part == 0 { half } else if part < 0 { 0.0 } else { r }
+        let h = height - along * center
+        let (start, end) = (lo, hi)
+        if part != 0 {
+            if h <= -r { continue }
+            let reach = across * (r * r - h * h).max(0.0).sqrt()
+            start = (along * h - reach).clamp(lo, hi)
+            end = (along * h + reach).clamp(lo, hi)
+        } else if along > 0.0 {
+            start = ((h - across * r) / along).clamp(lo, hi)
+            end = ((h + across * r) / along).clamp(lo, hi)
+        }
+        let order = [lo, start, end, hi]
+        for interval in 0u64..3 {
+            let width = (order[interval + 1] - order[interval]) * 0.5
+            if width <= 0.0 { continue }
+            let middle = order[interval] + width
+            if interval != 1 && h < along * middle { continue }
+            for (node, weight) in [(0.2386191860831969f64, 0.467913934572691f64), (0.6612093864662645, 0.3607615730481386), (0.932469514203152, 0.1713244923791704)] {
+                for x in [middle - width * node, middle + width * node] {
+                    let r2 = if part == 0 { r * r } else { r * r - x * x }
+                    let (area, chord, moment) = disk_cut(r2, (h - along * x) / across)
+                    let volume = area * width * weight
+                    wet.volume += volume
+                    wet.moment.x += (center + x) * volume
+                    wet.area += width * weight * chord
+                    side += width * weight * moment
+                }
+            }
+        }
+    }
+    wet.area /= across
+    if up.x < 0.0 { wet.moment.x = -wet.moment.x }
+    wet.moment.y = up.y * side / across
+    wet.moment.z = up.z * side / across
+    wet
+}
