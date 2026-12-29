@@ -1,0 +1,420 @@
+namespace aion.tools.check
+
+@derive(Copy)
+priv enum Place { Outside, Shader, Author, Engine }
+
+priv struct Api {
+    place: Place = .Outside
+    space: u64 = 0
+    hits: Vec<Hit> = []
+    bare: Vec<Named> = []
+    fields: Vec<u64> = []
+    literals: Vec<u64> = []
+    errors: Vec<u64> = []
+    records: Vec<(u64, u32)> = []
+    methods: Vec<(u64, Hit)> = []
+}
+
+priv fn api_place(c: Code, start: u64, last: u64) -> Place {
+    if c.ident(start, "shade") || follows_chain(c, start, "aion.look") { return .Shader }
+    if last < start + 2 || !c.ident(start, "aion") || !among(["core", "input", "graphics", "sound"], c.spelling(start + 2)) { return .Outside }
+    for k in start + 4..last + 1 { if c.ident(k, "engine") { return .Engine } }
+    .Author
+}
+
+priv fn Api.hit(mut api: Api, c: Code, k: u64, breach: Breach) {
+    api.hits.push(Hit { breach, line: c.line(k) })
+}
+
+priv fn Api.unit(mut api: Api, c: Code, name: u64, ty: u64) {
+    if c.ident(name, "seconds") && !c.ident(ty, "f32") || c.ident(name, "tick") && !c.ident(ty, "u64") { api.hit(c, name, .WrongUnit) }
+}
+
+priv fn path_end(c: Code, from: u64) -> u64 {
+    let k = from
+    while c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { k += 2 }
+    k
+}
+
+priv fn address(c: Code, space: u64, from: u64) -> u64 {
+    let last = path_end(c, from)
+    let key = if last == from { space } else { ROOT }
+    let k = from
+    while k <= last {
+        key = under(key, word_of(c.spelling(k), HEAD))
+        k += 2
+    }
+    key
+}
+
+priv fn Api.signature(mut api: Api, c: Code, from: u64, to: u64) {
+    for k in from..to {
+        if c.ident(k, "engine") && c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { api.hit(c, k, .Exposed) }
+        if c.punct(k, '|') && c.punct(k + 1, '-') && c.punct(k + 2, '>') { api.hit(c, k, .Misnamed) }
+        if c.ident(k, "fails") && c.punct(k + 1, '{') {
+            let i = k + 2
+            while i < to && !c.punct(i, '}') {
+                if c.kind(i, .Ident) {
+                    api.errors.push(address(c, api.space, i))
+                    i = path_end(c, i)
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn Api.fields_of(mut api: Api, t: Tree, name: u64, body: u64, author: bool, record: bool) {
+    let c = t.code
+    let key = address(c, api.space, name)
+    let literal = true
+    let reason = false
+    let k = body + 1
+    while k < t.close(body) {
+        if c.kind(k, .Ident) && c.punct(k + 1, ':') {
+            api.mark(c, k)
+            let public = c.ident(k - 1, "pub") || !record && !c.ident(k - 1, "priv")
+            literal = literal && public
+            if author {
+                if record { api.fields.push(under(key, word_of(c.spelling(k), HEAD))) }
+                if public {
+                    if c.ident(k, "reason") && c.ident(k + 2, "str") { reason = true }
+                    api.unit(c, k, k + 2)
+                    let (end, _) = type_end(t, k + 2, t.close(body))
+                    api.signature(c, k + 2, end)
+                }
+            }
+        }
+        k = t.after(k)
+    }
+    if record && author && literal { api.literals.push(key) }
+    if record && author && !reason { api.records.push((key, c.line(name))) }
+}
+
+priv fn after_generics(t: Tree, from: u64) -> u64 {
+    let c = t.code
+    if !c.punct(from, '<') { return from }
+    let k = from + 1
+    let depth = 1u64
+    while k < c.len() && depth > 0 {
+        if c.punct(k, '<') { depth += 1 }
+        if c.punct(k, '>') && !c.punct(k - 1, '-') { depth -= 1 }
+        k = t.after(k)
+    }
+    k
+}
+
+priv fn type_end(t: Tree, from: u64, end: u64) -> (u64, bool) {
+    let c = t.code
+    let k = from
+    let arrow = false
+    while k < end && !any_mark(c, k, "=,") && !c.ident(k, "priv") && !c.ident(k, "pub") {
+        if c.punct(k, '-') && c.punct(k + 1, '>') { arrow = true }
+        if c.punct(k, '<') { k = after_generics(t, k) }
+        else if c.punct(k, '|') {
+            k += 1
+            while k < end && !c.punct(k, '|') { k = t.after(k) }
+            if k < end { k += 1 }
+        } else { k = t.after(k) }
+    }
+    (k, arrow)
+}
+
+priv fn is_default(t: Tree, ty: u64, eq: u64, end: u64) -> bool {
+    let c = t.code
+    if !c.kind(ty, .Ident) || !c.kind(eq + 1, .Ident) { return false }
+    let last = path_end(c, ty)
+    let value = path_end(c, eq + 1)
+    let open = after_generics(t, value + 1)
+    after_generics(t, last + 1) == eq && c.ident(value, c.spelling(last)) && c.punct(open, '{') && c.punct(open + 1, '}') && open + 2 == end
+}
+
+priv fn Api.parameters(mut api: Api, t: Tree, name: u64, open: u64) -> bool {
+    let c = t.code
+    let end = t.close(open)
+    let k = open + 1
+    let count = 0u64
+    let flag = end
+    let optional = end
+    let bad = false
+    let files = false
+    while k < end {
+        let arg = if c.ident(k, "mut") || c.ident(k, "move") { k + 1 } else { k }
+        let ty = arg + 2
+        if !c.punct(arg + 1, ':') || ty >= end { break }
+        let (i, arrow) = type_end(t, ty, end)
+        let next = i
+        while next < end && !c.punct(next, ',') {
+            next = if c.punct(next, '<') && c.joined(next) { after_generics(t, next) } else { t.after(next) }
+        }
+        let last = path_end(c, ty)
+        let receiver = k == open + 1 && (is_member(c, name) && c.ident(last, c.spelling(name - 2)) || c.ident(ty, "Self"))
+        api.signature(c, ty, i)
+        if !receiver {
+            count += 1
+            if !c.ident(k, "mut") && c.ident(ty, "bool") && ty + 1 == i { flag = arg }
+            if c.ident(last, "Files") && last + 1 == i && (ty == last || follows_chain(c, ty, "aion.core.Files")) { files = true }
+        }
+        api.unit(c, arg, ty)
+        if optional < end && (!arrow || c.ident(ty, "fn") || next + 1 < end) { bad = true }
+        if i < next {
+            bad = bad || optional < end || !is_default(t, ty, i, next)
+            optional = arg
+        }
+        k = next + 1
+    }
+    if bad { api.hit(c, optional, .OptionalValue) }
+    if count > 1 && flag < end { api.hit(c, flag, .FlagArgument) }
+    files
+}
+
+priv fn drains(t: Tree, body: u64) -> bool {
+    let c = t.code
+    let end = t.close(body)
+    if end <= body + 1 || !c.punct(end - 1, ')') { return false }
+    let open = t.close(end - 1)
+    if open < body + 4 || !c.punct(open - 2, '.') { return false }
+    if is_nothing(t, open) { return c.ident(open - 1, "take") }
+    if open < body + 6 || !follows_chain(c, open - 5, "std.mem") || !c.ident(open + 1, "mut") { return false }
+    if c.ident(open - 1, "take") { return true }
+    if !c.ident(open - 1, "replace") || end < 4 || !c.punct(end - 4, ',') { return false }
+    c.punct(end - 3, '[') && c.punct(end - 2, ']') || c.punct(end - 3, '.') && c.ident(end - 2, "None")
+}
+
+priv fn literal_only(t: Tree, owner: u64, start: u64, end: u64) -> bool {
+    let c = t.code
+    if !c.punct(end - 1, '}') { return false }
+    let open = t.close(end - 1)
+    let ty = path_end(c, start)
+    if after_generics(t, ty + 1) != open || !c.ident(ty, c.spelling(owner)) && !c.punct(ty, '.') { return false }
+    for k in open + 1..end - 1 {
+        if c.punct(k, '(') && c.kind(k - 1, .Ident) || any_mark(c, k, "+-*/%!?&|<>=") || is_keyword(c, k) && !c.ident(k, "move") { return false }
+    }
+    true
+}
+
+priv fn updates(t: Tree, receiver: u64, body: u64) -> bool {
+    let c = t.code
+    let end = t.close(body)
+    let k = body + 1
+    for i in k..end {
+        if c.ident(i, "if") || c.ident(i, "match") || c.ident(i, "loop") || c.ident(i, "for") || c.ident(i, "while") { return false }
+    }
+    let base = receiver
+    while k < end && c.ident(k, "let") {
+        if c.kind(k + 1, .Ident) && c.punct(k + 2, '=') && c.ident(k + 3, c.spelling(base)) { base = k + 1 }
+        k = statement_end(t, k)
+        if c.punct(k, ';') { k += 1 }
+    }
+    if c.ident(k, "return") { k += 1 }
+    if c.ident(k, c.spelling(base)) && c.punct(k + 1, '.') && c.punct(k + 3, '=') {
+        k = statement_end(t, k)
+        if c.punct(k, ';') { k += 1 }
+        if c.ident(k, "return") { k += 1 }
+        return k + 1 == end && c.ident(k, c.spelling(base))
+    }
+    if !c.punct(end - 1, '}') { return false }
+    let open = t.close(end - 1)
+    if after_generics(t, path_end(c, k) + 1) != open || !c.kind(k, .Ident) && !c.punct(k, '.') { return false }
+    let spread = end - 2
+    if c.punct(spread, ',') { spread -= 1 }
+    if spread >= open + 5 && c.punct(spread, ')') && c.ident(spread - 2, "clone") && c.punct(spread - 3, '.') { spread -= 4 }
+    spread > open + 3 && c.ident(spread, c.spelling(base)) && c.punct(spread - 1, '.') && c.punct(spread - 2, '.')
+}
+
+priv fn Api.method(mut api: Api, t: Tree, name: u64, open: u64, body: u64) {
+    let c = t.code
+    let owner = name - 2
+    let key = under(api.space, word_of(c.spelling(owner), HEAD))
+    let word = c.spelling(name)
+    let line = c.line(name)
+    let start = body + if c.ident(body + 1, "return") { 2u64 } else { 1u64 }
+    if word.eq("new") && literal_only(t, owner, start, t.close(body)) {
+        api.methods.push((key, Hit { breach: .Literal, line }))
+    }
+    let receiver = open + if c.ident(open + 1, "mut") || c.ident(open + 1, "move") { 2u64 } else { 1u64 }
+    let result = t.after(open)
+    let same = c.punct(result, '-') && c.ident(path_end(c, result + 2), c.spelling(owner))
+    let instance = receiver < t.close(open) && c.ident(path_end(c, receiver + 2), c.spelling(owner))
+    let assignment = instance && t.close(body) == start + 5 && c.ident(start, c.spelling(receiver))
+        && c.punct(start + 1, '.') && c.punct(start + 3, '=') && c.kind(start + 4, .Ident)
+        && uses_parameter(t, open, start + 4, start + 5)
+    if assignment || instance && same && updates(t, receiver, body) {
+        api.hit(c, name, .Setter)
+    } else if word.starts_with("set_") {
+        api.methods.push((under(key, word_of(word[4..], HEAD)), Hit { breach: .Setter, line }))
+    }
+}
+
+priv fn uses_parameter(t: Tree, open: u64, from: u64, to: u64) -> bool {
+    let c = t.code
+    let k = open + 1
+    while k < t.close(open) {
+        if c.kind(k, .Ident) && c.punct(k + 1, ':') {
+            for i in from..to {
+                if c.ident(i, c.spelling(k)) && !is_member(c, i) && !c.punct(i + 1, ':') { return true }
+            }
+        }
+        k = t.after(k)
+    }
+    false
+}
+
+priv fn traps_input(t: Tree, open: u64, body: u64, k: u64) -> bool {
+    let c = t.code
+    if c.ident(k, "assert") && uses_parameter(t, open, k + 1, statement_end(t, k)) { return true }
+    let .Some(block) = enclosing(t, k) else { return false }
+    if block <= body { return false }
+    let start = block
+    while start > body + 1 {
+        start -= 1
+        if any_mark(c, start, ")]}") { start = t.close(start) }
+        if c.ident(start, "if") || c.ident(start, "let") && c.ident(block - 1, "else") {
+            return uses_parameter(t, open, start + 1, block)
+        }
+        if begins(c, start) { break }
+    }
+    false
+}
+
+priv fn falls_through(t: Tree, receiver: u64, call: u64, end: u64) -> bool {
+    let c = t.code
+    if !c.punct(call - 1, '.') || !c.ident(call - 2, c.spelling(receiver)) || c.ident(call - 3, "return") || !is_called(c, call) { return false }
+    let k = t.after(call + 1)
+    while k < end && !c.punct(k, '}') {
+        if c.ident(k, "return") || c.ident(k, "fail") { return false }
+        k = t.after(k)
+    }
+    while k < end && c.punct(k, '}') { k += 1 }
+    k < end
+}
+
+priv fn Api.function(mut api: Api, t: Tree, at: u64, end: u64) -> u64 {
+    let c = t.code
+    let name = path_end(c, at + 1)
+    let open = after_generics(t, name + 1)
+    if !c.punct(open, '(') { return at + 1 }
+    api.signature(c, at + 1, open)
+    let files = api.parameters(t, name, open)
+    let body = t.after(open)
+    if c.punct(body, '-') { api.unit(c, name, body + 2) }
+    let trap = false
+    while body < end && !c.punct(body, ';') {
+        if c.ident(body, "fn") && c.kind(body + 1, .Ident) || c.ident(body, "pub") || c.ident(body, "priv") { break }
+        if c.punct(body, '{') && !among(["needs", "fails", "from", "ensures"], c.spelling(body - 1)) { break }
+        if c.ident(body, "requires") { trap = true }
+        body = t.after(body)
+    }
+    api.signature(c, t.after(open), body)
+    let defined = body < end && c.punct(body, '{')
+    if defined {
+        if is_member(c, name) { api.method(t, name, open, body) }
+        for k in body + 1..t.close(body) {
+            let stops = c.ident(k, "assert") || (c.ident(k, "trap") || c.ident(k, "panic")) && is_called(c, k)
+            if stops && traps_input(t, open, body, k) { trap = true }
+            if c.ident(k, "refuse") && c.ident(open + 1, "mut") && falls_through(t, open + 2, k, t.close(body)) { trap = true }
+        }
+    }
+    if trap { api.hit(c, name, .Trap) }
+    let word = c.spelling(name)
+    let load = word.starts_with("load_") || files && word.eq("load")
+    let empty = defined && drains(t, body)
+    let take = word.starts_with("take_") || empty && word.eq("take")
+    if files != load || defined && take != empty { api.hit(c, name, .Misnamed) }
+    if defined || c.punct(body, ';') { t.after(body) } else { body }
+}
+
+priv fn Api.mark(mut api: Api, c: Code, k: u64) {
+    if c.ident(k - 1, "pub") || c.ident(k - 1, "priv") { return }
+    let name = if c.ident(k, "fn") { k + 1 } else { k }
+    api.bare.push(Named { line: c.line(k), text: owned(c.spelling(name)) })
+}
+
+priv fn Api.variants(mut api: Api, t: Tree, body: u64, author: bool, ordinals: bool) {
+    let c = t.code
+    let k = body + 1
+    while k < t.close(body) {
+        if c.kind(k, .Ident) && !is_attribute(c, k) && !is_member(c, k) && !c.ident(k, "pub") && !c.ident(k, "priv") {
+            if !ordinals { api.mark(c, k) }
+            let open = k + 1
+            let visible = author && !c.ident(k - 1, "priv")
+            if any_mark(c, open, "({") {
+                if c.punct(open, '(') && visible { api.signature(c, open, t.close(open)) }
+                if c.punct(open, '{') { api.fields_of(t, k, open, visible, false) }
+            }
+        }
+        k = t.after(k)
+    }
+}
+
+priv fn Api.operations(mut api: Api, t: Tree, body: u64, author: bool) {
+    let c = t.code
+    let k = body + 1
+    while k < t.close(body) {
+        if c.ident(k, "fn") && c.kind(k + 1, .Ident) {
+            api.mark(c, k)
+            if author && !c.ident(k - 1, "priv") {
+                k = api.function(t, k, t.close(body))
+                continue
+            }
+        }
+        k = t.after(k)
+    }
+}
+
+priv fn check_declaration(mut api: Api, t: Tree, begin: u64, at: u64, end: u64) {
+    let c = t.code
+    if opens_test(c, at) { return }
+    let public = is_open(c, begin, at)
+    if !public {
+        let marked = false
+        for k in begin..at { if c.ident(k, "priv") { marked = true } }
+        if !marked {
+            let name = if c.ident(at, "impl") { at } else { path_end(c, at + 1) }
+            api.bare.push(Named { line: c.line(at), text: owned(c.spelling(name)) })
+        }
+    }
+    if c.ident(at, "impl") { return }
+    let author = public && api.place is .Author
+    if c.ident(at, "fn") {
+        if author { let _ = api.function(t, at, end) }
+        return
+    }
+    let body = at + 2
+    while body < end && !any_mark(c, body, "{=") { body = t.after(body) }
+    if author { api.signature(c, at + 1, if c.ident(at, "type") { end } else { body }) }
+    if body >= end || !c.punct(body, '{') { return }
+    if c.ident(at, "struct") {
+        api.fields_of(t, at + 1, body, author, true)
+    } else if c.ident(at, "trait") || c.ident(at, "service") {
+        api.operations(t, body, author)
+    } else if c.ident(at, "enum") {
+        let ordinals = false
+        for k in begin..at {
+            if follows_chain(c, k, "shade.Slot") || follows_chain(c, k, "shade.Switch") { ordinals = true }
+        }
+        api.variants(t, body, author, ordinals)
+    }
+}
+
+priv fn conclude_api(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    let errors: Set<u64> = Set.new()
+    let fields: Set<u64> = Set.new()
+    let literals: Set<u64> = Set.new()
+    for f in facts {
+        for key in f.names.api.fields { let _ = fields.insert(key) }
+        for key in f.names.api.literals { let _ = literals.insert(key) }
+        for key in f.names.api.errors { let _ = errors.insert(key) }
+    }
+    for i in 0..facts.len() {
+        let api = facts[i].names.api
+        let path = world.files.files[i].path
+        for h in api.hits { add(mut out, h.breach, path, h.line) }
+        for b in api.bare { out.push(Finding { breach: .Unmarked, path: path.clone(), line: b.line, told: " ${b.text}" }) }
+        for (key, h) in api.methods {
+            let found = if h.breach is .Literal { literals.contains(key) } else { fields.contains(key) }
+            if found { add(mut out, h.breach, path, h.line) }
+        }
+        for (key, line) in api.records { if errors.contains(key) { add(mut out, .Trap, path, line) } }
+    }
+}
