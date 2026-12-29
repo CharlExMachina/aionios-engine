@@ -37,7 +37,7 @@ Package it with `aionios build` or `aionios build --web`.
 
 `aionios` brings all four. To omit sound in the first game, edit its `package.blood`. Set the dependency name to `aion.graphics` and path to `pkg/graphics`. Graphics brings core and input. Run `blood pkg lock`.
 
-To upgrade, change `rev` in `package.blood` and follow the [name table](docs/names.md).
+To upgrade, change `rev` in `package.blood`.
 
 ## Samples
 
