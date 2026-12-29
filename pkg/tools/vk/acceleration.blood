@@ -1,0 +1,118 @@
+namespace aion.tools.vk
+
+fn Selection.acceleration(s: Selection, exceptions: [str]) -> Vec<Command> fails { Error } {
+    let commands: Vec<Command> = []
+    let r = s.registry
+    let extension = r.extension("VK_KHR_acceleration_structure")?
+    for name in exceptions {
+        let node = r.command(name)?
+        for (other, _) in r.commands.entries() {
+            if r.commands.lookup(r.alias(r.commands, other)) != .Some(node) { continue }
+            if r.features.any({ feature => r.requires(feature, other) }) {
+                fail Error { reason: "$name is core, call $other by name and remove the exception" }
+            }
+        }
+        if !r.requires(extension, name) { fail Error { reason: "$name is not an acceleration structure extension command" } }
+        let c = s.command(name)?
+        c.table = true
+        if c.status { c.result = "aion.gpu.vk.${c.result}" }
+        for p in mut c.params {
+            if upper(p.type.byte(0)) { p.type = "aion.gpu.vk.${p.type}" }
+        }
+        commands.push(move c)
+    }
+    commands
+}
+
+priv fn Registry.declare(r: Registry, name: str) -> str fails { Error } {
+    if name == "VkAllocationCallbacks" { return "typedef struct $name $name;\n" }
+    match r.kind(name)? {
+        .Struct => "typedef struct $name $name;\n"
+        .Handle => "typedef struct ${name}_T *$name;\n"
+        .Enum => "typedef int32_t $name;\n"
+        .Scalar { name: "u64", .. } => "typedef uint64_t $name;\n"
+        _ => fail Error { reason: "$name cannot cross an acceleration command" }
+    }
+}
+
+priv fn Decl.c_type(d: Decl) -> str {
+    let type = if d.constant { "const ${d.base}" } else { d.base.clone() }
+    if d.pointers > 0 { type.push(" *") }
+    if d.pointers == 2 { type.push("const *") }
+    type
+}
+
+fn Selection.acceleration_file(s: Selection, commands: [Command]) -> str fails { Error } {
+    let names: Set<str> = Set.new()
+    let out = "#include <stdint.h>\n\n"
+    for c in commands {
+        if c.returns != "void" { names.insert(c.returns.clone()) }
+        for p in c.params { if p.decl.base.starts_with("Vk") { names.insert(p.decl.base.clone()) } }
+    }
+    for name in names.items_view() { out.push(s.registry.declare(name)?) }
+    out.push("\ntypedef void (*Proc)(void);\nextern Proc vkGetDeviceProcAddr(VkDevice, const char *);\n\n")
+    for c in commands {
+        let args = std.text.join([p.decl.c_type() for p in c.params], ", ")
+        out.push("typedef ${c.returns} (*PFN_${c.name})($args);\n")
+    }
+    out.push("\ntypedef struct {\n    VkDevice device;\n")
+    for c in commands { out.push("    PFN_${c.name} ${c.name};\n") }
+    out.push("} Acceleration;\n\nAcceleration aion_vk_rays_load(VkDevice device) {\n    Acceleration table = { .device = device };\n")
+    for c in commands {
+        out.push("    table.${c.name} = (PFN_${c.name})vkGetDeviceProcAddr(device, \"${c.name}\");\n")
+    }
+    out.push("    if (${std.text.join(["!table.${c.name}" for c in commands], " ||\n        ")}) return (Acceleration){0};\n    return table;\n}\n")
+    for c in commands {
+        let params: Vec<str> = ["const Acceleration *table"]
+        let args: Vec<str> = []
+        for p in c.params {
+            if p.decl.base == "VkDevice" {
+                args.push("table->device")
+            } else {
+                params.push("${p.decl.c_type()} ${p.decl.name}")
+                args.push(p.decl.name.clone())
+            }
+        }
+        out.push("\n${c.returns} aion_vk_rays_${c.short}(${std.text.join(params, ", ")}) {\n")
+        out.push("    ${if c.returns == "void" { "" } else { "return " }}table->${c.name}(${std.text.join(args, ", ")});\n}\n")
+    }
+    out
+}
+
+fn ray_commands(commands: [Command]) -> str {
+    let out = """
+namespace aion.gpu.vk.rays
+
+@repr(transparent)
+priv struct Slot { priv raw: u64 }
+
+@repr(C)
+priv struct Raw {
+    priv device: Slot
+
+"""
+    for c in commands { out.push("    priv ${c.short}: Slot\n") }
+    out.push("""
+}
+
+pub linear struct Acceleration { priv raw: Raw }
+
+pub shareable extern service Calls {
+    priv fn load(device: aion.gpu.vk.Device) -> Raw = "aion_vk_rays_load";
+
+""")
+    for c in commands { c.extern_op(mut out) }
+    out.push("""
+}
+
+pub fn Acceleration.load(device: aion.gpu.vk.Device) -> Option<Acceleration> needs { Calls } {
+    let raw = Calls.load(device)
+    if raw.device.raw == 0 { .None } else { .Some(Acceleration { raw }) }
+}
+
+pub fn Acceleration.close(move table: Acceleration) { let Acceleration { .. } = table }
+
+""")
+    for c in commands { c.wrapper(mut out) }
+    out
+}
