@@ -43,9 +43,10 @@ pub struct Model {
     priv bulbs: aion.core.render.Span
     priv tied: [bool; 3]
     priv name: u32
+    priv rig: u32
 }
 
-priv struct Cargo {
+struct Cargo {
     priv start: u64
     priv table: aion.core.engine.pack.Table
     priv shapes: Vec<(aion.core.engine.Solid, Vec<aion.core.Influence>)>
@@ -57,9 +58,15 @@ priv struct Cargo {
 
 priv fn taken(bytes: [u8], start: u64, store: aion.core.engine.Store) -> Vec<u8> fails { aion.core.Error } { aion.core.engine.pack.opened(bytes[start + store.at..start + store.at + store.held()], store)? }
 
-priv fn unloaded(bytes: [u8]) -> Cargo fails { aion.core.Error } {
-    let (start, table) = aion.core.engine.pack.open(bytes, aion.graphics.features.GI)?
+priv fn opened_model(bytes: [u8], glow: bool) -> (u64, aion.core.engine.pack.Table) fails { aion.core.Error } {
+    if aion.graphics.features.RIGS { return aion.core.engine.pack.model(bytes, glow)? }
+    aion.core.engine.pack.open(bytes, glow)?
+}
+
+priv fn unloaded(bytes: [u8], animate: bool) -> Cargo fails { aion.core.Error } {
+    let (start, table) = opened_model(bytes, aion.graphics.features.GI)?
     let cargo = Cargo { start, table, sources: [], shapes: [], keys: Loaded {}, rests: [], films: [] }
+    if aion.graphics.features.RIGS { cargo.skeleton(bytes, animate)? }
     if aion.graphics.features.GI {
         let form: u64 = 0
         for body in cargo.table.bodies {
@@ -104,28 +111,35 @@ priv fn ModelMaterial.of(m: aion.core.engine.pack.Material) -> ModelMaterial { M
 
 priv struct Solid { priv bounds: Vec<aion.core.engine.pack.Bound>, priv triangles: u32, priv mark: u64, priv ball: [f32; 4], priv half: [f32; 3], priv place: str, priv shape: Vec<aion.core.engine.Store> }
 
-fn Assets.solid(s: Assets, i: u64) -> Option<u64> {
+@derive(Copy)
+priv enum Slot { Local, Stored(u64), Figure(u64) }
+
+fn Assets.slot(s: Assets, i: u64) -> Slot {
     let own = s.forms.len() - s.packed.len()
-    if i < own { .None } else { s.packed[i - own] }
+    if i < own { .Local } else { s.packed[i - own] }
 }
+
+fn Assets.solid(s: Assets, i: u64) -> Option<u64> { if s.slot(i) is .Stored(at) { .Some(at) } else { .None } }
+
+fn Assets.geometry(s: Assets, i: u64) -> view Mesh from { s } { if s.slot(i) is .Figure(at) { s.forms[at] } else { s.forms[i] } }
 
 priv fn Solid.kept(s: Solid) -> aion.core.engine.PackedMesh from { s } { aion.core.engine.PackedMesh { triangles: s.triangles, mark: s.mark, ball: s.ball, half: s.half, place: s.place, shape: s.shape } }
 
-fn Assets.piece(s: Assets, i: u64) -> aion.core.engine.Piece { if s.solid(i) is .Some(at) { s.solids[at].kept().piece(i.to_u32()) } else if aion.graphics.features.FUR { s.fleece.fur.items[0].stretch_over(i.to_u32(), s.forms[i].piece(i.to_u32())) } else { s.forms[i].piece(i.to_u32()) } }
+fn Assets.piece(s: Assets, i: u64) -> aion.core.engine.Piece { if s.solid(i) is .Some(at) { s.solids[at].kept().piece(i.to_u32()) } else if aion.graphics.features.FUR { s.fleece.fur.items[0].stretch_over(i.to_u32(), s.geometry(i).piece(i.to_u32())) } else { s.geometry(i).piece(i.to_u32()) } }
 
 fn Assets.girth(s: Assets, i: u64) -> Girth {
-    let .Some(at) = s.solid(i) else { return s.forms[i].girth() }
+    let .Some(at) = s.solid(i) else { return s.forms[i].girth(s.geometry(i).vertices) }
     let ball = s.solids[at].ball
     s.forms[i].girth_in([ball[0], ball[1], ball[2]], s.solids[at].half)
 }
 
 fn Assets.mesh(s: Assets, i: u64) -> aion.core.Mesh from { s } {
     let .Some(at) = s.solid(i) else {
-        let plain = s.forms[i].mesh()
+        let plain = s.forms[i].mesh(s.geometry(i))
         return aion.core.Mesh { thins: plain.thins && !(aion.graphics.features.FUR && s.fleece.fur.items[0].covers(i)), ..plain }
     }
     let kept = s.solids[at].kept()
-    aion.core.Mesh { thins: false, engine: .Some(kept), ..s.forms[i].mesh() }
+    aion.core.Mesh { thins: false, engine: .Some(kept), ..s.forms[i].mesh(s.forms[i]) }
 }
 
 priv fn moved(store: aion.core.engine.Store, by: u64) -> aion.core.engine.Store { aion.core.engine.Store { at: store.at + by, ..store.clone() } }
@@ -154,7 +168,7 @@ priv fn Assets.hang(mut s: Assets, files: aion.core.Files, table: aion.core.engi
     for name in table.lenders {
         let lacks = s.lacks(table)
         if lacks.is_empty() { break }
-        let (home, (at, lender)) = files.open(name, { bytes => try aion.core.engine.pack.open(bytes, false) })?
+        let (home, (at, lender)) = files.open(name, { bytes => try opened_model(bytes, false) })?
         for picture in lender.pictures { if !picture.is_lent() && lacks.contains(picture.mark) { s.keep(picture, home, at) } }
     }
     let art: Vec<u32> = []
@@ -165,22 +179,25 @@ priv fn Assets.hang(mut s: Assets, files: aion.core.Files, table: aion.core.engi
     art
 }
 
-pub fn Assets.load_model(mut s: Assets, mut files: aion.core.Files, name: str) -> Model fails { aion.core.Error } {
+pub fn Assets.load_model(mut s: Assets, mut files: aion.core.Files, name: str, options: ModelOptions = ModelOptions {}) -> Model fails { aion.core.Error } {
     if !aion.core.engine.pack.is_model(name) { fail aion.core.Error { reason: "$name: expected a .glb or .gltf model" } }
     let pack = aion.core.engine.pack.shipped(name)
-    let (place, Cargo { start, table, shapes, keys, sources, rests, films }) = files.open(pack, { bytes => try unloaded(bytes) })?
+    let animate = aion.graphics.features.ANIMATIONS && !options.animations.is_empty()
+    let (place, cargo) = files.open(pack, { bytes => try unloaded(bytes, animate) })?
+    let art = s.hang(files, cargo.table, place, cargo.start)?
+    if aion.graphics.features.RIGS { s.prepare_model(mut cargo, name, options)? }
+    let Cargo { start, table, shapes, keys, sources, rests, films } = cargo
     if aion.graphics.features.GI {
         for source in mut sources { source.form += s.forms.len() }
         s.sources.append_move(sources)
     }
     for line in table.said { aion.core.engine.FileStore.note(mut files, "$name. $line") }
-    let art = s.hang(files, table, place, start)?
     let first = s.forms.len()
     let bodies: Vec<aion.core.render.Span> = []
     for body in mut table.bodies {
         bodies.push(aion.core.render.Span { start: s.forms.len(), count: body.cuts.len() })
         for cut in mut body.cuts {
-            s.packed.push(.Some(s.solids.len()))
+            s.packed.push(.Stored(s.solids.len()))
             let bounds = if aion.graphics.features.SIZES && s.settings.area_shadows { std.mem.replace(mut cut.bounds, []) } else { [] }
             s.solids.push(Solid { bounds, triangles: cut.triangles, mark: cut.mark, ball: cut.ball.lanes(), half: [cut.half.0, cut.half.1, cut.half.2], place: place.clone(), shape: [moved(cut.points, start), moved(cut.corners, start)] })
             s.forms.push(made_of(table.materials[body.material.to_u64()], art))
@@ -194,6 +211,7 @@ pub fn Assets.load_model(mut s: Assets, mut files: aion.core.Files, name: str) -
         bulbs: aion.core.render.Span { start: s.bulbs.len(), count: table.lamps.len() }
         tied: [false; 3]
         name: s.models.len().to_u32()
+        rig: s.models.len().to_u32()
     }
     for stand in table.stands {
         let (body, (turn, size)) = (stand.body.to_u64(), parted(stand.turn.lanes()))
@@ -243,17 +261,23 @@ priv fn Assets.enrol(
         let shaped = aion.graphics.features.BLEND_SHAPES && key < keys.blend_shapes.items[0].each.len() && keys.blend_shapes.items[0].each[key].0 == next
         if aion.graphics.features.DECALS || shaped { clips.push(still_clip(table.troupes[troupe].joints, rests[troupe], leads[troupe])) }
         if leads[troupe] is .None { leads[troupe] = .Some(form) }
+        let moved = spans[troupe].1
         if aion.graphics.features.BLEND_SHAPES && shaped {
-            s.playing.blend_shapes.items[0].faces.push(s.originals.blend_shapes.items[0].learn(form, keys.blend_shapes.items[0].each[key].1, solid.vertices))
+            let weights = keys.blend_shapes.items[0].each[key].1.motions
+            if weights.any({ track => track.is_some() }) {
+                moved.start = s.troupers.moved.len()
+                for k in 0..weights.len() { s.troupers.moved.push(table.troupes[troupe].moved[k] || weights[k].is_some()) }
+            }
+            s.playing.blend_shapes.items[0].learn(mut s.originals.blend_shapes.items[0], form, keys.blend_shapes.items[0].each[key].1, table.motions, solid.vertices)
             key += 1
         }
         let own = made_of(table.materials[figure.material.to_u64()], art)
         own.vertices = solid.vertices
         own.indices = solid.indices
         own.skin = .Some(Skin { joints: table.troupes[troupe].joints, influences, clips })
-        s.packed.push(.None)
+        s.packed.push(.Figure(form.to_u64()))
         s.forms.push(own)
-        s.troupers.puppets.push(Puppet { form, finish: finishes + figure.material.to_u64(), rest: spans[troupe].0, moved: spans[troupe].1 })
+        s.troupers.puppets.push(Puppet { form, finish: finishes + figure.material.to_u64(), rest: spans[troupe].0, moved })
         next += 1
     }
 }
@@ -261,25 +285,25 @@ priv fn Assets.enrol(
 priv fn Assets.heard(s: Assets, model: Model, name: str, loops: bool) -> ModelClip fails { aion.core.Error } {
     let all = model.motions.of(s.heard)
     let .Some(i) = all.find_index({ each => each.name == name }) else {
-        fail aion.core.Error { reason: if all.len == 0 { "The model has no clip $name, and no other" } else { "The model has no clip $name. It has ${std.text.join([each.name.clone() for each in all], ", ")}" } }
+        fail aion.core.Error { reason: if all.len == 0 { "${s.models[model.name.to_u64()].name} has no clip \"$name\", and no other" } else { "${s.models[model.name.to_u64()].name} has no clip \"$name\". It has ${std.text.join([each.name.clone() for each in all], ", ")}" } }
     }
-    ModelClip { seconds: all[i].seconds, owner: model.name, clip: i.to_u32(), loops }
+    ModelClip { seconds: all[i].seconds, owner: model.rig, clip: i.to_u32(), loops }
 }
 
-priv fn Model.material_index(m: Model, finishes: [Named], name: str) -> u64 fails { aion.core.Error } {
+fn Model.material_index(m: Model, finishes: [Named], file: str, name: str) -> u64 fails { aion.core.Error } {
     let all = m.finishes.of(finishes)
     let .Some(i) = all.find_index({ each => each.name == name }) else {
-        fail aion.core.Error { reason: "The model has no material $name. It has ${std.text.join([each.name.clone() for each in all], ", ")}" }
+        fail aion.core.Error { reason: if all.len == 0 { "$file has no material \"$name\", and no other" } else { "$file has no material \"$name\". It has ${std.text.join([each.name.clone() for each in all], ", ")}" } }
     }
     m.finishes.start + i
 }
 
-pub fn Assets.add_fur(mut s: Assets, model: Model, name: str, fur: Fur = Fur {}, weight: (aion.core.Vertex) -> f32) fails { aion.core.Error } {
+pub fn Assets.add_fur(mut s: Assets, model: Model, material: str, fur: Fur = Fur {}, weight: (aion.core.Vertex) -> f32) fails { aion.core.Error } {
     if s.kept.is_some() { fail aion.core.Error { reason: "The meshes were released. Add fur before calling free_memory" } }
     if model.finishes.start + model.finishes.count > s.finishes.len() || model.puppets.start + model.puppets.count > s.troupers.puppets.len() {
         fail aion.core.Error { reason: "The model does not fit these assets. Add fur using the assets that loaded the model" }
     }
-    let own = model.material_index(s.finishes, name)?
+    let own = model.material_index(s.finishes, s.models[model.name.to_u64()].name, material)?
     let worn = false
     for puppet in model.puppets.of(s.troupers.puppets) {
         if puppet.finish != own { continue }
@@ -290,25 +314,19 @@ pub fn Assets.add_fur(mut s: Assets, model: Model, name: str, fur: Fur = Fur {},
             let bone = s.troupers.rests[puppet.rest.start].cells
             size = dot([bone[0], bone[1], bone[2]], [bone[0], bone[1], bone[2]]).sqrt()
         }
-        s.forms[form].grow(1.0 / size, weight)
+        if s.forms[form].is_furry() {
+            let hair = s.geometry(form).sprouted(s.forms[form].materials, 1.0 / size, weight)
+            s.forms[form].hair = .Some(hair)
+        }
         s.fleece.fur.items[0].gather(mut s.forms[form], form.to_u32())
         worn = true
     }
-    if !worn { fail aion.core.Error { reason: "The material $name is on parts that no bones move. Fur grows on shapes with bones and on meshes that the game makes itself" } }
+    if !worn { fail aion.core.Error { reason: "The material $material is on parts that no bones move. Fur grows on shapes with bones and on meshes that the game makes itself" } }
 }
 
 pub fn Assets.looping_clip(s: Assets, model: Model, name: str) -> ModelClip fails { aion.core.Error } { s.heard(model, name, true)? }
 
 pub fn Assets.one_shot_clip(s: Assets, model: Model, name: str) -> ModelClip fails { aion.core.Error } { s.heard(model, name, false)? }
-
-priv fn joined(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-    ]
-}
 
 priv fn parted(whole: [f32; 4]) -> ([f32; 4], f32) {
     let size = whole[0] * whole[0] + whole[1] * whole[1] + whole[2] * whole[2] + whole[3] * whole[3]
@@ -355,7 +373,7 @@ priv fn World.slanted(w: World, model: Model) -> str { "${w.called(model)} has r
 priv fn World.set_out(w: World, part: Part, place: aion.core.Transform) -> aion.core.Transform {
     let (stance, sizes): (aion.core.engine.Stance, [f32; 3]) = (aion.core.engine.rotation_scale(place), [0.0; 3])
     for k in 0u64..3 { sizes[k] = dot(part.shares[k], stance.sizes) }
-    aion.core.Transform.nonuniform(sum(place.position, stance.put(part.at), 1.0), joined(stance.turn(), part.turn), sizes, tinted(place.tint, w.finishes[part.finish].finish.base_color))
+    aion.core.Transform.nonuniform(sum(place.position, stance.put(part.at), 1.0), aion.core.engine.turned_by(stance.turn(), part.turn), sizes, tinted(place.tint, w.finishes[part.finish].finish.base_color))
 }
 
 pub fn World.add_static_model(mut w: World, model: Model, transforms: [aion.core.Transform]) -> StaticBatch fails { aion.core.Error } {
@@ -391,7 +409,11 @@ priv fn World.stand_puppet(mut w: World, puppet: Puppet, place: aion.core.Transf
     w.troupers.rests = rests
 }
 
-fn World.role(w: World, form: u32, motion: ModelClip) -> aion.core.engine.Motion { aion.core.engine.Motion { loops: motion.loops, ..w.casts[form.to_u64()].roles[motion.clip.to_u64()] } }
+fn World.role(w: World, form: u32, motion: ModelClip) -> aion.core.engine.Motion {
+    let role = w.casts[form.to_u64()].roles[motion.clip.to_u64()]
+    if aion.graphics.features.ANIMATIONS { role.pace = 1.0 / motion.seconds }
+    aion.core.engine.Motion { loops: motion.loops, ..role }
+}
 
 @derive(Copy)
 pub struct ModelDrawing {
@@ -432,9 +454,10 @@ priv fn World.draw_parts(mut w: World, model: Model, transform: aion.core.Transf
 priv fn World.draw_still_model(mut w: World, model: Model, transform: aion.core.Transform, blend_shapes: [(BlendShape, f32)], receiver: u8) {
     if !w.can_draw(model, transform, blend_shapes) { return }
     if !w.draw_parts(model, transform, receiver) { return }
+    if aion.graphics.features.JOINTS { w.remember_joints(model, transform, ModelDrawing {}) }
     for i in model.puppets.start..model.puppets.start + model.puppets.count {
         let puppet = w.troupers.puppets[i]
-        if aion.graphics.features.BLEND_SHAPES && w.express(puppet, transform, ModelDrawing { blend_shapes, receiver }) { continue }
+        if aion.graphics.features.BLEND_SHAPES && w.express(puppet, transform, .None, blend_shapes, receiver) { continue }
         w.stand_puppet(puppet, transform, receiver)
     }
 }
@@ -445,41 +468,32 @@ priv fn World.draw_moving_model(mut w: World, model: Model, transform: aion.core
     if !weight.is_finite() { return w.refuse("${w.called(model)} was given weight $weight. Use a finite blend weight") }
     if weight < 1.0 && clips.len < 2 { return w.refuse("${w.called(model)} needs two clips to blend. Give a second clip or omit the weight") }
     for (clip, seconds) in clips {
-        if clip.owner != model.name || clip.clip.to_u64() >= model.motions.count { return w.refuse("${w.called(model)} was given a clip of another model. Ask `Assets.looping_clip` or `Assets.one_shot_clip` for a clip of this one") }
+        if w.local(model, clip).is_none() { return w.refuse("${w.called(model)} was given a clip of ${w.names.get(clip.owner.to_u64()) ?? "another world"}. Load ${w.called(model)} with that model in `animations:` to share its clips") }
         if !seconds.is_finite() { return w.refuse("Clip ${clip.clip} of ${w.called(model)} was played at $seconds seconds. Give a finite time in seconds") }
     }
     if !w.draw_parts(model, transform, receiver) { return }
+    if aion.graphics.features.JOINTS { w.remember_joints(model, transform, drawing) }
     for i in model.puppets.start..model.puppets.start + model.puppets.count {
         let puppet = w.troupers.puppets[i]
-        if aion.graphics.features.BLEND_SHAPES && w.express(puppet, transform, drawing) { continue }
-        let (chosen, previous): (Option<u64>, u64) = (.None, 0)
-        for k in 0..clips.len {
-            if !w.troupers.moved[puppet.moved.start + clips[k].0.clip.to_u64()] { continue }
-            previous = chosen ?? 0
-            chosen = .Some(k)
-        }
-        let .Some(k) = chosen else {
+        let selected = w.select_motion(model, puppet.moved.of(w.troupers.moved), drawing)
+        if aion.graphics.features.BLEND_SHAPES && w.express(puppet, transform, selected, drawing.blend_shapes, receiver) { continue }
+        let .Some(play) = selected else {
             w.stand_puppet(puppet, transform, receiver)
             continue
         }
-        let own = w.dyed(puppet, transform)
-        let (to, time) = clips[k]
-        let (ball, actor) = if weight < 1.0 && k + 1 == clips.len {
-            let (from, start) = clips[previous]
-            w.mingle(own, w.role(puppet.form, from), start, w.role(puppet.form, to), time, weight)
-        } else { w.cue(own, w.role(puppet.form, to), time) }
+        let (ball, actor) = w.played(puppet.form, w.dyed(puppet, transform), play)
         w.act(puppet.form, ball, actor, receiver)
     }
 }
 
-pub fn World.edit_material(mut w: World, model: Model, name: str, change: (mut ModelMaterial) -> ()) fails { aion.core.Error } {
-    let own = model.material_index(w.finishes, name)?
+pub fn World.edit_material(mut w: World, model: Model, material: str, change: (mut ModelMaterial) -> ()) fails { aion.core.Error } {
+    let own = model.material_index(w.finishes, w.called(model), material)?
     let finish = w.finishes[own].finish
     change(mut finish)
     if finish == w.finishes[own].finish { return }
     let forms = [part.form for part in model.parts.of(w.parts) if part.finish == own]
     if finish.base_color != w.finishes[own].finish.base_color && w.keeps(forms) {
-        fail aion.core.Error { reason: "The material $name is in a static batch, which holds the color it was added with. Change the color before `add_static_model`, or call `remove_static` and add the model again" }
+        fail aion.core.Error { reason: "The material $material is in a static batch, which holds the color it was added with. Change the color before `add_static_model`, or call `remove_static` and add the model again" }
     }
     w.finishes[own].finish = finish
     for puppet in model.puppets.of(w.troupers.puppets) { if puppet.finish == own { forms.push(puppet.form) } }
