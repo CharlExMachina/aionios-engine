@@ -1,0 +1,417 @@
+namespace aion.core.engine
+
+pub fn lasts(c: aion.core.render.Cover) -> bool { c is .Kept | .Mended }
+
+@derive(Copy, Eq)
+pub enum Address { Repeat, Clamp, Mirror }
+
+pub fn axes(w: aion.core.render.Wrap) -> [Address; 2] {
+    match w {
+        .Repeat => [.Repeat; 2]
+        .Clamp => [.Clamp; 2]
+        .Mirror => [.Mirror; 2]
+        .RepeatClamp => [.Repeat, .Clamp]
+        .RepeatMirror => [.Repeat, .Mirror]
+        .ClampRepeat => [.Clamp, .Repeat]
+        .ClampMirror => [.Clamp, .Mirror]
+        .MirrorRepeat => [.Mirror, .Repeat]
+        .MirrorClamp => [.Mirror, .Clamp]
+    }
+}
+
+pub fn is_glass(f: aion.core.render.Fill) -> bool { f == aion.core.render.Fill.Far || f == aion.core.render.Fill.Near }
+
+pub fn general(p: aion.core.render.Pipeline) -> u32 { EVERYTHING | p.always }
+
+pub fn vertex_home(p: aion.core.render.Pipeline) -> view str from { p } {
+    let dot = try { p.vertex.rfind(".")? } catch { std.NotFound => return p.shaders }
+    p.vertex[0..dot]
+}
+
+pub fn vertex_name(p: aion.core.render.Pipeline) -> view str from { p } {
+    let dot = try { p.vertex.rfind(".")? } catch { std.NotFound => return p.vertex }
+    p.vertex[dot + 1..]
+}
+
+pub fn vertex_path(p: aion.core.render.Pipeline) -> str { "${vertex_home(p)}.${vertex_name(p)}" }
+
+@derive(Copy)
+struct Brush {
+    pass: u32
+    tiled: Option<(u32, u32)>
+    blocks: aion.core.Span
+    vertices: u64
+    body: Option<aion.core.render.Body>
+    told: Option<u32>
+}
+
+@derive(Copy)
+struct Net {
+    count: u64
+    reach: u64
+}
+
+@derive(Copy)
+struct FrameRun {
+    vertices: u64
+    words: u64
+    live: bool
+    grows: bool
+}
+
+pub const LONGEST_SIDE: u32 = 4096
+pub const TABLE_ROWS: u64 = 4096
+pub const TOLD: u64 = 5
+const MOST_ROWS: u32 = 1024
+const MOST_BLOCKS: u64 = 8
+pub const MOST_ART: u64 = 16
+const MOST_SEEN: u64 = 17
+const WORN: u64 = 4
+const MOST_CELLS: u64 = 16
+const MOST_CLIPPED: u64 = 1 << 23
+
+pub struct Outline {
+    priv cluster_shadows: bool
+    priv shadows: Vec<ShadowGroups> = []
+    priv brushes: Vec<Brush>
+    priv drills: Vec<Drill>
+    priv turning: Vec<Turning>
+    priv pictures: Vec<aion.core.render.TargetTexture>
+    priv rows: Vec<u32>
+    priv nets: Vec<Net>
+    priv runs: Vec<FrameRun>
+    priv sheets: Vec<u64>
+    priv joints: Vec<u32>
+    priv clips: Vec<u32>
+}
+
+pub fn size_on(s: aion.core.render.Size, screen: (u32, u32)) -> (u32, u32) {
+    match s {
+        .Screen => screen,
+        .Rows(most) => shrunk(screen, parts(screen.1, most)),
+        .Halved(most) => shrunk(screen, parts(screen.1, most) * 2),
+        .Shrunk(times) => shrunk(screen, times),
+        .Fixed { width, height } => (width, height),
+    }
+}
+
+pub fn target_on(p: aion.core.render.TargetTexture, screen: (u32, u32), doubled: bool) -> (u32, u32) {
+    let (width, height) = size_on(p.size, screen)
+    if p.doubles && doubled { (width * 2, height * 2) } else { (width, height) }
+}
+
+fn shrunk(screen: (u32, u32), by: u32) -> (u32, u32) { (parts(screen.0, by), parts(screen.1, by)) }
+
+pub fn parts(length: u32, each: u32) -> u32 { (length + each - 1) / each }
+
+pub fn format_words(c: aion.core.render.VertexFormat) -> u64 {
+    match c { .F32 | .U8x4 => 1, .F32x2 => 2, .F32x3 => 3, .F32x4 => 4 }
+}
+
+pub fn buffer_words(s: aion.core.render.Buffer) -> u64 {
+    let words: u64 = 0
+    for cell in s.layout { words += format_words(cell) }
+    words
+}
+
+pub fn data_bytes(d: aion.core.render.Data) -> u64 {
+    match d {
+        .U8(v) => v.len(),
+        .F32x2(v) => v.len() * 8,
+        .F32x3(v) => v.len() * 12,
+        .F32x4(v) => v.len() * 16,
+        .U8x4(v) => v.len() * 4,
+    }
+}
+
+pub fn buffer_bytes(s: aion.core.render.Buffer) -> u64 { data_bytes(s.data) + s.poured }
+
+pub fn lanes(s: aion.core.render.DataTexture) -> u64 { match s.texels { .Color(_) => 4, .Cover(_) => 1 } }
+
+pub fn texel_bytes(s: aion.core.render.DataTexture) -> [u8] from { s } { match s.texels { .Color(b) | .Cover(b) => b } }
+
+pub fn numbers(a: aion.core.RenderAssets) -> Vec<bool> {
+    let numbers: Vec<bool> = Vec.filled(a.textures.len() + sheets(a), false)
+    if a.render_graph is .Some(look) {
+        for holds in [true, false] {
+            a.note_numbers(look.pipelines, look.kernels, holds, mut numbers)
+            if look.joined is .Some(route) { a.note_numbers(route.paints, route.kernels, holds, mut numbers) }
+        }
+    }
+    numbers
+}
+
+pub fn sheets(a: aion.core.RenderAssets) -> u64 { if a.render_graph is .Some(look) { look.data_textures.len() } else { 0 } }
+
+fn note(mut slots: Vec<u64>, slot: u64) { if !slots.contains(slot) { slots.push(slot) } }
+
+fn hold(what: str, slots: [u64], most: u64) fails { aion.core.Error } {
+    if slots.len() > most { fail aion.core.Error { reason: "The pipelines of a render graph take ${slots.len()} different slots for $what, and $most is the most" } }
+}
+
+fn wrong(what: str, index: u64) -> aion.core.Error { aion.core.Error { reason: "Invalid $what $index in the render graph" } }
+
+priv fn gathered_assets(a: aion.core.RenderAssets, look: aion.core.render.Graph, rows: [Vec<[f32; 4]>]) -> aion.core.RenderAssets from { a, look, rows } {
+    let streams = look.buffers.clone()
+    for i in 0..streams.len() {
+        if streams[i].poured == 0 { continue }
+        streams[i].poured = 0
+        streams[i].data = .F32x4(rows[i].view_of())
+    }
+    aion.core.RenderAssets { render_graph: .Some(aion.core.render.Graph { buffers: streams, ..look.clone() }), ..a.clone() }
+}
+
+pub fn drawn_with(a: aion.core.RenderAssets, edges: aion.core.present.Antialiasing) -> aion.core.RenderAssets from { a } {
+    let .Some(look) = a.render_graph else { return aion.core.RenderAssets { ..a.clone() } }
+    let own = if edges == .Taa && look.joined is .Some(route) { route.clone() } else { aion.core.render.Route { pictures: look.render_targets.clone(), passes: look.passes.clone(), paints: look.pipelines.clone(), kernels: look.kernels.clone() } }
+    if aion.core.engine.present.samples(edges) == 1 { own.share_depth() }
+    let aion.core.render.Route { pictures, passes, paints, kernels } = own
+    aion.core.RenderAssets { render_graph: .Some(aion.core.render.Graph { render_targets: pictures, passes, pipelines: paints, kernels, ..look.clone() }), ..a.clone() }
+}
+
+pub fn turns(look: aion.core.render.Graph, all: Vec<aion.core.render.TextureBinding>) -> bool {
+    all.any({ art => art.from is .PreviousFrame(_) || art.from is .RenderTarget(i) && look.render_targets[i.to_u64()].keeps_previous })
+}
+
+pub fn sides(look: aion.core.render.Graph, paint: aion.core.render.Pipeline) -> u64 { if turns(look, paint.textures) { 2 } else { 1 } }
+
+pub fn has_packed(a: aion.core.RenderAssets) -> bool { a.textures.any({ texture => texture is .Stored(own) && own.pane.packed }) }
+
+pub fn joins(a: aion.core.RenderAssets) -> bool { a.render_graph is .Some(look) && look.joined is .Some(_) }
+
+pub fn is_still(p: aion.core.render.Pipeline) -> bool { p.fill == aion.core.render.Fill.Cut || p.fill == aion.core.render.Fill.Mask || p.fill == aion.core.render.Fill.Within }
+
+pub fn mixes(p: aion.core.render.Pipeline) -> bool { p.blend || is_glass(p.fill) || p.fill == aion.core.render.Fill.Stain }
+
+pub fn sampled(look: aion.core.render.Graph, samples: u32) -> Vec<aion.core.render.Pass> requires samples == 1 || !look.moves() { [aion.core.render.Pass { smooth: pass.smooth && samples > 1, ..pass } for pass in look.passes] }
+
+pub fn outline(l: aion.core.render.Graph, textures: u64, meshes: [aion.core.Mesh], streams: bool = true) -> Outline needs { Kernels } fails { aion.core.Error } {
+    let sheets: Vec<u64> = []
+    for i in 0..l.data_textures.len() {
+        let sheet = l.data_textures[i]
+        let bytes = sheet.width.to_u64() * sheet.height.to_u64() * lanes(sheet)
+        if bytes == 0 || !can_hold(sheet.width, sheet.height) || texel_bytes(sheet).len() != bytes { fail wrong("sheet", i) }
+        sheets.push(bytes)
+    }
+    for i in 0..l.render_targets.len() { if !l.render_targets[i].is_drawable(Kernels.are_kept() && graph_climbs(l, i.to_u32())) { fail wrong("picture", i) } }
+    for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) || l.passes[i].into is .Depth && !l.continues(i + 1) || l.passes[i].continues && !l.is_begun(i) { fail wrong("pass", i) } }
+    if !l.passes.any({ pass => pass.into == .Screen }) { fail aion.core.Error { reason: "A render graph draws to the screen in at least one pass" } }
+    let runs: Vec<FrameRun> = []
+    if !streams && !l.buffers.is_empty() { fail wrong("stream", 0) }
+    if streams {
+        for i in 0..l.buffers.len() {
+            let stream = l.buffers[i]
+            let (words, bytes) = (buffer_words(stream), buffer_bytes(stream))
+            if stream.grows && (!Kernels.are_kept() || !is_taken(l, i.to_u32())) { fail wrong("growing buffer", i) }
+            if stream.poured > 0 && (stream.grows || stream.dynamic || bytes > stream.poured || bytes % 16 != 0) { fail wrong("stream", i) }
+            if words == 0 || bytes == 0 || bytes % (words * 4) != 0 || !fits(bytes / 4) { fail wrong("stream", i) }
+            runs.push(FrameRun { vertices: bytes / (words * 4), words, live: stream.dynamic, grows: stream.grows })
+        }
+    }
+    let nets: Vec<Net> = []
+    for i in 0..l.index_buffers.len() {
+        let last: u32 = 0
+        for index in l.index_buffers[i] { last = std.num.max(last, index) }
+        if l.index_buffers[i].is_empty() || !fits(l.index_buffers[i].len()) { fail wrong("net", i) }
+        nets.push(Net { count: l.index_buffers[i].len(), reach: last.to_u64() + 1 })
+    }
+    let brushes: Vec<Brush> = []
+    let rows: Vec<u32> = []
+    let (blocks, art): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..l.pipelines.len() {
+        let paint = l.pipelines[i]
+        if Kernels.are_kept() && paint.textures.any({ art => art.step().is_some() }) { fail aion.core.Error { reason: "Pipeline $i of the render graph reads one level of a texture, and only a kernel does. Read the whole texture, and name the level in `sample_level`" } }
+        if !l.can_paint(paint, textures, streams) || !l.can_wait(paint) { fail wrong("paint", i) }
+        let vertices = std.u32.MAX.to_u64()
+        if streams && paint.body.is_none() && (!Kernels.are_kept() || paint.told.is_none()) {
+            for lane in paint.buffers { if !lane.table { vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices) } }
+        }
+        brushes.push(Brush {
+            vertices
+            pass: paint.pass
+            tiled: l.tiled(l.passes[paint.pass.to_u64()])
+            blocks: aion.core.Span { start: rows.len(), count: paint.uniforms.len() }
+            body: paint.body
+            told: paint.told
+        })
+        for block in paint.uniforms {
+            rows.push(block.rows)
+            note(mut blocks, block.slot)
+        }
+        for each in paint.textures { note(mut art, each.slot) }
+        if paint.display is .Some(display) {
+            note(mut blocks, display.signal)
+            if display.overlay is .Some(slot) { note(mut art, slot) }
+        }
+    }
+    let drills = l.drills(textures, mut rows)?
+    hold("blocks", blocks, MOST_BLOCKS)?
+    hold("pictures", art, MOST_SEEN)?
+    for i in 0..l.clips.len() { if !l.clips[i].is_whole() { fail wrong("clip", i) } }
+    if l.clipped() > MOST_CLIPPED { fail aion.core.Error { reason: "The clips of a render graph hold ${l.clipped()} rows, and $MOST_CLIPPED is the most" } }
+    let outline = Outline { brushes, drills, turning: l.turning(), pictures: l.render_targets.clone(), rows, nets, runs, sheets, cluster_shadows: l.cluster_shadows, joints: [], clips: [clip.joints for clip in l.clips] }
+    outline.extend(meshes)
+    outline
+}
+
+pub fn heads(l: aion.core.render.Graph) -> Vec<[f32; 4]> {
+    let heads: Vec<[f32; 4]> = []
+    let first = l.clips.len()
+    for clip in l.clips {
+        let moments = clip.bones.len() / clip.joints.to_u64()
+        let still = if clip.still is .Some(after) { heads.len() + after.to_u64() + 1 } else { 0 }
+        heads.push([first.to_f32(), (moments - 1).to_f32(), (moments * 3).to_f32(), still.to_f32()])
+        first += clip.bones.len() * 3
+    }
+    heads
+}
+
+fn can_hold(width: u32, height: u32) -> bool { width <= LONGEST_SIDE && height <= LONGEST_SIDE }
+
+fn Brush.frames(b: Brush, tile: Option<aion.core.render.Tile>) -> bool {
+    match (b.tiled, tile) {
+        (.Some((width, height)), .Some(t)) => t.width > 0 && t.height > 0 && t.x.to_u64() + t.width.to_u64() <= width.to_u64() && t.y.to_u64() + t.height.to_u64() <= height.to_u64(),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn holds_numbers(l: aion.core.render.Graph, into: aion.core.render.Target) -> bool { into is .RenderTarget(i) && l.render_targets.get_cloned(i.to_u64()) is .Some(aion.core.render.TargetTexture { format: .Numbers, .. }) }
+
+pub fn reads_numbers(a: aion.core.render.TextureBinding, look: aion.core.render.Graph) -> bool { a.from is .RenderTarget(i) | .PreviousFrame(i) && holds_numbers(look, .RenderTarget(i)) }
+
+pub fn is_taken(l: aion.core.render.Graph, stream: u32) -> bool { l.kernels.any({ kernel => takes(kernel, stream) }) }
+
+pub fn is_listed(l: aion.core.render.Graph, stream: u32) -> bool { l.buffers[stream.to_u64()].dynamic || is_taken(l, stream) }
+
+pub fn Outline.extend(mut o: Outline, meshes: [aion.core.Mesh]) {
+    for mesh in meshes {
+        o.joints.push(mesh.joints())
+        if o.cluster_shadows { o.shadows.push(ShadowGroups.of(mesh)) }
+    }
+}
+
+pub fn Outline.check(o: Outline, f: aion.core.Frame) needs { Kernels } fails { aion.core.Error } {
+    if !f.models.is_empty() || !f.crowds.is_empty() || !f.herds.is_empty() { fail aion.core.Error { reason: "A scene with a render graph draws models with its own pipelines" } }
+    if !f.before.is_empty() { fail aion.core.Error { reason: "Use `draw_foreground_sprites` for sprites over a scene with a render graph" } }
+    let pass: u32 = 0
+    for i in 0..f.draws.len() {
+        let draw = f.draws[i]
+        let .Some(brush) = o.brushes.get_cloned(draw.paint.to_u64()) else { fail stray("draw", i) }
+        if brush.pass < pass { fail aion.core.Error { reason: "Draw $i returns to pass ${brush.pass} after pass $pass" } }
+        if !o.lays(brush.blocks, draw.blocks, f) {
+            if draw.blocks.count != brush.blocks.count { fail aion.core.Error { reason: "Draw $i supplies ${draw.blocks.count} uniform blocks to pipeline ${draw.paint} in pass ${brush.pass}, which needs ${brush.blocks.count}" } }
+            fail aion.core.Error { reason: "A uniform block of draw $i extends beyond the frame data for pipeline ${draw.paint} in pass ${brush.pass}" }
+        }
+        if !o.holds(brush, draw.part, f) { fail aion.core.Error { reason: "The geometry of draw $i does not fit pipeline ${draw.paint} in pass ${brush.pass}" } }
+        if !brush.frames(draw.tile) { fail aion.core.Error { reason: "The tile of draw $i does not fit pass ${brush.pass}" } }
+        pass = brush.pass
+    }
+    o.launches(f)?
+    for (a, b) in f.trades {
+        let pair = (o.pictures.get_cloned(a.to_u64()), o.pictures.get_cloned(b.to_u64()))
+        if a == b || pair.0 != pair.1 || pair.0.is_none() || pair.0 is .Some(picture) && picture.keeps_previous { fail aion.core.Error { reason: "The frame trades picture $a for picture $b. Trade two pictures of one format and size, and no picture that keeps its past" } }
+    }
+    for (stream, words) in f.rooms {
+        let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { fail stray("stream", stream.to_u64()) }
+        if !run.grows || words == 0 || !fits(words) || words % run.words != 0 { fail stray("stream", stream.to_u64()) }
+    }
+    for i in 0..f.feeds.len() {
+        let feed = f.feeds[i]
+        let .Some(run) = o.runs.get_cloned(feed.stream.to_u64()) else { fail stray("feed", i) }
+        let end = feed.first.to_u64() * run.words + feed.words.count
+        if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words && !(run.grows && f.rooms.any({ room => room.0 == feed.stream && end <= room.1 })) { fail stray("feed", i) }
+    }
+    for i in 0..f.shelves.len() { if i >= SHELVES || f.shelves[i].count > f.shelves[i].room || !fits(f.shelves[i].room) { fail stray("shelf", i) } }
+    for i in 0..f.loads.len() {
+        let load = f.loads[i]
+        let .Some(shelf) = f.shelves.get_cloned(load.shelf.to_u64()) else { fail stray("load", i) }
+        if load.start + load.places.count > shelf.count || load.places.start + load.places.count > f.loaded.len() { fail stray("load", i) }
+    }
+    if Kernels.traces() {
+        for lots in [f.standing.view_of(), f.moving.view_of()] {
+            for i in 0..lots.len {
+                let lot = lots[i]
+                let mesh = lot.mesh
+                let .Some(joints) = o.joints.get_cloned(mesh.to_u64()) else { fail stray("lot", i) }
+                let fits = match lot.stands {
+                    .Placed(places) => places.fits(aion.core.engine.places(f).len())
+                    .Kept { shelf, places } => shelf.to_u64() < f.shelves.len() && places.fits(f.shelves[shelf].count)
+                    .Posed(figures) => bends(joints.to_u64(), figures, f)
+                    .Played(chosen) => o.casts(joints, chosen, f)
+                    .Paused { clip, places, .. } => o.clips.get_cloned(clip.to_u64()) == .Some(joints) && places.fits(aion.core.engine.places(f).len())
+                    .Moved { paint, numbers, .. } => paint.to_u64() < o.brushes.len() && (numbers is .None || numbers is .Some(row) && row.to_u64() < f.rows.len())
+                }
+                if !fits { fail stray("lot", i) }
+            }
+        }
+    }
+    for i in 0..f.repaints.len() { if !o.fits_sheet(f.repaints[i]) { fail stray("sheet", i) } }
+}
+
+fn Outline.fits_sheet(o: Outline, r: Repaint) -> bool {
+    match o.sheets.get_cloned(r.sheet.to_u64()) { .Some(bytes) => r.texels.count == bytes, .None => false }
+}
+
+fn stray(what: str, index: u64) -> aion.core.Error { aion.core.Error { reason: "Invalid $what $index in the frame" } }
+
+fn Outline.holds(o: Outline, brush: Brush, part: aion.core.render.Part, f: aion.core.Frame) -> bool needs { Kernels } {
+    let fits = match brush.body {
+        .None => if Kernels.are_kept() && brush.told.is_some() { part is .Told { .. } } else { part is .Loose { .. } | .Net { .. } }
+        .Some(aion.core.render.Body { places: .None, .. }) => part is .Moved { .. }
+        .Some(aion.core.render.Body { listing: .Some(_), .. }) => part is .Listed { .. }
+        .Some(aion.core.render.Body { bends: .None, .. }) => part is .Many { .. } | .Counted { .. }
+        .Some(aion.core.render.Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
+        .Some(aion.core.render.Body { bends: .Some(.Played { .. }), .. }) => part is .Played { .. }
+        .Some(aion.core.render.Body { bends: .Some(.Kept { .. }), .. }) => part is .Kept { .. }
+    }
+    if !fits { return false }
+    match part {
+        .Many { mesh, places } => mesh.to_u64() < o.joints.len() && places.start + places.count <= aion.core.engine.places(f).len(),
+        .Counted { mesh, places, arguments } => mesh.to_u64() < o.joints.len() && places.start + places.count <= aion.core.engine.places(f).len() && o.has_room(arguments.stream, arguments.at.to_u64() + TOLD, f)
+        .Listed { mesh, listing, indices, arguments } => mesh.to_u64() < o.joints.len() && listing.to_u64() < f.rows.len() && indices.to_u64() < o.runs.len() && o.has_room(arguments.stream, arguments.at.to_u64() + TOLD, f)
+        .Moved { mesh, .. } => mesh.to_u64() < o.joints.len(),
+        .Bent { mesh, figures } => bends((o.joints.get_cloned(mesh.to_u64()) ?? 0).to_u64(), figures, f)
+        .Played { mesh, chosen } => o.casts(o.joints.get_cloned(mesh.to_u64()) ?? 0, chosen, f)
+        .Kept { mesh, shelf, chosen } => match f.shelves.get_cloned(shelf.to_u64()) {
+            .Some(shelf) => o.joints.get_cloned(mesh.to_u64()) == .Some(0) && chosen.start + chosen.count <= aion.core.engine.chosen(f).len()
+                && are_below(chosen.of(aion.core.engine.chosen(f)), shelf.count),
+            .None => false,
+        }
+        .Loose { first, count } => first.to_u64() + count.to_u64() <= brush.vertices,
+        .Net { net, first, count } => match o.nets.get_cloned(net.to_u64()) {
+            .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
+            .None => false,
+        },
+        .Told { net, call, mesh, .. } => Kernels.are_kept() && net.to_u64() < o.nets.len() && mesh.to_u64() < o.joints.len() && brush.told is .Some(told) && (call.to_u64() + 1) * TOLD <= std.num.max(o.runs[told.to_u64()].vertices, f.room_of(told)),
+    }
+}
+
+fn Outline.has_room(o: Outline, stream: u32, words: u64, f: aion.core.Frame) -> bool {
+    let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { return false }
+    words <= run.vertices * run.words || run.grows && f.rooms.any({ room => room.0 == stream && words <= room.1 })
+}
+
+fn bends(joints: u64, figures: aion.core.Span, f: aion.core.Frame) -> bool {
+    joints > 0 && figures.fits(aion.core.engine.figures(f).len()) && figures.of(aion.core.engine.figures(f)).all({ figure => figure.bones.to_u64() + joints <= f.bones.len() })
+}
+
+fn Outline.casts(o: Outline, joints: u32, chosen: aion.core.Span, f: aion.core.Frame) -> bool {
+    joints > 0 && chosen.fits(aion.core.engine.chosen(f).len()) && chosen.of(aion.core.engine.chosen(f)).all({ i => i.to_u64() < f.actors.len() && o.plays(joints, f.actors[i.to_u64()]) })
+}
+
+fn are_below(numbers: [u32], count: u64) -> bool {
+    let (most, at) = (std.simd.u32x8.splat(0), 0u64)
+    while at + 8 <= numbers.len() {
+        most = std.simd.u32x8.max(most, std.simd.u32x8.load_slice(numbers, at))
+        at += 8
+    }
+    let highest = most.reduce_max()
+    for number in numbers[at..] { highest = std.num.max(highest, number) }
+    numbers.is_empty() || highest.to_u64() < count
+}
+
+@inline fn Outline.plays(o: Outline, joints: u32, actor: Actor) -> bool {
+    let (one, two) = (actor.clips[0].to_u64(), actor.clips[1].to_u64())
+    one < o.clips.len() && two < o.clips.len() && o.clips[one] == joints && o.clips[two] == joints
+}

@@ -1,0 +1,305 @@
+namespace aion.core.engine.shade
+
+const WAY: str = ":"
+
+@derive(Copy)
+struct Side { yes: u32, no: u32 }
+
+struct Switches { names: Vec<str>, whens: Whens, valid: u32, priv groups: Vec<Vec<u32>>, priv known: Map<u64, Side> }
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Tongue { Metal, Wgsl, Spirv }
+
+pub const TONGUES: [Tongue; 3] = [.Metal, .Wgsl, .Spirv]
+
+priv struct Listing { switches: Switches, combinations: Vec<Vec<str>>, turned: Map<u64, Vec<str>> }
+
+fn Tree.switches(t: Tree) -> Switches fails { Refusal } {
+    let names: Vec<str> = []
+    for k in t.consts { if t.nodes[k.value] is .Truth(false) && !names.contains(k.name) { names.push(k.name.clone()) } }
+    names.sort()
+    let s = Switches { names, whens: Whens.new(), valid: ALWAYS, groups: [], known: Map.new() }
+    for i in t.groups {
+        let options = s.options(t, i)
+        for k in 0..options.len() { for j in 0..k { s.forbid(options[j].yes, options[k].yes) } }
+        for option in options {
+            if s.whens.either(option.yes, option.no) != ALWAYS { refuse<()>(t.consts[i].at, "a switch group takes boolean shader constants")? }
+        }
+        s.groups.push([option.yes for option in options])
+    }
+    let loose: Vec<u32> = []
+    for i in 0..s.names.len() {
+        let switch = s.whens.switch(i)
+        if t.omitted.contains(s.names[i]) { s.valid = s.whens.without(s.valid, switch) }
+        if t.members.contains(s.names[i]) || t.in_kit(s.names[i]) { continue }
+        for other in loose { s.forbid(other, switch) }
+        loose.push(switch)
+    }
+    for r in t.records {
+        for f in r.fields { if f.only != "" && t.find_const(r.space, f.only).is_none() { refuse<()>(f.at, "no shader constant `${f.only}` is true or false")? } }
+    }
+    s
+}
+
+priv fn Switches.forbid(mut s: Switches, one: u32, other: u32) {
+    let twice = s.whens.both(one, other)
+    s.valid = s.whens.without(s.valid, twice)
+}
+
+priv fn Switches.options(mut s: Switches, t: Tree, group: u64) -> Vec<Side> {
+    let .List(options) = t.nodes[t.consts[group].value] else { return [] }
+    [s.side(t, t.consts[group].space, option) for option in options]
+}
+
+fn Switches.side(mut s: Switches, t: Tree, space: str, e: u64) -> Side {
+    match t.nodes[e] {
+        .Truth(holds) => if holds { Side { yes: ALWAYS, no: NEVER } } else { Side { yes: NEVER, no: ALWAYS } }
+        .Not(inner) => {
+            let side = s.side(t, space, inner)
+            Side { yes: side.no, no: side.yes }
+        }
+        .Binary { op, left, right } if op is .And | .Or => {
+            let (one, two) = (s.side(t, space, left), s.side(t, space, right))
+            if op == .And { Side { yes: s.whens.both(one.yes, two.yes), no: s.whens.either(one.no, two.no) } } else { Side { yes: s.whens.either(one.yes, two.yes), no: s.whens.both(one.no, two.no) } }
+        }
+        .Name(_) | .Field { .. } => {
+            let .Some(path) = path_of(t.nodes, e) else { return Side { yes: NEVER, no: NEVER } }
+            if t.find_const(space, path) is .Some(k) { s.constant(t, k) } else { Side { yes: NEVER, no: NEVER } }
+        }
+        _ => Side { yes: NEVER, no: NEVER }
+    }
+}
+
+fn Switches.constant(mut s: Switches, t: Tree, k: u64) -> Side {
+    if s.known.lookup(k) is .Some(side) { return side }
+    let yes = NEVER
+    let no = NEVER
+    if t.nodes[t.consts[k].value] is .Truth(false) && s.names.find_index({ name => name == t.consts[k].name }) is .Some(i) {
+        yes = s.whens.switch(i)
+        no = s.whens.not(yes)
+    } else if t.groups.contains(k) {
+        let twice = NEVER
+        for option in s.options(t, k) {
+            let again = s.whens.both(yes, option.yes)
+            twice = s.whens.either(twice, again)
+            yes = s.whens.either(yes, option.yes)
+        }
+        yes = s.whens.without(yes, twice)
+        no = s.whens.not(yes)
+    } else {
+        let side = s.side(t, t.consts[k].space, t.consts[k].value)
+        yes = side.yes
+        no = side.no
+    }
+    s.known.insert(k, Side { yes, no })
+    Side { yes, no }
+}
+
+fn Switches.set(s: Switches, t: Tree, way: str) -> Vec<bool> fails { Refusal } {
+    let on = Vec.filled(s.names.len(), false)
+    for choice in choices(way) {
+        if s.names.find_index({ name => name == choice }) is .Some(i) { on[i] = true } else if !t.consts.any({ k => k.name == choice && t.nodes[k.value] is .Truth(_) }) {
+            refuse<()>(NOWHERE, "no shader constant `$choice` is true or false")?
+        }
+    }
+    for g in 0..s.groups.len() {
+        if s.groups[g].count({ option => s.whens.holds(option, on) }) > 1 {
+            let group = t.consts[t.groups[g]]
+            refuse<()>(group.at, "choose only one alternative from `${group.name}` in `$way`")?
+        }
+    }
+    on
+}
+
+fn Switches.exactly(mut s: Switches, on: Vec<bool>) -> u32 {
+    let when = ALWAYS
+    for i in 0..on.len() {
+        let switch = s.whens.switch(i)
+        when = if on[i] { s.whens.both(when, switch) } else { s.whens.without(when, switch) }
+    }
+    when
+}
+
+fn Switches.told(s: Switches, on: Vec<bool>) -> str {
+    let names = [s.names[i].clone() for i in 0..on.len() if on[i]]
+    if names.is_empty() { "" } else { " with ${std.text.join(names, "+")}" }
+}
+
+priv fn Tree.listing(t: Tree, spaces: [str]) -> Listing fails { Refusal } {
+    let switches = t.switches()?
+    let combinations: Vec<Vec<str>> = [[name.clone()] for name in t.ways() if !t.members.contains(name)]
+    let found: Vec<Vec<u64>> = []
+    switches.whens.each(switches.valid, [i for i in 0..switches.names.len() if t.members.contains(switches.names[i])], [], 0, mut found)
+    for each in found { if !each.is_empty() { combinations.push(Vec.from_fn(each.len(), { k => switches.names[each[k]].clone() })) } }
+    let entries: Vec<(u64, u32)> = []
+    for space in spaces { for entry in t.entries(space) { entries.push((entry, ALWAYS)) } }
+    let u = t.unit(entries, switches, .Whole)
+    let l = Listing { switches: u.switches.clone(), combinations, turned: Map.new() }
+    for entry in u.all {
+        if !entry.refused.is_empty() { fail entry.refused[0].refusal.clone() }
+        let f = t.fns[entry.decl]
+        let names = u.constants(t, entry.body)
+        for p in f.params {
+            let .Named(name) = t.spelled[p.spelled] else { continue }
+            let .Some(r) = t.find_record(f.space, name) else { continue }
+            if !t.records[r].kit || t.records[r].space == f.space { continue }
+            for field in t.records[r].fields {
+                if t.spelled[field.spelled] is .Fixed { .. } && t.find_const(t.records[r].space, field.only) is .Some(k) { t.feed(k, mut names) }
+            }
+        }
+        l.turned.insert(entry.decl.to_u64(), names)
+    }
+    l
+}
+
+priv fn Tree.names(t: Tree, mut l: Listing, space: str) -> Vec<str> fails { Refusal } {
+    let names: Vec<str> = []
+    for (side, entries) in t.sided(l, space) {
+        let on = l.switches.set(t, parted(side).0)?
+        for entry in entries {
+            let name = t.fns[entry].name
+            let chip = l.switches.chip(t, entry)
+            if l.switches.whens.holds(chip, on) { continue }
+            names.push("$side.$name")
+        }
+    }
+    names
+}
+
+pub fn Tree.wants(t: Tree, spaces: [str], tongue: Tongue) -> Vec<Want> fails { Error } {
+    try {
+        let wants: Vec<Want> = []
+        let listed = spaces.to_vec()
+        if tongue is .Metal { for space in spaces { if sifted(space) != space { listed.push(sifted(space)) } } }
+        let l = t.listing(listed)?
+        for space in spaces {
+            match tongue {
+                .Metal => {
+                    let sifted = sifted(space)
+                    wants.append_move([.Text(.Metal, side.clone()) for (side, _) in t.sided(l, space)])
+                    if sifted != space { wants.append_move([.Text(.Metal, side.clone()) for (side, _) in t.sided(l, sifted)]) }
+                    if asked(space) != space && t.has(RAYS) { wants.push(.Text(.Metal, asked(space))) }
+                }
+                .Wgsl => wants.append_move([.Text(.Wgsl, name.clone()) for name in t.names(mut l, space)?])
+                .Spirv => wants.append_move([.Words(name.clone()) for name in t.names(mut l, space)?])
+            }
+        }
+        if tongue is .Metal && t.has(RAYS) { wants.append_move([.Text(.Metal, space.clone()) for space in RAY_SPACES]) }
+        wants
+    } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+}
+
+pub fn Tree.spaces(t: Tree, folders: [str]) -> Vec<str> {
+    let spaces: Vec<str> = []
+    for f in t.fns {
+        let folder = std.path.parent(t.files[f.at.file.to_u64()].path) ?? ""
+        if spaces.contains(f.space) || is_variant(f.space, SIFTED) || is_variant(f.space, ASKS) || t.entries(f.space).is_empty() { continue }
+        if folders.any({ each => folder == each }) { spaces.push(f.space.clone()) }
+    }
+    spaces.sort()
+    spaces
+}
+
+fn Tree.sides(t: Tree, spaces: [str]) -> Map<str, Vec<u64>> fails { Refusal } {
+    let sides: Map<str, Vec<u64>> = Map.new()
+    if spaces.is_empty() { return sides }
+    let l = t.listing(spaces)?
+    for space in spaces { for (side, entries) in t.sided(l, space) { sides.insert(side.clone(), entries.clone()) } }
+    sides
+}
+
+fn Tree.entered(t: Tree, spaces: [str]) -> Vec<(str, u64)> fails { Refusal } {
+    let l = t.listing(spaces)?
+    let out: Vec<(str, u64)> = []
+    for space in spaces { for (side, entries) in t.sided(l, space) { for entry in entries { out.push((side.clone(), entry)) } } }
+    out
+}
+
+pub fn Tree.traces(t: Tree, spaces: [str]) -> bool fails { Error } {
+    let s = t.switches() catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+    spaces.any({ space => t.entries(space).any({ entry => s.chip(t, entry) != NEVER }) })
+}
+
+priv fn Tree.sided(t: Tree, l: Listing, space: str) -> Vec<(str, Vec<u64>)> {
+    let entries = t.entries(space)
+    let sided: Vec<(str, Vec<u64>)> = [(space.clone(), entries.clone())]
+    for names in l.combinations {
+        let way = std.text.join(names, "+")
+        let taken = t.followers(l, space, way)
+        if !taken.is_empty() { sided.push(("$space$WAY$way", taken)) }
+    }
+    for key in t.extensions {
+        let count = sided.len()
+        if t.omitted.contains(key) { continue }
+        let both = [e for e in entries if l.turned.get_view(e) is .Some(names) && names.contains(key)]
+        if both.is_empty() { continue }
+        for i in 1..count {
+            let (name, taken) = sided[i]
+            if name == "$space$WAY$key" { continue }
+            let shared = [e for e in taken if both.contains(e)]
+            if shared.is_empty() { continue }
+            let switches = ordered("${parted(name).0}+$key")
+            let side = "$space$WAY$switches"
+            if sided.find_index({ pair => pair.0 == side }) is .Some(at) {
+                sided[at].1 = [e for e in entries if shared.contains(e) || sided[at].1.contains(e)]
+            } else { sided.push((side, shared)) }
+        }
+    }
+    sided
+}
+
+fn parted(path: str) -> (str, str) {
+    let at = path.find(WAY) ?? return ("", path.clone())
+    let end = path[at..].find(".") ?? path.len() - at
+    (ordered("${path[at + 1..at + end]}"), "${path[..at]}${path[at + end..]}")
+}
+
+priv fn choices(way: str) -> Vec<str> { if way == "" { [] } else { way.split("+") } }
+
+priv fn ordered(way: str) -> str {
+    if !way.contains("+") { return "$way" }
+    let names = choices(way)
+    names.sort()
+    names.dedup()
+    std.text.join(names, "+")
+}
+
+priv fn Tree.in_kit(t: Tree, key: str) -> bool { t.records.any({ r => r.kit && r.fields.any({ f => f.only == key }) }) }
+
+fn Tree.grouped(mut t: Tree) fails { Refusal } {
+    let fed: Vec<str> = []
+    for i in 0..t.consts.len() {
+        if !t.consts[i].name.starts_with("GROUP_") { continue }
+        if !(t.nodes[t.consts[i].value] is .List(_)) { refuse<()>(t.consts[i].at, "a switch group is an array of boolean alternatives")? }
+        t.groups.push(i)
+        t.feed(i, mut fed)
+    }
+    for k in t.consts {
+        if !(t.nodes[k.value] is .Truth(false)) || t.members.contains(k.name) { continue }
+        if fed.contains(k.name) { t.members.push(k.name.clone()) }
+        else if !t.groups.is_empty() && !t.in_kit(k.name) {
+            refuse<()>(k.at, "add shader switch `${k.name}` to a GROUP_ array beside the switches in `${t.consts[t.groups[0]].space}`")?
+        }
+    }
+    for name in t.ways() { if !t.members.contains(name) && t.in_kit(name) { t.extensions.push(name.clone()) } }
+}
+
+priv fn Tree.ways(t: Tree) -> Vec<str> {
+    let ways: Vec<str> = []
+    for k in t.consts { if t.nodes[k.value] is .Truth(false) && !t.omitted.contains(k.name) && !ways.contains(k.name) { ways.push(k.name.clone()) } }
+    ways
+}
+
+priv fn Tree.followers(t: Tree, l: Listing, space: str, way: str) -> Vec<u64> {
+    let names = choices(way)
+    let home = names.all({ name => t.extensions.contains(name) || t.consts.any({ k => k.space == space && k.name == name }) })
+    [e for e in t.entries(space) if !home && stage_of(t.fns[e].name) == .Some(.Fragment) || l.turned.get_view(e) is .Some(turned) && names.any({ name => turned.contains(name) })]
+}
+
+priv fn Tree.feed(t: Tree, k: u64, mut names: Vec<str>) {
+    let fed = t.consts[k]
+    names.push(fed.name.clone())
+    for e in fed.first..fed.end {
+        if path_of(t.nodes, e) is .Some(path) && t.find_const(fed.space, path) is .Some(inner) { t.feed(inner, mut names) }
+    }
+}

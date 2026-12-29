@@ -1,0 +1,162 @@
+namespace aion.core.engine.sim
+
+const MAGIC: str = "AIONSCN\u{1}"
+
+fn initial_digest<S: bind.Pack>(identity: aion.core.engine.Identity, state: S) -> Digest {
+    let out: buf<u8> = std.buf.new()
+    let magic: [u8] = MAGIC
+    pack_all(magic, mut out)
+    identity.pack(mut out)
+    state.pack(mut out)
+    Digest.of(out.view_of())
+}
+
+struct Frame {
+    priv bytes: buf<u8>
+    priv commands: u64
+    priv state: u64
+    priv events: u64
+}
+
+fn Frame.new() -> Frame { Frame { bytes: std.buf.new(), commands: 0, state: 0, events: 0 } }
+
+fn Frame.bare(state: [u8]) -> Frame {
+    let bytes: buf<u8> = std.buf.new()
+    push_bytes(mut bytes, state)
+    Frame { bytes, commands: 0, state: 0, events: state.len }
+}
+
+@inline
+fn Frame.link<S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    mut f: Frame,
+    previous: Digest,
+    tick: u64,
+    commands: [C],
+    state: S,
+    events: [E],
+) -> Digest {
+    f.bytes.clear()
+    f.put(previous, tick, commands, state, events)
+    Digest.of(f.bytes.view_of())
+}
+
+@inline
+priv fn Frame.put<S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    mut f: Frame,
+    previous: Digest,
+    tick: u64,
+    commands: [C],
+    state: S,
+    events: [E],
+) {
+    push_bytes(mut f.bytes, previous.bytes)
+    f.put_body(tick, commands, state, events)
+}
+
+@inline
+fn Frame.put_body<S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut f: Frame, tick: u64, commands: [C], state: S, events: [E]) {
+    tick.pack(mut f.bytes)
+    f.commands = f.bytes.len()
+    pack_all(commands, mut f.bytes)
+    f.state = f.bytes.len()
+    state.pack(mut f.bytes)
+    f.events = f.bytes.len()
+    pack_all(events, mut f.bytes)
+}
+
+@inline
+fn Frame.command_bytes(f: Frame) -> u64 { f.state - f.commands }
+
+@inline
+fn Frame.state_bytes(f: Frame) -> [u8] { f.bytes.slice(f.state, f.events) }
+
+struct Strip {
+    priv frame: Frame
+    priv ends: Vec<u64>
+    priv digests: Vec<[u8; 32]>
+}
+
+fn Strip.new() -> Strip { Strip { frame: Frame.new(), ends: [], digests: [] } }
+
+fn Strip.clear(mut s: Strip) {
+    s.frame.bytes.clear()
+    s.ends.clear()
+}
+
+@inline
+fn Strip.push<S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    mut s: Strip,
+    previous: Digest,
+    tick: u64,
+    commands: [C],
+    state: S,
+    events: [E],
+) {
+    s.frame.put(previous, tick, commands, state, events)
+    s.ends.push(s.frame.bytes.len())
+}
+
+fn Strip.seal(mut s: Strip) {
+    while s.digests.len() < s.ends.len() { s.digests.push([0; 32]) }
+    aion.core.engine.hash.blake3_each(s.frame.bytes.view_of(), s.ends, mut s.digests[0..s.ends.len()])
+}
+
+@inline
+fn Strip.len(s: Strip) -> u64 { s.ends.len() }
+
+@inline
+fn Strip.digest(s: Strip, at: u64) -> Digest { Digest { bytes: s.digests[at] } }
+
+@inline
+fn Strip.last_state(s: Strip) -> [u8] { s.frame.state_bytes() }
+
+struct Sealer {
+    priv bytes: buf<u8>
+    priv identity: u64
+}
+
+fn Sealer.new(identity: aion.core.engine.Identity) -> Sealer {
+    let bytes = packed(identity)
+    let end = bytes.len()
+    Sealer { bytes, identity: end }
+}
+
+@inline
+fn Sealer.identity_bytes(s: Sealer) -> u64 { s.identity }
+
+fn Sealer.seal(mut s: Sealer, tick: u64, digest: Digest, state: [u8]) -> Digest {
+    s.bytes.truncate(s.identity)
+    tick.pack(mut s.bytes)
+    push_bytes(mut s.bytes, digest.bytes)
+    push_bytes(mut s.bytes, state)
+    Digest.of(s.bytes.view_of())
+}
+
+pub struct Chain {
+    priv tick: u64
+    priv digest: Digest
+    priv identity: aion.core.engine.Identity
+    priv frame: Frame
+}
+
+pub fn Chain.new<G, S: bind.Pack, E>(r: Runtime<G, S, E>) -> Chain fails { Error } {
+    if r.tick != 0 { fail .OutsideRecording(r.tick) }
+    let identity = r.scene.identity.clone()
+    let digest = initial_digest(identity, r.state)
+    Chain { tick: 0, digest, identity, frame: Frame.new() }
+}
+
+@inline
+pub fn Chain.digest(c: Chain) -> Digest { c.digest }
+
+pub fn Chain.observe<G, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    mut c: Chain,
+    r: Runtime<G, S, E>,
+    commands: [C],
+) -> Digest fails { Error } {
+    if r.tick == 0 || r.tick - 1 != c.tick { fail .InputOrder(r.tick) }
+    check_identity(c.identity, r.scene.identity)?
+    c.digest = c.frame.link(c.digest, r.tick, commands, r.state, r.events.view_of())
+    c.tick = r.tick
+    c.digest
+}
