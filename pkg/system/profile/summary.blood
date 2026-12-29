@@ -1,0 +1,146 @@
+namespace aion.system.profile
+
+priv const LIMIT: u64 = 60_000
+priv const FRAMES: str = "frames.ndjson"
+
+@derive(std.Json)
+struct Part {
+    part: str
+    kind: str
+    median_us: f64
+    p95_us: f64
+    worst_us: f64
+    floor_us: Option<f64> = .None
+    floor_how: str = "unknown"
+    cause: str
+    unexplained_us: f64
+    @std.Json(rename: "where")
+    source: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Summary {
+    @std.Json(flatten: true)
+    recorded: Recorded
+    artifacts: str
+    backend: str
+    device: str
+    scope: str
+    timer: str
+    required: Gate
+    ok: bool
+    verdict: Verdict
+    budget_ms: f64
+    hardware_measured: bool
+    rows: Vec<Part>
+    omitted: u64 = 0
+}
+
+priv fn part(name: str, kind: str, source: str, move times: Vec<u64>) -> Part requires times.len() > 0 {
+    times.sort()
+    let middle = (percentile_ms(times, 0.5) ?? 0.0) * 1000.0
+    let unknown = name == "unexplained"
+    Part {
+        part: name.clone()
+        kind: kind.clone()
+        median_us: middle
+        p95_us: (percentile_ms(times, 0.95) ?? 0.0) * 1000.0
+        worst_us: times[times.len() - 1].to_f64() / 1000.0
+        cause: if unknown { "outside measured spans" } else { "unknown" }
+        unexplained_us: if unknown { middle } else { 0.0 }
+        source: source.clone()
+    }
+}
+
+priv fn processor(frames: std.json.Value, mut rows: Vec<Part>) {
+    let (steps, presents, rest): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at_view(i) else { continue }
+        let .Some(cpu) = number(frame, "cpuNs") else { continue }
+        let step = number(frame, "stepNs") ?? 0
+        let present = number(frame, "presentNs") ?? 0
+        steps.push(step)
+        presents.push(present)
+        rest.push(cpu.saturating_sub(step).saturating_sub(present))
+    }
+    if rest.is_empty() { return }
+    rows.push(part("rules", "cpu", "pkg/studio/profile.blood:194", move steps))
+    rows.push(part("present", "cpu", "pkg/desktop/player/show.blood:615", move presents))
+    rows.push(part("unexplained", "cpu", "", move rest))
+}
+
+fn Measurement.parts(m: Measurement) -> Vec<Part> {
+    let rows: Vec<Part> = []
+    for section in m.sections {
+        let ns: Vec<u64> = []
+        for sample in section.gpu_ns { if sample is .Some(time) { ns.push(time) } }
+        if !ns.is_empty() { rows.push(part(section.name, "gpu", "", move ns)) }
+        let .Some(context) = section.context else { continue }
+        let run = if m.scope == "trace" { "synchronized" } else { "playback" }
+        if context.value.get_view(run) is .Some(series) && series.get_view("submissions") is .Some(frames) {
+            processor(frames, mut rows)
+        }
+    }
+    rows
+}
+
+fn Measurement.save_frames(m: Measurement, folder: str) needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let lines = std.bytes.Bytes.new()
+    for section in m.sections {
+        let name = std.json.encode(section.name)
+        let start = lines.len()
+        if section.context is .Some(context) {
+            for run in ["playback", "isolated", "synchronized"] {
+                let .Some(series) = context.value.get_view(run) else { continue }
+                let .Some(frames) = series.get_view("submissions") else { continue }
+                for i in 0..frames.len() {
+                    let .Some(frame) = frames.at_view(i) else { continue }
+                    lines.push_str("{\"section\":$name,\"run\":\"$run\",\"frame\":")
+                    lines.push_str(std.json.encode(frame))
+                    lines.push_str("}\n")
+                }
+            }
+        }
+        if start == lines.len() {
+            for time in section.gpu_ns {
+                lines.push_str("{\"section\":$name,\"run\":\"playback\",\"frame\":{\"gpuNs\":${std.json.encode(time)}}}\n")
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(std.path.join(folder, FRAMES), lines) catch { e => fail refuse("cannot save $e") }
+}
+
+fn Report.save(r: Report) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let a: view Analysis = r.analysis
+    let summary = Summary {
+        recorded: Recorded {
+            schema: r.schema, id: r.id.clone(), project: r.project.clone(), engine: r.engine.clone(),
+            target: a.target.clone(), fps: a.fps, measurement_blake3: r.measurement_blake3.clone(),
+        }
+        artifacts: r.artifacts.clone()
+        backend: a.backend.clone()
+        device: a.device.clone()
+        scope: a.scope.clone()
+        timer: a.timer.clone()
+        required: r.required
+        ok: r.ok
+        verdict: a.verdict
+        budget_ms: a.budget_ms
+        hardware_measured: a.hardware_measured
+        rows: []
+        omitted: r.rows.len()
+    }
+    let size = std.json.encode(summary).len()
+    for row in r.rows {
+        let added = std.json.encode(row).len() + 1
+        if size + added >= LIMIT { continue }
+        summary.rows.push(row.clone())
+        summary.omitted -= 1
+        size += added
+    }
+    let answer = aion.system.project.Answer.of(r.ok, summary)?
+    if answer.text.len() >= LIMIT { fail refuse("profile header exceeds the summary size limit") }
+    std.sys.Fs.write_atomic(std.path.join(r.artifacts, SUMMARY), answer.text) catch { e => fail refuse("cannot save $e") }
+    answer
+}
