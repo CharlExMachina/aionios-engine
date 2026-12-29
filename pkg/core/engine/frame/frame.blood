@@ -1,0 +1,350 @@
+namespace aion.core.engine
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Quad {
+    pub area: [f32; 4]
+    pub source: [f32; 4]
+    pub tint: [f32; 4]
+    pub turn: [f32; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Batch {
+    pub texture: u32
+    pub sprites: aion.core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct Patch {
+    pub start: u64
+    pub vertices: aion.core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reshape {
+    pub mesh: u32
+    pub start: u64
+    pub vertices: aion.core.Span
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Model {
+    pub instance: u32
+    pub mesh: u32
+    pub transform: aion.core.Matrix
+    pub joints: aion.core.Span
+    pub patches: aion.core.Span
+}
+
+pub const FINE: f32 = 1048576.0
+pub const LEAST: f32 = 0.000030517578125
+pub const UNEVEN: u32 = 0x8000_0000
+priv const LOW_BITS: u32 = 0x1f_ffff
+priv const TINIEST: f32 = 0.000000001
+
+@derive(Copy)
+pub struct Stance {
+    pub axis: [f32; 3]
+    pub sizes: [f32; 3]
+    priv across: f32
+    priv back: f32
+}
+
+@inline(always)
+pub fn steps(p: aion.core.Transform) -> Option<[u32; 3]> {
+    if p.stance[3] < UNEVEN { return .None }
+    .Some([p.stance[2] & LOW_BITS, (p.stance[2] >> 21 | p.stance[3] << 11) & LOW_BITS, p.stance[3] >> 10 & LOW_BITS])
+}
+
+@inline(always)
+pub fn rotation_scale(p: aion.core.Transform) -> Stance {
+    let (a, b) = (p.stance[0], p.stance[1])
+    let .Some(steps) = steps(p) else {
+        let axis = [std.f32.from_bits(a), std.f32.from_bits(b), std.f32.from_bits(p.stance[2])]
+        let last = std.f32.from_bits(p.stance[3])
+        let size = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] + last * last
+        let back = 2.0 / size.max(TINIEST)
+        return Stance { axis, sizes: [size; 3], across: last * back, back }
+    }
+    let axis = [(a & LOW_BITS).to_f32() / FINE - 1.0, ((a >> 21 | b << 11) & LOW_BITS).to_f32() / FINE - 1.0, (b >> 10).to_f32() * 0.5 / FINE - 1.0]
+    let long = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+    let back = 8.0 / ((1.0 + long) * (1.0 + long))
+    Stance { axis, sizes: [whole(steps[0]), whole(steps[1]), whole(steps[2])], across: back * (1.0 - long) * 0.5, back }
+}
+
+@inline(always) fn whole(short: u32) -> f32 { std.f32.from_bits((short << 7) + LEAST.to_bits()) - LEAST }
+
+@inline(always)
+priv fn Stance.spun(s: Stance, v: [f32; 3], across: f32) -> [f32; 3] {
+    let e = s.axis
+    let c = [e[1] * v[2] - e[2] * v[1], e[2] * v[0] - e[0] * v[2], e[0] * v[1] - e[1] * v[0]]
+    [
+        v[0] + c[0] * across + (e[1] * c[2] - e[2] * c[1]) * s.back,
+        v[1] + c[1] * across + (e[2] * c[0] - e[0] * c[2]) * s.back,
+        v[2] + c[2] * across + (e[0] * c[1] - e[1] * c[0]) * s.back,
+    ]
+}
+
+@inline(always) pub fn Stance.turned(s: Stance, v: [f32; 3]) -> [f32; 3] { s.spun(v, s.across) }
+
+@inline(always) pub fn Stance.unturned(s: Stance, v: [f32; 3]) -> [f32; 3] { s.spun(v, -s.across) }
+
+@inline(always) pub fn Stance.put(s: Stance, v: [f32; 3]) -> [f32; 3] { s.turned([v[0] * s.sizes[0], v[1] * s.sizes[1], v[2] * s.sizes[2]]) }
+
+@inline(always)
+pub fn Stance.facing(s: Stance, v: [f32; 3]) -> [f32; 3] {
+    s.turned([v[0] * s.sizes[1] * s.sizes[2], v[1] * s.sizes[2] * s.sizes[0], v[2] * s.sizes[0] * s.sizes[1]])
+}
+
+pub fn Stance.turn(s: Stance) -> [f32; 4] {
+    let part = (s.back * 0.5).sqrt()
+    [s.axis[0] * part, s.axis[1] * part, s.axis[2] * part, s.across * 0.5 / part]
+}
+
+@inline(always) pub fn Stance.size(s: Stance) -> f32 { s.sizes[0].max(s.sizes[1]).max(s.sizes[2]) }
+
+pub fn bone_matrix(b: aion.core.render.Bone) -> aion.core.Matrix {
+    let whole = aion.core.Matrix { cells: [0.0; 16] }
+    for line in 0u64..3 { for k in 0u64..4 { whole.cells[k * 4 + line] = b.rows[line][k] } }
+    whole.cells[15] = 1.0
+    whole
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Figure {
+    pub place: aion.core.Transform
+    pub bones: u32
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Actor {
+    pub place: aion.core.Transform
+    pub clips: [u16; 2]
+    pub phases: [f32; 2]
+    pub share: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pick {
+    pub count: u64 = 0
+    pub mark: u32 = 0
+}
+
+@overflow(wrap)
+pub fn Pick.stamp(mut p: Pick, seen: u32) { p.mark = (p.mark ^ seen) * 0x9e37_79b1 + 1 }
+
+@derive(Copy, Eq, Show)
+pub struct Crowd {
+    pub mesh: u32
+    pub places: aion.core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct Herd {
+    pub mesh: u32
+    pub count: u64
+    pub mover: u32
+    pub numbers: u64
+    pub rows: aion.core.Span
+}
+
+pub const SHELVES: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub struct Shelf {
+    pub made: u64
+    pub room: u64
+    pub count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Load {
+    pub shelf: u32
+    pub start: u64
+    pub places: aion.core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stands {
+    Placed(aion.core.Span)
+    Kept { shelf: u32, places: aion.core.Span }
+    Posed(aion.core.Span)
+    Played(aion.core.Span)
+    Paused { clip: u32, phase: f32, places: aion.core.Span }
+    Moved { paint: u32, numbers: Option<u32>, count: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Substance { Solid, Clear, Bright }
+
+@derive(Copy, Eq, Show)
+pub struct Lot {
+    pub mesh: u32
+    pub model: u32
+    pub of: Substance
+    pub stands: Stands
+}
+
+@derive(Copy, Eq, Show)
+pub struct Feed {
+    pub stream: u32
+    pub first: u32
+    pub words: aion.core.Span
+}
+
+@derive(Copy, Eq, Show)
+pub struct Repaint {
+    pub sheet: u32
+    pub texels: aion.core.Span
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Named {
+    pub name: u32
+    pub place: u64
+}
+
+@derive(Copy, Eq)
+pub enum Panel { Play, WithPause, Menu, Own }
+
+@derive(Copy)
+pub struct ShadowFace {
+    pub lamp: u64
+    pub face: u32
+    pub first_draw: u64
+    pub tile: aion.core.render.Tile
+    pub moved: bool
+    pub draws: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ShadowCache {
+    pub close_sun: Option<CloseSun> = .None
+    pub moving: u32 = 0
+    pub shifted: u32 = 0
+    pub reused: u32 = 0
+    pub placed: u32 = 0
+    pub resized: u32 = 0
+    pub recast: u32 = 0
+    pub travel: u32 = 0
+    pub transient: u32 = 0
+    pub unobstructed: u32 = 0
+    pub filtered: u32 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LampMotion {
+    pub lamp: u64
+    pub slot: u64
+    pub side: u32
+    pub radius: f32
+    pub distance: f32
+    pub limit: f32
+    pub offset: f32
+    pub prior_clearance: Option<f32>
+    pub age: Option<u32>
+    pub action: str
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CloseSun { Held, Still, Mixed, Animated, Group, New, Edited, Light, Transform, Range, Carried }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum HairChoice { New, Storage, Layout, Density, Light, Pose, Crowd, Camera, Scene, Group, Cold, Lateral, Depth, Rim, Undercoat, Reused }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HairDepth { pub center_x: f32, pub center_y: f32, pub scale: f32, pub near: f32 }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HairMotion { pub lateral: f32, pub depth: f32, pub lateral_limit: f32, pub depth_limit: f32, pub deformation: f32, pub deformation_limit: f32, pub joint: Option<u8> = .None }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HairSelection {
+    pub stream: u32
+    pub call: u32
+    pub run: u64
+    pub mesh: u32
+    pub shadow: bool
+    pub choice: HairChoice
+    pub age: u32
+    pub candidates: u32
+    pub capacity: u64
+    pub width: f32
+    pub motion: Option<HairMotion> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum OcclusionPath { Disabled, Unavailable, BelowThreshold, Turn, Visibility, Motion, Layout, Rebuild, Reuse }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Occlusion {
+    pub path: OcclusionPath
+    pub groups: u64
+    pub candidate_triangles: u64
+    pub changed_triangles: u64
+    pub threshold: u64
+}
+
+@inline(always) pub fn is_graded(f: aion.core.Frame) -> bool { f.graded }
+
+pub fn check_frame(f: aion.core.Frame) fails { aion.core.Error } { if f.wrong is .Some(reason) { fail aion.core.Error { reason: reason.clone() } } }
+
+@inline(always) pub fn begun(f: aion.core.Frame) -> u64 { f.begun }
+
+pub fn load_places(mut f: aion.core.Frame, shelf: u32, start: u64, places: [aion.core.Transform]) {
+    f.loads.push(Load { shelf, start, places: aion.core.Span { start: f.loaded.len(), count: places.len() } })
+    f.loaded.reserve(places.len())
+    for place in places { f.loaded.push(place) }
+}
+
+@inline(always) pub fn chosen(f: aion.core.Frame) -> [u32] from { f } { f.chosen[..f.called] }
+
+@inline(always) pub fn places(f: aion.core.Frame) -> [aion.core.Transform] from { f } { f.places[..f.placed] }
+
+@inline(always) pub fn figures(f: aion.core.Frame) -> [Figure] from { f } { f.figures[..f.bent] }
+
+@derive(Copy, Eq, Show)
+pub struct Draw {
+    priv shadow: u32 = 0
+    pub paint: u32
+    pub uses: u32
+    pub blocks: aion.core.Span
+    pub part: aion.core.render.Part
+    pub tile: Option<aion.core.render.Tile> = .None
+}
+
+@inline fn put(mut f: aion.core.Frame, paint: u32, blocks: [u32], part: aion.core.render.Part, tile: Option<aion.core.render.Tile>) {
+    let start = f.blocks.len()
+    for block in blocks { f.blocks.push(block) }
+    f.draws.push(Draw { paint, uses: f.uses, blocks: aion.core.Span { start, count: blocks.len() }, part, tile })
+}
+
+pub trait Frames {
+    fn grade(mut f: Self, quality: aion.core.Quality);
+    fn pick(mut f: Self, most: u64, choose: (mut [aion.core.Transform]) -> Pick) -> aion.core.Span;
+    fn pick_figures(mut f: Self, most: u64, choose: (mut [Figure]) -> Pick) -> aion.core.Span;
+    fn choose(mut f: Self, most: u64, name: (mut [u32]) -> u64) -> aion.core.Span;
+}
+
+@inline(always)
+pub fn crowd_mut(mut f: aion.core.Frame, crowd: u64) -> [aion.core.Transform] from { f } {
+    let aion.core.Span { start, count } = f.crowds[crowd].places
+    f.place_range(start, start + count)
+}
+
+@inline(always) pub fn places_mut(mut f: aion.core.Frame) -> [aion.core.Transform] from { f } { f.place_range(0, f.placed) }
+
+@inline(always) pub fn figures_mut(mut f: aion.core.Frame) -> [Figure] from { f } { f.figure_range(0, f.bent) }
