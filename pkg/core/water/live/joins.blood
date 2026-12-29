@@ -1,0 +1,179 @@
+namespace aion.core.engine.water
+
+priv const QUANTA: f32 = 274877906944.0
+
+@derive(Copy)
+struct Rectangle {
+    priv x: u64
+    priv y: u64
+    priv width: u64
+    priv height: u64
+}
+
+struct Patch {
+    priv ring: Ring
+    priv cells: Rectangle
+    priv parent: u64
+    priv footprint: Rectangle
+    priv holes: Vec<Rectangle>
+    priv period: u64
+    priv area: f32
+    priv discharge: f32
+    priv volume: Vec<i64>
+    priv waves: Bands
+}
+
+struct Rings {
+    priv levels: Vec<Vec<Patch>>
+    priv tick: u64 = 0
+}
+
+fn Patch.new(width: u64, height: u64, period: u64, depth: f32, parent: u64 = 0, cover: Rectangle = Rectangle { x: 0, y: 0, width: 0, height: 0 }, wraps_y: bool = false) -> Patch {
+    let cell = if period == 3 { 2.0f32 } else { period.to_f32() * 0.5 }
+    let halo = if depth > 0.0 { 32u64 } else { 8u64 }
+    while halo.to_f32() * cell < 4.0 * depth { halo += 16 }
+    let x = if cover.width == 0 { 0u64 } else { halo }
+    let y = if cover.height == 0 || wraps_y { 0u64 } else { halo }
+    let grid = Grid { width: width + 2 * x, height: height + 2 * y }
+    let ring = Ring.new(grid, cell, 0.0, Vec.filled<f32>(grid.width * grid.height, -depth))
+    let waves = Bands.new(period, depth, mut ring.filter)
+    Patch {
+        cells: Rectangle { x, y, width, height }, parent, footprint: cover, holes: [], period,
+        area: QUANTA * cell * cell, discharge: QUANTA * cell / 30.0,
+        volume: Vec.filled(ring.bed.len(), 0), ring, waves
+    }
+}
+
+fn Rings.new(width: u64, height: u64, period: u64, depth: f32) -> Rings {
+    Rings { levels: [[Patch.new(width, height, period, depth)]] }
+}
+
+fn Rings.refine(mut s: Rings, level: u64, parent: u64, x: u64, y: u64, width: u64, height: u64, depth: f32) {
+    let rect = s.levels[level][parent].cells
+    let period = s.levels[level][parent].period - 1
+    let cover = Rectangle { x: rect.x + x, y: rect.y + y, width: width / 2, height: height / 2 }
+    let patch = Patch.new(width, height, period, depth, parent, cover, height / 2 == rect.height)
+    s.levels[level][parent].holes.push(cover)
+    if level + 1 == s.levels.len() { s.levels.push([]) }
+    s.levels[level + 1].push(move patch)
+}
+
+fn Rings.start(mut s: Rings) {
+    for level in mut s.levels {
+        for p in mut level {
+            p.ring.start()
+            for i in 0..p.volume.len() { p.volume[i] = (p.ring.now.surface[i] * p.area).to_i64() }
+            p.seal()
+        }
+    }
+}
+
+@inline
+fn Rectangle.span(rect: Rectangle, holes: [Rectangle], y: u64, at: u64) -> (u64, u64) {
+    let left = at
+    let end = rect.x + rect.width
+    for h in holes {
+        if y < h.y || y >= h.y + h.height { continue }
+        if left >= h.x && left < h.x + h.width { left = h.x + h.width }
+        if left < h.x { end = std.num.min(end, h.x) }
+    }
+    (left, end)
+}
+
+fn Rings.volume(s: Rings) -> i64 {
+    let sum = 0i64
+    for level in s.levels {
+        for p in level {
+            let c = p.cells
+            for y in c.y..c.y + c.height {
+                let i = p.ring.grid.row(y)
+                let at = c.x
+                while at < c.x + c.width {
+                    let (first, end) = c.span(p.holes, y, at)
+                    for k in i + first..i + end { sum += p.volume[k] - (p.ring.bed[k] * p.area).to_i64() }
+                    at = end
+                }
+            }
+        }
+    }
+    sum
+}
+
+fn Patch.advance(mut p: Patch, width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> (),
+        pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    let c = p.cells
+    let g = p.ring.grid
+    let step = Step.new(p.period.to_f32() / 30.0, p.ring.cell, 0.012)
+    for y in 0..g.height { g.wrap(mut p.ring.now.surface, g.row(y)) }
+    slopes(g, p.ring.now, p.ring.cell, p.ring.summary.level, p.ring.bed, mut p.ring.east.slope, mut p.ring.north.slope)
+    p.waves.apply(mut p.ring, c, p.holes, width, pressure)
+    let rows = std.mem.take(mut p.ring.rows)
+    rows.clear()
+    let bottom = if c.y == 0 { c.y } else { c.y - 1 }
+    for y in bottom..c.y + c.height {
+        let at = if c.x == 0 { c.x } else { c.x - 1 }
+        while at < c.x + c.width {
+            let (first, end) = c.span(p.holes, y, at)
+            rows.push(Span { y, first: first / 4, end: (end + 3) / 4 })
+            at = end
+        }
+    }
+    let _ = step.sweep(mut p.ring, rows, width, bands)
+    p.ring.rows = move rows
+    std.mem.swap(mut p.ring.now.qx, mut p.ring.previous.qx)
+    std.mem.swap(mut p.ring.now.qy, mut p.ring.previous.qy)
+    std.mem.swap(mut p.ring.now.u, mut p.ring.previous.u)
+    std.mem.swap(mut p.ring.now.v, mut p.ring.previous.v)
+    if p.waves.count > 0 {
+        if c.x != 0 { project(mut p.ring, c, false, c.y != 0) }
+        for h in p.holes { project(mut p.ring, h, true, h.height != c.height) }
+    }
+}
+
+fn Rings.advance(mut s: Rings, width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> (),
+        pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> (),
+        drift: (mut [Vec<Patch>], u64) -> ()) {
+    let tick = s.tick
+    let level = s.levels.len() - 1
+    while level > 0 {
+        let children = std.mem.take(mut s.levels[level])
+        for child in children {
+            let due = tick % s.levels[level - 1][child.parent].period == 0
+            child.restrict_to(mut s.levels[level - 1][child.parent], due)
+        }
+        s.levels[level] = move children
+        level -= 1
+    }
+    for i in 1..s.levels.len() {
+        let children = std.mem.take(mut s.levels[i])
+        for child in mut children {
+            if tick % child.period == 0 { child.fill(s.levels[i - 1][child.parent]) }
+        }
+        s.levels[i] = move children
+    }
+    for patches in mut s.levels {
+        for p in mut patches {
+            if tick % p.period == 0 { p.advance(width, bands, pressure) }
+        }
+    }
+    level = s.levels.len() - 1
+    while level > 0 {
+        let children = std.mem.take(mut s.levels[level])
+        for child in children { child.replace_faces(mut s.levels[level - 1][child.parent]) }
+        s.levels[level] = move children
+        level -= 1
+    }
+    if width == 1 || s.levels[0][0].cells.height < 16 { drift_levels(mut s.levels[0..], tick) }
+    else { drift(mut s.levels[0..], tick) }
+    s.tick += 1
+}
+
+priv fn drift_levels(mut levels: [Vec<Patch>], tick: u64) {
+    for patches in mut levels {
+        for p in mut patches { p.drift((tick + 1) % p.period == 0) }
+    }
+}
+
+fn Rings.step(mut s: Rings) {
+    s.advance(1, serial, whole, drift_levels)
+}
