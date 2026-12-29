@@ -1,18 +1,12 @@
 # Aionios Engine
 
-A game engine written in [Blood](https://github.com/anomalyco/blood). A game is one library: a state that moves in fixed ticks, and a view that draws it. The same source becomes an app for macOS with Metal, a program for Linux with Vulkan and Wayland, and a website with WebGPU. Every run can be recorded, played again to the last bit and rendered as an HDR movie.
-
-## License
-
-Sell your game and keep its source private. The [engine](pkg/core/LICENSE.txt) uses [MPL 2.0](LICENSE). [Starters and generated code](pkg/0BSD.txt) use 0BSD. The name and logo are separate.
-
-Builds include notices and a source link. If you ship a changed engine, give players that exact engine source under MPL 2.0. Set `modules.game.creditEngine` to `false` to omit the credit.
+Write a game in [Blood](https://github.com/anomalyco/blood) for macOS (Metal), Linux (Vulkan and Wayland) and the web (WebGPU). Rules advance in fixed ticks. Replay a run bit for bit or render it as an HDR movie.
 
 ## Start
 
-You need Git and Blood 0.0.25, the version that [workspace.blood](workspace.blood) names.
+Use Git and [Blood 0.0.25](workspace.blood).
 
-- **Linux** needs a Vulkan 1.4 driver and a Wayland desktop. On Debian and Ubuntu: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers xz-utils`
+- **Linux** needs Wayland and a Vulkan 1.4 driver. On Debian and Ubuntu run `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers xz-utils`.
 - **macOS** needs version 27, an Apple chip and Xcode 26.4 or later, or its command line tools.
 
 ```sh
@@ -20,36 +14,45 @@ git clone https://github.com/CharlExMachina/aionios-engine.git
 cd aionios-engine
 blood pkg fetch
 blood run aion.tools.install.main
-```
-
-This puts `aionios` into `~/.local/bin`. Now make a game and play it:
-
-```sh
+export PATH="$HOME/.local/bin:$PATH"
+cd ..
 aionios new my-game
 cd my-game
+blood check
 aionios run
 ```
 
-This is a ground, a block and a key, in [one file](samples/empty/game.blood).
+Press Space to jump. In [`pkg/my_game/game.blood`](samples/empty/game.blood), change the jump speed in `step` or the color in `frame`. Look up a name with `blood show aion.graphics.World.draw --sig`.
 
-Run `aionios` for all commands. Try `aionios profile gpu --explain` or `aionios profile --help`.
+Package it with `aionios build` or `aionios build --web`.
 
-## Learn from the samples
+## Four islands
 
-A word after the name begins with more, as in `aionios new my-game marble`.
-
-| Word | Shows |
+| Package | Use it for |
 | --- | --- |
-| [marble](samples/marble/sample.blood) | A world with sun, lamps, glass, grass, sparks, sound, a best that stays, a save and a shader of its own |
-| [sample](samples/sample/sample.blood) | Two plain scenes with sprites and models |
-| [swarm](samples/swarm/sample.blood) | A flock that the graphics chip moves |
+| [aion.core](pkg/core) | Rules, scenes, saves and replays |
+| [aion.input](pkg/input) | Keys, mouse and controllers |
+| [aion.graphics](pkg/graphics) | [Worlds](docs/World.md), [shaders](docs/Shaders.md) and UI |
+| [aion.sound](pkg/sound) | Music and effects |
 
-Four islands make a game, [aion.core](pkg/core), [aion.input](pkg/input), [aion.graphics](pkg/graphics) and [aion.sound](pkg/sound). A build holds only what the game uses.
+`aionios` brings all four. To omit sound in the first game, edit its `package.blood`. Set the dependency name to `aion.graphics` and path to `pkg/graphics`. Graphics brings core and input. Run `blood pkg lock`.
 
-To move a game to another revision of the engine, write it in the game's `package.blood` and run `blood pkg lock`.
+To upgrade, change `rev` in `package.blood` and follow the [name table](docs/names.md).
 
-Two short pages hold what no name and no error can tell you: [worlds](docs/World.md) and [shaders](docs/Shaders.md).
+## Samples
 
-## Work on the engine
+Try `aionios new my-game marble` or replace `marble` with another starter.
 
-[AGENTS.md](AGENTS.md) has the rules and the commands that check them.
+- [marble](samples/marble/sample.blood) rolls through grass with sound, sparks and a saved best distance.
+- [sample](samples/sample/sample.blood) switches between sprites and models.
+- [swarm](samples/swarm/sample.blood) animates up to two million birds on the GPU.
+
+[chart](samples/chart/chart.blood) checks HDR with color bars and lights.
+
+## License
+
+Sell your game and keep its source private. The [engine](pkg/core/LICENSE.txt) uses [MPL 2.0](LICENSE). [Starters and generated code](pkg/0BSD.txt) use 0BSD. The name and logo are separate.
+
+Builds include notices and a source link. If you ship a changed engine, give players that exact engine source under MPL 2.0. Set `modules.game.creditEngine` to `false` to omit the credit.
+
+[Engine rules and checks](AGENTS.md)
