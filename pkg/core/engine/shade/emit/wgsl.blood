@@ -1,0 +1,162 @@
+namespace aion.core.engine.shade
+
+pub const ART_GROUP: u32 = 0
+pub const BLOCK_GROUP: u32 = 1
+pub const LIST_GROUP: u32 = 2
+pub const WRITE_GROUP: u32 = 3
+pub const FIRST_SAMPLER: u32 = 32
+pub const SWITCH: str = "override BARE: bool = false;\n"
+priv const TINTS: str = "enable dual_source_blending;\n"
+priv const BOTH: str = "const TINT: bool = false;\n"
+priv const ONLY_OUT: str = "@location(0) "
+priv const FIRST_OUT: str = "@location(0) @blend_src(0) "
+priv const SECOND_OUT: str = "@location(0) @blend_src(1) "
+priv const MOTION_OUT: str = "@location(1) "
+priv const TINT_HALF: [(str, str); 4] = [(TINTS, ""), (BOTH, "const TINT: bool = true;\n"), (FIRST_OUT, "@location(1) "), (SECOND_OUT, ONLY_OUT)]
+priv const LIGHT_HALF: [(str, str); 3] = [(TINTS, ""), (FIRST_OUT, ONLY_OUT), (SECOND_OUT, "@location(1) ")]
+
+priv const AIDS: [(str, str); 6] = [
+    ("unpack2_", "fn unpack2_(a: array<f32, 2>) -> vec2<f32> { return vec2<f32>(a[0], a[1]); }"),
+    ("unpack3_", "fn unpack3_(a: array<f32, 3>) -> vec3<f32> { return vec3<f32>(a[0], a[1], a[2]); }"),
+    ("unpack4_", "fn unpack4_(a: array<f32, 4>) -> vec4<f32> { return vec4<f32>(a[0], a[1], a[2], a[3]); }"),
+    ("pack3_", "fn pack3_(v: vec3<f32>) -> array<f32, 3> { return array<f32, 3>(v.x, v.y, v.z); }"),
+    ("pack4_", "fn pack4_(v: vec4<f32>) -> array<f32, 4> { return array<f32, 4>(v.x, v.y, v.z, v.w); }"),
+    ("pack_bytes_", "fn pack_bytes_(v: vec4<f32>) -> u32 { let b = vec4<u32>(v); return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u); }"),
+]
+
+fn swapped(text: str, from: str, to: str) -> str { std.text.join(text.split(from), to) }
+
+@derive(Eq)
+pub enum Change { Samples(str), Farthest(str), Tint, Light }
+
+pub fn changed(source: str, change: Change) -> str {
+    match change {
+        .Samples(name) => swapped(source, "${name}_: texture_2d<f32>;", "${name}_: texture_multisampled_2d<f32>;")
+        .Farthest(name) => {
+            let (own, one) = ("${name}_", "textureLoad(${name}_, at, ")
+            let read = "fn farthest_$own(at: vec2<u32>, level: i32) -> vec4<f32> { return min(min(${one}0), ${one}1)), min(${one}2), ${one}3))); }"
+            "${swapped(changed(source, .Samples(name.clone())), "textureLoad($own, ", "farthest_$own(")}$read\n"
+        }
+        .Tint => all_swapped(source, TINT_HALF)
+        .Light => all_swapped(source, LIGHT_HALF)
+    }
+}
+
+fn all_swapped(source: str, swaps: [(str, str)]) -> str {
+    let out = source.clone()
+    for (from, to) in swaps { out = swapped(out, from, to) }
+    out
+}
+
+fn Tree.page(tree: Tree, unit: Unit, mut press: Press) -> Vec<Chunk> fails { Refusal } {
+    let entry = unit.entries[0]
+    let runs = entry.stage == .Kernel
+    let (p, out): (Pen, Vec<Chunk>) = (Pen.of(.Wgsl), [])
+    for r in unit.shown.records { p.breaks(mut out, press.slab(tree, unit, .Wgsl, .Record(r))?) }
+    let params: Vec<str> = []
+    for i in 0..entry.inputs.len() {
+        let input = entry.inputs[i]
+        match input.role {
+            .Slot(slot) => {
+                if entry.stage == .Vertex && input.type is .Slice { writable: true, .. } { refuse<()>(input.at, "a vertex function in the browser writes no list")? }
+                if !input.idle { p.line(unit.bound(input, slot, unit.shown.uses.contains(.Compares(input.port)))?) }
+            }
+            .Built(.VertexIndex) => params.push("@builtin(vertex_index) ${input.called}_: u32")
+            .Built(.InstanceIndex) => params.push("@builtin(instance_index) ${input.called}_: u32")
+            .Built(.Position) => params.push("@builtin(position) ${input.called}_: vec4<f32>")
+            .Built(.Thread) | .Built(.Grid) => {}
+            .Fixed => refuse<()>(input.at, FIXED)?
+            .Stage => params.push("${input.called}_: ${p.dialect.type(unit, input.type)}")
+        }
+    }
+    p.uses(unit)
+    for k in unit.shown.globals { p.breaks(mut out, press.slab(tree, unit, .Wgsl, .Global(k))?) }
+    for k in unit.shown.bodies { if k != entry.body { p.breaks(mut out, press.slab(tree, unit, .Wgsl, .Function(k))?) } }
+    let body = unit.piece(entry.body)
+    let kind = match entry.stage {
+        .Vertex => "@vertex"
+        .Fragment => "@fragment"
+        .Kernel => "@compute @workgroup_size(${GROUP_NAMES[0]}, ${GROUP_NAMES[1]})"
+    }
+    if runs {
+        for side in GROUP_NAMES { p.line("override $side: u32;") }
+        p.line("@group($BLOCK_GROUP) @binding($GRID_SLOT) var<uniform> threads: vec2<u32>;")
+        params.push("@builtin(global_invocation_id) id: vec3<u32>")
+    }
+    let gives = if body.result == .Unit { "" } else if body.result is .Record(_) { "-> ${p.dialect.type(unit, body.result)} " } else if entry.stage == .Fragment { "-> @location(0) ${p.dialect.type(unit, body.result)} " } else { "-> @builtin(position) vec4<f32> " }
+    p.open("$kind fn ${entry.name}(${std.text.join(params, ", ")}) $gives{")
+    if runs {
+        p.line("let grid_ = threads;")
+        p.line("let thread_ = id.xy;")
+        p.line("if (any(thread_ >= grid_)) { return; }")
+    }
+    let own = press.slab(tree, unit, .Wgsl, .Body(entry.body))?
+    p.out.push(press.slabs[own].text)
+    p.close("}")
+    out.push(.Loose(p.out))
+    let marks = out.fold(0u32) { marks, chunk => marks | match chunk { .Loose(text) => aided(text), .Kept(i) => press.slabs[i].marks } }
+    let whole: Vec<Chunk> = [.Loose(unit.heading(marks))]
+    whole.append_move(out)
+    whole
+}
+
+fn aided(text: str) -> u32 {
+    let marks: u32 = if text.contains(FIRST_OUT) { 1 << AIDS.len().to_u32() } else { 0 }
+    for i in 0..AIDS.len() { if text.contains("${AIDS[i].0}(") && text.replace("un${AIDS[i].0}(", "").contains("${AIDS[i].0}(") { marks |= 1 << i.to_u32() } }
+    marks
+}
+
+priv fn Unit.heading(u: Unit, marks: u32) -> str {
+    let lines = ""
+    if marks >> AIDS.len().to_u32() != 0 { lines.push(TINTS) }
+    if u.speaks(READERS) { lines.push("diagnostic(off, derivative_uniformity);\n") }
+    if u.speaks(["shade.is_bare"]) { lines.push(SWITCH) }
+    if u.speaks(["shade.is_tint"]) { lines.push(BOTH) }
+    for i in 0..AIDS.len() { if marks >> i.to_u32() & 1 != 0 { lines.push("${AIDS[i].1}\n") } }
+    lines
+}
+
+fn Unit.speaks(u: Unit, names: [str]) -> bool { u.shown.uses.any({ use => use is .Says(w) && names.any({ name => name == WORDS[w].name }) }) }
+
+fn Unit.wgsl_record(u: Unit, mut p: Pen, r: u32) {
+    let record = u.records[r]
+    p.open("struct ${p.dialect.type(u, .Record(r))} {")
+    let location = 0u32
+    let (colors, masks, moves) = (u.painted(r), u.masks(r), u.moves(.Record(r)))
+    for f in record.fields {
+        let place = if masks { "@builtin(sample_mask) " } else if colors == 0 { "" } else if colors == 1 || moves && f.name != "motion" { ONLY_OUT } else if moves { MOTION_OUT } else if f.name == record.fields[0].name { FIRST_OUT } else { SECOND_OUT }
+        if record.varying && f.name == "position" {
+            place = "@builtin(position) "
+        } else if record.varying {
+            place = "@location($location) ${if f.flat || f.type == U1 { "@interpolate(flat) " } else if f.centroid { "@interpolate(perspective, centroid) " } else { "" }}"
+            location += 1
+        }
+        p.line("$place${f.name}_: ${p.dialect.type(u, if record.varying { f.type.spread() } else { f.type })},")
+    }
+    p.close("}")
+}
+
+fn Type.spread(type: Type) -> Type { if type is .Packed { lane, width } { .Lanes { lane, width } } else { type } }
+
+fn Unit.bound(u: Unit, input: Input, slot: u32, compares: bool) -> str fails { Refusal } {
+    let (group, binding) = input.type.binding(slot)
+    let (space, type) = match input.type {
+        .Texture => ("", "texture_2d<f32>")
+        .Numbers => ("", "texture_2d<u32>")
+        .Relief => ("", "texture_depth_2d")
+        .Canvas | .NumberCanvas => ("", Dialect.Wgsl.type(u, input.type))
+        .Sampler => ("", if compares { "sampler_comparison" } else { "sampler" })
+        .Record(r) => {
+            if u.offsets(r, .C) != u.offsets(r, .Block) || u.layout(input.type, .C).size != u.layout(input.type, .Block).size {
+                refuse<()>(input.at, "`${u.records[r].name}` does not have the layout of a uniform block")?
+            }
+            ("<uniform>", Dialect.Wgsl.type(u, input.type))
+        }
+        .Array { element, .. } if u.nested[element] == U4 => ("<uniform>", Dialect.Wgsl.type(u, input.type))
+        .Matrix(_) => ("<uniform>", Dialect.Wgsl.type(u, input.type))
+        .Slice { element, writable } => (if writable { "<storage, read_write>" } else { "<storage, read>" }, "array<${Dialect.Wgsl.type(u, u.nested[element])}>")
+        .Atomics => ("<storage, read_write>", "array<atomic<u32>>")
+        _ => refuse<(str, str)>(input.at, "only a renderer on the Mac runs a shader that raises a flag: write a number into a `mut` slice")?
+    }
+    "@group($group) @binding($binding) var$space ${input.name}_: $type;"
+}
