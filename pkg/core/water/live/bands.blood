@@ -56,34 +56,70 @@ priv fn low(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, 
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn gather(field: [f32], i: u64) -> (simd<f32, 4>, simd<f32, 4>) {
     halves(four(field, i), four(field, i + 4))
 }
 
-priv fn Grid.down(g: Grid, field: [f32], mut out: [f32], mut row: [f32]) needs { std.tasks.Tasks } {
-    let stride = g.width / 2 + 8
-    if g.height < 128 || g.width > 1024 || std.tasks.Tasks.width() == 1 {
+struct Projection {
+    priv grid: Grid
+    priv extent: Rectangle
+    priv weight: f32
+    priv rise: bool
+}
+
+fn Projection.size(p: Projection) -> u64 {
+    if p.rise { 24 * (p.grid.width + 8) } else { 16 * (p.grid.width / 2 + 8) }
+}
+
+fn Projection.chunk(p: Projection, field: [f32], holes: [Rectangle], n: u64, mut out: [f32]) {
+    let space = [0.0f32; 1040]
+    if p.rise { p.grid.raise_rows(field, mut out, mut space, p.weight, p.extent, holes, n * 24) }
+    else { p.grid.reduce_rows(field, mut out, mut space, n * 16) }
+}
+
+priv fn Grid.down(g: Grid, field: [f32], mut out: Vec<f32>, mut row: [f32], width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    if g.height < 128 || g.width > 1024 || width == 1 {
         g.reduce_rows(field, mut out, mut row, 0)
     } else {
-        std.tasks.par_for_chunks_mut(mut out, 16 * stride) { n, mut rows =>
-            let space = [0.0f32; 1040]
-            g.reduce_rows(field, mut rows, mut space, n * 16)
-        }
+        let extent = Rectangle { x: 0, y: 0, width: g.width, height: g.height }
+        pressure(Projection { grid: g, extent, weight: 0.0, rise: false }, field, [], mut out)
     }
 }
 
+@inline(always)
+priv fn Grid.samples(g: Grid, field: [f32], y: u64) -> [f32] from { field } {
+    let i = g.row(y)
+    field[i..i + g.width]
+}
+
+@overflow(wrap)
 priv fn Grid.reduce_rows(g: Grid, field: [f32], mut out: [f32], mut row: [f32], first: u64) {
     let next = Grid { width: g.width / 2, height: std.num.max(g.height / 2, 1) }
     for y in 0..out.len / (next.width + 8) {
         let base = 2 * (y + first) + g.height * 8
-        let r = [0u64; 16]
-        for n in 0u64..16 { r[n] = g.row(base + n - 7) }
+        let f0 = g.samples(field, base - 7)
+        let f1 = g.samples(field, base - 6)
+        let f2 = g.samples(field, base - 5)
+        let f3 = g.samples(field, base - 4)
+        let f4 = g.samples(field, base - 3)
+        let f5 = g.samples(field, base - 2)
+        let f6 = g.samples(field, base - 1)
+        let f7 = g.samples(field, base)
+        let f8 = g.samples(field, base + 1)
+        let f9 = g.samples(field, base + 2)
+        let f10 = g.samples(field, base + 3)
+        let f11 = g.samples(field, base + 4)
+        let f12 = g.samples(field, base + 5)
+        let f13 = g.samples(field, base + 6)
+        let f14 = g.samples(field, base + 7)
+        let f15 = g.samples(field, base + 8)
         for lane in 0..g.width / 4 {
             let i = lane * 4
-            let value = low(four(field, r[7] + i) + four(field, r[8] + i), four(field, r[6] + i) + four(field, r[9] + i),
-                four(field, r[5] + i) + four(field, r[10] + i), four(field, r[4] + i) + four(field, r[11] + i),
-                four(field, r[3] + i) + four(field, r[12] + i), four(field, r[2] + i) + four(field, r[13] + i),
-                four(field, r[1] + i) + four(field, r[14] + i), four(field, r[0] + i) + four(field, r[15] + i))
+            let value = low(four(f7, i) + four(f8, i), four(f6, i) + four(f9, i),
+                four(f5, i) + four(f10, i), four(f4, i) + four(f11, i),
+                four(f3, i) + four(f12, i), four(f2, i) + four(f13, i),
+                four(f1, i) + four(f14, i), four(f0, i) + four(f15, i))
             put(mut row, i + 8, value)
         }
         for i in 0u64..8 {
@@ -115,6 +151,7 @@ priv fn raised(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn pair(row: [f32], j: u64) -> (simd<f32, 4>, simd<f32, 4>) {
     let l = four(row, j - 3)
     let m = four(row, j - 2)
@@ -128,29 +165,33 @@ priv fn pair(row: [f32], j: u64) -> (simd<f32, 4>, simd<f32, 4>) {
     (std.simd.f32x4.from_array([a[0], b[0], a[1], b[1]]), std.simd.f32x4.from_array([a[2], b[2], a[3], b[3]]))
 }
 
-priv fn Grid.up(g: Grid, field: [f32], mut out: [f32], mut row: [f32], weight: f32, extent: Rectangle, holes: [Rectangle]) needs { std.tasks.Tasks } {
-    let stride = g.width + 8
-    if g.height < 128 || g.width > 1024 || std.tasks.Tasks.width() == 1 {
+priv fn Grid.up(g: Grid, field: [f32], mut out: Vec<f32>, mut row: [f32], weight: f32, extent: Rectangle, holes: [Rectangle],
+        width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    if g.height < 128 || g.width > 1024 || width == 1 {
         g.raise_rows(field, mut out, mut row, weight, extent, holes, 0)
     } else {
-        std.tasks.par_for_chunks_mut(mut out, 24 * stride) { n, mut rows =>
-            let space = [0.0f32; 520]
-            g.raise_rows(field, mut rows, mut space, weight, extent, holes, n * 24)
-        }
+        pressure(Projection { grid: g, extent, weight, rise: true }, field, holes, mut out)
     }
 }
 
+@overflow(wrap)
 priv fn Grid.raise_rows(g: Grid, field: [f32], mut out: [f32], mut row: [f32], weight: f32, extent: Rectangle, holes: [Rectangle], start: u64) {
     let coarse = Grid { width: g.width / 2, height: std.num.max(g.height / 2, 1) }
     let bottom = if extent.y == 0 { 0u64 } else { extent.y - 1 }
     for y in std.num.max(start, bottom)..std.num.min(start + out.len / (g.width + 8), extent.y + extent.height) {
         let base = y / 2 + coarse.height * 4
-        let r = [0u64; 8]
-        for n in 0u64..8 { r[n] = coarse.row(if y & 1 == 0 { base + n - 4 } else { base + 4 - n }) }
+        let f0 = coarse.samples(field, if y & 1 == 0 { base - 4 } else { base + 4 })
+        let f1 = coarse.samples(field, if y & 1 == 0 { base - 3 } else { base + 3 })
+        let f2 = coarse.samples(field, if y & 1 == 0 { base - 2 } else { base + 2 })
+        let f3 = coarse.samples(field, if y & 1 == 0 { base - 1 } else { base + 1 })
+        let f4 = coarse.samples(field, base)
+        let f5 = coarse.samples(field, if y & 1 == 0 { base + 1 } else { base - 1 })
+        let f6 = coarse.samples(field, if y & 1 == 0 { base + 2 } else { base - 2 })
+        let f7 = coarse.samples(field, if y & 1 == 0 { base + 3 } else { base - 3 })
         for lane in 0..(coarse.width + 3) / 4 {
             let x = std.num.min(lane * 4, coarse.width - 4)
-            let value = raised(four(field, r[0] + x), four(field, r[1] + x), four(field, r[2] + x), four(field, r[3] + x),
-                four(field, r[4] + x), four(field, r[5] + x), four(field, r[6] + x), four(field, r[7] + x))
+            let value = raised(four(f0, x), four(f1, x), four(f2, x), four(f3, x),
+                four(f4, x), four(f5, x), four(f6, x), four(f7, x))
             put(mut row, x + 4, value)
         }
         put(mut row, 0, four(row, coarse.width))
@@ -177,12 +218,13 @@ priv fn Grid.raise_rows(g: Grid, field: [f32], mut out: [f32], mut row: [f32], w
     }
 }
 
-priv fn Bands.filter(w: Bands, g: Grid, mut f: Filter, mut axis: Axis, extent: Rectangle, holes: [Rectangle]) needs { std.tasks.Tasks } {
+priv fn Bands.filter(w: Bands, g: Grid, mut f: Filter, mut axis: Axis, extent: Rectangle, holes: [Rectangle],
+        width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
     let grid = g
     for l in 0..w.count {
         let value = std.mem.take(mut f.levels[l].value)
-        if l == 0 { grid.down(axis.slope, mut value, mut f.row) }
-        else { grid.down(f.levels[l - 1].value, mut value, mut f.row) }
+        if l == 0 { grid.down(axis.slope, mut value, mut f.row, width, pressure) }
+        else { grid.down(f.levels[l - 1].value, mut value, mut f.row, width, pressure) }
         if l + 1 == w.count {
             for i in 0..value.len() { value[i] *= w.weight[l] }
         }
@@ -193,14 +235,15 @@ priv fn Bands.filter(w: Bands, g: Grid, mut f: Filter, mut axis: Axis, extent: R
     while l > 0 {
         let value = std.mem.take(mut f.levels[l - 1].value)
         let fine = f.levels[l - 1].grid
-        fine.up(f.levels[l].value, mut value, mut f.row, w.weight[l - 1], Rectangle { x: 0, y: 0, width: fine.width, height: fine.height }, [])
+        fine.up(f.levels[l].value, mut value, mut f.row, w.weight[l - 1], Rectangle { x: 0, y: 0, width: fine.width, height: fine.height }, [], width, pressure)
         f.levels[l - 1].value = move value
         l -= 1
     }
-    g.up(f.levels[0].value, mut axis.force, mut f.row, 0.0, extent, holes)
+    g.up(f.levels[0].value, mut axis.force, mut f.row, 0.0, extent, holes, width, pressure)
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn adjust(s: [f32], k: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, i: u64, j: u64,
         u: u64, v: u64, z: [f32; 7]) -> simd<f32, 4> {
     let mid = four(s, k)
@@ -212,11 +255,13 @@ priv fn adjust(s: [f32], k: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64,
         ((four(s, i) + four(s, j)) * 0.5 - mid) * z[6]
 }
 
-fn Bands.apply(w: Bands, mut r: Ring, c: Rectangle, holes: [Rectangle]) needs { std.tasks.Tasks } {
+@overflow(wrap)
+fn Bands.apply(w: Bands, mut r: Ring, c: Rectangle, holes: [Rectangle],
+        width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
     if w.count == 0 { return }
     let g = r.grid
-    w.filter(g, mut r.filter, mut r.east, c, holes)
-    w.filter(g, mut r.filter, mut r.north, c, holes)
+    w.filter(g, mut r.filter, mut r.east, c, holes, width, pressure)
+    w.filter(g, mut r.filter, mut r.north, c, holes, width, pressure)
     if !w.coarse { return }
     let bottom = if c.y == 0 { 0u64 } else { c.y - 1 }
     for y in bottom..c.y + c.height {
@@ -245,4 +290,8 @@ fn Bands.apply(w: Bands, mut r: Ring, c: Rectangle, holes: [Rectangle]) needs { 
             }
         }
     }
+}
+
+priv fn whole(job: Projection, field: [f32], holes: [Rectangle], mut out: Vec<f32>) {
+    job.chunk(field, holes, 0, mut out)
 }
