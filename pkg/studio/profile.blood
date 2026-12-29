@@ -169,6 +169,7 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
     label: str,
     trial: Trial,
     replay: Replay,
+    sites: Sites,
 ) -> Readings needs { Stage } fails { aion.core.Error } {
     let readings = Readings { asked: [], graphics: [], causes: [], work: [], gaps: [], sizes: [] }
     let events: Vec<aion.core.engine.present.WindowEvent> = []
@@ -178,21 +179,35 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
     let end = trial.warm_up + trial.frames
     let details = trial.workload || trial.trace_first
     if details { show.measure_frames() }
+    show.trace.start_frame()
+    let start = aion.core.engine.Cost.now()
     while drawn < end + LAST_FRAMES {
         events.clear()
+        show.trace.begin(.Wait)
         let _ = aion.desktop.screen.Windows.wait(aion.desktop.screen.Wake { draw: true, step_ns: .None }, [], mut events)?
+        show.trace.end(.Wait)
         show.finish_frame()?
         require(!events.contains(.Quit), "the window closed before the last frame")?
         if !aion.desktop.screen.Windows.ready() { continue }
-        if std.mem.replace(mut pending, .None) is .Some(id) {
-            if replay == .Synchronized { show.workload(id, mut readings.workload)? } else { aion.desktop.screen.Watch.wait_for_gpu()? }
+        if pending.is_some() || drawn == trial.warm_up && replay != .Playback {
+            show.trace.begin(.Synchronize)
+            if std.mem.replace(mut pending, .None) is .Some(id) {
+                if replay == .Synchronized { show.workload(id, mut readings.workload)? } else { aion.desktop.screen.Watch.wait_for_gpu()? }
+            } else { aion.desktop.screen.Watch.wait_for_gpu()? }
+            show.trace.end(.Synchronize)
         }
-        if drawn == trial.warm_up && replay != .Playback { aion.desktop.screen.Watch.wait_for_gpu()? }
         let measured = drawn >= trial.warm_up && drawn < end
         let process: Option<aion.core.engine.present.ProcessWork> = if details && measured { aion.desktop.screen.Watch.process_work() } else { .None }
         let from = std.sys.Clock.now()
-        if !stepped { aion.core.engine.Kept.step(mut show.play.run, stage, [])? }
-        let step_ns: Option<u64> = if measured && !stepped { .Some(std.sys.Clock.now() - from) } else { .None }
+        if !stepped {
+            show.trace.begin(.Rules)
+            aion.core.engine.Kept.step(mut show.play.run, stage, [])?
+            show.trace.end(.Rules)
+            show.trace.begin(.Sound)
+            let orders = aion.core.engine.Kept.take_audio(mut show.play.run)
+            show.play_sound(move orders)
+            show.trace.end(.Sound)
+        }
         if replay == .Synchronized && measured { aion.desktop.screen.Watch.start_workload() }
         let .Some(painted) = show.paint(stage, thinner, label, { mut _frame => () })? else {
             stepped = true
@@ -201,7 +216,8 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
         stepped = false
         if trial.warm_up != 0 && show.awaits_shapes() { continue }
         if measured {
-            let cpu_ns = std.sys.Clock.now() - from
+            let elapsed = aion.core.engine.Cost.now().since(start)
+            let cpu_ns = elapsed.ns - waiting(show.trace)
             let work: Option<aion.core.engine.present.ProcessWork> = if process is .Some(start) && aion.desktop.screen.Watch.process_work() is .Some(finish) { .Some(finish.since(start)) } else { .None }
             readings.work.push(cpu_ns)
             if drawn > 0 { readings.gaps.push(from - before) }
@@ -209,7 +225,8 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
             readings.asked.push(id)
             let item = show.submission(id, cpu_ns)
             item.process = work
-            item.step_ns = step_ns
+            sites.record(show.trace, elapsed, mut item)
+            item.step_ns = .Some(show.trace.cost(.Rules).ns)
             item.present_ns = painted.present_ns
             if drawn > 0 { item.interval_ns = .Some(from - before) }
             if details { item.allocated_bytes = aion.desktop.screen.Watch.allocated_bytes() }
@@ -226,6 +243,8 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
         readings.hear(times)
         before = from
         drawn += 1
+        show.trace.start_frame()
+        start = aion.core.engine.Cost.now()
     }
     readings
 }
@@ -238,6 +257,7 @@ fn profile<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.c
     build: str,
     wishes: aion.core.Options,
     move trial: Trial,
+    sites: Sites,
 ) needs { Stage } fails { aion.core.Error } {
     let (orders, loads) = (std.sync.Channel.new<aion.desktop.screen.Order>(0), std.sync.Channel.new<aion.desktop.screen.Finished>(0))
     defer orders.release()
@@ -259,7 +279,7 @@ fn profile<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.c
         let thinner = aion.desktop.screen.Thinner { orders, loads }
         let label = signed(build).0
         if trial.trace_first { std.sys.Stdio.eprintln("Tracing the first run with GPU waits and counters. This diagnostic cannot pass the frame budget.") }
-        let readings = film(mut show, stage, thinner, label, trial, if trial.trace_first { .Synchronized } else { .Playback })?
+        let readings = film(mut show, stage, thinner, label, trial, if trial.trace_first { .Synchronized } else { .Playback }, sites)?
         let gear = aion.desktop.screen.Watch.gear()
         let isolated: Option<SubmissionTimes> = .None
         let synchronized: Option<SubmissionTimes> = .None
@@ -270,7 +290,7 @@ fn profile<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.c
                 show.prepare(scenes, stage, at)?
                 let replay: R = aion.core.engine.Roster.open(scenes, at, stage, if trial.demo { .Demo("") } else { .Live })?
                 show.enter(move replay, at)?
-                let run = film(mut show, stage, thinner, label, trial, mode)?
+                let run = film(mut show, stage, thinner, label, trial, mode, sites)?
                 if mode == .Isolated { isolated = .Some(run.timing()) } else {
                     synchronized = .Some(run.timing())
                     readings.workload = run.workload
