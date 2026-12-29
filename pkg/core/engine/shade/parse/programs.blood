@@ -1,0 +1,138 @@
+namespace aion.core.engine.shade
+
+pub struct Program {
+    pub key: str
+    pub space: str
+    pub name: str
+    pub file: str
+    pub line: u64
+    pub point: bool = false
+    pub start: u32 = 0
+    pub rows: u32 = 0
+    pub textures: Vec<(str, u32)> = []
+    pub samplers: Vec<u32> = []
+    pub targets: Vec<(str, u32)> = []
+    pub reads: Vec<(str, u32)> = []
+    pub writes: Vec<(str, u32)> = []
+}
+
+priv fn Tree.program(t: Tree, d: RecordDecl, files: Vec<Source>) -> (Program, u64) fails { Refusal } {
+    let stem = std.text.ascii_lower_str(d.name)
+    let suffix = "_${d.shader}"
+    let i = t.fns.find_index({ f => f.space == d.space && f.name.ends_with(suffix) && f.name.replace("_", "") == "$stem${d.shader}" }) ?? refuse<u64>(d.at, "Declare `$stem$suffix` beside `${d.name}`")?
+    let f = t.fns[i]
+    let file = files[f.at.file]
+    let line: u64 = 1
+    for j in 0..f.at.offset.to_u64() { if file.text.byte(j) == '\n' { line += 1 } }
+    let p = Program { key: d.path.clone(), space: f.space.clone(), name: f.name.clone(), file: file.path.clone(), line }
+    if d.shader == "effect" {
+        let count = if d.fields.is_empty() { 2u64 } else { 3 }
+        if f.params.len() != count || t.declared(f.params[1].spelled) != "simd<f32, 2>" || f.gives.is_none() || t.declared(f.gives ?? 0) != "simd<f32, 4>" {
+            refuse<()>(f.at, "Write `${f.name}(color: simd<f32, 4>, uv: simd<f32, 2>${if count == 3 { ", values: ${d.name}" } else { "" }}) -> simd<f32, 4>`")?
+        }
+        let first = t.declared(f.params[0].spelled)
+        if first != "simd<f32, 4>" && first != "shade.Texture" { refuse<()>(f.params[0].at, "Use simd<f32, 4> for one pixel or shade.Texture for its neighbours")? }
+        if count == 3 && t.find_record(f.space, t.declared(f.params[2].spelled)) != t.find_record(d.space, d.name) { refuse<()>(f.params[2].at, "Give `${f.name}` its own `${d.name}` values as the last argument")? }
+        p.point = first != "shade.Texture"
+        p.start = if p.point { t.effect_rows } else { 0 }
+        p.rows = ((d.fields.len() + 3) / 4).to_u32()
+        if !p.point { p.name = "${stem}_effect_fragment" }
+    } else {
+        for arg in f.params {
+            let kind = t.declared(arg.spelled)
+            if arg.name is "thread" | "grid" | "vertex_index" | "instance_index" | "position" || t.find_record(f.space, kind) is .Some(r) && t.records[r].varying { continue }
+            let slot = t.slot(f.space, arg.name, arg.at)?
+            let pin = (arg.name.clone(), slot)
+            if kind == "shade.Texture" { p.textures.push(pin) }
+            else if kind == "shade.Sampler" { p.samplers.push(slot) }
+            else if kind == "shade.Canvas" { p.targets.push(pin) }
+            else if kind.starts_with("[") && arg.writable { p.writes.push(pin) }
+            else if kind.starts_with("[") { p.reads.push(pin) }
+            else { refuse<()>(arg.at, "Pass `${arg.name}` through a storage buffer or texture")? }
+        }
+    }
+    (p, i)
+}
+
+priv const LAYERS: str = "aion.graphics.effects"
+priv const DISPLAY_LIGHT: str = "aion.core.shaders.present"
+
+priv fn Tree.values(t: Tree, d: RecordDecl, start: u32) -> str {
+    if d.fields.is_empty() { return "" }
+    let init: Vec<str> = []
+    for i in 0..d.fields.len() {
+        let field = d.fields[i]
+        let row = "effects.rows[${start + (i / 4).to_u32()}]"
+        let lane = ".lane(${i % 4})"
+        let kind = t.declared(field.spelled)
+        let value = if kind == "f32" { "$row$lane" } else { "shade.to_bits($row)$lane${if kind == "i32" { ".to_i32()" } else { "" }}" }
+        init.push("${field.name}: $value")
+    }
+    ", ${d.path} { ${std.text.join(init, ", ")} }"
+}
+
+priv fn storage(name: str, rows: u32) -> str {
+    "pub struct $name { pub rows: [simd<f32, 4>; $rows] }"
+}
+
+priv fn Tree.neighbour(t: Tree, f: FnDecl, p: Program, d: RecordDecl) -> str {
+    let record = "${d.name}Values"
+    let uniforms = if p.rows == 0 { "" } else { ", effects: $record" }
+    "namespace ${f.space}
+${if p.rows != 0 { storage(record, p.rows) } else { "" }}
+pub fn ${p.name}(v: $LIGHT.Spread, picture: shade.Texture$uniforms) -> simd<f32, 4> {
+    ${f.name}(picture, v.uv${t.values(d, 0)})
+}
+"
+}
+
+priv fn Tree.fused(t: Tree, f: FnDecl, layers: str) -> str {
+    if !f.space.starts_with("aion.graphics.") || !f.name.ends_with("_fragment") || !f.params.any({ arg => arg.name == "signal" }) || !f.params.any({ arg => arg.name == "v" }) { return "" }
+    let params = ["${arg.name}: ${t.declared(arg.spelled)}" for arg in f.params]
+    let args = [if arg.name == "signal" { "linear" } else { arg.name.clone() } for arg in f.params]
+    "namespace ${f.space}
+pub fn fused_${f.name}(${std.text.join(params, ", ")}, effects: $LAYERS.Layers) -> simd<f32, 4> {
+    let linear = $DISPLAY_LIGHT.Signal { mode: $DISPLAY_LIGHT.LIGHT, span: signal.span, paper: signal.paper, peak: signal.peak }
+    let pixel = ${f.name}(${std.text.join(args, ", ")})
+    $layers
+    $DISPLAY_LIGHT.shown(pixel, shade.vec4(0.0, 0.0, 0.0, 0.0), signal)
+}
+"
+}
+
+priv fn Tree.generated(move t: Tree, code: str, at: At) -> Tree fails { Refusal } {
+    let made = tokens(code, at.file)?
+    for token in mut made { token.offset = at.offset }
+    t.read(made, at.file)?
+}
+
+fn Tree.with_programs(move t: Tree, files: Vec<Source>) -> Tree fails { Refusal } {
+    let layers = ""
+    let origin = NOWHERE
+    for i in 0..t.records.len() {
+        if t.records[i].shader == "" { continue }
+        let d = t.records[i].clone()
+        let (p, at) = t.program(d, files)?
+        if d.shader == "effect" { t.ordinals.push(Ordinal { space: d.space.clone(), path: "", input: "EFFECTS", number: 1 }) }
+        if p.point {
+            origin = d.at
+            layers.push("if effects.rows[${p.start}].lane(0) > 0.0 { pixel = ${t.fns[at].path}(pixel, v.uv${t.values(d, p.start + 1)}) }\n")
+            t.effect_rows += p.rows + 1
+        } else if d.shader == "effect" {
+            let code = t.neighbour(t.fns[at], p, d)
+            if !t.ordinals.any({ v => v.space == d.space && v.input == "PICTURE" }) { t.ordinals.push(Ordinal { space: d.space.clone(), path: "", input: "PICTURE", number: 0 }) }
+            t = t.generated(code, d.at)?
+        }
+        t.programs.push(p)
+    }
+    if layers.is_empty() { return t }
+    t.ordinals.push(Ordinal { space: "aion.graphics", path: "", input: "EFFECTS", number: 1 })
+    let data = storage("Layers", t.effect_rows)
+    t = t.generated("namespace $LAYERS\n$data\n", origin)?
+    for i in 0..t.fns.len() {
+        let code = t.fused(t.fns[i], layers)
+        if code.is_empty() { continue }
+        t = t.generated(code, origin)?
+    }
+    t
+}
