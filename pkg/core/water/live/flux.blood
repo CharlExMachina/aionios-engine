@@ -41,18 +41,53 @@ priv fn crossing(a: f32, b: f32, fine: f32, coarse: f32) -> (f32, i64) {
     (mean, (a * fine).to_i64() + (b * fine).to_i64() - (mean * coarse).to_i64())
 }
 
-fn Patch.replace_faces(p: Patch, mut outer: Patch) {
+priv enum Exchange { Request, Limited, Send }
+
+fn Rings.exchange(mut s: Rings, pass: Exchange) {
+    let level = s.levels.len() - 1
+    while level > 0 {
+        let children = std.mem.take(mut s.levels[level])
+        for child in mut children {
+            let parent = child.parent
+            child.replace_faces(mut s.levels[level - 1][parent], pass)
+        }
+        s.levels[level] = move children
+        level -= 1
+    }
+}
+
+@inline(always)
+priv fn shared(mut velocity: [f32], mut flow: [f32], k: u64, t: u64, sign: f32, fine: f32,
+        mut outer: Patch, owner: u64, pass: Exchange) -> (f32, f32) {
+    if pass is .Request {
+        let out = (sign * flow[k]).max(0.0) + (sign * flow[t]).max(0.0)
+        return (0.0, sign * out * 0.5)
+    }
+    if pass is .Limited {
+        let share = outer.ring.east.slope[owner]
+        spend(mut velocity, mut flow, k, sign, share)
+        spend(mut velocity, mut flow, t, sign, share)
+    }
+    let a = flow[k]
+    let b = flow[t]
+    let (mean, diff) = crossing(a, b, fine, outer.discharge)
+    outer.volume[owner] += if sign > 0.0 { -diff } else { diff }
+    if (a < 0.0) != (b < 0.0) { outer.ring.north.slope[owner] += 0.5 * a.abs().min(b.abs()) }
+    ((velocity[k] + velocity[t]) * 0.5, mean)
+}
+
+priv fn Patch.replace_faces(mut p: Patch, mut outer: Patch, pass: Exchange) {
     let c = p.cells
     let h = p.footprint
     for side in 0u64..2 {
+        let sign = if side == 0 { 1.0f32 } else { -1.0f32 }
         for j in 0..h.height {
             let i = outer.ring.grid.row(h.y + j) + h.x + side * h.width - 1
             let k = p.ring.grid.row(c.y + j * 2) + c.x + side * c.width - 1
             let t = k + p.ring.grid.width + 8
-            let (mean, diff) = crossing(p.ring.now.qx[k], p.ring.now.qx[t], p.discharge, outer.discharge)
-            outer.ring.now.u[i] = 0.5 * (p.ring.now.u[k] + p.ring.now.u[t])
-            outer.ring.now.qx[i] = mean
-            outer.volume[i + side] += if side == 0 { -diff } else { diff }
+            let (speed, flow) = shared(mut p.ring.now.u, mut p.ring.now.qx, k, t, sign, p.discharge, mut outer, i + side, pass)
+            outer.ring.now.u[i] = speed
+            outer.ring.now.qx[i] = flow
         }
         if c.y == 0 { continue }
         let row = outer.ring.grid.row(h.y + side * h.height - 1) + h.x
@@ -60,11 +95,41 @@ fn Patch.replace_faces(p: Patch, mut outer: Patch) {
         for j in 0..h.width {
             let i = row + j
             let k = fine + 2 * j
-            let (mean, diff) = crossing(p.ring.now.qy[k], p.ring.now.qy[k + 1], p.discharge, outer.discharge)
-            outer.ring.now.v[i] = 0.5 * (p.ring.now.v[k] + p.ring.now.v[k + 1])
-            outer.ring.now.qy[i] = mean
-            outer.volume[i + side * (outer.ring.grid.width + 8)] += if side == 0 { -diff } else { diff }
+            let owner = i + side * (outer.ring.grid.width + 8)
+            let (speed, flow) = shared(mut p.ring.now.v, mut p.ring.now.qy, k, k + 1, sign, p.discharge, mut outer, owner, pass)
+            outer.ring.now.v[i] = speed
+            outer.ring.now.qy[i] = flow
         }
+    }
+}
+
+fn Patch.budget(mut p: Patch) {
+    let g = p.ring.grid
+    let c = p.cells
+    for y in c.y..c.y + c.height {
+        let row = g.row(y)
+        let below = g.row(y + g.height - 1)
+        let at = c.x
+        while at < c.x + c.width {
+            let (first, end) = c.span(p.holes, y, at)
+            at = end
+            for x in first..end {
+                let k = row + x
+                let left = if x == 0 { row + g.width - 1 } else { k - 1 }
+                let dx = p.ring.now.qx[k].max(0.0) - p.ring.now.qx[left].min(0.0)
+                let dy = p.ring.now.qy[k].max(0.0) - p.ring.now.qy[below + x].min(0.0)
+                let loss = (dx + dy) * p.discharge
+                let stock = (p.volume[k] - (p.ring.bed[k] * p.area).to_i64()).to_f32() * 0.999999
+                let share = if loss > stock { stock / loss } else { 1.0f32 }
+                p.ring.east.slope[k] = share
+                if share == 1.0 { continue }
+                spend(mut p.ring.now.u, mut p.ring.now.qx, k, 1.0, share)
+                spend(mut p.ring.now.u, mut p.ring.now.qx, left, -1.0, share)
+                spend(mut p.ring.now.v, mut p.ring.now.qy, k, 1.0, share)
+                spend(mut p.ring.now.v, mut p.ring.now.qy, below + x, -1.0, share)
+            }
+        }
+        p.ring.now.wrap_motion(g, row)
     }
 }
 
@@ -97,14 +162,22 @@ fn Patch.drift(mut p: Patch, due: bool) {
             transport(mut p.volume[i + first..i + end], mut p.ring.now.surface[i + first..i + end],
                 p.ring.now.qx[i + first - 1..i + end], p.ring.now.qy[i + first..i + end],
                 p.ring.now.qy[b + first..b + end], p.discharge, 1.0 / p.area)
-            if !due { continue }
             for lane in first / 4..(end + 3) / 4 {
                 let x = lane * 4
                 let k = i + x
                 let qx = four(p.ring.now.qx, k)
                 let qy = four(p.ring.now.qy, k)
-                let h = (four(p.ring.now.surface, k) - four(p.ring.bed, k)).max(wide(update.dry))
-                let rate = (four(p.ring.now.qx, k - 1) - qx + four(p.ring.now.qy, b + x) - qy) / p.ring.cell
+                let left = four(p.ring.now.qx, k - 1)
+                let bottom = four(p.ring.now.qy, b + x)
+                let arrivals = if p.period > 1 { four(p.ring.north.slope, k) } else { wide(0.0) }
+                if !due {
+                    let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
+                    put(mut p.ring.north.slope, k, arrivals + incoming)
+                    continue
+                }
+                let depth = four(p.ring.now.surface, k) - four(p.ring.bed, k)
+                let h = depth.max(wide(update.dry))
+                let rate = (left - qx + bottom - qy) / p.ring.cell
                 let speed = std.simd.f32x4.sqrt(h * aion.core.shaders.water.GRAVITY)
                 if (rate <= speed * (wide(0.65) - wide(0.5))).all() {
                     put(mut p.ring.previous.age, k, wide(0.0))
@@ -112,7 +185,10 @@ fn Patch.drift(mut p: Patch, due: bool) {
                     continue
                 }
                 let age = carried(p.ring.now.age, k, b + x, t + x, qx, qy)
-                let (next, viscosity) = update.breaker(rate, age, h, speed)
+                let (next, mixing) = update.breaker(rate, age, h, speed)
+                let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
+                let retained = (depth - (arrivals + incoming) * (update.ratio / p.period.to_f32())).max(wide(0.0))
+                let viscosity = mixing * retained
                 oldest = oldest.max(next)
                 put(mut p.ring.previous.age, k, next)
                 put(mut p.ring.previous.viscosity, k, viscosity)
