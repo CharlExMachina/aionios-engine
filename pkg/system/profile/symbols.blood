@@ -134,15 +134,31 @@ struct Breakdown {
     sites: Sites
     worker_passes: u64
     sample_passes: u64
+    sample_batches: u64
     functions: Vec<Function>
     samples: u64
     unexplained: Function
     profiler_bug: bool
 }
 
-priv fn estimate(name: str, count: u64, all: u64, ns: u64) -> Function {
+priv struct Batch {
+    hits: Map<str, u64>
+    size: u64
+}
+
+priv fn estimate(name: str, count: u64, all: u64, ns: u64, batches: [Batch]) -> Function {
     let p = if all > 0 { count.to_f64() / all.to_f64() } else { 1.0 }
     let error = if all > 0 { 1.96 * (p * (1.0 - p) / all.to_f64()).sqrt() } else { 1.0 }
+    if batches.len > 1 {
+        let spread = 0.0f64
+        for batch in batches {
+            let d = (batch.hits.lookup(name) ?? 0).to_f64() / batch.size.to_f64() - p
+            spread += d * d
+        }
+        let n = batches.len.to_f64()
+        let student = [0.0f64, 0.0, 12.706, 4.303, 3.182, 2.776]
+        error = std.num.max(error, student[batches.len] * (spread / (n * (n - 1.0))).sqrt())
+    }
     Function { name: name.clone(), samples: count, percent: p * 100.0, self_ns: p * ns.to_f64(), error_ns: error * ns.to_f64() }
 }
 
@@ -157,17 +173,27 @@ priv fn typical(times: [u64], ticks: u64, passes: u64) -> u64 fails { aion.syste
     median(mut averages)
 }
 
-priv fn sampled(command: std.sys.Command, folder: str, window: str, step_ns: u64) -> (Vec<Function>, Function, u64)
+priv fn sampled(command: std.sys.Command, folder: str, window: str, step_ns: u64, groups: u64 = 1) -> (Vec<Function>, Function, u64)
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused }
 {
-    let totals = if std.os.target() is .Linux { linux_hits(command, folder, window)? } else { mac_hits(command, folder, window)? }
+    let totals: Map<str, u64> = Map.new()
+    let batches: Vec<Batch> = []
     let samples = 0u64
-    totals.for_each { _, count => samples += count }
+    for _ in 0..groups {
+        let hits = if std.os.target() is .Linux { linux_hits(command, folder, window)? } else { mac_hits(command, folder, window)? }
+        let size = 0u64
+        hits.for_each { name, count =>
+            size += count
+            counted(mut totals, name, count)
+        }
+        if size > 0 { batches.push(Batch { hits: move hits, size }) }
+        samples += size
+    }
     let missing = totals.lookup("") ?? 0
     let functions: Vec<Function> = []
-    totals.for_each { name, count => if !name.is_empty() { functions.push(estimate(name, count, samples, step_ns)) } }
+    totals.for_each { name, count => if !name.is_empty() { functions.push(estimate(name, count, samples, step_ns, batches)) } }
     functions.sort_by({ a, b => std.Ord.cmp(b.samples, a.samples) })
-    let unexplained = estimate("unexplained", missing, samples, step_ns)
+    let unexplained = estimate("unexplained", missing, samples, step_ns, batches)
     (functions, unexplained, samples)
 }
 
@@ -199,10 +225,13 @@ fn Rules.measure(r: Rules, project: aion.system.project.Project, binary: Option<
     if run.tasks.len() != (if r.frame { 1u64 } else { 2u64 }) || run.last - run.first + 1 != ticks || run.passes != r.passes { fail refuse("different processor interval") }
     let step_ns = typical(run.steps, ticks, run.passes)?
     let recording_ns = if r.frame { 0u64 } else { typical(run.records, ticks, run.passes)? }
-    let sample_passes = std.num.max(r.passes, 512 / (if r.frame { run.last } else { ticks }))
-    let command = r.launch(project, .Some(run.program.clone()), "--sample", sample_passes)?
+    let wanted = std.num.max(r.passes, 512 / (if r.frame { run.last } else { ticks }))
+    let sample_batches = if !(std.os.target() is .Linux) && wanted >= 5 && wanted * ticks >= 2560 { 5u64 } else { 1u64 }
+    let per_batch = std.num.min((wanted + sample_batches - 1) / sample_batches, 1_000_000 / ticks / sample_batches)
+    let sample_passes = per_batch * sample_batches
+    let command = r.launch(project, .Some(run.program.clone()), "--sample", per_batch)?
     let window = if r.frame { ".frame_window" } else { ".rule_window" }
-    let (functions, unexplained, samples) = sampled(command, folder, window, step_ns)?
+    let (functions, unexplained, samples) = sampled(command, folder, window, step_ns, sample_batches)?
     let worker_passes = if r.frame { 0u64 } else { std.num.min(8, r.passes) }
     let workers: Vec<Task> = if worker_passes > 0 {
         let jobs = read_run(r.launch(project, .Some(run.program.clone()), "--workers", worker_passes)?)?
@@ -212,7 +241,7 @@ fn Rules.measure(r: Rules, project: aion.system.project.Project, binary: Option<
         rows
     } else { [] }
     workers.sort_by({ a, b => std.Ord.cmp(b.ns, a.ns) })
-    let focus = slowest(command, folder, workers)?
+    let focus = slowest(r.launch(project, .Some(run.program.clone()), "--sample", sample_passes)?, folder, workers)?
     let profiler_bug = unexplained.percent > 5.0 || (focus is .Some(f) && f.unexplained.percent > 5.0)
     let sites = if run.tasks[0].allocations > 0 {
         allocations(r.launch(project, .Some(run.program.clone()), "--alloc-sites", 1)?)?
@@ -220,6 +249,6 @@ fn Rules.measure(r: Rules, project: aion.system.project.Project, binary: Option<
     Breakdown {
         slowest: focus, sites,
         program: run.program, scene: run.scene, tick: r.tick, through: r.last, passes: r.passes, frame: r.frame, step_ns,
-        recording_ns, phases: run.tasks, workers, worker_passes, sample_passes, functions, samples, unexplained, profiler_bug,
+        recording_ns, phases: run.tasks, workers, worker_passes, sample_passes, sample_batches, functions, samples, unexplained, profiler_bug,
     }
 }
