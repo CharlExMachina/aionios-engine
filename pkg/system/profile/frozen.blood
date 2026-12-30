@@ -29,6 +29,13 @@ pub struct FrozenGpu {
     pub tick: u64
     pub frames: Vec<TimedFrame>
     pub plain: Vec<u64>
+    pub limits: Limits
+}
+
+pub fn FrozenGpu.middle(r: FrozenGpu) -> TimedFrame {
+    let order = [i for i in 0..r.frames.len()]
+    order.sort_by_key({ i => r.frames[i].elapsed })
+    r.frames[order[order.len() / 2]].clone()
 }
 
 @derive(std.Json)
@@ -38,6 +45,7 @@ priv struct Slice {
     elapsed_ns: u64
     busy_ns: u64 = 0
     share: f64 = 0.0
+    limits: Option<PassLimits> = .None
 }
 
 @derive(std.Json)
@@ -55,6 +63,7 @@ priv struct Account {
     busy_ns: u64 = 0
     overlap_ns: u64 = 0
     rows: Vec<Slice> = []
+    missing: Option<str> = .None
 }
 
 priv fn account(path: str) -> Account needs { std.sys.Fs } fails { aion.system.project.Refused } {
@@ -63,14 +72,13 @@ priv fn account(path: str) -> Account needs { std.sys.Fs } fails { aion.system.p
     let n = r.frames.len()
     if n == 0 || n != r.plain.len() || r.plain.contains(0) { fail refuse("missing plain or stamped GPU frame") }
     r.plain.sort()
-    let order = [i for i in 0..n]
-    order.sort_by_key({ i => r.frames[i].elapsed })
-    let f = r.frames[order[n / 2]]
+    let f = r.middle()
     if f.elapsed == 0 || f.intervals.is_empty() { fail refuse("empty GPU frame") }
     let a = Account {
         path: path.clone(), device: r.device, driver: r.driver, scene: r.scene, tick: r.tick, samples: n,
         plain_ns: r.plain[n / 2], low_ns: r.plain[n / 10], high_ns: r.plain[n - 1 - n / 10], stamped_ns: f.elapsed
     }
+    if r.limits is .Missing(reason) { a.missing = .Some(reason.clone()) }
     let edges: Vec<u64> = []
     for span in f.intervals {
         if span.end < span.start { fail refuse("reversed GPU timestamp interval") }
@@ -86,7 +94,7 @@ priv fn account(path: str) -> Account needs { std.sys.Fs } fails { aion.system.p
         else if span.compute { "compute overhead" }
         else { std.text.join(shaders, " + ") }
         let site = if span.index is .Some(index) { "P${span.pass}/K$index" } else { "P${span.pass}" }
-        a.rows.push(Slice { name: label, site, elapsed_ns: span.end - span.start })
+        a.rows.push(Slice { name: label, site, elapsed_ns: span.end - span.start, limits: r.limits.of(span) })
     }
     edges.sort()
     for i in 1..edges.len() {
@@ -125,7 +133,19 @@ priv fn Slice.figures(s: Slice) -> str {
     "${s.site}  ${ms(s.elapsed_ns.to_i64())}  ${ms(s.busy_ns.to_i64())}  ${ms((s.share * 1e6).round().to_i64())}%"
 }
 
+priv const LIMITS_KEY: str = "Held back by lists the busiest parts of the chip, as the share of the pass each had work waiting. Could be is the time this same work needs if its busiest part never waits. MB are moved per frame."
+
 priv const TIMELINE_KEY: str = "The table uses the median stamped frame. Elapsed includes overlap. Busy divides simultaneous time equally and assigns compute containers only the gaps between their kernels. Busy plus time outside the stamps sums to the stamped frame. Timestamps can change scheduling.\n"
+
+priv fn Account.limited(a: Account) -> str {
+    if a.missing is .Some(reason) { return "\nWhat holds each pass back is missing. $reason\n" }
+    let text = "\n$LIMITS_KEY\nPass  ms  could be  cache MB  memory MB  spill MB  occupancy  held back by  shader\n"
+    for row in a.rows {
+        let .Some(limits) = row.limits else { continue }
+        text.push("${row.site}  ${ms(row.elapsed_ns.to_i64())}  ${limits.told(row.elapsed_ns)}  ${row.name}\n")
+    }
+    text
+}
 
 fn frame_answer(path: str, explain: bool) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
     let a = account(path)?
@@ -133,6 +153,7 @@ fn frame_answer(path: str, explain: bool) -> aion.system.project.Answer needs { 
     if !explain { return aion.system.project.Answer.of(true, a)? }
     let text = "${a.head()}$TIMELINE_KEY\nPass  elapsed ms  busy ms  share  shader\n"
     for row in a.rows { text.push("${row.figures()}  ${row.name}\n") }
+    text.push(a.limited())
     text.push(path)
     aion.system.project.Answer { ok: true, text }
 }

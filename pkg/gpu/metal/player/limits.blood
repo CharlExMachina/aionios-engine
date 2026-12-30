@@ -1,0 +1,263 @@
+namespace aion.gpu.metal.player
+
+const UNITS: [(str, str, str); 12] = [
+    ("memory cache", "Last Level Cache Limiter", "Last Level Cache Utilization"),
+    ("address lookup", "MMU Limiter", "MMU Utilization"),
+    ("ray units", "RT Unit Active", "RT Unit Active"),
+    ("float math", "F32 Limiter", "F32 Utilization"),
+    ("half math", "F16 Limiter", "F16 Utilization"),
+    ("integer math", "Integer and Conditional Limiter", "Integer and Conditional Utilization"),
+    ("complex math", "Integer and Complex Limiter", "Integer and Complex Utilization"),
+    ("branches", "Control Flow Limiter", "Control Flow Utilization"),
+    ("shader memory", "L1 Cache Limiter", "L1 Cache Utilization"),
+    ("texture reads", "Texture Read Limiter", "Texture Read Utilization"),
+    ("texture cache", "Texture Read Cache Limiter", "Texture Read Cache Utilization"),
+    ("texture writes", "Texture Write Limiter", "Texture Write Utilization"),
+]
+
+const TABLES: str = "/trace-toc/run[@number=\"1\"]/data/table[@schema=\"gpu-counter-info\" or @schema=\"gpu-counter-value\" or @schema=\"metal-gpu-intervals\"]"
+const RECORDED: str = "250ms"
+const BETWEEN_FRAMES: u64 = 100_000
+const KERNEL_EDGE: u64 = 15_000
+const VALUE_COLUMNS: u64 = 6
+const NAME_COLUMNS: u64 = 11
+const SPAN_COLUMNS: u64 = 18
+
+struct Recorder { tool: str }
+
+@derive(Copy)
+struct Span { start: u64, end: u64, compute: bool = false }
+
+struct Recording {
+    names: Vec<str> = []
+    series: Vec<Vec<(u64, f64)>> = []
+    frames: Vec<Vec<Span>> = []
+    others: Vec<Span> = []
+}
+
+fn unlimited(move text: str) -> aion.gpu.metal.Error { aion.gpu.metal.Error { text } }
+
+fn output(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { aion.gpu.metal.Error } {
+    let command = std.sys.Command { program: program.clone(), args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let ran = std.sys.Process.run_status(command) catch { problem => fail unlimited("Cannot start $program. $problem") }
+    if ran.status != .Code(0) { fail unlimited("$program stopped. ${ran.stderr.trim()}${ran.stdout.trim()}") }
+    ran.stdout.trim()
+}
+
+fn Recorder.find() -> Recorder needs { std.sys.Process } fails { aion.gpu.metal.Error } {
+    let tool = output("xcrun", ["-f", "xctrace"]) catch { _ =>
+        fail unlimited("Install Xcode, then run: sudo xcode-select -s /Applications/Xcode.app")
+    }
+    let access = output("DevToolsSecurity", ["-status"])?
+    if !access.contains("enabled") { fail unlimited("Run once: sudo DevToolsSecurity -enable") }
+    Recorder { tool }
+}
+
+fn Recorder.template(r: Recorder, path: str) needs { std.sys.Fs, std.sys.Process } fails { aion.gpu.metal.Error, std.sys.IoError, std.Malformed } {
+    let .Ok(home) = try r.tool.strip_suffix("Developer/usr/bin/xctrace") else { fail unlimited("Run: sudo xcode-select -s /Applications/Xcode.app") }
+    let source = "${home}Applications/Instruments.app/Contents/Packages/GPU.instrdst/Contents/Templates/Metal System Trace.tracetemplate"
+    let _ = output("plutil", ["-convert", "xml1", "-o", path.clone(), source])?
+    let lines = std.sys.Fs.read_text(path)?.split("\n")
+    let .Some(first) = lines.find_index({ line => line == "\t<key>$$objects</key>" }) else { fail unlimited("This Xcode has a new recording template") }
+    let names: Map<str, u64> = Map.new()
+    let count = 0u64
+    let end = first + 2
+    while lines[end] != "\t</array>" {
+        let line = lines[end]
+        if line.starts_with("\t\t<") && !line.starts_with("\t\t</") {
+            for name in ["counterprofile", "shaderprofiler", "gpuperformancestate"] {
+                if line == "\t\t<string>$name</string>" { names.insert(name.clone(), count) }
+            }
+            count += 1
+        }
+        end += 1
+    }
+    let wanted: Vec<(u64, u64)> = []
+    for (name, at) in [("counterprofile", 0u64), ("gpuperformancestate", 1), ("shaderprofiler", 2)] {
+        let .Ok(key) = try names.get(name) else { fail unlimited("This Xcode has a new recording template") }
+        wanted.push((key, count + at))
+    }
+    let keys: Vec<u64> = []
+    let values = false
+    let seen = 0u64
+    for i in first..end {
+        let line = lines[i]
+        if line.starts_with("\t\t<") { keys.clear(); values = false; continue }
+        if line == "\t\t\t<key>NS.objects</key>" { values = true; seen = 0; continue }
+        let .Ok(tail) = try line.strip_prefix("\t\t\t\t\t<integer>") else { continue }
+        let .Ok(number) = try tail.strip_suffix("</integer>") else { continue }
+        if !values { keys.push(std.text.parse_u64(number) catch { _ => fail unlimited("This Xcode has a new recording template") }); continue }
+        if seen < keys.len() && keys.contains(wanted[0].0) {
+            for (key, value) in wanted { if keys[seen] == key { lines[i] = "\t\t\t\t\t<integer>$value</integer>" } }
+        }
+        seen += 1
+    }
+    lines[end] = "\t\t<integer>13</integer>\n\t\t<integer>3</integer>\n\t\t<true/>\n\t</array>"
+    std.sys.Fs.write(path, std.bytes.of_str(std.text.join(lines, "\n")))?
+}
+
+fn Recording.read(path: str) -> Recording needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let export = Export.read(path)?
+    let mine = "(${std.sys.Process.pid()})"
+    let r = Recording {}
+    let own: Vec<Span> = []
+    while export.next() {
+        match export.cells.len() {
+            VALUE_COLUMNS => {
+                let id = export.whole(1)?
+                while r.series.len() <= id { r.series.push([]) }
+                r.series[id].push((export.whole(0)?, export.real(2)?))
+            }
+            NAME_COLUMNS => {
+                let id = export.whole(1)?
+                while r.names.len() <= id { r.names.push("") }
+                r.names[id] = export.shown(2)
+            }
+            SPAN_COLUMNS => {
+                let start = export.whole(0)?
+                let channel = export.shown(2)
+                let span = Span { start, end: start + export.whole(1)?, compute: channel == "Compute" }
+                let owner = export.shown(10)
+                if !owner.is_empty() && !owner.ends_with(mine) { r.others.push(span) }
+                else if channel != "Vertex" { own.push(span) }
+            }
+            _ => {}
+        }
+    }
+    r.others.sort_by_key({ span => span.start })
+    own.sort_by_key({ span => span.start })
+    let end = 0u64
+    for span in own {
+        if r.frames.is_empty() || span.start > end + BETWEEN_FRAMES { r.frames.push([]) }
+        let last = r.frames.len() - 1
+        r.frames[last].push(span)
+        end = std.num.max(end, span.end)
+    }
+    r
+}
+
+fn Recording.windows(d: Recording, passes: [aion.system.profile.GpuInterval]) -> Vec<Vec<Span>> {
+    let order = [i for i in 0..passes.len() if passes[i].index.is_none()]
+    order.sort_by_key({ i => passes[i].pass })
+    let windows: Vec<Vec<Span>> = [[] for _ in passes]
+    for frame in d.frames {
+        for compute in [false, true] {
+            let spans = [span for span in frame if span.compute == compute]
+            let asked = [i for i in order if passes[i].compute == compute]
+            if spans.len() != asked.len() { continue }
+            for n in 0..spans.len() {
+                let whole = passes[asked[n]]
+                let span = spans[n]
+                windows[asked[n]].push(span)
+                let scale = (span.end - span.start).to_f64() / (whole.end - whole.start).to_f64()
+                for i in 0..passes.len() {
+                    let part = passes[i]
+                    if part.index.is_none() || part.pass != whole.pass { continue }
+                    let start = span.start + ((part.start - whole.start).to_f64() * scale).to_u64() + KERNEL_EDGE
+                    let end = span.start + ((part.end - whole.start).to_f64() * scale).to_u64()
+                    if end > start + KERNEL_EDGE { windows[i].push(Span { start, end: end - KERNEL_EDGE }) }
+                }
+            }
+        }
+    }
+    windows
+}
+
+fn inside(samples: [(u64, f64)], spans: [Span], others: [Span]) -> (f64, u64) {
+    let total = 0.0
+    let count = 0u64
+    let window = 0u64
+    let other = 0u64
+    for i in 1..samples.len() {
+        let start = samples[i - 1].0
+        let end = samples[i].0
+        while window < spans.len() && spans[window].end < end { window += 1 }
+        while other < others.len() && others[other].end <= start { other += 1 }
+        if window == spans.len() { break }
+        if spans[window].start > start || other < others.len() && others[other].start < end { continue }
+        total += samples[i].1
+        count += 1
+    }
+    (if count == 0 { 0.0 } else { total / count.to_f64() }, count)
+}
+
+fn reading(sensors: [aion.system.profile.Sensor], name: str) -> f64 {
+    for sensor in sensors { if sensor.name == name { return sensor.value } }
+    0.0
+}
+
+fn Recording.passes(r: Recording, passes: [aion.system.profile.GpuInterval]) -> Vec<aion.system.profile.PassLimits> fails { aion.gpu.metal.Error } {
+    if !r.names.contains("Last Level Cache Limiter") { fail unlimited("Open Instruments once so it installs the GPU counters, then run this again: open -a Instruments") }
+    let windows = r.windows(passes)
+    if windows.all({ spans => spans.is_empty() }) { fail unlimited("The recording holds no frame with the passes of this scene. Close other apps that draw, then run this again") }
+    let all: Vec<aion.system.profile.PassLimits> = []
+    for i in 0..passes.len() {
+        let sensors: Vec<aion.system.profile.Sensor> = []
+        let samples = u64.MAX
+        for k in 0..r.series.len() {
+            if r.names[k].is_empty() { continue }
+            let (value, count) = inside(r.series[k], windows[i], r.others)
+            samples = std.num.min(samples, count)
+            sensors.push(aion.system.profile.Sensor { name: r.names[k].clone(), value })
+        }
+        let limits = [aion.system.profile.Limit { unit: unit.clone(), wanted: reading(sensors, wanted), used: reading(sensors, used) } for (unit, wanted, used) in UNITS]
+        all.push(aion.system.profile.PassLimits {
+            pass: passes[i].pass, index: passes[i].index, samples, limits,
+            cache_gbs: reading(sensors, "Last Level Cache Bandwidth"), memory_gbs: reading(sensors, "GPU Bandwidth"),
+            spill_gbs: reading(sensors, "Stack L1 Read Bandwidth") + reading(sensors, "Stack L1 Write Bandwidth"),
+            occupancy: reading(sensors, "Total Occupancy"), sensors,
+        })
+    }
+    all
+}
+
+fn uncounted(path: str, kind: std.sys.IoKind) -> aion.core.Error { aion.core.Error { reason: "Cannot record the GPU counters. $path $kind" } }
+
+fn Offscreen.repeat(mut stage: Offscreen, frame: aion.core.Frame, move running: std.sys.IoChild) -> std.sys.Output needs { aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, std.sys.Process } fails { aion.core.Error } {
+    loop {
+        if (try stage.time(frame, .Full)) is .Err(problem) {
+            running.abort()
+            fail problem
+        }
+        match try running.wait_within(0) {
+            .Ok(.None) => {}
+            .Ok(.Some(_)) | .Err(_) => return running.close() catch { std.sys.IoError { path, kind } => fail uncounted(path, kind) },
+        }
+    }
+}
+
+fn Offscreen.count(mut stage: Offscreen, frame: aion.core.Frame, passes: [aion.system.profile.GpuInterval], folder: str) -> Vec<aion.system.profile.PassLimits> needs {
+    aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, std.sys.Fs, std.sys.Process
+} fails { aion.core.Error } {
+    try {
+        let recorder = Recorder.find()?
+        std.sys.Fs.make_dir_all(folder)?
+        let template = std.path.join(folder, "gpu.tracetemplate")
+        recorder.template(template)?
+        let trace = std.path.join(folder, "gpu.trace")
+        let command = std.sys.Command {
+            program: recorder.tool.clone(), cwd: "", stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0,
+            args: ["record", "--template", template, "--time-limit", RECORDED, "--output", trace.clone(), "--all-processes", "--no-prompt"],
+        }
+        let running = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+        let ran = stage.repeat(frame, move running)?
+        if ran.status != .Code(0) { fail unlimited("xctrace stopped. ${ran.stdout.trim()}") }
+        let table = std.path.join(folder, "gpu.xml")
+        let _ = output(recorder.tool, ["export", "--input", trace, "--output", table.clone(), "--xpath", TABLES])?
+        Recording.read(table)?.passes(passes)?
+    } catch {
+        aion.core.Error { reason } => fail aion.core.Error { reason },
+        aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text },
+        std.sys.IoError { path, kind } => fail uncounted(path, kind),
+        std.Malformed { .. } => fail aion.core.Error { reason: "The GPU recording is damaged. Run this again" },
+    }
+}
+
+fn Offscreen.limits(mut stage: Offscreen, frame: aion.core.Frame, passes: [aion.system.profile.GpuInterval], home: str) -> Vec<aion.system.profile.PassLimits> needs {
+    aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders, std.sys.Fs, std.sys.Process
+} fails { aion.core.Error } {
+    let folder = std.path.join(home, "counters")
+    let counted = try stage.count(frame, passes, folder)
+    try { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } } catch { std.sys.IoError { path, kind } => fail uncounted(path, kind) }
+    counted?
+}
