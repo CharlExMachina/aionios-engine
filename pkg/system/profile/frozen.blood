@@ -1,0 +1,191 @@
+namespace aion.system.profile
+
+pub const FROZEN: str = "gpu-frame.json"
+
+@derive(std.Json)
+pub struct GpuInterval {
+    pub pass: u64
+    pub compute: bool
+    pub kernel: Option<str>
+    pub index: Option<u32>
+    pub shaders: Vec<str>
+    pub start: u64
+    pub end: u64
+    pub calls: u64
+    pub threads: u64
+}
+
+@derive(std.Json)
+pub struct TimedFrame {
+    pub elapsed: u64
+    pub intervals: Vec<GpuInterval>
+}
+
+@derive(std.Json)
+pub struct FrozenGpu {
+    pub device: str
+    pub driver: str
+    pub scene: str
+    pub tick: u64
+    pub frames: Vec<TimedFrame>
+    pub plain: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct Slice {
+    name: str
+    site: str
+    elapsed_ns: u64
+    busy_ns: u64 = 0
+    share: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct Account {
+    path: str
+    device: str
+    driver: str
+    scene: str
+    tick: u64
+    samples: u64
+    plain_ns: u64
+    low_ns: u64
+    high_ns: u64
+    stamped_ns: u64
+    busy_ns: u64 = 0
+    overlap_ns: u64 = 0
+    rows: Vec<Slice> = []
+}
+
+priv fn account(path: str) -> Account needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let bytes = read(path)?
+    let r: FrozenGpu = aion.core.engine.json.decode(bytes) catch { bad => fail refuse("invalid GPU frame ${aion.core.engine.json.flaw(bad, bytes)}") }
+    let n = r.frames.len()
+    if n == 0 || n != r.plain.len() || r.plain.contains(0) { fail refuse("missing plain or stamped GPU frame") }
+    r.plain.sort()
+    let order = [i for i in 0..n]
+    order.sort_by_key({ i => r.frames[i].elapsed })
+    let f = r.frames[order[n / 2]]
+    if f.elapsed == 0 || f.intervals.is_empty() { fail refuse("empty GPU frame") }
+    let a = Account {
+        path: path.clone(), device: r.device, driver: r.driver, scene: r.scene, tick: r.tick, samples: n,
+        plain_ns: r.plain[n / 2], low_ns: r.plain[n / 10], high_ns: r.plain[n - 1 - n / 10], stamped_ns: f.elapsed
+    }
+    let edges: Vec<u64> = []
+    for span in f.intervals {
+        if span.end < span.start { fail refuse("reversed GPU timestamp interval") }
+        edges.push(span.start)
+        edges.push(span.end)
+        let shaders: Vec<str> = []
+        for job in span.shaders {
+            let words = job.split(" ")
+            let name = words[words.len() - 1]
+            if !shaders.contains(name) { shaders.push(name.clone()) }
+        }
+        let label = if span.kernel is .Some(k) { k.clone() }
+        else if span.compute { "compute overhead" }
+        else { std.text.join(shaders, " + ") }
+        let site = if span.index is .Some(index) { "P${span.pass}/K$index" } else { "P${span.pass}" }
+        a.rows.push(Slice { name: label, site, elapsed_ns: span.end - span.start })
+    }
+    edges.sort()
+    for i in 1..edges.len() {
+        let left = edges[i - 1]
+        let right = edges[i]
+        if left == right { continue }
+        let active: Vec<u64> = []
+        for j in 0..f.intervals.len() {
+            let span = f.intervals[j]
+            if span.start > left || span.end < right { continue }
+            if span.compute && span.kernel.is_none() && f.intervals.any({ child =>
+                child.pass == span.pass && child.index.is_some() && child.start <= left && child.end >= right
+            }) { continue }
+            active.push(j)
+        }
+        if active.is_empty() { continue }
+        let ns = right - left
+        a.busy_ns += ns
+        if active.len() > 1 { a.overlap_ns += ns }
+        for j in 0..active.len() {
+            a.rows[active[j]].busy_ns += ns / active.len() + if j < ns % active.len() { 1 } else { 0 }
+        }
+    }
+    if a.busy_ns > f.elapsed { fail refuse("GPU pass union exceeds the frame timestamp") }
+    let rest = f.elapsed - a.busy_ns
+    a.rows.push(Slice { name: "outside timed passes", site: "—", elapsed_ns: rest, busy_ns: rest })
+    for i in 0..a.rows.len() { a.rows[i].share = a.rows[i].busy_ns.to_f64() * 100.0 / f.elapsed.to_f64() }
+    a
+}
+
+priv fn Account.head(a: Account) -> str {
+    "${a.scene} tick ${a.tick} · ${a.device} ${a.driver} · ${a.samples} frames, live shaders, 2560×1440\nPlain ${ms(a.plain_ns.to_i64())} ms median, p10–p90 ${ms(a.low_ns.to_i64())}–${ms(a.high_ns.to_i64())}. Stamped ${ms(a.stamped_ns.to_i64())} ms, busy ${ms(a.busy_ns.to_i64())}, overlap ${ms(a.overlap_ns.to_i64())}.\n"
+}
+
+priv fn Slice.figures(s: Slice) -> str {
+    "${s.site}  ${ms(s.elapsed_ns.to_i64())}  ${ms(s.busy_ns.to_i64())}  ${ms((s.share * 1e6).round().to_i64())}%"
+}
+
+priv const TIMELINE_KEY: str = "The table uses the median stamped frame. Elapsed includes overlap. Busy divides simultaneous time equally and assigns compute containers only the gaps between their kernels. Busy plus time outside the stamps sums to the stamped frame. Timestamps can change scheduling.\n"
+
+fn frame_answer(path: str, explain: bool) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let a = account(path)?
+    a.rows.sort_by_key({ row => 0i64 - row.busy_ns.to_i64() })
+    if !explain { return aion.system.project.Answer.of(true, a)? }
+    let text = "${a.head()}$TIMELINE_KEY\nPass  elapsed ms  busy ms  share  shader\n"
+    for row in a.rows { text.push("${row.figures()}  ${row.name}\n") }
+    text.push(path)
+    aion.system.project.Answer { ok: true, text }
+}
+
+@derive(std.Json)
+priv struct PairedPass {
+    before: Option<Slice>
+    after: Option<Slice>
+    change_ns: i64
+}
+
+@derive(std.Json)
+priv struct Passes {
+    before: Account
+    after: Account
+    comparison: Vec<PairedPass>
+}
+
+fn frames(before: str, after: str, explain: bool) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let a = account(before)?
+    let b = account(after)?
+    if a.scene != b.scene || a.tick != b.tick { fail refuse("compare the same scene and tick") }
+    let matched: Vec<u64> = []
+    let rows: Vec<PairedPass> = []
+    for row in b.rows {
+        let index: Option<u64> = .None
+        for i in 0..a.rows.len() {
+            if !matched.contains(i) && a.rows[i].name == row.name { index = .Some(i); break }
+        }
+        let old: Option<Slice> = .None
+        let delta = row.busy_ns.to_i64()
+        if index is .Some(i) {
+            matched.push(i)
+            old = .Some(a.rows[i].clone())
+            delta -= a.rows[i].busy_ns.to_i64()
+        }
+        rows.push(PairedPass { before: old, after: .Some(row.clone()), change_ns: delta })
+    }
+    for i in 0..a.rows.len() {
+        if !matched.contains(i) {
+            rows.push(PairedPass { before: .Some(a.rows[i].clone()), after: .None, change_ns: -a.rows[i].busy_ns.to_i64() })
+        }
+    }
+    rows.sort_by_key({ pair => if pair.after is .Some(row) { -row.busy_ns.to_i64() } else { 0i64 } })
+    if !explain { return aion.system.project.Answer.of(true, Passes { before: a, after: b, comparison: rows })? }
+    let text = "Before ${a.head()}After ${b.head()}$TIMELINE_KEY"
+    text.push("Matched by shader name in occurrence order. Different shader sets are separate rows.\nBefore pass  elapsed  busy  share  |  After pass  elapsed  busy  share  |  busy change in ms  shader\n")
+    for pair in rows {
+        let old = if pair.before is .Some(row) { row.figures() } else { "—" }
+        let new = if pair.after is .Some(row) { row.figures() } else { "—" }
+        let name = if pair.after is .Some(row) { row.name.clone() } else if pair.before is .Some(row) { row.name.clone() } else { "" }
+        text.push("$old  |  $new  |  ${ms(pair.change_ns)}  $name\n")
+    }
+    text.push("Total ${ms(a.stamped_ns.to_i64())} → ${ms(b.stamped_ns.to_i64())} ms, change ${ms(b.stamped_ns.to_i64() - a.stamped_ns.to_i64())} ms")
+    aion.system.project.Answer { ok: true, text }
+}

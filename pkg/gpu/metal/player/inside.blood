@@ -1,0 +1,438 @@
+namespace aion.gpu.metal.player
+
+struct Routine {
+    name: str
+    result: str
+    head: u64
+    open: u64
+    end: u64
+    calls: Vec<u64> = []
+}
+
+struct Program {
+    lines: Vec<str>
+    routines: Vec<Routine>
+    entry: u64
+}
+
+fn identifier(c: u8) -> bool {
+    c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+priv fn calls(line: str, name: str) -> bool {
+    let .Ok(pos) = try line.find("$name(") else { return false }
+    pos == 0 || !identifier(line.byte(pos - 1))
+}
+
+fn program(text: str, name: str) -> Program fails { aion.gpu.metal.Error } {
+    let lines = text.split("\n")
+    let routines: Vec<Routine> = []
+    let found: Option<u64> = .None
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let entry = line.starts_with("fragment ") || line.starts_with("kernel ") || line.starts_with("vertex ")
+        if !entry && !line.starts_with("static ") { continue }
+        let .Ok(head) = try line.split_once("(") else { continue }
+        let words = head.before.split(" ")
+        if words.len() != 3 || entry && words[2] != name { continue }
+        let open = i
+        while open < lines.len() && !lines[open].ends_with("{") { open += 1 }
+        let end = open + 1
+        while end < lines.len() && lines[end] != "}" { end += 1 }
+        if end == lines.len() || open >= lines.len() { continue }
+        if entry { found = .Some(routines.len()) }
+        routines.push(Routine { name: words[2].clone(), result: words[1].clone(), head: i, open, end })
+    }
+    let .Some(entry) = found else { fail aion.gpu.metal.Error { text: "No shader entry named '$name'" } }
+    for i in 0..routines.len() {
+        let linked: Vec<u64> = []
+        for line in lines[routines[i].open + 1..routines[i].end] {
+            if !line.contains("(") { continue }
+            for k in 0..routines.len() {
+                if !linked.contains(k) && calls(line, routines[k].name) { linked.push(k) }
+            }
+        }
+        routines[i].calls = linked
+    }
+    Program { lines, routines, entry }
+}
+
+priv fn Program.part(p: Program, k: u64) -> aion.system.profile.ShaderPart {
+    let r = p.routines[k]
+    let body = p.lines[r.open + 1..r.end]
+    let (file, first, last) = ("Metal", r.head + 1, r.end + 1)
+    for line in p.lines[r.head.saturating_sub(1)..r.end] {
+        let .Ok(info) = try line.trim().strip_prefix("#line ") else { continue }
+        let .Ok(place) = try info.split_once(" ") else { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(place.before)
+        let .Some(number) = parsed else { continue }
+        if file == "Metal" {
+            file = place.after.replace("\"", "")
+            first = number
+            last = number
+        }
+        last = std.num.max(last, number)
+    }
+    let texture = body.any({ line => line.contains(".sample(") || line.contains(".read(") })
+    let branch = body.any({ line => line.contains("if (") })
+    let work = if body.any({ line => line.contains("ask_(") }) { "ray query" } else if texture && branch { "conditional texture reads" } else if texture { "texture reads" } else if branch { "branches" } else { "expressions" }
+    aion.system.profile.ShaderPart {
+        name: r.name.clone(), file, first, last,
+        calls: [p.routines[j].name.clone() for j in r.calls], work,
+    }
+}
+
+fn Program.reachable(p: Program, root: Option<u64> = .None) -> Vec<u64> {
+    let queue = [root ?? p.entry].to_vec()
+    let i = 0u64
+    while i < queue.len() {
+        for k in p.routines[queue[i]].calls { if !queue.contains(k) { queue.push(k) } }
+        i += 1
+    }
+    queue
+}
+
+priv fn Program.tree(p: Program) -> Vec<aion.system.profile.ShaderPart> {
+    [p.part(k) for k in p.reachable()]
+}
+
+priv fn mentions(line: str, name: str) -> bool {
+    let at = 0u64
+    while at < line.len() {
+        let .Ok(offset) = try line[at..].find(name) else { return false }
+        let start = at + offset
+        at = start + name.len()
+        if (start == 0 || !identifier(line.byte(start - 1))) && (at == line.len() || !identifier(line.byte(at))) { return true }
+    }
+    false
+}
+
+priv fn Program.cut(p: Program, k: u64) -> str {
+    let r = p.routines[k]
+    if r.result == "void" { return " return;" }
+    if p.lines[p.routines[p.entry].head].starts_with("kernel ") {
+        if r.result == "bool" { return " return true;" }
+        if r.result == "float4" && p.lines[r.head].contains("World_ ") && r.calls.len() == 1 { return " return float4(1.0);" }
+    }
+    if k == p.entry { return if r.result == "float4" { " return float4(0,0,0,1);" } else { " return {};" } }
+    let .Ok(args) = try p.lines[r.head].split_once("(") else { return " return {};" }
+    let fields = args.after.split(", ")
+    for line in p.lines[r.open + 1..r.end] {
+        let .Ok(value) = try line.trim().strip_prefix("return ") else { continue }
+        let variable = value.split(";")[0]
+        if fields.any({ field => field.split(")")[0] == "${r.result} $variable" }) { return " return $value" }
+        break
+    }
+    if r.result == "float4" && fields[0].starts_with("float3 ") {
+        let .Ok(first) = try fields[0].split_once(" ") else { return " return {};" }
+        let arg = first.after.split(")")[0]
+        return " return float4($arg,1.0);"
+    }
+    if r.result == "float3" || r.result == "half3" || r.result == "float4" || r.result == "half4" {
+        let candidate = ""
+        let rank = 0u64
+        for i in 0..fields.len() {
+            if !fields[i].starts_with("${r.result} ") { continue }
+            let tokens = fields[i].split(" ")
+            if tokens.len() < 2 { continue }
+            let arg = tokens[1].split(")")[0]
+            let score = 1u64
+            for line in p.lines[p.routines[p.entry].open + 1..p.routines[p.entry].end] {
+                if line.contains(" $arg = ") { score += 1 }
+                if calls(line, r.name) && line.contains("$arg = ") { score += 2 }
+            }
+            for line in p.lines[r.open + 1..r.end] {
+                if line.trim().starts_with("return ") && mentions(line, arg) { score += 2 }
+            }
+            if score > rank { candidate = arg.clone(); rank = score }
+        }
+        if rank > 0 { return " return $candidate;" }
+    }
+    " return {};"
+}
+
+struct Ladder {
+    steps: Vec<Alternatives>
+    single: Vec<Option<Alternatives>>
+    helpers: u64
+}
+
+priv fn Program.guards(p: Program) -> Vec<u64> {
+    let entry = p.routines[p.entry]
+    let guards: Vec<u64> = []
+    let body = p.lines[entry.open + 1..entry.end]
+    for i in 0..body.len() {
+        let condition = body[i].trim()
+        if !condition.starts_with("if (") { continue }
+        let exits = condition.contains("return ")
+        for line in body[i + 1..] {
+            let statement = line.trim()
+            if statement.is_empty() || statement.starts_with("#") { continue }
+            if statement.starts_with("return ") { exits = true }
+            break
+        }
+        if !exits { continue }
+        for k in entry.calls {
+            let name = p.routines[k].name
+            let used = calls(condition, name)
+            for line in body[..i] {
+                if !calls(line, name) { continue }
+                let .Ok(pair) = try line.trim().split_once(" = ") else { continue }
+                let words = pair.before.split(" ")
+                if mentions(condition, words[words.len() - 1]) { used = true; break }
+            }
+            if used && !guards.contains(k) { guards.push(k) }
+        }
+    }
+    guards
+}
+
+fn Program.order(p: Program) -> Vec<u64> {
+    if p.search() is .Some(search) { return p.query_order(search) }
+    let direct = p.routines[p.entry].calls.clone()
+    direct.reverse()
+    let order: Vec<u64> = []
+    for k in p.reachable() {
+        if k == p.entry || direct.contains(k) { continue }
+        let r = p.routines[k]
+        if r.result == "void" || r.name.ends_with("_") { continue }
+        let body = p.lines[r.open + 1..r.end]
+        let query = body.any({ line => line.contains("ask_(") || line.contains("hung_(") })
+        let taps = 0u64
+        for line in body { if line.contains(".sample(") || line.contains(".read(") { taps += 1 } }
+        if query || taps > 1 && body.any({ line => line.contains("if (") }) { order.push(k) }
+    }
+    order.append_move(direct)
+    for guard in p.guards() {
+        let linked = p.reachable(.Some(guard))
+        let late: Vec<u64> = []
+        for k in order { if linked.contains(k) && !p.routines[p.entry].calls.contains(k) { late.push(k) } }
+        order.retain() { k => k != guard && !late.contains(k) }
+        order.append_move(late)
+        order.push(guard)
+    }
+    order
+}
+
+priv fn Program.plan(p: Program) -> Vec<aion.system.profile.ShaderPart> {
+    let parts: Vec<aion.system.profile.ShaderPart> = []
+    let guards = p.guards()
+    for k in p.order() {
+        let part = p.part(k)
+        for guard in guards {
+            if p.reachable(.Some(guard)).contains(k) { part.work.push(" · can trigger an early return"); break }
+        }
+        part.work.push(" · ${p.cut(k).trim()}")
+        parts.push(part)
+    }
+    let tail = p.part(p.entry)
+    tail.work = "entry expressions"
+    parts.push(tail)
+    parts
+}
+
+enum ShaderBuild {
+    Raster(Mold)
+    Compute { home: str, name: str, still: bool }
+}
+
+fn Forge.variation(mut f: Forge, gpu: aion.gpu.metal.Gpu, build: ShaderBuild, vertices: Vec<aion.gpu.metal.Library>, text: str) -> u64
+    needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error }
+{
+    match build {
+        .Raster(mold) => f.version(gpu, mold, vertices[0], text)?,
+        .Compute { home, name, still } => {
+            let library = gpu.library_later(text, still).library()?
+            defer library.release()
+            let task = gpu.compute_pipeline_later(library, name)?.compute_pipeline(gpu)?
+            let made: Vec<aion.gpu.metal.ComputePipeline> = Vec.new_linear()
+            made.push_linear(task)
+            f.stones.push_linear(Stone { home: home.clone(), name: name.clone(), still, asked: Vec.new_linear(), made })
+            f.stones.len_linear() - 1
+        }
+    }
+}
+
+priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, build: ShaderBuild, p: Program, mut plan: Vec<aion.system.profile.ShaderPart>, mut tree: Vec<aion.system.profile.ShaderPart>) -> Ladder
+    needs { aion.gpu.metal.Live, aion.core.engine.shade.Shaders } fails { aion.gpu.metal.Error }
+{
+    let kernel = build is .Compute { .. }
+    let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
+    defer vertices.drain_with() { move vertex => vertex.release() }
+    let positions: Option<Program> = .None
+    if build is .Raster(mold) {
+        let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, false, mold.still)?
+        positions = .Some(program(entry, mold.cut.vertex)?)
+        vertices.push_linear(gpu.library_later(entry, mold.still).library()?)
+    }
+    let steps: Vec<Alternatives> = []
+    let single: Vec<Option<Alternatives>> = []
+    let lines = p.lines.clone()
+    let normal = std.text.join(lines, "\n")
+    let first = f.variation(gpu, build, vertices, normal)?
+    let repeat = f.variation(gpu, build, vertices, "$normal\n")?
+    let (full, control) = (first, repeat)
+    let order = p.order()
+    order.push(p.entry)
+    for k in order {
+        let line = p.routines[k].open
+        let cut = p.cut(k)
+        lines[line].push(cut)
+        let version = std.text.join(lines, "\n")
+        let without = f.variation(gpu, build, vertices, version)?
+        steps.push(Alternatives { kernel, seat, full, without, control })
+        if k != p.entry {
+            let second = if full == first { without } else {
+                let alone = p.lines.clone()
+                alone[line].push(cut)
+                f.variation(gpu, build, vertices, std.text.join(alone, "\n"))?
+            }
+            single.push(.Some(Alternatives { kernel, seat, full: first, without: second, control: repeat }))
+        } else { single.push(.None) }
+        full = without
+        control = f.variation(gpu, build, vertices, "$version\n")?
+    }
+    let helpers = order.len() - 1
+    let parts = p.plan()
+    let graph = p.tree()
+    if positions is .Some(v) && build is .Raster(mold) {
+        graph.append_move(v.tree())
+        let flat = std.text.join(lines, "\n")
+        let corners = v.lines.clone()
+        for k in v.order() {
+            let r = v.routines[k]
+            if r.result != "float" && r.result != "half" { continue }
+            let part = v.part(k)
+            part.name = "vertex ${part.name}"
+            let cut = v.cut(k)
+            part.work = "may change coverage · ${cut.trim()}"
+            parts.push(part)
+            corners[r.open].push(cut)
+            let reduced = std.text.join(corners, "\n")
+            let vertex = gpu.library_later(reduced, mold.still).library()?
+            defer vertex.release()
+            let without = f.version(gpu, mold, vertex, flat)?
+            steps.push(Alternatives { kernel, seat, full, without, control })
+            let isolated = v.lines.clone()
+            isolated[r.open].push(cut)
+            let only = gpu.library_later(std.text.join(isolated, "\n"), mold.still).library()?
+            defer only.release()
+            let changed = f.version(gpu, mold, only, normal)?
+            single.push(.Some(Alternatives { kernel, seat, full: first, without: changed, control: repeat }))
+            full = without
+            let same = gpu.library_later("$reduced\n", mold.still).library()?
+            defer same.release()
+            control = f.version(gpu, mold, same, flat)?
+        }
+        let tail = v.part(v.entry)
+        tail.name = "flat color"
+        tail.work = "remaining vertex work, raster, blend and resolve"
+        parts.push(tail)
+        steps.push(Alternatives { kernel, seat, full, without: full, control })
+    } else {
+        parts.push(aion.system.profile.ShaderPart { name: "dispatch", first: 0, last: 0, calls: [], work: "full against empty kernel" })
+        steps.push(Alternatives { kernel, seat, full: first, without: full, control: repeat })
+    }
+    if build is .Raster(mold) && !normal.contains("[[sample_id]]") {
+        let entry = p.routines[p.entry]
+        let sampled = p.lines.clone()
+        sampled[entry.head].push(", uint replay_sample [[sample_id]]")
+        sampled[entry.open].push(" volatile uint replay_id = replay_sample; if (replay_id == 0xffffffffu) {${p.cut(p.entry)} }")
+        let without = f.variation(gpu, build, vertices, std.text.join(sampled, "\n"))?
+        steps.push(Alternatives { kernel, seat, full: first, without, control: repeat })
+        parts.push(aion.system.profile.ShaderPart { experiment: true, name: "sample_id control", first: 0, last: 0, calls: [], work: "read sample_id on the ${mold.cut.samples}× target with a volatile guard" })
+    }
+    for i in 0..steps.len() {
+        let pair = steps[i]
+        parts[i].limits = if kernel { [f.kernel(pair.full).group_limit(), f.kernel(pair.without).group_limit()] }
+        else { [f.plate(pair.full).tile_limit(), f.plate(pair.without).tile_limit()] }
+    }
+    if plan.is_empty() { plan = parts; tree = graph }
+    else if [part.name.clone() for part in parts] != [part.name.clone() for part in plan] {
+        fail aion.gpu.metal.Error { text: "Select one shader library for this entry" }
+    }
+    Ladder { steps, single, helpers }
+}
+
+fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64], entry: str) -> (Vec<aion.system.profile.ShaderPart>, Vec<aion.system.profile.ShaderPart>)
+    needs { aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders } fails { aion.core.Error }
+{
+    try {
+        stage.heat(frame)?
+        let (plan, tree): (Vec<aion.system.profile.ShaderPart>, Vec<aion.system.profile.ShaderPart>) = ([], [])
+        if draws.is_empty() {
+            for launch in frame.engine.launches {
+                let seat = launch.kernel.to_u64()
+                let index = stage.resources.look[0].mills[seat].stone
+                let stone: view Stone = stage.resources.stock.forge.stones.view_linear()[index]
+                if stone.name != entry && entry != "kernel:$seat" || stage.ladders.any({ ladder => ladder.steps[0].seat == seat }) { continue }
+                let (home, still) = (stone.home.clone(), stone.still)
+                let text = source(home, aion.core.render.ALL_SHADER_FEATURES, stage.resources.stock.forge.repeats, still)?
+                let p = program(text, stone.name)?
+                let build: ShaderBuild = .Compute { home, name: stone.name.clone(), still }
+                let ladder = stage.resources.stock.forge.ladder(stage.gpu, seat, build, p, mut plan, mut tree)?
+                let normal = plan.len()
+                stage.queries(frame, build, p, mut ladder, mut plan)?
+                for i in normal..plan.len() {
+                    let pair = ladder.steps[i]
+                    plan[i].limits = [stage.resources.stock.forge.kernel(pair.full).group_limit(), stage.resources.stock.forge.kernel(pair.without).group_limit()]
+                }
+                stage.ladders.push(ladder)
+            }
+        }
+        for at in draws {
+            let seat = stage.resources.look[0].fits.seat(frame.engine.draws[at])
+            if stage.ladders.any({ ladder => ladder.steps[0].seat == seat }) { continue }
+            let original = stage.resources.look[0].plates[seat]
+            let mold = stage.resources.stock.forge.plates.view_linear()[original].mold.clone()
+            let text = source(mold.fragments, mold.uses, false, mold.still)?
+            let p = program(text, entry)?
+            stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, .Raster(mold), p, mut plan, mut tree)?)
+        }
+        (plan, tree)
+    } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text } }
+}
+
+fn Offscreen.select(mut stage: Offscreen, step: u64, alone: bool) {
+    stage.changes.clear()
+    for ladder in stage.ladders {
+        if alone && ladder.single[step] is .Some(cut) { stage.changes.push(cut.clone()) }
+        else { stage.changes.push(ladder.steps[step].clone()) }
+    }
+}
+
+fn Offscreen.raster(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64], flat: bool) -> u32
+    needs { aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders } fails { aion.core.Error }
+{
+    try {
+        stage.heat(frame)?
+        stage.changes.clear()
+        let samples = 0u32
+        for at in draws {
+            let seat = stage.resources.look[0].fits.seat(frame.engine.draws[at])
+            if stage.changes.any({ c => c.seat == seat }) { continue }
+            let original = stage.resources.look[0].plates[seat]
+            let mold = stage.resources.stock.forge.plates.view_linear()[original].mold.clone()
+            if samples != 0 && samples != mold.cut.samples { fail aion.gpu.metal.Error { text: "Draws use different sample counts" } }
+            samples = mold.cut.samples
+            let text = source(mold.fragments, mold.uses, false, mold.still)?
+            if flat {
+                let p = program(text, mold.cut.fragment)?
+                let lines = p.lines.clone()
+                lines[p.routines[p.entry].open].push(p.cut(p.entry))
+                text = std.text.join(lines, "\n")
+            }
+            let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, false, mold.still)?
+            let vertex = stage.gpu.library_later(entry, mold.still).library()?
+            defer vertex.release()
+            let full = stage.resources.stock.forge.version(stage.gpu, mold, vertex, text)?
+            let control = stage.resources.stock.forge.version(stage.gpu, mold, vertex, "$text\n")?
+            let without = if flat { full } else {
+                let capture = source(mold.fragments, mold.uses, true, mold.still)?
+                stage.resources.stock.forge.version(stage.gpu, mold, vertex, capture)?
+            }
+            stage.changes.push(Alternatives { seat, full, without, control })
+        }
+        samples
+    } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text } }
+}
