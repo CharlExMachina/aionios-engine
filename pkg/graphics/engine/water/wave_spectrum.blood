@@ -1,13 +1,14 @@
 namespace aion.graphics.engine
 
 priv const MODES: u64 = 192
-priv const EARTH_PULL: f64 = aion.core.shaders.water.GRAVITY.to_f64()
-priv const TENSION: f64 = 0.07174
 priv const RADIANS: f64 = 6.283185307179586
-pub const SIDE: u32 = 512
-pub const WAVE_ROWS: u64 = 64 + 4 * MODES
+pub const SIDE: u32 = 256
+pub const DETAIL: u32 = 512
+pub const OCEAN: u64 = 256
+pub const PERIODIC: u64 = 64 + 4 * MODES
+pub const WAVE_ROWS: u64 = PERIODIC + OCEAN
 
-struct WindSeed { pub next: u64 = 101 }
+struct WindSeed { pub next: u64 = 101, pub compression: f64 = 0.0 }
 
 @overflow(wrap)
 priv fn WindSeed.draw(mut r: WindSeed) -> f64 {
@@ -18,36 +19,37 @@ priv fn WindSeed.draw(mut r: WindSeed) -> f64 {
     (((z ^ (z >> 31)) >> 12).to_f64() + 0.5) / 4503599627370496.0
 }
 
-fn WindSeed.band(mut seed: WindSeed, width: f64, small: bool, speed: f64, bearing: f64, fetch: f64, depth: f64) -> Vec<[f32; 4]> {
-    let low = if small { 4.0 } else { 1.0 }
+fn WindSeed.band(mut seed: WindSeed, wind: aion.core.engine.water.Wind, long: bool, small: bool, joined: f64) -> Vec<[f32; 4]> {
+    let width: f64 = if long && !small { 96.0 } else { 8.0 }
+    let high: f64 = if joined > 0.0 { 10.0 * joined } else { 16.0 }
+    let low: f64 = if small { width / 2.5 } else if long { width / high } else { 1.0 }
     let step = aion.core.libm.ln(64.0 / low) / MODES.to_f64()
-    let peak = 22.0 * aion.core.libm.cbrt(EARTH_PULL * EARTH_PULL / (speed.max(0.01) * fetch))
-    let alpha = 0.076 * aion.core.libm.pow(speed * speed / (EARTH_PULL * fetch), 0.22)
     let bins: Vec<Vec<[f32; 4]>> = [[] for _ in 0..64]
     for m in 0..MODES {
         let k = low * RADIANS / width * aion.core.libm.exp((m.to_f64() + seed.draw()) * step)
-        let kh = k * depth
-        let t = aion.core.libm.tanh(kh)
-        let omega = (EARTH_PULL * k * t).sqrt()
-        let p = (omega / peak - 1.0) / (if omega < peak { 0.07 } else { 0.09 })
-        let spectrum = alpha * EARTH_PULL * EARTH_PULL / aion.core.libm.pow(omega, 5.0)
-        let energy = spectrum * aion.core.libm.exp(-1.25 * aion.core.libm.pow(peak / omega, 4.0)) * aion.core.libm.pow(3.3, aion.core.libm.exp(-0.5 * p * p))
-        let height = (energy * step * omega).sqrt() * t * 0.5
+        let share = if long { aion.core.engine.water.resolved(RADIANS / k, 0.5, false) } else { 1.0 }
+        let live = if joined > 0.0 { aion.core.engine.water.resolved(RADIANS / k, joined, true) } else { 0.0 }
+        let energy = wind.energy(k) * step * (if small { 1.0 - share } else { share * (1.0 - live) })
+        let spread = 1.0 / (1.0 + k * k)
         let angle = loop {
             let a = std.f64.PI * (seed.draw() - 0.5)
-            let c = aion.core.libm.cos(a)
-            if seed.draw() <= c * c { break a + bearing }
+            if seed.draw() * (1.0 + spread) <= 1.0 + spread * aion.core.libm.cos(2.0 * a) { break a }
         }
         let (s, c) = aion.core.libm.sin_cos(angle)
         let x = (k * s * width / RADIANS).round()
         let z = (k * c * width / RADIANS).round()
+        let actual = (x * x + z * z).sqrt() * RADIANS / width
+        let omega = wind.frequency(actual)
+        let height = (0.5 * energy).sqrt() / actual
+        let gravity = if actual <= 4.0 * std.f64.PI && !small { actual } else { 0.0 }
+        seed.compression += 2.0 * height * height * gravity * gravity
         let phase = RADIANS * seed.draw()
         for sign in [1.0f64, -1.0] {
             let row = (z * sign + 64.0).to_u64()
             let slot: f32 = if row < 64 { 2.0 } else if row >= 128 { 1.0 } else { 0.0 }
             let at = row % 64
-            bins[at].push([height.to_f32(), (phase * sign).to_f32(), (-omega * sign / 60.0).to_f32(), (x * sign * RADIANS / 512.0).to_f32()])
-            bins[at].push([(1.0 - x * sign * RADIANS / width).to_f32(), (z * sign * RADIANS / width).to_f32(), slot, 0.0])
+            bins[at].push([height.to_f32(), (phase * sign).to_f32(), (-omega * sign / 60.0).to_f32(), (x * sign * RADIANS / SIDE.to_f64()).to_f32()])
+            bins[at].push([(1.0 - x * sign * RADIANS / width).to_f32(), (z * sign * RADIANS / width + gravity).to_f32(), slot, 0.0])
         }
     }
     let packed: Vec<[f32; 4]> = Vec.filled(64, [0.0; 4])
@@ -60,22 +62,8 @@ fn WindSeed.band(mut seed: WindSeed, width: f64, small: bool, speed: f64, bearin
     packed
 }
 
-priv fn fine_energy(k: f64) -> f64 {
-    let wind = 8.0f64
-    let fetch = 25000.0f64
-    let scaled = k * (TENSION / (EARTH_PULL * aion.core.shaders.water.DENSITY.to_f64())).sqrt()
-    let c = (EARTH_PULL * (1.0 + scaled * scaled) / k).sqrt()
-    let ratio = wind * 0.035 / 0.23
-    let high = 0.01 * (1.0 + (if ratio <= 1.0 { 1.0 } else { 3.0 }) * aion.core.libm.ln(ratio))
-    let peak = 22.0 * aion.core.libm.cbrt(EARTH_PULL * EARTH_PULL / (wind * fetch))
-    let cp = EARTH_PULL / peak
-    let inverse = wind / cp
-    let small = 0.003 * aion.core.libm.pow(inverse, 0.55) * cp / c * aion.core.libm.exp(-inverse / 10.0f64.sqrt() * ((k * EARTH_PULL).sqrt() / peak - 1.0))
-    small + (0.5 * high * 0.23 / c).max(0.0) * aion.core.libm.exp(-0.25 * (scaled - 1.0) * (scaled - 1.0))
-}
-
 priv fn ripples(mut field: Vec<[f32; 2]>, stride: u64) {
-    let width = SIDE.to_u64()
+    let width = DETAIL.to_u64()
     let step = 1u64
     while step < width {
         for j in 0..step {
@@ -98,21 +86,42 @@ priv fn ripples(mut field: Vec<[f32; 2]>, stride: u64) {
 
 priv fn frequency(k: f64) -> u64 { (k + 512.0).to_u64().reverse_bits() >> 55 }
 
+priv fn pores(x: u64, y: u64, sites: [[f32; 2]]) -> u8 {
+    let near = 10.0f32
+    let next = near
+    let u = (x % 16).to_f32() * 0.0625 + 1.0
+    let v = (y % 16).to_f32() * 0.0625 + 1.0
+    for j in 0u64..3 {
+        let row = 32 * ((y / 16 + j + 31) % 32)
+        for i in 0u64..3 {
+            let site = sites[row + (x / 16 + i + 31) % 32]
+            let dx = u - (site[0] + i.to_f32())
+            let dy = v - (site[1] + j.to_f32())
+            let d = dx * dx + dy * dy
+            if d < near {
+                next = near
+                near = d
+            } else { next = next.min(d) }
+        }
+    }
+    (255.0 * near / next).round().to_u8()
+}
+
 pub fn capillaries() -> Vec<u8> {
-    let width = SIDE.to_u64()
+    let width = DETAIL.to_u64()
     let field: Vec<[f32; 2]> = Vec.filled(width * width, [0.0; 2])
     let seed = WindSeed { next: 119 }
-    let start = RADIANS / 0.125
-    let step = aion.core.libm.ln(900.0 / start) / 320.0
+    let start = aion.core.engine.water.FINE
+    let step = aion.core.libm.ln(aion.core.engine.water.BAND_RATIO) / 320.0
     for i in 0..320 {
         let k = start * aion.core.libm.exp((i.to_f64() + seed.draw()) * step)
-        let a = (2.0 * fine_energy(k)).sqrt() * 0.5 / k
+        let a = 1.0 / k
         let angle = loop {
             let t = std.f64.PI * (seed.draw() - 0.5)
-            if seed.draw() <= (1.0 + 0.45 * aion.core.libm.cos(2.0 * t)) / 1.45 { break t + 0.45 }
+            if seed.draw() <= (1.0 + 0.45 * aion.core.libm.cos(2.0 * t)) / 1.45 { break t }
         }
-        let x = (k * aion.core.libm.sin(angle) * 0.768 / RADIANS).round()
-        let z = (k * aion.core.libm.cos(angle) * 0.768 / RADIANS).round()
+        let x = (k * aion.core.libm.sin(angle) * 1.536 / RADIANS).round()
+        let z = (k * aion.core.libm.cos(angle) * 1.536 / RADIANS).round()
         let (s, c) = aion.core.libm.sin_cos(RADIANS * seed.draw())
         for sign in [1.0f64, -1.0] {
             let at = frequency(x * sign) + width * frequency(z * sign)
@@ -127,10 +136,13 @@ pub fn capillaries() -> Vec<u8> {
     let norm = (field.len().to_f64() / sum).sqrt().to_f32()
     let bytes: Vec<u8> = []
     bytes.reserve(field.len() * 4)
-    for v in field {
-        for x in v { bytes.push((128.0 + x * norm * 32.0).round().clamp(0.0, 255.0).to_u8()) }
-        bytes.push(0)
-        bytes.push(255)
+    let sites: Vec<[f32; 2]> = []
+    for _ in 0u64..1024 { sites.push([seed.draw().to_f32(), seed.draw().to_f32()]) }
+    for i in 0..field.len() {
+        for x in field[i] { bytes.push((128.0 + x * norm * 32.0).round().clamp(0.0, 255.0).to_u8()) }
+        bytes.push(pores(i % width, i / width, sites))
+        let v = field[i]
+        bytes.push(((v[0] * v[0] + v[1] * v[1]) * norm * norm * 16.0).round().min(255.0).to_u8())
     }
     bytes
 }

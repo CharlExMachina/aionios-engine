@@ -1,0 +1,209 @@
+namespace aion.graphics
+
+struct Programs {
+    priv passes: Vec<Contribution> = []
+    priv effects: Vec<(u64, aion.graphics.features.Program)> = []
+}
+
+priv struct Filter {
+    priv point: bool
+    priv start: u32
+    priv rows: u32
+    priv paints: Vec<PipelineId> = []
+    priv output: u64 = 0
+}
+
+priv struct Finish {
+    priv original: u32
+    priv plain: Vec<PipelineId> = []
+    priv fused: Vec<PipelineId> = []
+}
+
+struct Directions {
+    priv passes: Vec<Sequence> = []
+    priv stages: Vec<u32> = []
+    priv filters: Vec<Option<Filter>> = []
+    priv order: Vec<u64> = []
+    priv finishes: Vec<Finish> = []
+}
+
+struct Showing {
+    priv requested: Vec<Option<Commands>> = []
+    priv routes: Vec<Directions> = []
+    priv values: Vec<[f32; 4]> = []
+    priv enabled: Vec<bool> = []
+    priv fused: bool = false
+}
+
+priv fn program(key: str) -> aion.graphics.features.Program fails { aion.core.Error } {
+    let .Some(shader) = aion.graphics.features.program(key) else {
+        fail aion.core.Error { reason: "Put `$key` in the game's shader folder and rebuild" }
+    }
+    shader
+}
+
+pub fn Assets.create_effect<T: Effect>(mut s: Assets) fails { aion.core.Error } {
+    let shader = program(Effect.effect<T>())?
+    let slot = Effect.slot<T>()
+    if s.programs.items[0].effects.any({ e => e.0 == slot }) { fail aion.core.Error { reason: "${shader.source} Create `${shader.name}` once for these assets" } }
+    s.programs.items[0].effects.push((slot, shader))
+}
+
+pub fn World.draw_effect<T: Effect>(mut w: World, values: T) {
+    if !aion.graphics.features.PASSES { return }
+    let slot = Effect.slot<T>()
+    if !w.showing.items[0].enable(slot, values) { w.refuse("Create the effect with `assets.create_effect<${Effect.effect<T>()}>()` before drawing it") }
+}
+
+fn Showing.enable<T: Effect>(mut s: Showing, slot: u64, values: T) -> bool {
+    let .Some(f) = s.routes[0].filters[slot] else { return false }
+    s.enabled[slot] = true
+    let start = f.start.to_u64()
+    if f.point {
+        s.values[start][0] = 1.0
+        s.fused = true
+        start += 1
+    }
+    Effect.pack(values, mut s.values[start..start + f.rows.to_u64()])
+    true
+}
+
+priv fn Assembly.filter(mut a: Assembly, p: aion.graphics.features.Program, mut inputs: Vec<TargetId>, mut targets: Vec<aion.core.render.Target>, mut paints: Vec<aion.core.render.Pipeline>, mut next: u32) -> Filter {
+    let f = Filter { point: p.point, start: p.start, rows: p.rows }
+    if p.point { return f }
+    let output = register_target(mut targets, color(.Screen))
+    let pass = a.fullscreen(.BeforeDisplay, p.name, output)
+    f.start = next
+    next += p.rows
+    for input in inputs {
+        let blocks: Vec<aion.core.render.UniformBinding> = if p.rows > 0 { [rows("effects", 1, p.rows)] } else { [] }
+        let paint = aion.core.render.Pipeline {
+            pass: pass.index
+            shader_namespace: p.space.clone()
+            vertex: "aion.graphics.light.sheet_vertex"
+            fragment: p.name.clone()
+            textures: [read("picture", 0, input.index)]
+            uniforms: blocks
+        }
+        f.paints.push(register_pipeline(mut paints, move paint))
+    }
+    f.output = inputs.len()
+    inputs.push(output)
+    f
+}
+
+fn Assembly.fullscreen(mut a: Assembly, place: aion.core.render.PassPlace, name: str, target: TargetId) -> PassId {
+    a.insert(place, aion.core.render.Pass { name: name.clone(), target: .RenderTarget(target.index), clear: [0.0; 4], skip_if_empty: true, engine: aion.core.engine.PassHints { overwrites_target: true } })
+}
+
+priv fn Directions.displays(mut r: Directions, inputs: Vec<TargetId>, mut paints: Vec<aion.core.render.Pipeline>, point: bool) {
+    for i in 0..paints.len() {
+        if paints[i].display.is_some() { r.finishes.push(Finish { original: i.to_u32() }) }
+    }
+    for i in 0..inputs.len() {
+        for fuse in [false, true] {
+            if fuse && !point { continue }
+            for screen in mut r.finishes {
+                if !fuse && i == 0 { screen.plain.push(PipelineId { index: screen.original }); continue }
+                let paint = paints[screen.original].clone()
+                if fuse {
+                    paint.fragment = "fused_${paint.fragment}"
+                    let blocks: Vec<aion.core.render.UniformBinding> = [rows("effects", 1, aion.graphics.features.EFFECT_ROWS)]
+                    blocks.append_move(std.mem.take(mut paint.uniforms))
+                    paint.uniforms = blocks
+                }
+                for layer in mut paint.textures { if layer.name == "picture" { layer.from = .RenderTarget(inputs[i].index) } }
+                let id = register_pipeline(mut paints, move paint)
+                if fuse { screen.fused.push(id) } else { screen.plain.push(id) }
+            }
+            if !fuse && i == 0 { continue }
+            for screen in r.finishes {
+                let id = if fuse { screen.fused[i] } else { screen.plain[i] }
+                if paints[id.index].fallback_pipeline is .Some(fallback) {
+                    for other in r.finishes {
+                        if other.original == fallback { paints[id.index].fallback_pipeline = .Some(if fuse { other.fused[i].index } else { other.plain[i].index }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Showing.plan(mut s: Showing, move r: Directions, book: Programs, mut a: Assembly, mut targets: Vec<aion.core.render.Target>, mut paints: Vec<aion.core.render.Pipeline>) {
+    let inputs: Vec<TargetId> = [a.display()]
+    let next = aion.graphics.features.EFFECT_ROWS
+    r.filters = Vec.filled(aion.graphics.features.EFFECT_COUNT, .None)
+    for (slot, p) in book.effects {
+        r.filters[slot] = .Some(a.filter(p, mut inputs, mut targets, mut paints, mut next))
+        r.order.push(slot)
+    }
+    if !book.effects.is_empty() { r.displays(inputs, mut paints, book.effects.any({ p => p.1.point })) }
+    if s.routes.is_empty() {
+        s.requested = Vec.filled(book.passes.len(), .None)
+        s.values = Vec.filled(next.to_u64(), [0.0; 4])
+        s.enabled = Vec.filled(aion.graphics.features.EFFECT_COUNT, false)
+    }
+    s.routes.push(r)
+}
+
+fn Showing.display(mut s: Showing, temporal: bool, mut out: aion.core.Frame) {
+    let r = s.routes[if temporal { 1u64 } else { 0 }]
+    let last = out.engine.draws.len() - 1
+    let draw = out.engine.draws[last]
+    out.engine.draws.truncate(last)
+    let first = out.engine.launches.len()
+    for i in 0..s.requested.len() {
+        if s.requested[i] is .Some(commands) {
+            r.passes[i].draw(commands, mut out)
+            s.requested[i] = .None
+        }
+    }
+    for i in last..out.engine.draws.len() {
+        let at = r.stages[out.engine.draws[i].paint]
+        let k = i
+        while k > 0 && at < r.stages[out.engine.draws[k - 1].paint] {
+            out.engine.draws.swap(k, k - 1)
+            k -= 1
+        }
+    }
+    if out.engine.launches.len() != first {
+        for i in first..out.engine.launches.len() {
+            let k = i
+            while k > 0 && out.engine.launches[k].kernel < out.engine.launches[k - 1].kernel {
+                out.engine.launches.swap(k, k - 1)
+                k -= 1
+            }
+        }
+    }
+    let input: u64 = 0
+    for i in r.order {
+        if !s.enabled[i] { continue }
+        s.enabled[i] = false
+        let .Some(f) = r.filters[i] else { continue }
+        if f.point { continue }
+        let paint = f.paints[input].index
+        let start = f.start.to_u64()
+        if f.rows == 0 { out.draw(paint, SHEET) }
+        else {
+            let block = out.write_uniforms(s.values[start..start + f.rows.to_u64()])
+            out.draw(paint, SHEET, uniforms: [block])
+        }
+        input = f.output
+    }
+    if !s.fused && input == 0 { out.engine.draws.push(draw); return }
+    for screen in r.finishes {
+        if screen.original != draw.paint { continue }
+        draw.paint = if s.fused { screen.fused[input].index } else { screen.plain[input].index }
+        break
+    }
+    if s.fused {
+        let at = out.engine.blocks.len()
+        let block = out.write_uniforms(s.values[..aion.graphics.features.EFFECT_ROWS.to_u64()])
+        out.engine.blocks.push(block)
+        for i in 0..draw.blocks.count { out.engine.blocks.push(out.engine.blocks[draw.blocks.start + i]) }
+        draw.blocks = aion.core.render.Span { start: at, count: draw.blocks.count + 1 }
+        for active in r.filters { if active is .Some(f) && f.point { s.values[f.start][0] = 0.0 } }
+        s.fused = false
+    }
+    out.engine.draws.push(draw)
+}

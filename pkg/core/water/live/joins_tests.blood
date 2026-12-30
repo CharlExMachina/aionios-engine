@@ -18,21 +18,24 @@ priv fn tide() -> Rings {
     water
 }
 
-priv fn Rings.parallel(mut s: Rings) needs { std.tasks.Tasks } {
-    s.advance(std.tasks.Tasks.width(),
-        { step, ring, rows, mut work =>
-            std.tasks.par_for_chunks_mut(mut work[..rows.len], 8) { part, mut data =>
-                step.band(ring, rows, part * 8, mut data)
-            }
-        },
-        { job, field, holes, mut out =>
-            std.tasks.par_for_chunks_mut(mut out[0..], job.size()) { n, mut rows =>
-                job.chunk(field, holes, n, mut rows)
-            }
-        },
-        { mut levels, tick =>
-            std.tasks.par_for_chunks_mut(mut levels, 1) { _, mut part => drift_levels(mut part, tick) }
-        })
+priv fn Rings.parallel(mut s: Rings, hz: aion.core.Hertz = 30) needs { std.tasks.Tasks } {
+    s.advance_at(hz, pooled)
+}
+
+pub fn pooled(mut levels: [Vec<Patch>], part: Interval) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut levels, 1) { _, mut group =>
+        part.run(mut group, std.tasks.Tasks.width(),
+            { step, ring, rows, mut work =>
+                std.tasks.par_for_chunks_mut(mut work[..rows.len], 8) { index, mut data =>
+                    step.band(ring, rows, index * 8, mut data)
+                }
+            },
+            { job, field, holes, mut out =>
+                std.tasks.par_for_chunks_mut(mut out[0..], job.size()) { n, mut rows =>
+                    job.chunk(field, holes, n, mut rows)
+                }
+            })
+    }
 }
 
 priv fn travel(mut water: Rings) needs { std.tasks.Tasks } {
@@ -44,13 +47,48 @@ priv fn travel(mut water: Rings) needs { std.tasks.Tasks } {
     water.parallel()
 }
 
-test "a pulse crossing two moving joins keeps every volume quantum for an hour" {
+test "a pulse returns across both moving joins without losing a quantum on restore" {
     provide { std.tasks.PoolTasks } {
         let water = tide()
         let initial = water.volume()
-        for second in 0..3600 {
-            if second == 1803 {
+        let reference = tide()
+        for _ in 0..30 { reference.step() }
+        let rates: [aion.core.Hertz; 5] = [50, 60, 72, 90, 144]
+        for hz in rates {
+            let scheduled = tide()
+            for tick in 0..hz.to_u64() {
+                scheduled.parallel(hz)
+                if hz.to_u64() != 60 || tick != 2 { continue }
+                let base = aion.core.WaterPoint {
+                    level: aion.core.Fx.ZERO, normal: aion.core.Vec3.ZERO, flow: aion.core.Vec3.ZERO, edge: aion.core.Fx.ONE
+                }
+                let (before, wet) = scheduled.point(0.25, 0.25, base)
+                let p: view Patch = scheduled.levels[2][0]
+                let k = p.ring.grid.row(p.cells.y + 2) + p.cells.x + 64
+                let first = p.prior.surface[k]
+                let last = p.ring.now.surface[k]
+                assert wet && first != last
+                assert before.level == aion.core.Fx.new(((first + last) * 0.5).to_f64())
+                let bytes: buf<u8> = std.buf.new()
+                scheduled.checkpoint(mut bytes)
+                let reader = aion.core.engine.sim.reader(bytes.view_of())
+                let restored = tide()
+                assert (try restored.restore(bytes.view_of(), mut reader)) is .Ok
+                let (after, visible) = restored.point(0.25, 0.25, base)
+                assert visible && before == after
+                scheduled = move restored
+            }
+            assert scheduled.tick == reference.tick && scheduled.phase == 0
+            assert scheduled.volume() == initial
+            for level in 0..scheduled.levels.len() {
+                assert scheduled.levels[level][0].ring.summary.digest == reference.levels[level][0].ring.summary.digest
+            }
+        }
+        for second in 0..48 {
+            if second == 24 {
                 travel(mut water)
+                water.add_energy(16.0)
+                assert water.unit > 1 && water.volume() == initial
                 let bytes: buf<u8> = std.buf.new()
                 water.checkpoint(mut bytes)
                 let reader = aion.core.engine.sim.reader(bytes.view_of())
@@ -70,6 +108,63 @@ test "a pulse crossing two moving joins keeps every volume quantum for an hour" 
             }
             for _ in 0..30 { travel(mut water) }
             assert water.volume() == initial
+        }
+    }
+}
+
+fn Rings.check_pressure(mut grid: Rings) {
+    passage()
+    let p = std.mem.take(mut grid.levels[1])
+    let g = p[0].ring.grid
+    let axis = Axis.new(g)
+    for h in mut axis.slope { h = 1.0 }
+    let bands = p[0].waves
+    let extent = Rectangle { x: 0, y: 0, width: g.width, height: g.height }
+    bands.filter(g, mut p[0].ring.filter, mut axis, extent, [], 1, whole)
+    let row = g.row(g.height / 2)
+    for k in row..row + g.width { assert (axis.force[k] - axis.force[row]).abs() < 0.0001 }
+}
+
+priv fn Rings.discharge(sea: Rings, first_kick: bool = false) -> f64 {
+    let discharge = 0.0f64
+    for level in sea.levels {
+        let p: view Patch = level[0]
+        let c = p.cells
+        let period = if first_kick { sea.levels[0][0].period.to_f64() / p.period.to_f64() } else { 1.0 }
+        let area = p.ring.cell.to_f64() * p.ring.cell.to_f64()
+        for y in c.y..c.y + c.height {
+            let row = p.ring.grid.row(y)
+            for x in c.x.saturating_sub(1)..c.x + c.width {
+                if !owns_face(p.holes, x, y, true) { continue }
+                let shared = c.x > 0 && (x + 1 == c.x || x + 1 == c.x + c.width)
+                let weight = if shared { 1.5f64 } else { 1.0 }
+                discharge += p.ring.now.qx[row + x].to_f64() * area * weight * period
+            }
+        }
+    }
+    discharge
+}
+
+priv fn passage() {
+    for speed in [0.0f32, 1.0] {
+        let sea = Rings.new(128, 1, 2, 8.0)
+        sea.refine(0, 0, 32, 0, 128, 2, 8.0)
+        for level in mut sea.levels {
+            for u in mut level[0].ring.now.u { u = speed }
+        }
+        sea.start()
+        for _ in 0..900 { sea.step() }
+        let target = speed.to_f64() / (1.0 + 30.0 * G.to_f64() * 0.012 * 0.012 * speed.to_f64() / 16.0)
+        assert (sea.discharge() / 1024.0 - target).abs() < 0.00005
+        if speed == 0.0 {
+            let c = sea.levels[1][0].cells
+            let g = sea.levels[1][0].ring.grid
+            for y in 0..c.height {
+                sea.levels[1][0].ring.now.surface[g.row(y) + c.x + c.width - 1] = 0.01
+            }
+            sea.start()
+            sea.step()
+            assert sea.discharge(true).abs() < 0.0002
         }
     }
 }

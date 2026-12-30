@@ -15,7 +15,29 @@ pub trait Filmed<X> {
     fn step(mut f: Self, stage: X) fails { aion.core.Error };
 }
 
+@derive(Copy)
+pub enum Operation { Step, Record }
+
+@derive(Copy)
+pub struct Interval {
+    pub first: u64
+    pub last: u64
+    pub passes: u64
+    pub allocations: bool = false
+    pub baseline: bool = false
+}
+
+@inline(never)
+priv fn rule_window<G: aion.core.Game<S, C, E>, S: std.Clone + std.Storable, C, E: std.Storable>(
+    mut live: aion.core.replay.Runtime<G, S, E>, commands: [C], mut spare: Vec<E>,
+    advance: (mut aion.core.Water, aion.core.Hertz) -> (),
+) fails { aion.core.Halt } {
+    live.step_copy(commands, mut spare, advance)?
+    let _ = live.tick().black_box()
+}
+
 pub trait Archive<X, F> {
+    fn repeat(c: Self, at: u64, bytes: [u8], interval: Interval, advance: (mut aion.core.Water, aion.core.Hertz) -> (), counters: () -> std.perf.HwSample, log: (Operation, Cost, std.perf.HwSample) -> ()) fails { aion.core.Error };
     fn film(c: Self, at: u64, stage: X, bytes: [u8]) -> F from {} fails { aion.core.Error };
     fn seek(c: Self, at: u64, stage: X, bytes: [u8], tick: u64) -> Sought from {} fails { aion.core.Error };
 }
@@ -87,6 +109,41 @@ impl<X: aion.core.Stage<G, S, P, B>, G: aion.core.Game<S, C, E> + std.Clone + st
         let play: aion.core.replay.Playback<G, S, E> = recording.seek(cloned(entry.scene), recording.start()) catch { problem => fail core(problem) }
         let shown: P = aion.core.Stage.create_presenter(stage, entry.scene, play.runtime().state())?
         FilmRun { recording, play, presenter: shown, cues: [], notes: std.Default.default() }
+    }
+    fn repeat(c: Self, at: u64, bytes: [u8], interval: Interval, advance: (mut aion.core.Water, aion.core.Hertz) -> (), counters: () -> std.perf.HwSample, log: (Operation, Cost, std.perf.HwSample) -> ()) fails { aion.core.Error } {
+        let scene: view aion.core.Scene<G> = c.scenes.catalog.entries[at].scene
+        let recording = decoded<G, S, C, E>(scene, bytes)?
+        require(interval.first > recording.start() && interval.first <= interval.last && interval.last <= recording.end(), "tick range outside recording")?
+        let before = interval.first - 1
+        let saved: aion.core.replay.Playback<G, S, E> = recording.seek(cloned(scene), before) catch { problem => fail core(problem) }
+        let fields = aion.core.Game.waters<G>()
+        let spare: Vec<E> = []
+        let anchor = aion.core.engine.sim.checkpoint<S>(saved.runtime().state(), fields)
+        let checkpoints = recording.checkpoints()
+        for _ in 0..interval.passes {
+            let live: aion.core.replay.Runtime<G, S, E> = aion.core.replay.Runtime.from_checkpoint(cloned(scene), before, cloned<S>(saved.runtime().state()))
+            let history: aion.core.engine.sim.Recorder<S, C> = aion.core.engine.sim.Recorder.resume(
+                scene.identity(), before, saved.digest(), anchor.view_of(), MOST_COMMANDS,
+            ) catch { problem => fail core(problem) }
+            for tick in interval.first..=interval.last {
+                let commands = recording.tape().at(tick - recording.start())
+                if interval.baseline { continue }
+                let start = counters()
+                let before_step = Cost.now()
+                let moved = try rule_window(mut live, commands, mut spare, advance)
+                let work = Cost.now().since(before_step)
+                log(.Step, work, counters().diff(start))
+                if moved is .Err(halt) { fail refuse(halt.reason) }
+                if interval.allocations { continue }
+                history.save_next(checkpoints.contains(tick))
+                let saved_counts = counters()
+                let before_record = Cost.now()
+                history.observe(commands, live.state(), live.events(), fields)
+                let recorded = Cost.now().since(before_record)
+                log(.Record, recorded, counters().diff(saved_counts))
+                require(recording.digest(tick) == .Some(history.digest()), "replay diverged at tick $tick")?
+            }
+        }
     }
     fn seek(c: Self, at: u64, _stage: X, bytes: [u8], tick: u64) -> Sought fails { aion.core.Error } {
         let entry: view SceneEntry<G> = c.scenes.catalog.entries[at]

@@ -44,6 +44,7 @@ fn sized(mut gpu: aion.gpu.metal.Gpu, size: (u32, u32), samples: u32) -> Canvas 
 
 fn Output.open(mut window: aion.gpu.mac.Window, mut gpu: aion.gpu.metal.Gpu, hdr: bool, edges: aion.core.engine.present.EdgeWish) -> Output needs { Playing } fails { aion.gpu.metal.Error } {
     let (output, size) = window.configure(mut gpu, hdr)?
+    Gauge.mark("configure layer")
     let pass = gpu.present_pass(output.format(), output.signal(), .Premultiplied)?
     let smoothing = edges.settle(gpu.sample_counts(), .None, false)
     Output { pass, lit: Vec.new_linear(), canvas: Vec.new_linear(), smoother: Vec.new_linear(), size, answer: output.report(), smoothing }
@@ -89,6 +90,7 @@ fn SceneWindow.open(
     size: (u32, u32),
     wishes: aion.core.Options,
 ) -> SceneWindow needs { Playing, aion.core.engine.build.Kind, std.sys.Env } fails { aion.core.Error } {
+    Gauge.mark("before window")
     let window = aion.gpu.mac.Window.open(aion.core.engine.build.Kind.title(title), size.0.to_f64(), size.1.to_f64()) catch { problem =>
         fail aion.core.Error { reason: problem.message() }
     }
@@ -98,11 +100,15 @@ fn SceneWindow.open(
         let player = window.player(app_id)?
         errdefer player.release(mut window)
         let hdr = offers_hdr && player.word(aion.desktop.screen.BRIGHT) != .Some(aion.desktop.screen.OFF)
-        let gpu = aion.gpu.metal.Gpu.open()?
+        Gauge.mark("window")
+        let gpu = aion.gpu.metal.Gpu.observed({ step => Gauge.mark(step) })?
         errdefer gpu.close()
+        if Gauge.tracing_memory() { calibrate(mut gpu)? }
         let output = Output.open(mut window, mut gpu, hdr, edges)?
         errdefer output.release()
         gpu.flush()
+        if Gauge.tracing_memory() { gpu.finish()? }
+        Gauge.mark("presentation pass")
         SceneWindow {
             player
             window
@@ -123,10 +129,24 @@ fn SceneWindow.open(
 fn SceneWindow.close(move live: SceneWindow) needs { Playing } {
     let SceneWindow { window, player, gpu, output, scene, .. } = live
     player.release(mut window)
+    if Gauge.tracing_memory() {
+        gpu.finish() catch { problem => aion.gpu.metal.Warnings.tell(problem.text) }
+        Gauge.mark("drain frames")
+        for i in 0..scene.len_linear() { scene[i].release_measured(mut gpu) }
+    }
     scene.drain_with() { move resources => resources.release() }
+    if Gauge.tracing_memory() {
+        gpu.settle()
+        Gauge.mark("release scene")
+    }
     output.release()
-    gpu.close()
+    if Gauge.tracing_memory() {
+        gpu.settle()
+        Gauge.mark("release output")
+    }
+    gpu.close_observed({ step => Gauge.mark(step) })
     window.close()
+    Gauge.mark("release window")
 }
 
 fn SceneWindow.clear(mut live: SceneWindow) needs { aion.gpu.metal.Live } {
@@ -145,9 +165,11 @@ fn SceneWindow.prepare(
         let edges = live.edges
         let _ = live.wish(edges)?
         let _ = live.output.fit(mut live.gpu)?
+        Gauge.mark("output targets")
         live.furnish(aion.core.engine.drawn_with(assets, live.output.smoothing.taken), ready)?
         live.face()?
-        live.scene[0].stock.forge.start(live.gpu)?
+        if Gauge.tracing_memory() { live.scene[0].stock.forge.measured(live.gpu)? }
+        else { live.scene[0].stock.forge.start(live.gpu)? }
     } catch {
         aion.gpu.metal.Error { text, full } => {
             live.full = full
@@ -164,7 +186,9 @@ fn SceneWindow.furnish(
 ) needs { aion.core.engine.build.Kind, Playing } fails { aion.gpu.metal.Error, aion.core.Error } {
     let resources = SceneResources.new(mut live.gpu, assets, ready, false)?
     errdefer resources.release()
+    Gauge.mark("assets and uploads")
     resources.wear(mut live.gpu, assets, live.output.canvas[0], true)?
+    Gauge.mark("scene targets and bindings")
     live.scene.push_linear(resources)
 }
 
@@ -356,6 +380,7 @@ fn SceneWindow.present(
         }
         if live.output.fit(mut live.gpu)? { live.face()? }
         live.scene[0].fit_look(mut live.gpu, live.output.size)?
+        if Gauge.tracing_memory() && frame.tick <= 1 { Gauge.mark("fit scene targets") }
         live.scene[0].heat(live.gpu, frame)?
         for i in 0..live.output.smoother.len_linear() { live.output.smoother[i].heat(live.gpu)? }
         let .Some(id) = live.player.begin(mut live.window, mut live.gpu) else { return false }
@@ -365,6 +390,15 @@ fn SceneWindow.present(
         fail told(problem)
     } }
     live.finish(frame, mut trace)?
+    if Gauge.tracing_memory() {
+        let scene: view SceneResources = live.scene[0]
+        let (number, used) = Gauge.drawn(scene, frame)
+        if number <= 3 || number % 100 == 0 {
+            let bytes = aion.desktop.screen.Memory {}
+            live.measure_memory(mut bytes)
+            Gauge.mark("frame $number, $used/${scene.stock.forge.count()} render slots in scene draws, ${bytes.acceleration} ray bytes, ${live.gpu.command_bytes()} command bytes, ${bytes.targets} target bytes")
+        }
+    }
     true
 }
 
@@ -380,6 +414,7 @@ fn SceneWindow.finish(mut live: SceneWindow, frame: aion.core.Frame, mut trace: 
         let next = live.player.image(mut live.window, mut live.gpu)?
         if Gauge.statistics() { trace.end(.Image) }
         let .Some((canvas, id, drawn)) = move next else { return }
+        if Gauge.tracing_memory() && frame.tick <= 1 { Gauge.mark("acquire drawable") }
         if Gauge.statistics() { trace.begin(.Display) }
         let encoder = {
             errdefer live.window.put_back(canvas)
@@ -412,6 +447,7 @@ fn SceneWindow.draw(
         aion.core.Error { reason } => fail aion.gpu.metal.Error { text: reason },
         _ => ?,
     }
+    if Gauge.tracing_memory() && frame.tick <= 1 { Gauge.mark("write frame targets and buffers") }
     if Gauge.statistics() { trace.end(.Upload) }
     if Gauge.statistics() { trace.begin(.Encoding) }
     if !live.scene[0].waits(frame) { live.output.canvas[0].stretch(mut live.gpu)? }
@@ -435,7 +471,9 @@ fn SceneWindow.draw(
     if frame.engine.measuring { live.vertex_barriers = encoder.vertex_barriers() }
     if Gauge.statistics() { trace.end(.Encoding) }
     if Gauge.statistics() { trace.begin(.Submit) }
+    if Gauge.tracing_memory() && frame.tick <= 1 { Gauge.mark("encode scene") }
     let scene = live.gpu.submit(encoder)?
+    if Gauge.tracing_memory() && frame.tick <= 1 { Gauge.mark("submit scene") }
     if Gauge.statistics() { trace.end(.Submit) }
     cut ?? scene
 }

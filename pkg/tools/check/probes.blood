@@ -1,6 +1,8 @@
 namespace aion.tools.check
 
-priv const LOOKUP: str = """
+priv const CREATE: str = RAY_EXCEPTION[0]
+
+priv const NAMED: str = """
 namespace probe
 @repr(transparent) @derive(Copy)
 pub struct Device { priv raw: u64 }
@@ -10,17 +12,13 @@ pub struct CreateInfo {
     size: u64, kind: u32, address: u64
 }
 pub extern service Api {
-    @available("vkGetDeviceProcAddr") fn has(d: Device) -> bool = "vkCreateAccelerationStructureKHR";
     @resolve("vkGetDeviceProcAddr") fn create(d: Device, info: CreateInfo, allocator: u64, mut out: u64) -> i32 = "vkCreateAccelerationStructureKHR";
 }
-pub fn probe(d: Device, info: CreateInfo, mut out: u64) -> Option<i32> needs { Api } {
-    if !Api.has(d) { return .None }
-    .Some(Api.create(d, info, 0, mut out))
-}
+pub fn probe(d: Device, info: CreateInfo, mut out: u64) -> i32 needs { Api } { Api.create(d, info, 0, mut out) }
 """
 
 priv const TYPED: str = """
-namespace probe
+namespace probe.typed
 @repr(transparent) @derive(Copy)
 pub struct Device { priv raw: u64 }
 pub extern service Api {
@@ -30,34 +28,38 @@ pub fn probe(d: Device, info: u64) -> u64 needs { Api } {
     let address = Api.lookup(d, c"vkGetAccelerationStructureDeviceAddressKHR")
     address(d, info)
 }
+pub fn known(d: Device, info: u64) -> u64 needs { Api } {
+    let address = Api.lookup(d, c"vkGetAccelerationStructureDeviceAddressKHR")
+    address.raw() + info
+}
 """
 
-priv fn probe(root: str, symbols: str, source: str, expected: str, action: str, mut out: Vec<Finding>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.write_text("$root/probe/package.blood", "Package { name: \"probe\", ffi: Ffi { symbols: [$symbols] } }")?
-    std.sys.write_text("$root/probe/main.blood", source)?
-    let command = std.sys.command("blood")
-    command.args = ["check", "--db", "$root/db", "--json"]
-    command.cwd = root.clone()
-    let result = std.sys.run_bytes(command, 0)?
-    if result.status == .Code(0) {
-        if expected != "" { out.push(ray(RAY_C, action)) }
-    } else if expected == "" || result.status != .Code(1) || !holds(result.stdout, expected) {
-        let reason = if expected == "" { "The Blood control must compile" } else { "The Blood probe must be refused for $expected" }
-        out.push(ray(RAY_C, "$reason. ${std.text.from_utf8_lossy(result.stderr)}${std.text.from_utf8_lossy(result.stdout)}"))
-    }
+@derive(std.Json)
+priv struct Verdict { diagnostics: Vec<str> }
+
+priv fn named_route(root: str) -> Option<Finding> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    probe(root, "\"@resolve:vkGetDeviceProcAddr\", \"$CREATE\"", [("named", NAMED)], "[load] rejected unbound_name: resolve", "Blood now calls a device command by name. Do that for the four device commands, keep only the command buffer call in C and recheck it")?
 }
 
-priv fn probes(mut out: Vec<Finding>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let temp = std.r#test.TempDir.with_prefix("aion-vk")?
-    defer temp.close()?
-    let root = temp.path()
-    std.sys.Fs.make_dir_all("$root/probe")?
-    std.sys.write_text("$root/workspace.blood", "Workspace { members: [\"probe\"], toolchain: \"$SKILL_VERSION\" }")?
-    let symbols = "\"@resolve:vkGetDeviceProcAddr\", \"vkCreateAccelerationStructureKHR\""
-    let control = LOOKUP.replace("@available(\"vkGetDeviceProcAddr\") ", "").replace("@resolve(\"vkGetDeviceProcAddr\") ", "").replace("bool = \"vkCreateAccelerationStructureKHR\"", "bool = \"has\"")
-    probe(root, symbols.replace("@resolve:vkGetDeviceProcAddr", "has"), control, "", "", mut out)?
-    probe(root, symbols, LOOKUP, "unbound_name: available", "Use named imports for the four device commands, keep only the command buffer call in C and recheck it", mut out)?
-    let typed = "\"vkGetDeviceProcAddr\""
-    probe(root, typed, TYPED.replace("address(d, info)", "address.raw() + info"), "", "", mut out)?
-    probe(root, typed, TYPED, "unsupported closure:", "Use typed CFn calls and remove the C file", mut out)?
+priv fn typed_route(root: str) -> Option<Finding> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let control = NAMED.replace("@resolve(\"vkGetDeviceProcAddr\") ", "")
+    probe(root, "\"vkGetDeviceProcAddr\", \"$CREATE\"", [("named", control), ("typed", TYPED)], "[check] unsupported closure:", "Blood now calls a typed C address. Do that and remove the C file")?
+}
+
+priv fn probe(root: str, symbols: str, sources: [(str, str)], refusal: str, action: str) -> Option<Finding> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all("$root/probe")?
+        std.sys.write_text("$root/workspace.blood", "Workspace { members: [\"probe\"], toolchain: \"$SKILL_VERSION\" }")?
+        std.sys.write_text("$root/probe/package.blood", "Package { name: \"probe\", ffi: Ffi { symbols: [$symbols] } }")?
+        for (name, source) in sources { std.sys.write_text("$root/probe/$name.blood", source)? }
+        let command = std.sys.command("blood")
+        command.args = ["check", "--db", "$root/db", "--json"]
+        command.cwd = root.clone()
+        let result = std.sys.run_bytes(command, 0)?
+        if result.status == .Code(0) { return .Some(ray(RAY_C, action)) }
+        let told = std.text.from_utf8_lossy(result.stdout)
+        let refused = (try std.json.decode<Verdict>(told)).unwrap_or(Verdict { diagnostics: [] }).diagnostics
+        if refused.len() == 1 && refused[0].starts_with(refusal) { return .None }
+        .Some(ray(RAY_C, "Blood must refuse the safe route with $refusal and nothing else. Recheck the route. ${std.text.from_utf8_lossy(result.stderr)}${std.text.join(refused, "\n")}"))
+    } catch { e => fail io("Blood ray probes", e) }
 }

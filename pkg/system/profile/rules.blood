@@ -1,0 +1,227 @@
+namespace aion.system.profile
+
+struct Rules {
+    take: str
+    tick: u64
+    last: u64
+    passes: u64
+    groups: u64
+    frame: bool
+}
+
+fn Rules.launch(r: Rules, project: aion.system.project.Project, binary: Option<str>, mode: str, passes: u64) -> std.sys.Command needs { std.sys.Process } fails { aion.system.project.Refused } {
+    let player = if binary is .Some(path) {
+        aion.system.project.Player { command: [std.path.join(project.root, path)] }
+    } else { project.player()? }
+    let command = player.launch(project.root, "profile-cpu")
+    command.stdout = .Capture
+    command.args.append_move([r.take.clone(), "--tick", "${r.tick}", "--through", "${r.last}", "--repeat", "$passes"])
+    if r.frame { command.args.push("--frame") }
+    if !mode.is_empty() { command.args.push(mode.clone()) }
+    command
+}
+
+fn executed(command: std.sys.Command) -> str needs { std.sys.Process } fails { aion.system.project.Refused } {
+    let result = std.sys.Process.run_status(command) catch { reason => fail refuse("cannot start ${command.program}. $reason") }
+    if result.status != .Code(0) {
+        fail refuse(aion.system.project.refusal(result.stdout) ?? "${command.program} failed (${aion.system.project.ended(result.status)})")
+    }
+    result.stdout
+}
+
+fn read_run(command: std.sys.Command) -> Processor needs { std.sys.Process } fails { aion.system.project.Refused } {
+    let text = executed(command)?
+    let data: Processor = aion.core.engine.json.decode(text) catch { bad => fail refuse("invalid processor replay. ${aion.core.engine.json.flaw(bad, text)}") }
+    if data.first == 0 || data.last < data.first || data.last - data.first >= 1_000_000 || data.passes == 0 || data.passes > 1_000_000 {
+        fail refuse("invalid processor interval")
+    }
+    data
+}
+
+fn launch_pair(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { aion.system.project.Refused } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(command, options) catch { problem => fail refuse("starting replay. $problem") }
+}
+
+priv fn ask(mut child: std.sys.IoChild) -> u64 fails { aion.system.project.Refused } {
+    let data = std.bytes.Bytes.new()
+    try {
+        child.write_all([1])?
+        while data.len() < 64 {
+            if child.read_stdout_some(mut data)? == 0 { fail refuse("replay stopped early") }
+            if data.view_of()[data.len() - 1] == '\n' { break }
+        }
+    } catch {
+        aion.system.project.Refused { reason } => fail refuse(reason)
+        problem => fail refuse("reading replay. $problem")
+    }
+    let text = std.text.from_utf8_lossy(data.view_of()).trim()
+    std.text.parse_u64(text) catch { _ => fail refuse("invalid replay time. $text") }
+}
+
+priv fn Rules.compare(r: Rules, project: aion.system.project.Project, full: Breakdown, other: Breakdown) -> Pairs
+    needs { std.sys.Process } fails { aion.system.project.Refused }
+{
+    let repeats = std.num.max(1, r.passes / r.groups / 8)
+    let a = launch_pair(r.launch(project, .Some(full.program.clone()), "--paired", repeats)?)?
+    defer std.sys.IoChild.abort(move a)
+    let b = launch_pair(r.launch(project, .Some(other.program.clone()), "--paired", repeats)?)?
+    defer std.sys.IoChild.abort(move b)
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..r.groups {
+        let times: Vec<u64> = []
+        for j in 0u64..8 {
+            let (changed, control) = aion.core.engine.inspect.replay(i, j)
+            times.push(if changed && !control { ask(mut b)? } else { ask(mut a)? })
+        }
+        groups.push(move times)
+    }
+    Pairs {
+        scene: full.scene.clone(), tick: r.tick, device: aion.system.project.system(), driver: "", backend: "cpu",
+        without: other.program.clone(), draws: [], groups,
+    }
+}
+
+@derive(std.Json)
+priv struct FunctionChange {
+    name: str
+    current_ns: f64
+    other_ns: f64
+    change_ns: f64
+    error_ns: f64
+}
+
+@derive(std.Json)
+priv struct Costs {
+    current: Breakdown
+    against: Option<Breakdown> = .None
+    changes: Vec<FunctionChange> = []
+    comparison: Option<Comparison> = .None
+    unresolved: Option<str> = .None
+    evidence: str
+}
+
+priv fn compare_functions(now: [Function], other: [Function]) -> Vec<FunctionChange> {
+    let changes: Vec<FunctionChange> = []
+    for f in now {
+        let (before, error) = (0.0f64, 0.0f64)
+        if other.find_index({ old => old.name == f.name }) is .Some(i) {
+            before = other[i].self_ns
+            error = other[i].error_ns
+        }
+        changes.push(FunctionChange {
+            name: f.name.clone(), current_ns: f.self_ns, other_ns: before, change_ns: f.self_ns - before,
+            error_ns: (error * error + f.error_ns * f.error_ns).sqrt(),
+        })
+    }
+    for f in other {
+        if !now.any({ current => current.name == f.name }) {
+            changes.push(FunctionChange { name: f.name.clone(), current_ns: 0.0, other_ns: f.self_ns, change_ns: -f.self_ns, error_ns: f.error_ns })
+        }
+    }
+    changes.sort_by({ a, b => std.Ord.cmp(b.change_ns.abs().to_u64(), a.change_ns.abs().to_u64()) })
+    changes
+}
+
+priv fn us(ns: f64) -> str { std.text.fmt_f64_fixed_ties_even(ns / 1000.0, 2) }
+priv fn share(percent: f64) -> str { std.text.fmt_f64_fixed_ties_even(percent, 1) }
+
+priv fn reading(value: Option<u64>, n: u64) -> str {
+    if value is .Some(total) { "${total / n}" } else { "—" }
+}
+
+priv fn Task.row(t: Task, n: u64) -> str {
+    let work = us(t.ns.to_f64() / n.to_f64())
+    let wait = us(t.wait.ns.to_f64() / n.to_f64())
+    let ipc = if t.cycles is .Some(cycles) && cycles > 0 && t.instructions is .Some(inst) {
+        std.text.fmt_f64_fixed_ties_even(inst.to_f64() / cycles.to_f64(), 2)
+    } else { "—" }
+    let misses = if t.cache_misses.is_some() || t.branch_misses.is_some() {
+        " · cache misses/tick ${reading(t.cache_misses, n)} · branch misses/tick ${reading(t.branch_misses, n)}"
+    } else { "" }
+    let cause = if t.wait.longest == 0 { "" } else { " · waited for ${t.wait.job} on ${t.wait.worker}" }
+    let top = if t.peak_ns == 0 { "" } else { " · peak ${us(t.peak_ns.to_f64())} µs at index ${t.peak_index}" }
+    "$work  $wait  ${reading(t.cycles, n)}  ${reading(t.instructions, n)}  $ipc  ${t.allocations / n}  ${t.bytes / n}  ${t.calls}  ${t.thread}  ${t.part}$top$cause$misses"
+}
+
+priv fn Function.row(f: Function) -> str {
+    "${us(f.self_ns)} ±${us(f.error_ns)}  ${share(f.percent)}%  ${f.samples}  ${f.name}"
+}
+
+priv fn Breakdown.table(b: Breakdown, mut lines: Vec<str>) {
+    let n = (b.through - b.tick + 1) * b.passes
+    lines.push("${b.scene} ticks ${b.tick}–${b.through} · ${b.passes} replays · ${b.program}")
+    if b.frame { lines.push("Frame preparation ${micros(b.step_ns)} µs per tick · 2560×1440") }
+    else { lines.push("Step ${micros(b.step_ns)} µs per tick · recording adds ${micros(b.recording_ns)} µs") }
+    if b.sample_passes != b.passes { lines.push("Sampling · ${b.sample_passes} replays") }
+    lines.push("Self µs ± approximate 95% sampling error  share  samples  function")
+    for i in 0..std.num.min(12, b.functions.len()) { lines.push(b.functions[i].row()) }
+    if b.functions.len() > 12 { lines.push("${b.functions.len() - 12} more functions in the evidence") }
+    lines.push(b.unexplained.row())
+    if b.unexplained.percent > 5.0 { lines.push("Profiler bug · more than 5% unexplained") }
+    if b.samples == 0 { lines.push("No samples in the selected interval. Check sampling access and repeat more ticks.") }
+    if b.sites.incomplete { lines.push("Allocation sites incomplete · Blood did not retain all sites") }
+    if !b.sites.rows.is_empty() {
+        lines.push("Allocations over selected ticks · count  bytes  caller  source")
+        for site in b.sites.rows { lines.push("${site.count}  ${site.bytes}  ${site.name}  ${site.source}") }
+    }
+    lines.push("Per tick · µs  wait µs  cycles  instructions  instructions/cycle  allocations  bytes | total calls  thread  phase")
+    for task in b.phases {
+        if !b.workers.is_empty() && task.part != "Recorder.observe" { continue }
+        lines.push(task.row(n))
+    }
+    if !b.workers.is_empty() {
+        lines.push("Workers · ${b.worker_passes} replays · wait includes child joins · longest wait names the job")
+        if b.slowest is .Some(s) {
+            lines.push("Slowest job · ${s.job} on ${s.thread} · ${us(s.measured_ns.to_f64())} µs · replayed self µs ± sampling error  share  samples  function")
+            for i in 0..std.num.min(5, s.functions.len()) { lines.push(s.functions[i].row()) }
+            lines.push(s.unexplained.row())
+            if s.unexplained.percent > 5.0 { lines.push("Profiler bug · more than 5% unexplained in the slowest job") }
+        }
+        for i in 0..std.num.min(12, b.workers.len()) { lines.push(b.workers[i].row((b.through - b.tick + 1) * b.worker_passes)) }
+        if b.workers.len() > 12 { lines.push("${b.workers.len() - 12} more worker rows in the evidence") }
+    }
+}
+
+priv fn Costs.text(c: Costs) -> str {
+    let lines: Vec<str> = []
+    c.current.table(mut lines)
+    if c.against is .Some(other) {
+        lines.push("Against ${other.program} · ${micros(other.step_ns)} µs · ${share(other.unexplained.percent)}% unexplained")
+        if other.profiler_bug { lines.push("Profiler bug · more than 5% unexplained in comparison build") }
+        if c.comparison is .Some(pair) { lines.push(pair.statistics("Paired current minus other")) }
+        if c.unresolved is .Some(why) { lines.push("Unresolved · $why") }
+        lines.push("Current µs  other µs  current minus other ± sampling error  function")
+        for i in 0..std.num.min(c.changes.len(), 8) {
+            let f = c.changes[i]
+            lines.push("${us(f.current_ns)}  ${us(f.other_ns)}  ${us(f.change_ns)} ±${us(f.error_ns)}  ${f.name}")
+        }
+    }
+    lines.push(c.evidence.clone())
+    std.text.join(lines, "\n")
+}
+
+fn Rules.answer(r: Rules, project: aion.system.project.Project, binary: Option<str>, against: Option<str>, explain: bool) -> aion.system.project.Answer
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { aion.system.project.Refused }
+{
+    let folder = std.path.join(std.path.join(project.root, FOLDER), stamp())
+    std.sys.Fs.make_dir_all(folder) catch { e => fail refuse("cannot create $e") }
+    let report = Costs { current: r.measure(project, binary, folder)?, evidence: std.path.join(folder, "cpu.json") }
+    if against is .Some(path) {
+        let other = r.measure(project, .Some(path.clone()), folder)?
+        if other.scene != report.current.scene { fail refuse("replays selected different scenes") }
+        let pair = r.compare(project, report.current, other)?
+        let evidence = std.path.join(folder, PAIRS)
+        std.sys.Fs.write_atomic(evidence, std.json.encode(pair)) catch { e => fail refuse("cannot save $e") }
+        match try pair.result(evidence) {
+            .Ok(result) => report.comparison = .Some(move result)
+            .Err(problem) => report.unresolved = .Some(problem.reason)
+        }
+        report.changes = compare_functions(report.current.functions, other.functions)
+        report.against = .Some(move other)
+    }
+    let answer = aion.system.project.Answer.of(true, report)?
+    std.sys.Fs.write_atomic(report.evidence, answer.text) catch { e => fail refuse("cannot save $e") }
+    if explain { return aion.system.project.Answer { ok: true, text: report.text() } }
+    answer
+}
