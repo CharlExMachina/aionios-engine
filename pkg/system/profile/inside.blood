@@ -28,6 +28,13 @@ pub struct Activity {
 }
 
 @derive(std.Json)
+pub struct Rerun {
+    pub name: str
+    pub ran: Vec<u64>
+    pub activity: Vec<Activity>
+}
+
+@derive(std.Json)
 pub struct ShaderPixels {
     pub rates: Vec<Activity> = []
     pub activity: Vec<Activity> = []
@@ -37,6 +44,7 @@ pub struct ShaderPixels {
     pub fragments: u64 = 0
     pub repeated: u64 = 0
     pub ran: Vec<u64>
+    pub reruns: Vec<Rerun> = []
     pub nonzero: Vec<u64>
 }
 
@@ -88,6 +96,8 @@ struct Charge {
     alone: Option<Comparison>
     shared_ns: Option<i64>
     with_steps: Vec<str>
+    also_changes: Vec<Silenced> = []
+    idle: bool = false
 }
 
 @derive(std.Json)
@@ -145,6 +155,46 @@ struct Attribution {
     unexplained_ns: i64
 }
 
+@derive(std.Json)
+struct Silenced {
+    part: str
+    from: u64
+    to: u64
+}
+
+priv fn ShaderPixels.silenced(p: ShaderPixels, cuts: [ShaderCut], at: u64, tree: [ShaderPart]) -> Vec<Silenced> {
+    let .Some(rerun) = p.reruns.find_index({ each => each.name == cuts[at].part.name }) else { return [] }
+    let after: view Vec<u64> = p.reruns[rerun].ran
+    let within = [cuts[at].part.name.clone()].to_vec()
+    let i = 0u64
+    while i < within.len() {
+        for node in tree { if node.name == within[i] { for call in node.calls { if !within.contains(call) { within.push(call.clone()) } } } }
+        i += 1
+    }
+    let out: Vec<Silenced> = []
+    for k in 0..after.len() {
+        let (from, to) = (p.ran[k], after[k])
+        if k == at || within.contains(cuts[k].part.name) || (from.to_i64() - to.to_i64()).abs().to_u64() * 100 <= from { continue }
+        out.push(Silenced { part: cuts[k].part.name.clone(), from, to })
+    }
+    out
+}
+
+priv fn ShaderPixels.steered(p: ShaderPixels, name: str) -> Option<Silenced> {
+    let .Some(rerun) = p.reruns.find_index({ each => each.name == name }) else { return .None }
+    let (out, most): (Option<Silenced>, f64) = (.None, 0.01)
+    for site in p.reruns[rerun].activity {
+        let .Some(k) = p.activity.find_index({ each => each.site == site.site }) else { continue }
+        let from = p.activity[k].count
+        let share = (from.to_f64() - site.count.to_f64()).abs() / (from + site.count + 1).to_f64()
+        if share > most {
+            most = share
+            out = .Some(Silenced { part: site.site.clone(), from, to: site.count })
+        }
+    }
+    out
+}
+
 priv fn interaction(a: Comparison, b: Comparison) -> Option<i64> {
     let bound = a.price.resolution_ns + b.price.resolution_ns
     if a.price.change.low_ns - b.price.change.high_ns > bound || b.price.change.low_ns - a.price.change.high_ns > bound {
@@ -198,10 +248,13 @@ fn Evidence.inside(e: Evidence, name: str, explain: bool) -> aion.system.project
     for trial in b.experiments {
         let part = trial.part
         let step: Option<Comparison> = try trial.step.comparison(path, 8)
-        if step is .Some(c) {
+        let steers: Option<Silenced> = if b.pixels is .Some(p) { p.steered(part.name) } else { .None }
+        if steers is .Some(s) {
+            text.push("${part.name} · decides what runs next, ${s.part} ${s.from} → ${s.to} without it, so no price · ${part.work}\n")
+        } else if step is .Some(c) {
             text.push("${part.name} · ${price(c)} saved, ${ms(total - c.price.change.median_ns)} implied ms, limit ${part.limits[0]}→${part.limits[1]} · ${part.work}\n")
         } else { text.push("${part.name} · insufficient stable samples\n") }
-        experiments.push(Charge { part: part.clone(), step, alone: .None, shared_ns: .None, with_steps: [] })
+        experiments.push(Charge { part: part.clone(), step, alone: .None, shared_ns: .None, with_steps: [], also_changes: if steers is .Some(s) { [s] } else { [] } })
     }
     let rows: Vec<(i64, str)> = []
     let sum = 0i64
@@ -227,7 +280,15 @@ fn Evidence.inside(e: Evidence, name: str, explain: bool) -> aion.system.project
         let paired: Option<Comparison> = try cut.step.comparison(path, 8)
         let overlap: Option<i64> = if index > 1 && paired is .Some(step) && alone is .Some(r) { interaction(r, step) } else { .None }
         let with_steps: Vec<str> = if overlap.is_some() { previous.clone() } else { [] }
-        steps.push(Charge { part: part.clone(), step: paired.clone(), alone: alone.clone(), shared_ns: overlap, with_steps })
+        let also_changes = if b.pixels is .Some(p) { p.silenced(b.cuts, index - 1, b.tree) } else { [] }
+        let costs = paired is .Some(c) && c.price.verdict != "unresolved" && c.price.change.median_ns > 0
+        let idle = costs && b.pixels is .Some(p) && index <= p.ran.len() && p.ran[index - 1] * 100 <= p.fragments
+        let stopped = std.text.join([each.part.clone() for each in also_changes if each.to == 0], ", ")
+        let changed = std.text.join(["${each.part} ${each.from} → ${each.to}" for each in also_changes if each.to > 0], ", ")
+        let remark = if stopped.is_empty() { "" } else { "\n      also stops ${stopped}" }
+        if !changed.is_empty() { remark.push("\n      changes how often these run: ${changed}") }
+        if idle { remark.push("\n      costs time in every invocation although almost none runs it") }
+        steps.push(Charge { part: part.clone(), step: paired.clone(), alone: alone.clone(), shared_ns: overlap, with_steps, also_changes, idle })
         previous.push(part.name.clone())
         let .Some(step) = paired else {
             incomplete = true
@@ -244,7 +305,7 @@ fn Evidence.inside(e: Evidence, name: str, explain: bool) -> aion.system.project
         let share = if total == 0 { "?" } else { "${(delta.to_f64() * 100.0 / total.to_f64()).round().to_i64()}%" }
         let source = if part.first == 0 { "" } else { "  ${part.file} ${part.first}–${part.last}" }
         let limit = if part.limits.len() == 2 { "${part.limits[0]}→${part.limits[1]}" } else { "—" }
-        rows.push((-delta, "${price(step)}  $share  $other  $activity  $limit  #$index ${part.name}$source  ${part.work}$shared"))
+        rows.push((-delta, "${price(step)}  $share  $other  $activity  $limit  #$index ${part.name}$source  ${part.work}$shared$remark"))
     }
     rows.sort_by_key({ row => row.0 })
     if whole.draws.is_empty() { text.push("Limits are maximum threads per compute group before and after each cut.\n") }
