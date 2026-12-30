@@ -11,6 +11,7 @@ pub const VOLUME_ROWS: u32 = 6
 priv const INK: f32 = 256.0
 priv const FINEST_LIGHT: f32 = 4096.0
 priv const DEEPEST: f32 = 65535.0
+priv const DRY: f32 = -1000000000.0
 priv const SUN_DISC: f32 = 0.0035
 
 @repr(C) @derive(shade.Rows)
@@ -62,11 +63,13 @@ pub fn entering_fragment(
     let distance = shade.dot(away, away).sqrt()
     let share = reaches(v, -away / distance, distance, room)
     if v.ground.lane(0) <= 0.0 { shade.discard() }
+    let level = 1.0 + (v.place.lane(1) - patch.middle.lane(1)) / patch.middle.lane(3)
+    if sun.lane(1) <= 0.0 { return shade.vec4(0.0, 0.0, 0.0, level) }
     let n = normal(waves.tilt)
     let face = shade.dot(sun, n).max(0.0)
     let energy = face * (1.0 - fresnel(face)) / (n.lane(1) * sun.lane(1) * (1.0 - fresnel(sun.lane(1))))
     let bend = drift(sun, n, face) - drift(sun, up, sun.lane(1))
-    shade.vec4(bend.lane(0), bend.lane(1), energy * share, 1.0)
+    shade.vec4(bend.lane(0), bend.lane(1), energy * share, level)
 }
 
 priv fn cell(tile: simd<f32, 4>, at: simd<f32, 2>, side: f32) -> simd<f32, 2> {
@@ -86,7 +89,7 @@ pub fn landing_kernel(thread: simd<u32, 4>, patch: Patch, entering: shade.Textur
         if patch.tile.lane(3) == 0.0 { return }
         light = shade.vec4(0.0, 0.0, 1.0, 1.0)
     }
-    let bend = shade.xy(light) / (light.lane(3) * 2.0) * patch.middle.lane(3) / shade.xy(patch.half)
+    let bend = shade.xy(light) * 0.5 * patch.middle.lane(3) / shade.xy(patch.half)
     let at = start
     for _ in 0u32..2 { at = start + bend * (1.0 - sunk.read(shade.to_uvec2(cell(patch.tile, at, side) * LIGHT_ATLAS.to_f32())).lane(0)) }
     let grid = at * side - 0.5
@@ -102,11 +105,18 @@ pub fn landing_kernel(thread: simd<u32, 4>, patch: Patch, entering: shade.Textur
     let _ = landed.add(first + row + 1, (ink * part.lane(0) * part.lane(1) + 0.5).to_u32())
 }
 
-pub fn settling_kernel(thread: simd<u32, 4>, patch: Patch, sunk: shade.Texture, landed: [u32], mut light: [u32]) {
+priv fn level_of(above: f32, patch: Patch) -> f32 {
+    if above > 0.0 { return patch.middle.lane(1) + (above - 1.0) * patch.middle.lane(3) }
+    if patch.tile.lane(3) > 0.0 { patch.middle.lane(1) } else { DRY }
+}
+
+pub fn settling_kernel(thread: simd<u32, 4>, patch: Patch, entering: shade.Texture, sunk: shade.Texture, landed: [u32], mut light: [u32]) {
     let side = patch.half.lane(2).to_i32()
     let x = thread.lane(0).to_i32()
     let y = thread.lane(1).to_i32()
-    let deep = 1.0 - sunk.read(shade.to_uvec2(shade.xy(patch.tile)) + shade.uvec2(thread.lane(0), thread.lane(1))).lane(0)
+    let pixel = shade.to_uvec2(shade.xy(patch.tile)) + shade.uvec2(thread.lane(0), thread.lane(1))
+    let deep = 1.0 - sunk.read(pixel).lane(0)
+    let above = entering.read(pixel).lane(3)
     let texel = 2.0 * patch.half.lane(0) / patch.half.lane(2)
     let radius = (deep * patch.middle.lane(3) * SUN_DISC / texel).clamp(0.5, 3.5)
     let reach = radius.ceil().to_i32()
@@ -126,29 +136,53 @@ pub fn settling_kernel(thread: simd<u32, 4>, patch: Patch, sunk: shade.Texture, 
     }
     let share = patch.half.lane(2) / patch.half.lane(3)
     let density = sum / all * share * share / INK
-    light[(first + y * side + x).to_u32()] = (density * FINEST_LIGHT).min(DEEPEST).to_u32() << 16 | (deep * DEEPEST).to_u32()
+    let own = 2 * (first + y * side + x).to_u32()
+    light[own + 1] = shade.to_bits(shade.splat3(level_of(above, patch))).lane(0)
+    light[own] = (density * FINEST_LIGHT).min(DEEPEST).to_u32() << 16 | (deep * DEEPEST).to_u32()
 }
 
-pub fn submerged(position: simd<f32, 4>, volumes: u32, column: [simd<f32, 4>]) -> u32 {
-    if volumes == 0 { return 0 }
+@derive(Copy)
+pub struct Sunken { pub start: u32, pub depth: f32 }
+
+pub const DRY_LAND: Sunken = Sunken { start: 0, depth: 0.0 }
+
+priv fn level_above(position: simd<f32, 4>, start: u32, column: [simd<f32, 4>], light: [u32]) -> f32 {
+    let map = column[start + 4]
+    let beam = column[start + 5]
+    let at = (shade.xz(position) - shade.xy(map)) * shade.zw(map)
+    if at.lane(0).abs().max(at.lane(1).abs()) >= 1.0 { return if column[start + 1].lane(3) > 0.0 { column[start].lane(1) } else { DRY } }
+    let side = beam.lane(2)
+    let cell = shade.to_uvec2((at * 0.5 + 0.5) * side)
+    shade.from_bits(shade.uvec4(light[2 * (beam.lane(3).to_u32() + cell.lane(1) * side.to_u32() + cell.lane(0)) + 1], 0, 0, 0)).lane(0)
+}
+
+pub fn submerged(position: simd<f32, 4>, volumes: u32, column: [simd<f32, 4>], light: [u32]) -> Sunken {
+    if volumes == 0 { return DRY_LAND }
     let count = column[volumes].lane(0).to_u32()
     for i in 0u32..count {
         let start = volumes + 1 + i * VOLUME_ROWS
         let middle = column[start]
         let half = column[start + 1]
         let q = position - shade.xyz(middle)
-        if q.lane(1) <= 0.0 && -q.lane(1) <= middle.lane(3) * 1.001 && q.lane(0).abs() <= half.lane(0) && q.lane(2).abs() <= half.lane(1) { return start }
+        if q.lane(1) <= half.lane(2) && -q.lane(1) <= middle.lane(3) * 1.001 && q.lane(0).abs() <= half.lane(0) && q.lane(2).abs() <= half.lane(1) {
+            let depth = level_above(position, start, column, light) - position.lane(1)
+            if depth > 0.0 { return Sunken { start, depth } }
+        }
     }
-    0
+    DRY_LAND
 }
 
 priv fn landing(light: [u32], at: u32, depth: f32, slack: f32) -> f32 {
-    let word = light[at]
+    let word = light[2 * at]
     if (word & 65535).to_f32() / DEEPEST + slack >= depth { (word >> 16).to_f32() / FINEST_LIGHT } else { 0.0 }
 }
 
+priv fn map_fades(map: simd<f32, 4>, half: simd<f32, 4>) -> f32 { if map.lane(2) * half.lane(0) > 1.01 || map.lane(3) * half.lane(1) > 1.01 { 1.0 } else { 0.0 } }
+
 @derive(Copy)
 pub struct Focus { pub light: f32, pub share: f32, pub facing: f32 }
+
+pub const UNFOCUSED: Focus = Focus { light: 0.0, share: 0.0, facing: 0.0 }
 
 pub fn Focus.through(f: Focus, sun: f32) -> f32 { shade.mix1(f.facing * sun, f.light, f.share) }
 
@@ -157,12 +191,11 @@ pub fn focus(position: simd<f32, 4>, normal: simd<f32, 4>, start: u32, column: [
     let beam = column[start + 5]
     let side = beam.lane(2)
     let facing = (normal.lane(1) - shade.dot2(shade.xz(normal), shade.xy(beam))).max(0.0)
-    if side == 0.0 { return Focus { light: 0.0, share: 0.0, facing } }
     let deep = column[start].lane(3)
-    let depth = column[start].lane(1) - position.lane(1)
+    let depth = (column[start].lane(1) - position.lane(1)).max(0.0)
     let at = (shade.xz(position) - shade.xy(beam) * depth - shade.xy(map)) * shade.zw(map)
     let edge = at.lane(0).abs().max(at.lane(1).abs())
-    let share = if column[start + 1].lane(3) > 0.0 { 1.0 - shade.smoothstep(0.8, 0.98, edge) } else { 1.0 }
+    let share = 1.0 - shade.smoothstep(0.8, 0.98, edge) * map_fades(column[start + 4], column[start + 1])
     if edge >= 1.0 { return Focus { light: 0.0, share, facing } }
     let grid = ((at * 0.5 + 0.5) * side - 0.5).clamp(0.0, side - 1.001)
     let texel = 2.0 / (side * map.lane(2))
@@ -180,16 +213,14 @@ pub fn focus(position: simd<f32, 4>, normal: simd<f32, 4>, start: u32, column: [
 pub fn bent(light: simd<f32, 4>) -> simd<f32, 4> { -refract(light, shade.vec3(0.0, 1.0, 0.0), light.lane(1).max(0.0)) }
 
 pub fn arriving(
-    position: simd<f32, 4>,
     color: simd<f32, 4>,
     direct: simd<f32, 4>,
     open: simd<f32, 4>,
-    start: u32,
+    under: Sunken,
     meter: f32,
     column: [simd<f32, 4>],
 ) -> simd<f32, 4> {
-    let depth = (column[start].lane(1) - position.lane(1)) / meter
-    let transfer = floor_light(column, column[start + 2], depth)
+    let transfer = floor_light(column, column[under.start + 2], under.depth / meter)
     let zero = shade.vec4(0.0, 0.0, 0.0, 0.0)
     let albedo = aion.core.shaders.water.bands(color).max(zero).min(zero + 1.0)
     let gain = floor_gain(transfer, albedo, albedo)

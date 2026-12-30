@@ -1,0 +1,208 @@
+namespace aion.graphics
+
+priv const LIGHT_WORDS: u32 = BANDS * SPAN + 3
+priv const LANDED_WORDS: u32 = BANDS * SPAN + 2
+priv const WINDOWS: [f32; 3] = [6.0, 12.0, 24.0]
+
+@derive(Copy)
+struct LightRoute {
+    priv entering: PipelineId = PipelineId {}
+    priv pass: PassId = PassId {}
+    priv blank: KernelId = KernelId {}
+    priv landing: KernelId = KernelId {}
+    priv settling: KernelId = KernelId {}
+}
+
+@derive(Copy)
+struct LightPatch {
+    priv water: u64
+    priv middle: [f32; 3]
+    priv half: [f32; 2]
+    priv depth: f32
+    priv shift: [f32; 2]
+    priv tile: aion.core.render.Tile
+    priv first: u32
+    priv level: bool
+}
+
+priv fn patch() -> aion.core.render.UniformBinding { table<aion.graphics.water.Patch>("patch", aion.graphics.water.PATCH) }
+
+priv fn light_step(name: str, move textures: Vec<aion.core.render.TextureBinding>, move lists: Vec<aion.core.render.StorageBufferBinding>, move written: aion.core.render.StorageBufferBinding) -> aion.core.render.Kernel {
+    aion.core.render.Kernel {
+        before_pass: Layer.Opaque.pass_id().index
+        shader_namespace: "aion.graphics.water"
+        name: name.clone()
+        uniforms: [patch()]
+        textures
+        read_buffers: lists
+        write_buffers: [written]
+        independent_dispatches: true
+    }
+}
+
+fn LightRoute.new(streams: u32, mut a: Assembly, mut pictures: Vec<aion.core.render.Target>, mut kernels: Vec<aion.core.render.Kernel>) -> LightRoute {
+    let side = aion.graphics.water.LIGHT_ATLAS
+    let picture = register_target(mut pictures, color(fixed_size(side, side)))
+    let entering = read("entering", aion.graphics.water.ENTERING, picture.index)
+    let sunk = read("sunk", aion.graphics.water.SUNK, Layer.ShadowSunken.target_id().index)
+    let landed = list_of("landed", aion.graphics.water.LANDED, streams + LANDED_WORDS)
+    LightRoute {
+        pass: a.add(.ColoredShadows, aion.core.render.Pass { name: "Water light", target: .RenderTarget(picture.index), clear: [0.0; 4], tiles: .Viewports, skip_if_empty: true })
+        blank: register_kernel(mut kernels, light_step("blank_kernel", [], [], landed.clone()))
+        landing: register_kernel(mut kernels, light_step("landing_kernel", [soft("entering", aion.graphics.water.ENTERING, picture.index), sunk.clone()], [], landed.clone()))
+        settling: register_kernel(mut kernels, light_step("settling_kernel", [entering, sunk], [landed], list_of("light", aion.graphics.water.LIGHT, streams + LIGHT_WORDS)))
+    }
+}
+
+fn LightRoute.enter(r: LightRoute, paint: aion.core.render.Pipeline) -> aion.core.render.Pipeline {
+    let own = paint.clone()
+    own.pass = r.pass.index
+    own.vertex = "entering_vertex"
+    own.fragment = "entering_fragment"
+    own.depth_test = false
+    own.uniforms.push(patch())
+    own
+}
+
+fn light_receivers(mut paints: Vec<aion.core.render.Pipeline>, streams: u32) {
+    let scene = Layer.Opaque.pass_id().index
+    for paint in mut paints {
+        if paint.pass != scene || !paint.shader_namespace.starts_with("aion.graphics.") { continue }
+        let hair = paint.fragment == "hair_fragment" || paint.fragment == "swept_hair_fragment"
+        if !hair && paint.fragment != "lit_fragment" && paint.fragment != "lamplit_fragment" { continue }
+        turn(mut paint, "FOCUSED")
+        let kind: aion.core.render.BufferKind = if hair { .Vertex } else { .FragmentStorage }
+        paint.buffers.push(aion.core.render.BufferBinding { slot: aion.graphics.light.LOSSES, buffer: streams + BANDS * SPAN, kind })
+        paint.buffers.push(aion.core.render.BufferBinding { slot: aion.graphics.light.LIGHT_MAP, buffer: streams + LIGHT_WORDS, kind })
+    }
+}
+
+priv fn refracted(toward: [f32; 3]) -> [f32; 2] {
+    if toward[1] <= 0.0 { return [0.0; 2] }
+    let n = aion.core.shaders.water.INDEX
+    let down = (1.0 - (toward[0] * toward[0] + toward[2] * toward[2]) / (n * n)).sqrt()
+    [-toward[0] / (n * down), -toward[2] / (n * down)]
+}
+
+priv fn window(center: f32, half: f32, eye: f32, ahead: f32, reach: f32, side: f32) -> (f32, f32) {
+    if half <= reach { return (center, half) }
+    let texel = 2.0 * reach / side
+    let wanted = (eye + ahead * reach * 0.6).clamp(center - half + reach, center + half - reach)
+    ((wanted / texel).round() * texel, reach)
+}
+
+fn Tide.focus(mut t: Tide, toward: [f32; 3], eye: [f32; 3], meter: f32, sight: Sight, mut out: aion.core.Frame) {
+    t.patches.clear()
+    if t.waves.is_empty() {
+        t.volumes = 0
+        return
+    }
+    let shift = refracted(toward)
+    for i in 0..t.waves.len() {
+        let b: view WaterDraw = t.waves[i]
+        let bounds = b.bounds(meter)
+        let depth = (b.depth + 2.0 * b.height) * meter
+        let top = bounds.middle[1] + b.height * meter
+        let volume = Bounds { middle: [bounds.middle[0], top - 0.5 * depth, bounds.middle[2]], half: [bounds.half[0], 0.5 * depth + bounds.half[1], bounds.half[2]] }
+        if !sight.meets(volume) { continue }
+        t.patches.push(LightPatch { water: i, middle: [bounds.middle[0], top, bounds.middle[2]], half: [bounds.half[0], bounds.half[2]], depth, shift, tile: square(0, 0), first: 0, level: t.surfaces[i].columns != 0 })
+    }
+    let across = 1u32
+    while (across * across).to_u64() < t.patches.len() { across *= 2 }
+    let side = std.num.min(aion.graphics.water.LIGHT_SIDE, aion.graphics.water.LIGHT_ATLAS / across)
+    for word in [t.patches.len().to_f32(), 0.0, 0.0, 0.0] { out.buffer_words.push(word.to_bits()) }
+    for i in 0..t.patches.len() {
+        let p = t.patches[i]
+        let b: view WaterDraw = t.waves[p.water]
+        let near = (eye[1] - p.middle[1]).abs() * 1.5
+        let reach = WINDOWS[2] * meter
+        for size in [WINDOWS[1], WINDOWS[0]] { if near <= size * meter { reach = size * meter } }
+        let whole = p.half
+        let k = i.to_u32()
+        p.first = k * side * side
+        p.tile = aion.core.render.Tile { x: side * (k % across), y: side * (k / across), width: side, height: side }
+        let (x, wide) = window(p.middle[0], whole[0], eye[0], sight.ahead[0], reach, side.to_f32())
+        let (z, long) = window(p.middle[2], whole[1], eye[2], sight.ahead[2], reach, side.to_f32())
+        let crest = b.bounds(meter).half[1] - b.height * meter
+        let (column, absorption) = (t.colors.at(b).0, t.colors.at(b).1)
+        for values in [
+            row(p.middle, p.depth)
+            [whole[0], whole[1], crest, if p.level { 1.0 } else { 0.0 }]
+            column
+            absorption
+            [x, z, 1.0 / wide, 1.0 / long]
+            [shift[0], shift[1], side.to_f32(), p.first.to_f32()]
+        ] { for value in values { out.buffer_words.push(value.to_bits()) } }
+        p.middle = [x, p.middle[1], z]
+        p.half = [wide, long]
+        t.patches[i] = p
+    }
+    out.update_buffer(t.streams + BANDS * SPAN, t.volumes)
+    let words = t.patches.len() * side.to_u64() * side.to_u64()
+    if words > 0 {
+        out.reserve_buffer(t.streams + LANDED_WORDS, words)
+        out.reserve_buffer(t.streams + LIGHT_WORDS, 2 * words)
+    }
+}
+
+fn Tide.illuminate(t: Tide, joins: bool, air: u32, mut out: aion.core.Frame) {
+    if t.patches.is_empty() { return }
+    let r = t.light[if joins { 1u64 } else { 0 }]
+    let stride = shade.row_count<aion.graphics.water.Basin>().to_u32()
+    let first = out.uniform_rows.len().to_u32()
+    let each = shade.row_count<aion.graphics.water.Patch>().to_u32()
+    let at = aion.graphics.water.Patch_ROW
+    for p in t.patches {
+        let block = out.uniform_rows.len().to_u32()
+        let side = p.tile.width.to_f32()
+        let rows = out.reserve_uniforms(each)
+        rows[at.middle] = row(p.middle, p.depth)
+        rows[at.half] = [p.half[0], p.half[1], side, 1.5 * side]
+        rows[at.tile] = [p.tile.x.to_f32(), p.tile.y.to_f32(), p.first.to_f32(), if p.level { 1.0 } else { 0.0 }]
+        out.draw(r.entering.index + start_band(t.waves[p.water].long_waves()), .ProceduralInstances { mesh: t.mesh, count: t.surfaces[p.water].tiles() }, uniforms: [air, t.basins + p.water.to_u32() * stride, block], tile: .Some(p.tile))
+    }
+    for (kernel, scale) in [(r.blank, 2u32), (r.landing, 3), (r.settling, 2)] {
+        for i in 0..t.patches.len() {
+            let threads = t.patches[i].tile.width * scale / 2
+            out.run(kernel.index, .Threads { x: threads, y: threads }, uniforms: [first + i.to_u32() * each])
+        }
+    }
+}
+
+priv fn LightPatch.sheet(p: LightPatch, turn: u32, mut out: aion.core.Frame) -> Sheet {
+    let (m, h, s) = (p.middle, p.half, p.shift)
+    let (nx, nz) = ((1.0 + s[0] * s[0]).sqrt(), (1.0 + s[1] * s[1]).sqrt())
+    let light = Rays { across: [1.0 / nx, s[0] / nx, 0.0], along: [0.0, -s[1] / nz, -1.0 / nz], toward: [0.0, 1.0, 0.0], askew: 0.0 }
+    let half = h[0].max(h[1])
+    let level = Level {
+        middle: [(m[0] + s[0] * m[1]) / nx, -(m[2] + s[1] * m[1]) / nz, m[1] - p.depth + half * 0.5 * aion.graphics.light.DEPTHS]
+        half
+        sides: [h[0] / nx, h[1] / nz]
+        laid: [m[0] * nx, -m[2] * nz]
+        slid: [0.0; 2]
+        drawn: turn
+        changed: turn
+        moved: turn
+        is_used: true
+        stale: false
+        is_worn: false
+    }
+    let at = aion.graphics.light.Sheet_ROW
+    let rows = [[0.0f32; 4]; 3]
+    rows[at.across] = [1.0 / h[0], s[0] / h[0], 0.0, -(m[0] + s[0] * m[1]) / h[0]]
+    rows[at.along] = [0.0, -s[1] / h[1], -1.0 / h[1], (m[2] + s[1] * m[1]) / h[1]]
+    rows[at.toward] = [0.0, 1.0 / p.depth, 0.0, 1.0 - m[1] / p.depth]
+    let map = ShadowMap { pass: Layer.ShadowSunken.pass_id().index, cells: p.tile.width, tile: .Some(p.tile) }
+    Sheet { map, block: out.write_uniforms(rows), level, light }
+}
+
+fn World.cast_sunken(mut w: World, numbers: u32, mut out: aion.core.Frame) {
+    for i in 0..w.playing.water.items[0].patches.len() {
+        let on = w.playing.water.items[0].patches[i].sheet(w.turn, mut out)
+        let fall = Fall { eye: w.eye, light: on.light, outer: NOTHING, beyond: 0.0, inner: -NOTHING, spare: 0.0, low: -NOTHING, steep: 1.0, rays: [[0.0; 3]; 4], sides: [([0.0; 3], 1.0); 5] }
+        let moves = w.cast_stirring(on, fall, numbers, mut out)
+        let stands = w.cast(on, .Standing(.None), mut out)
+        let keeps = w.cast_kept(on, .Standing(.None), mut out)
+        if !moves && !stands && !keeps { shed(on, 0, [on.block], NOTHING_CAST, mut out) }
+    }
+}
