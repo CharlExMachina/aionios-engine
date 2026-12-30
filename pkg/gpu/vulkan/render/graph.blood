@@ -163,7 +163,7 @@ linear struct Look {
     shaders: Vec<ShaderNames>
     presses: Vec<Press>
     mills: Vec<Mill>
-    climbed: Vec<bool>
+    targets: Vec<TargetUse>
     fits: aion.core.engine.Fits
     spares: Vec<Spare>
     awaited: Vec<Awaited>
@@ -665,11 +665,12 @@ fn Look.new(
     let mills: Vec<Mill> = Vec.new_linear()
     errdefer mills.drain_with() { move mill => mill.release(gpu) }
     if aion.core.engine.Kernels.are_kept() {
+        let reads = first_reads(look, brushes)
         for i in 0..look.kernels.len() {
             let twin = aion.core.engine.twin(look, i)
             let at = if twin == i { presses.len_linear() } else { mills.view_linear()[twin].press }
             if twin == i { presses.push_linear(gpu.press(look.kernels[i], mut stamps)?) }
-            mills.push_linear(gpu.mill(look, aion.core.engine.sampled_kernel(look, i, samples), mut glasses, presses.view_linear()[at], at)?)
+            mills.push_linear(gpu.mill(look, aion.core.engine.sampled_kernel(look, i, samples), reads, mut glasses, presses.view_linear()[at], at)?)
         }
     }
     let sets: Vec<aion.gpu.vk.DescriptorSet> = []
@@ -710,6 +711,7 @@ fn Look.new(
         others.push_linear(Plate.empty())
     }
     for _ in look.passes { depths.push_linear(Plate.empty()) }
+    let targets = target_uses(look, brushes, mills.view_linear())
     Look {
         laid
         growing
@@ -723,7 +725,7 @@ fn Look.new(
         shaders: if aion.core.engine.build.Kind.dev() { [ShaderNames.of(p) for p in look.pipelines] } else { [] }
         mills
         presses
-        climbed: [aion.core.engine.graph_climbs(look, i.to_u32()) for i in 0..look.render_targets.len()]
+        targets
         fits
         spares
         awaited: Vec.new_linear()
@@ -914,7 +916,7 @@ fn Look.is_read(look: Look, frame: aion.core.Frame, picture: u32) -> bool needs 
 fn Look.rests(look: Look, pass: u64) -> bool { look.passes[pass].skip_if_empty && look.runs[pass].count == 0 }
 
 fn Look.turn(look: Look, into: aion.core.render.PassTarget) -> Turn needs { aion.core.engine.Kernels } {
-    if into is .RenderTarget(k) && (look.plans[k.to_u64()].keeps_previous_frame || look.is_milled(k)) { return .Beside }
+    if into is .RenderTarget(k) && (look.plans[k.to_u64()].keeps_previous_frame || look.shows(k).stages.contains(COMPUTING)) { return .Beside }
     let (first, last) = (look.passes.len(), look.passes.len())
     for i in 0..look.passes.len() {
         if fills(look.passes[i], into) { first = std.num.min(first, i) }
@@ -1005,12 +1007,13 @@ fn Look.stretch(mut look: Look, mut gpu: Gpu, picture: u32, used: bool, screen: 
     let size: (u32, u32) = if used { aion.core.engine.target_on(plan, screen, look.doubled) } else { (1, 1) }
     if size == held { return }
     look.hung = false
-    let (make, turn) = (look.canvas(picture, gpu.picture(native(plan.format), look.single.contains(.RenderTarget(picture)))), look.turn(.RenderTarget(picture)))
-    look.pictures[at].fit(gpu, size, if plan.extra_mip_levels > 0 { shrinking(make, size, plan.extra_mip_levels, look.climbed[at]) } else { make }, mut look.rooms, turn)?
+    let usage = look.target_use(picture)
+    let (make, turn) = (usage.canvas(gpu.picture(native(plan.format), look.single.contains(.RenderTarget(picture)))), look.turn(.RenderTarget(picture)))
+    look.pictures[at].fit(gpu, size, if plan.extra_mip_levels > 0 { shrinking(make, size, plan.extra_mip_levels, usage.climbed) } else { make }, mut look.rooms, turn)?
     if plan.keeps_previous_frame { look.others[at].fit(gpu, size, make, mut look.rooms, turn)? }
     if look.is_stepped(picture) { look.pictures[at].climb(gpu, make.format)? }
     let plate = look.pictures.view_linear()[at]
-    if plate.levels > 1 && !look.climbed[at] { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels, look.shows(picture)).finish()? }
+    if plate.levels > 1 && !usage.climbed { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels, usage.shown).finish()? }
 }
 
 fn Look.hang_piece(look: Look, mut gpu: Gpu, images: Vec<Image>, brush: Brush, piece: Hanging, first: u64) needs { Live } {
@@ -1083,7 +1086,7 @@ fn Look.repeats(look: Look) -> bool {
 
 fn Look.empty(mut look: Look, mut gpu: Gpu, move work: Recording, picture: u32, late: bool) -> Recording needs { Live } {
     let (image, _, extent) = look.leaf(picture, late).held
-    let levels = if look.climbed[picture.to_u64()] { look.pictures.view_linear()[picture.to_u64()].levels } else { 1 }
+    let levels = if look.target_use(picture).climbed { look.pictures.view_linear()[picture.to_u64()].levels } else { 1 }
     let all = mips(aion.gpu.vk.ImageAspectFlags.COLOR, 0, levels)
     work.barrier(image, all, FRESH, COLOR)
     for level in 0..levels {
@@ -1241,7 +1244,7 @@ fn Look.draw(
         gpu.stack.clear()
         let (image, view, extent) = look.target(target, pass.target)
         let adds = aion.core.engine.lasts(pass.tiles) || pass.load_previous_pass
-        let again = look.passes[0..i].any({ earlier => earlier.target == pass.target }) || pass.target is .RenderTarget(k) && look.is_painted(k)
+        let again = look.passes[0..i].any({ earlier => earlier.target == pass.target }) || pass.target is .RenderTarget(k) && look.target_use(k).storage
         let shown = look.meets(pass.target)
         let far: f32 = if early || pass.depth == .Reversed { 0.0 } else { 1.0 }
         let (light, floor) = (aion.gpu.vk.RenderingAttachmentInfo.Ref {}, aion.gpu.vk.RenderingAttachmentInfo.Ref {})
@@ -1319,7 +1322,7 @@ fn Look.draw(
         if pass.target is .RenderTarget(k) {
             look.see(k, look.late)
             let levels = look.pictures.view_linear()[k.to_u64()].levels
-            if levels > 1 && !look.climbed[k.to_u64()] {
+            if levels > 1 && !look.target_use(k).climbed {
                 Gauge.sample(work, gpu, .Mipmaps(i), true)
                 work.replay(look.halvings[k.to_u64()])
                 Gauge.sample(work, gpu, .Mipmaps(i), false)

@@ -1,6 +1,6 @@
 namespace aion.graphics.water
 
-priv fn haze(c: simd<f32, 4>, v: Crest, view: simd<f32, 4>, distance: f32, over: simd<f32, 4>, room: Daylight) -> simd<f32, 4> {
+priv fn air_path(c: simd<f32, 4>, v: Crest, view: simd<f32, 4>, distance: f32, over: simd<f32, 4>, room: Daylight) -> simd<f32, 4> {
     let world = shade.xyz(v.place)
     if OVERCAST {
         if !aion.graphics.dress.is_filled(room.dress) { return aion.graphics.dress.misted(c, world, view, distance, over, room.frame, room.dress) }
@@ -11,4 +11,94 @@ priv fn haze(c: simd<f32, 4>, v: Crest, view: simd<f32, 4>, distance: f32, over:
         if room.frame.aureole.lane(3) < 0.0 && shade.uses(aion.graphics.Feature.Fog.bit()) { return aion.graphics.light.photo_fog(c, world, view, distance, room.frame, room.photo, room.sharp) }
     }
     aion.graphics.light.misted(c, world, view, distance, room.frame)
+}
+
+pub const PATH_RATE: f32 = 32.0
+pub const PATH_STEPS: u64 = 384
+
+priv fn integrated(a: f32, b: f32, c: simd<f32, 4>, frame: aion.graphics.light.FrameUniforms, column: [simd<f32, 4>]) -> simd<f32, 4> {
+    let gap = (a - b).abs()
+    let row = (1.0 + gap * frame.arch[5].lane(3)).log2() * PATH_RATE
+    let near = transmission(c, a.min(b))
+    if row >= PATH_STEPS.to_f32() { return near / (c * gap) }
+    let first = frame.arch[6].lane(3).to_u32() + row.to_u32()
+    let left = column[first]
+    near * (left + (column[first + 1] - left) * (row - row.floor()))
+}
+
+priv fn transmission(c: simd<f32, 4>, distance: f32) -> simd<f32, 4> {
+    let x = c * (-distance)
+    shade.vec4(x.lane(0).exp(), x.lane(1).exp(), x.lane(2).exp(), x.lane(3).exp())
+}
+
+priv fn haze(
+    color: simd<f32, 4>,
+    distance: f32,
+    start: f32,
+    end: f32,
+    direction: simd<f32, 4>,
+    beam: simd<f32, 4>,
+    direct: simd<f32, 4>,
+    sky: simd<f32, 4>,
+    frame: aion.graphics.light.FrameUniforms,
+    column: [simd<f32, 4>],
+) -> simd<f32, 4> {
+    let c = shade.vec4(frame.axes[10].lane(3), frame.axes[11].lane(3), frame.axes[13].lane(3), frame.axes[14].lane(3))
+    let scattering = shade.vec4(frame.arch[0].lane(3), frame.arch[1].lane(3), frame.arch[2].lane(3), frame.arch[3].lane(3))
+    let g = frame.arch[4].lane(3)
+    let p = 1.0 + g * g + 2.0 * g * shade.dot(direction, beam)
+    let phase = (1.0 - g * g) / (4.0 * p * p.sqrt())
+    let sun = integrated(start / -beam.lane(1), distance + end / -beam.lane(1), c, frame, column)
+    let lost = shade.vec4(1.0, 1.0, 1.0, 1.0) - transmission(c, distance)
+    let ambient = aion.core.shaders.water.bands(sky) * (lost / c) * transmission(c, 0.5 * (start + end))
+    let added = (ambient + aion.core.shaders.water.bands(direct) * sun * (distance * phase / -beam.lane(1))) * scattering
+    let change = aion.core.shaders.water.linear_color(added - aion.core.shaders.water.bands(color) * lost)
+    shade.with_w(color + change, shade.saturate1(aion.graphics.light.bright(aion.core.shaders.water.linear_color(lost))))
+}
+
+priv fn water_path(
+    color: simd<f32, 4>,
+    v: Crest,
+    view: simd<f32, 4>,
+    distance: f32,
+    beam: simd<f32, 4>,
+    light: simd<f32, 4>,
+    sky: simd<f32, 4>,
+    basin: Basin,
+    room: Daylight,
+    column: [simd<f32, 4>],
+) -> simd<f32, 4> {
+    let meter = basin.time.lane(0)
+    let sun = shade.xyz(room.frame.sun_direction)
+    let up = sun.lane(1).max(0.0)
+    let depth = ((v.place.lane(1) - room.frame.camera_position.lane(1)) / meter).max(0.0)
+    let length = distance / meter
+    let direct = light
+    if up > 0.0 {
+        let span = shade.xz(view) - shade.xz(beam) * (view.lane(1) / beam.lane(1))
+        let radius = length * (shade.dot2(span, span) / 12.0 + square(0.5 * room.frame.ground_color.lane(3))).sqrt()
+        if radius < 0.25 {
+            let middle = shade.xz(v.place) / meter + shade.xz(view) * (0.5 * length)
+            let focus = patterns(room, sun, middle, beam, 0.5 * depth, radius)
+            direct *= 1.0 + (focus - 1.0) * (1.0 - shade.smoothstep(0.125, 0.25, radius))
+        }
+    }
+    shade.xyz(haze(color, length, depth, 0.0, -view, beam, direct, sky, room.frame, column))
+}
+
+priv fn immersed(color: simd<f32, 4>, d: simd<f32, 4>, distance: f32, frame: aion.graphics.light.FrameUniforms, column: [simd<f32, 4>]) -> simd<f32, 4> {
+    let bottom = frame.axes[4].lane(3)
+    let depth = frame.axes[5].lane(3)
+    let rise = d.lane(1) + frame.axes[7].lane(3) * d.lane(0) + frame.axes[8].lane(3) * d.lane(2)
+    let leave = if rise < 0.0 { (depth - bottom) / rise } else { depth / rise.max(0.000001) }
+    let path = distance.min(leave)
+    let enter = if depth < 0.0 && rise < 0.0 { depth / rise } else { 0.0 }
+    if path <= enter { return shade.with_w(color, 0.0) }
+    let sun = shade.xyz(frame.sun_direction)
+    let up = sun.lane(1).max(0.0)
+    let zenith = shade.vec3(0.0, 1.0, 0.0)
+    let beam = refract(sun, zenith, up)
+    let direct = shade.xyz(frame.sun_color) * (up * (1.0 - fresnel(up)))
+    let sky = aion.graphics.light.dull_sky(frame, zenith)
+    haze(color, path - enter, depth.max(0.0), (depth - rise * path).max(0.0), d, beam, direct, sky, frame, column)
 }

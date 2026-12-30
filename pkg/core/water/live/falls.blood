@@ -1,0 +1,199 @@
+namespace aion.core.engine.water
+
+@derive(bind.Pack)
+struct Cargo {
+    priv flight: aion.core.water.Flight
+    priv units: i64
+}
+
+@derive(Copy)
+struct DropCell {
+    priv level: u64
+    priv index: u64
+    priv k: u64
+}
+
+struct Landing {
+    priv point: [f32; 3]
+    priv cell: DropCell
+    priv amount: f64
+    priv momentum: [f64; 3]
+}
+
+struct Ledge {
+    priv face: DropCell
+    priv source: DropCell
+    priv below: DropCell
+    priv x: f32
+    priv z: f32
+    priv north: bool
+    priv forward: bool
+}
+
+priv fn Rings.at_point(s: Rings, x: f32, z: f32) -> DropCell {
+    let n = s.levels.len()
+    loop {
+        n -= 1
+        for i in 0..s.levels[n].len() {
+            let p: view Patch = s.levels[n][i]
+            let (left, bottom) = s.corner(n, i, 0.0, 0.0)
+            let c = p.cells
+            let u = (x - left.to_f32()) / p.ring.cell
+            let v = (z - bottom.to_f32()) / p.ring.cell
+            if n > 0 && (u < 0.0 || v < 0.0 || u >= c.width.to_f32() || v >= c.height.to_f32()) { continue }
+            let col = c.x + u.clamp(0.0, (c.width - 1).to_f32()).to_u64()
+            let row = c.y + v.clamp(0.0, (c.height - 1).to_f32()).to_u64()
+            return DropCell { level: n, index: i, k: p.ring.grid.row(row) + col }
+        }
+    }
+}
+
+priv fn Rings.inspect_drop(s: Rings, face: DropCell, x: f32, z: f32, north: bool, mut edges: Vec<Ledge>) {
+    let p: view Patch = s.levels[face.level][face.index]
+    let k = face.k
+    let next = if north { k + p.ring.grid.width + 8 } else { k + 1 }
+    let d = p.ring.cell
+    if (p.ring.bed[k] - p.ring.bed[next]).abs() < d { return }
+    let dx = if north { 0.0f32 } else { 0.5 * d }
+    let dz = if north { 0.5 * d } else { 0.0f32 }
+    let a = s.at_point(x - dx, z - dz)
+    let b = s.at_point(x + dx, z + dz)
+    if a.level > face.level || b.level > face.level { return }
+    let drop = s.levels[a.level][a.index].ring.bed[a.k] - s.levels[b.level][b.index].ring.bed[b.k]
+    if drop.abs() < d { return }
+    let forward = drop > 0.0
+    let (source, below) = if forward { (a, b) } else { (b, a) }
+    edges.push(Ledge { face, source, below, x, z, north, forward })
+}
+
+fn Rings.find_ledges(mut s: Rings) {
+    let edges = std.mem.take(mut s.ledges)
+    edges.clear()
+    for n in 0..s.levels.len() {
+        for i in 0..s.levels[n].len() {
+            let p: view Patch = s.levels[n][i]
+            let (left, bottom) = s.corner(n, i, 0.0, 0.0)
+            let c = p.cells
+            let d = p.ring.cell
+            for y in 0..c.height {
+                let row = p.ring.grid.row(c.y + y)
+                let v = bottom.to_f32() + (y.to_f32() + 0.5) * d
+                for x in 0..c.width {
+                    let face = DropCell { level: n, index: i, k: row + c.x + x }
+                    let u = left.to_f32() + (x.to_f32() + 0.5) * d
+                    if x + 1 < c.width || c.x > 0 { s.inspect_drop(face, u + 0.5 * d, v, false, mut edges) }
+                    if y + 1 < c.height || c.y > 0 { s.inspect_drop(face, u, v + 0.5 * d, true, mut edges) }
+                    if x == 0 && c.x > 0 { s.inspect_drop(DropCell { k: face.k - 1, ..face }, u - 0.5 * d, v, false, mut edges) }
+                    if y == 0 && c.y > 0 { s.inspect_drop(DropCell { k: face.k - p.ring.grid.width - 8, ..face }, u, v - 0.5 * d, true, mut edges) }
+                }
+            }
+        }
+    }
+    s.ledges = move edges
+}
+
+fn Rings.divert(mut s: Rings) {
+    if s.ledges.is_empty() { return }
+    let seconds = 1.0 / s.rate.to_f32()
+    for edge in s.ledges {
+        let face = edge.face
+        let p: view Patch = s.levels[face.level][face.index]
+        let flow = if edge.north { p.ring.now.qy[face.k] } else { p.ring.now.qx[face.k] }
+        if flow == 0.0 || (flow > 0.0) != edge.forward { continue }
+        let from = edge.source
+        let to = edge.below
+        let high: view Ring = s.levels[from.level][from.index].ring
+        let level = s.levels[to.level][to.index].ring.now.surface[to.k]
+        let lip = high.now.surface[from.k]
+        let depth = lip - high.bed[from.k]
+        if high.bed[from.k] <= level || depth <= 0.0 { continue }
+        let speed = flow / depth
+        let units = (flow.abs() * p.discharge).to_i64()
+        if units <= 0 { continue }
+        let jet = aion.core.water.Jet {
+            lip: [edge.x, lip, edge.z], width: p.ring.cell, discharge: flow.abs() * p.ring.cell
+            velocity: if edge.north { [0.0, 0.0, speed] } else { [speed, 0.0, 0.0] }
+        }
+        let supply = units.to_f32() / s.scale
+        if jet.release(level, seconds, mut supply) is .Some(flight) {
+            s.levels[to.level][to.index].volume[to.k] -= units.to_i32()
+            s.flying.push(Cargo { flight, units: units * s.unit })
+        }
+    }
+}
+
+priv fn Rings.changed(mut s: Rings, cell: DropCell) {
+    let p = [cell.level, cell.index]
+    if !s.touched.contains(p) { s.touched.push(p) }
+}
+
+priv fn Rings.seal_landings(mut s: Rings) {
+    for pair in s.touched { s.levels[pair[0]][pair[1]].seal() }
+    s.touched.clear()
+}
+
+priv fn Patch.land(mut p: Patch, k: u64, units: i64, scale: f32, momentum: [f64; 3]) {
+    let old = (p.volume[k].to_i64() - p.ring.count(p.ring.bed[k])).to_f64() / scale.to_f64()
+    let total = old + units.to_f64() / scale.to_f64()
+    if total <= 0.0 { return }
+    p.volume[k] += units.to_i32()
+    p.ring.now.surface[k] = p.ring.elevation(p.volume[k])
+    let depth = p.ring.now.surface[k] - p.ring.bed[k]
+    p.ring.now.u[k] = ((p.ring.now.u[k].to_f64() * old + momentum[0]) / total).to_f32()
+    p.ring.now.v[k] = ((p.ring.now.v[k].to_f64() * old + momentum[2]) / total).to_f32()
+    p.ring.now.qx[k] = p.ring.now.u[k] * depth
+    p.ring.now.qy[k] = p.ring.now.v[k] * depth
+    p.ring.wake(k / (p.ring.grid.width + 8))
+}
+
+fn Rings.falls(mut s: Rings) {
+    if s.flying.is_empty() { return }
+    let seconds = 1.0 / s.rate.to_f32()
+    let original = s.scale.to_f64() * s.unit.to_f64()
+    let count = 0u64
+    for i in 0..s.flying.len() {
+        let previous = s.flying[i].units
+        let f = s.flying[i].flight
+        let amount = 0.0f64
+        let momentum = [0.0f64; 3]
+        f.advance(seconds, mut amount, mut momentum)
+        let units = previous
+        if amount > 0.0 {
+            units = std.num.min(units, ((f.volume.to_f64() + f.spray.to_f64()) * original).to_i64())
+            let landed = previous - units
+            if landed > 0 {
+                let point = f.impact.position
+                let cell = s.at_point(point[0], point[2])
+                let credit = landed + s.remainder
+                s.remainder = credit % s.unit
+                s.levels[cell.level][cell.index].land(cell.k, credit / s.unit, s.scale, momentum)
+                s.changed(cell)
+                if s.contacts { s.hits.push(Landing { point, cell, amount: landed.to_f64() / original, momentum }) }
+            }
+        }
+        if units > 0 {
+            s.flying[count] = Cargo { flight: f, units }
+            count += 1
+        }
+    }
+    s.flying.truncate(count)
+    s.seal_landings()
+}
+
+fn Rings.strikes(mut s: Rings, mut bodies: [aion.core.Body], origin: [f32; 3]) fails { aion.core.Halt } {
+    if s.hits.is_empty() { return }
+    let hits = std.mem.take(mut s.hits)
+    for hit in hits {
+        let p = hit.point
+        let point = [p[0].to_f64() + origin[0].to_f64(), p[1].to_f64(), p[2].to_f64() + origin[2].to_f64()]
+        let remaining = hit.momentum
+        aion.core.Body.strike(mut bodies, point, hit.amount, mut remaining)?
+        if remaining == hit.momentum { continue }
+        let c = hit.cell
+        s.levels[c.level][c.index].land(c.k, 0, s.scale, [remaining[0] - hit.momentum[0], 0.0, remaining[2] - hit.momentum[2]])
+        s.changed(c)
+    }
+    hits.clear()
+    s.hits = move hits
+    s.seal_landings()
+}
