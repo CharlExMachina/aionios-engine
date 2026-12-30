@@ -18,21 +18,24 @@ priv fn tide() -> Rings {
     water
 }
 
-priv fn Rings.parallel(mut s: Rings) needs { std.tasks.Tasks } {
-    s.advance(std.tasks.Tasks.width(),
-        { step, ring, rows, mut work =>
-            std.tasks.par_for_chunks_mut(mut work[..rows.len], 8) { part, mut data =>
-                step.band(ring, rows, part * 8, mut data)
-            }
-        },
-        { job, field, holes, mut out =>
-            std.tasks.par_for_chunks_mut(mut out[0..], job.size()) { n, mut rows =>
-                job.chunk(field, holes, n, mut rows)
-            }
-        },
-        { mut levels, tick =>
-            std.tasks.par_for_chunks_mut(mut levels, 1) { _, mut part => drift_levels(mut part, tick) }
-        })
+priv fn Rings.parallel(mut s: Rings, hz: aion.core.Hertz = 30) needs { std.tasks.Tasks } {
+    s.advance_at(hz, pooled)
+}
+
+pub fn pooled(mut levels: [Vec<Patch>], part: Interval) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut levels, 1) { _, mut group =>
+        part.run(mut group, std.tasks.Tasks.width(),
+            { step, ring, rows, mut work =>
+                std.tasks.par_for_chunks_mut(mut work[..rows.len], 8) { index, mut data =>
+                    step.band(ring, rows, index * 8, mut data)
+                }
+            },
+            { job, field, holes, mut out =>
+                std.tasks.par_for_chunks_mut(mut out[0..], job.size()) { n, mut rows =>
+                    job.chunk(field, holes, n, mut rows)
+                }
+            })
+    }
 }
 
 priv fn travel(mut water: Rings) needs { std.tasks.Tasks } {
@@ -48,6 +51,39 @@ test "a pulse crossing two moving joins keeps every volume quantum for an hour" 
     provide { std.tasks.PoolTasks } {
         let water = tide()
         let initial = water.volume()
+        let reference = tide()
+        for _ in 0..30 { reference.step() }
+        let rates: [aion.core.Hertz; 5] = [50, 60, 72, 90, 144]
+        for hz in rates {
+            let scheduled = tide()
+            for tick in 0..hz.to_u64() {
+                scheduled.parallel(hz)
+                if hz.to_u64() != 60 || tick != 2 { continue }
+                let base = aion.core.WaterPoint {
+                    level: aion.core.Fx.ZERO, normal: aion.core.Vec3.ZERO, flow: aion.core.Vec3.ZERO, edge: aion.core.Fx.ONE
+                }
+                let (before, wet) = scheduled.point(0.25, 0.25, base)
+                let p: view Patch = scheduled.levels[2][0]
+                let k = p.ring.grid.row(p.cells.y + 2) + p.cells.x + 64
+                let first = p.prior.surface[k]
+                let last = p.ring.now.surface[k]
+                assert wet && first != last
+                assert before.level == aion.core.Fx.new(((first + last) * 0.5).to_f64())
+                let bytes: buf<u8> = std.buf.new()
+                scheduled.checkpoint(mut bytes)
+                let reader = aion.core.engine.sim.reader(bytes.view_of())
+                let restored = tide()
+                assert (try restored.restore(bytes.view_of(), mut reader)) is .Ok
+                let (after, visible) = restored.point(0.25, 0.25, base)
+                assert visible && before == after
+                scheduled = move restored
+            }
+            assert scheduled.tick == reference.tick && scheduled.phase == 0
+            assert scheduled.volume() == initial
+            for level in 0..scheduled.levels.len() {
+                assert scheduled.levels[level][0].ring.summary.digest == reference.levels[level][0].ring.summary.digest
+            }
+        }
         for second in 0..3600 {
             if second == 1803 {
                 travel(mut water)

@@ -16,8 +16,10 @@ struct Trial {
     frames: u64
     warm_up: u64
     demo: bool
+    panel: bool
     workload: bool
     trace_first: bool
+    without: Option<str>
 }
 
 struct Readings {
@@ -69,6 +71,7 @@ struct Pace {
 struct Setting {
     build: str
     demo: bool
+    panel: bool
     render: Vec<Vec<u32>>
     warm_up: u64
     window: Option<aion.desktop.screen.Gear>
@@ -86,12 +89,18 @@ priv fn given(name: str) -> str needs { std.sys.Env } fails { aion.core.Error } 
 }
 
 fn Trial.read(mut args: aion.desktop.player.Args) -> Trial needs { std.sys.Env } fails { aion.core.Error } {
-    let frames = args.number("--frames")? ?? TIMED_FRAMES
+    let without = args.text("--without")?
+    let frames = args.number("--frames")? ?? if without.is_some() { 512 } else { TIMED_FRAMES }
     let warm_up = args.number("--warm-up")? ?? WARM_FRAMES
     let demo = args.flag("--demo")
+    let panel = args.flag("--panel")
     let workload = args.flag("--workload")
     let trace_first = args.flag("--trace-first")
     args.finish()?
+    if without.is_some() {
+        require(!workload && !trace_first, "choose --without on its own")?
+        require(frames >= 30 && frames <= 10000, "choose 30 to 10000 paired groups")?
+    }
     require(!(workload && trace_first), "choose --workload for playback and replays or --trace-first for one instrumented run")?
     require(frames >= 1 && frames <= MOST_FRAMES, "choose --frames from 1 to 1000000")?
     require(warm_up <= MOST_FRAMES, "choose --warm-up from 0 to 1000000")?
@@ -102,8 +111,10 @@ fn Trial.read(mut args: aion.desktop.player.Args) -> Trial needs { std.sys.Env }
         frames,
         warm_up,
         demo,
+        panel,
         workload,
         trace_first,
+        without,
     }
 }
 
@@ -170,6 +181,7 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
     trial: Trial,
     replay: Replay,
     sites: Sites,
+    meshes: Vec<u64>,
 ) -> Readings needs { Stage } fails { aion.core.Error } {
     let readings = Readings { asked: [], graphics: [], causes: [], work: [], gaps: [], sizes: [] }
     let events: Vec<aion.core.engine.present.WindowEvent> = []
@@ -177,6 +189,8 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
     let (drawn, stepped, before) = (0u64, false, 0u64)
     let pending: Option<u64> = .None
     let end = trial.warm_up + trial.frames
+    let panel = aion.studio.debug.inspect.Panel.new()
+    panel.open = trial.panel
     let details = trial.workload || trial.trace_first
     if details { show.measure_frames() }
     show.trace.start_frame()
@@ -187,6 +201,7 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
         let _ = aion.desktop.screen.Windows.wait(aion.desktop.screen.Wake { draw: true, step_ns: .None }, [], mut events)?
         show.trace.end(.Wait)
         show.finish_frame()?
+        if panel.open { show.ink { mut ink => panel.erase(mut ink) } }
         require(!events.contains(.Quit), "the window closed before the last frame")?
         if !aion.desktop.screen.Windows.ready() { continue }
         if pending.is_some() || drawn == trial.warm_up && replay != .Playback {
@@ -209,7 +224,20 @@ priv fn film<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.c
             show.trace.end(.Sound)
         }
         if replay == .Synchronized && measured { aion.desktop.screen.Watch.start_workload() }
-        let .Some(painted) = show.paint(stage, thinner, label, { mut _frame => () })? else {
+        let painted = if panel.open {
+            let (width, height) = aion.desktop.screen.Windows.size()
+            let memory = aion.desktop.screen.Watch.process_work().map({ move work => work.footprint_bytes })
+            let laid: Result<(), aion.core.Error> = .Ok(())
+            let drawing = show.paint(stage, thinner, label, { mut frame =>
+                panel.stats = aion.studio.debug.inspect.Stats.read(frame, meshes, panel.stats.frame_us, memory)
+                let tick = frame.tick
+                laid = try panel.draw(mut frame.engine.ink, tick, width, height, false)
+            })?
+            laid?
+            panel.stats.frame_us = (std.sys.Clock.now() - from) / 1000
+            drawing
+        } else { show.paint(stage, thinner, label, { mut _frame => () })? }
+        let .Some(painted) = painted else {
             stepped = true
             continue
         }
@@ -279,7 +307,9 @@ fn profile<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.c
         let thinner = aion.desktop.screen.Thinner { orders, loads }
         let label = signed(build).0
         if trial.trace_first { std.sys.Stdio.eprintln("Tracing the first run with GPU waits and counters. This diagnostic cannot pass the frame budget.") }
-        let readings = film(mut show, stage, thinner, label, trial, if trial.trace_first { .Synchronized } else { .Playback }, sites)?
+        let meshes: Vec<u64> = []
+        if trial.panel { aion.core.engine.Roster.offer(scenes, at, stage) { assets => meshes = aion.studio.debug.inspect.meshes(assets) } }
+        let readings = film(mut show, stage, thinner, label, trial, if trial.trace_first { .Synchronized } else { .Playback }, sites, meshes)?
         let gear = aion.desktop.screen.Watch.gear()
         let isolated: Option<SubmissionTimes> = .None
         let synchronized: Option<SubmissionTimes> = .None
@@ -290,7 +320,7 @@ fn profile<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.c
                 show.prepare(scenes, stage, at)?
                 let replay: R = aion.core.engine.Roster.open(scenes, at, stage, if trial.demo { .Demo("") } else { .Live })?
                 show.enter(move replay, at)?
-                let run = film(mut show, stage, thinner, label, trial, mode, sites)?
+                let run = film(mut show, stage, thinner, label, trial, mode, sites, meshes)?
                 if mode == .Isolated { isolated = .Some(run.timing()) } else {
                     synchronized = .Some(run.timing())
                     readings.workload = run.workload
@@ -304,6 +334,7 @@ fn profile<X, R: aion.core.engine.Running + aion.core.engine.Playing<X> + aion.c
         let details = canonical(Setting {
             build: build.clone(),
             demo: trial.demo,
+            panel: trial.panel,
             render: readings.sizes.clone(),
             warm_up: trial.warm_up,
             window: move gear,
