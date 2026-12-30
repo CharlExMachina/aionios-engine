@@ -1,0 +1,166 @@
+namespace aion.gpu.metal.player
+
+priv fn nonzero(lines: [str], result: str, arg: str) -> str {
+    let .Some(start) = lines.find_index({ line => line == "struct $result {" }) else { return "any($arg != $result(0))" }
+    let terms: Vec<str> = []
+    for line in lines[start + 1..] {
+        if line == "};" { break }
+        let .Ok(field) = try line.trim().split_once(" ") else { continue }
+        let member = field.after.split(";")[0].split(" ")[0]
+        if member.contains("[") { continue }
+        terms.push(nonzero(lines, field.before, "$arg.$member"))
+    }
+    if terms.is_empty() { "false" } else { "(${std.text.join(terms, " || ")})" }
+}
+
+priv fn wrap_call(line: str, name: str, watcher: str) -> str {
+    let (at, out) = (0u64, "")
+    while at < line.len() {
+        let .Ok(offset) = try line[at..].find("$name(") else { break }
+        let first = at + offset
+        if first > 0 && identifier(line.byte(first - 1)) {
+            out.push(line[at..first + 1])
+            at = first + 1
+            continue
+        }
+        let (depth, end) = (1u64, first + name.len() + 1)
+        while end < line.len() && depth > 0 {
+            if line.byte(end) == '(' { depth += 1 }
+            if line.byte(end) == ')' { depth -= 1 }
+            end += 1
+        }
+        if depth != 0 { break }
+        out.push(line[at..first])
+        out.push("$watcher(${line[first..end]}, replay_pixel)")
+        at = end
+    }
+    out.push(line[at..])
+    out
+}
+
+priv fn Program.at_pixel(p: Program) -> Option<str> {
+    let head = p.lines[p.routines[p.entry].head]
+    let .Ok(args) = try head.split_once("(") else { return .None }
+    let parts = args.after.split(" ")
+    if parts.len() < 3 || !parts[2].starts_with("[[stage_in]]") { return .None }
+    let at = p.lines.find_index({ line => line == "struct ${parts[0]} {" }) ?? return .None
+    for line in p.lines[at + 1..] {
+        if line == "};" { break }
+        if line.contains("[[position]]") {
+            let fields = line.trim().split(" ")
+            return .Some("${parts[1]}.${fields[1]}")
+        }
+    }
+    .None
+}
+
+priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32) -> str {
+    let lines = p.lines.clone()
+    let entry = p.routines[p.entry]
+    let order = p.order()
+    let watchers = ""
+    let words = (order.len() + 31) / 32
+    for i in 0..order.len() {
+        let r = p.routines[order[i]]
+        if r.result == "void" { continue }
+        let watcher = "replay_watch_$i"
+        let mask = 1u32 << (i % 32).to_u32()
+        let condition = nonzero(lines, r.result, "answer_")
+        watchers.push("static ${r.result} $watcher(${r.result} answer_, device atomic_uint* seen_) {\n")
+        watchers.push("    atomic_fetch_or_explicit(seen_ + ${1 + i / 32}, ${mask}u, memory_order_relaxed);\n")
+        watchers.push("    if ($condition) atomic_fetch_or_explicit(seen_ + ${1 + words + i / 32}, ${mask}u, memory_order_relaxed);\n    return answer_;\n}\n")
+        for k in entry.open + 1..entry.end {
+            if lines[k].contains("${r.name}(") { lines[k] = wrap_call(lines[k], r.name, watcher) }
+        }
+    }
+    let position = p.at_pixel()
+    let xy = position ?? "replay_position"
+    let added = if position.is_some() { "" } else { ", float4 replay_position [[position]]" }
+    lines[entry.head] = "$watchers[[early_fragment_tests]] ${lines[entry.head]}$added, device atomic_uint* replay_pixels [[buffer($slot)]]"
+    lines[entry.open].push("\n    uint2 replay_xy = uint2($xy.xy);\n    uint replay_at = replay_xy.y * ${width}u + replay_xy.x;")
+    lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + min(replay_at, ${width * height}u) * ${2 * words + 1}u;")
+    lines[entry.open].push("\n    atomic_fetch_add_explicit(replay_pixel, 1u, memory_order_relaxed);")
+    std.text.join(lines, "\n")
+}
+
+priv fn count_hits(mut totals: Vec<u64>, value: u32, first: u64) {
+    let bits = value
+    while bits != 0 {
+        totals[first + bits.trailing_zeros().to_u64()] += 1
+        bits &= bits - 1
+    }
+}
+
+priv fn counted(bytes: [u8], count: u64, n: u64) -> aion.system.profile.ShaderPixels {
+    let words = (n + 31) / 32
+    let c = aion.system.profile.ShaderPixels { ran: Vec.filled(n, 0), nonzero: Vec.filled(n, 0) }
+    for i in 0..count {
+        let at = i * (1 + words * 2) * 4
+        let fragments = std.bytes.load_u32_le(bytes, at)
+        if fragments == 0 { continue }
+        c.covered += 1
+        c.fragments += fragments.to_u64()
+        if fragments > 1 { c.repeated += 1 }
+        for j in 0..words {
+            count_hits(mut c.ran, std.bytes.load_u32_le(bytes, at + 4 * (1 + j)), j * 32)
+            count_hits(mut c.nonzero, std.bytes.load_u32_le(bytes, at + 4 * (1 + words + j)), j * 32)
+        }
+    }
+    c
+}
+
+priv fn Forge.observer(mut f: Forge, gpu: aion.gpu.metal.Gpu, mold: Mold, text: str) -> u64
+    needs { aion.gpu.metal.Live, aion.core.engine.shade.Shaders } fails { aion.gpu.metal.Error }
+{
+    let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, f.repeats, mold.still)?
+    let vertex = gpu.library_later(entry, mold.still).library()?
+    defer vertex.release()
+    f.version(gpu, mold, vertex, text)?
+}
+
+priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size: u64, count: u64, n: u64) -> aion.system.profile.ShaderPixels
+    needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error }
+{
+    let bytes: Vec<u8> = Vec.filled(size * 4, 0)
+    look.streams[stream].read(mut gpu, 0, mut bytes[0..])?
+    counted(bytes, count, n)
+}
+
+fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) -> Option<aion.system.profile.ShaderPixels>
+    needs { aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders } fails { aion.core.Error }
+{
+    try {
+        if stage.ladders.is_empty() { return .None }
+        let (width, height) = stage.canvas.size
+        let count = width.to_u64() * height.to_u64()
+        let n = stage.ladders[0].single.len()
+        let size = (count + 1) * (1 + 2 * ((n + 31) / 32))
+        let stream = stage.resources.look[0].streams.len_linear()
+        let paints: Vec<u64> = []
+        for ladder in stage.ladders {
+            let base = ladder.steps[0]
+            let mold = stage.resources.stock.forge.plates.view_linear()[base.full].mold.clone()
+            let text = source(mold.fragments, mold.uses, stage.resources.stock.forge.repeats, mold.still)?
+            let p = program(text, entry)?
+            let paint = stage.resources.look[0].fits.owner(base.seat)
+            let binding = 30u64
+            while text.contains("[[buffer($binding)]]") {
+                if binding == 0 { return .None }
+                binding -= 1
+            }
+            let code = p.observed(binding, width, height)
+            let variant = stage.resources.stock.forge.observer(stage.gpu, mold, code)?
+            stage.resources.look[0].plates[base.seat] = variant
+            if !paints.contains(paint) {
+                paints.push(paint)
+                stage.resources.look[0].brushes[paint].lanes.push(Lane { table: true, slot: slot(binding)?, stream })
+            }
+        }
+        stage.resources.look[0].streams.push_linear(stage.gpu.zeroed<u32>(size)?)
+        stage.resources.look[0].strides.push(0)
+        stage.render(frame, .Timing)?
+        let look: view Look = stage.resources.look[0]
+        let pixels = look.coverage(mut stage.gpu, stream, size, count, n)?
+        .Some(pixels)
+    } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text }, _ => ? }
+}
