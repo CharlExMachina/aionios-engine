@@ -54,6 +54,7 @@ linear struct Acceleration {
     top: Option<Structure>
     storage: Vec<Buffer>
     free: Vec<Space>
+    held: Option<u64>
     dirty: bool
     scratch: Vec<Buffer>
     instances: Mapped
@@ -75,6 +76,7 @@ fn Gpu.accelerate(gpu: Gpu, store: Store, meshes: [Mesh], limits: RayLimits) -> 
         top: .None
         storage: Vec.new_linear()
         free: []
+        held: .None
         dirty: false
         scratch: Vec.new_linear()
         instances: gpu.place(PAGE, RAY_INPUT)?
@@ -238,6 +240,7 @@ priv fn Acceleration.bottom(mut a: Acceleration, mut gpu: Gpu, mesh: Mesh, model
 }
 
 fn Acceleration.arrange(mut a: Acceleration, mut forest: aion.core.engine.rays.Forest, frame: aion.core.Frame) -> bool {
+    if frame.rays.rebuild_fixed { a.held = .None }
     a.dirty = forest.update(mut a.scene, frame, a.indices) || a.dirty
     a.dirty
 }
@@ -247,27 +250,30 @@ fn Acceleration.pending(a: Acceleration) -> bool { a.dirty }
 fn Acceleration.prepare(mut a: Acceleration, mut gpu: Gpu, meshes: [Mesh], points: aion.gpu.vk.Buffer, look: Look) needs { Live } fails { aion.gpu.vk.Refused, Error } {
     let count = a.scene.models.len()
     if count > a.limits.instances { fail Error.Capacity }
-    let _ = a.instances.widen(gpu, count * INSTANCE_BYTES, RAY_INPUT)?
+    if a.instances.widen(gpu, count * INSTANCE_BYTES, RAY_INPUT)? { a.held = .None }
+    let first = if a.held.is_some() { a.scene.kept } else { 0 }
     let vertices = gpu.address(points)
     a.bytes = 0
     a.rows.clear()
-    let slot = 0u64
+    let slot = a.held ?? 0
     let last: Option<u32> = .None
     let address = 0u64
-    for i in 0..count {
+    for i in first..count {
         let model = a.scene.models[i]
         let moving = (model.kind & aion.core.engine.rays.walk.BENT) != 0
         if !moving || last != .Some(model.points) {
             address = a.bottom(mut gpu, meshes[model.mesh], model, vertices, slot)?
             if moving { slot += 1 }
         }
+        if i + 1 == a.scene.kept { a.held = .Some(slot) }
         last = if moving { .Some(model.points) } else { .None }
         let mask = model.kind >> aion.core.engine.rays.walk.KINDS
         let flags = if (model.kind & aion.core.engine.rays.walk.HOLES) != 0 { MASKED } else { 0u32 }
         for row in model.rows { a.rows.push(row) }
         a.rows.push([mask << 24, flags << 24, address.to_u32(), (address >> 32).to_u32()])
     }
-    if count > 0 { let _ = Upload.bands(a.instances.room(0, count * INSTANCE_BYTES), a.rows, size(count * INSTANCE_BYTES)) }
+    let bytes = (count - first) * INSTANCE_BYTES
+    if bytes > 0 { let _ = Upload.bands(a.instances.room(first * INSTANCE_BYTES, bytes), a.rows, size(bytes)) }
     let build = instances(gpu.address(a.instances.raw), count.to_u32())
     let old = a.top
     let top = a.make(mut gpu, build, 0, old, .None)?
@@ -342,6 +348,7 @@ fn Acceleration.complete(mut a: Acceleration, mut gpu: Gpu, look: Look, recorded
         }
     }
     a.jobs.clear()
+    if !recorded { a.held = .None }
     a.dirty = !recorded
 }
 
