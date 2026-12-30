@@ -1,0 +1,96 @@
+namespace aion.core.engine.inspect
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Difference {
+    pub median_ns: i64
+    pub low_ns: i64
+    pub high_ns: i64
+    pub p10_ns: i64
+    pub p90_ns: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Price {
+    pub accepted: u64
+    pub rejected: u64
+    pub full_ns: u64
+    pub reduced_ns: u64
+    pub change: Difference
+    pub control: Difference
+    pub resolution_ns: i64
+    pub resolution_percent: f64
+    pub verdict: str
+}
+
+pub fn median(mut times: Vec<u64>) -> u64 requires times.len() > 0 {
+    times.sort()
+    let low = times[(times.len() - 1) / 2]
+    low + (times[times.len() / 2] - low) / 2
+}
+
+pub fn replay(group: u64, sample: u64) -> (bool, bool) {
+    let control = (sample >= 4) == (group % 4 < 2)
+    let inside = sample % 4 == 1 || sample % 4 == 2
+    (inside == (group % 2 == 0), control)
+}
+
+priv fn paired_range(mut changes: Vec<i64>) -> Difference requires changes.len() >= 30 {
+    changes.sort()
+    let n = changes.len()
+    let low = n / 2 - n.to_f64().sqrt().ceil().to_u64()
+    Difference {
+        median_ns: (changes[(n - 1) / 2] + changes[n / 2]) / 2
+        low_ns: changes[low]
+        high_ns: changes[n - 1 - low]
+        p10_ns: changes[n / 10]
+        p90_ns: changes[n - 1 - n / 10]
+    }
+}
+
+priv fn stable(a: u64, b: u64) -> bool { std.num.max(a, b).to_f64() <= 1.05 * std.num.min(a, b).to_f64() }
+
+pub fn price(groups: [Vec<u64>], path: str = "") -> Price fails { aion.core.Error } {
+    let (full, reduced): (Vec<u64>, Vec<u64>) = ([], [])
+    let (changes, controls): (Vec<i64>, Vec<i64>) = ([], [])
+    for i in 0..groups.len() {
+        let t = groups[i]
+        if t.len() != 8 || t.any({ ns => ns == 0 || ns > 60_000_000_000 }) { fail aion.core.Error { reason: "invalid replay duration" } }
+        let (a, c) = if i % 4 < 2 { (0u64, 4u64) } else { (4u64, 0u64) }
+        if ![a, c].all({ k => stable(t[k], t[k + 3]) && stable(t[k + 1], t[k + 2]) }) { continue }
+        let outer = (t[a] + t[a + 3]) / 2
+        let inner = (t[a + 1] + t[a + 2]) / 2
+        let normal = (t[c] + t[c + 3]) / 2
+        let repeat = (t[c + 1] + t[c + 2]) / 2
+        if !stable(normal, repeat) { continue }
+        let (before, after) = if i % 2 == 0 { (outer, inner) } else { (inner, outer) }
+        if !stable(before, normal) { continue }
+        full.push(before)
+        reduced.push(after)
+        changes.push(before.to_i64() - after.to_i64())
+        controls.push(if i % 2 == 0 { normal.to_i64() - repeat.to_i64() } else { repeat.to_i64() - normal.to_i64() })
+    }
+    let accepted = changes.len()
+    if accepted < 30 {
+        let evidence = if path.is_empty() { "" } else { " Samples at $path" }
+        fail aion.core.Error { reason: "Only $accepted stable groups of ${groups.len()}. Increase the number of groups.$evidence" }
+    }
+    let (change, control) = (paired_range(mut changes), paired_range(mut controls))
+    let full_ns = median(mut full)
+    let limit = std.num.max(control.high_ns.abs(), control.low_ns.abs())
+    let verdict = if change.low_ns > limit { "faster without" } else if change.high_ns < -limit { "slower without" } else { "unresolved" }
+    Price {
+        accepted, rejected: groups.len() - accepted,
+        full_ns, reduced_ns: median(mut reduced), change, control, resolution_ns: limit,
+        resolution_percent: limit.to_f64() * 100.0 / full_ns.to_f64(), verdict,
+    }
+}
+
+pub fn Panel.priced(mut panel: Panel, pass: u64, result: Price) {
+    panel.lines = [
+        "Pass $pass    With ${result.full_ns / 1000} us    Without ${result.reduced_ns / 1000} us",
+        "${result.verdict}    ${result.accepted} stable groups",
+        "Saving ${result.change.median_ns} ns    A/A ${result.control.median_ns} ns",
+    ]
+}

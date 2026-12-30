@@ -1,34 +1,90 @@
 namespace aion.graphics.water
 
-priv fn height(field: [simd<f32, 4>], first: u32, p: simd<f32, 2>) -> f32 {
+priv fn height(field: [f32], first: u32, p: simd<f32, 2>) -> f32 {
     let x = p.lane(0) - p.lane(0).floor()
     let z = p.lane(1) - p.lane(1).floor()
-    let i = (x * 512.0).to_u32() & 511
-    let j = (z * 512.0).to_u32() & 511
-    let u = (i + 1) & 511
-    let v = (j + 1) & 511
-    let a = x * 512.0 - (x * 512.0).floor()
-    let b = z * 512.0 - (z * 512.0).floor()
-    shade.mix1(shade.mix1(field[first + i + 512 * j].lane(0), field[first + u + 512 * j].lane(0), a), shade.mix1(field[first + i + 512 * v].lane(0), field[first + u + 512 * v].lane(0), a), b)
+    let i = (x * 256.0).to_u32() & 255
+    let j = (z * 256.0).to_u32() & 255
+    let u = (i + 1) & 255
+    let v = (j + 1) & 255
+    let a = x * 256.0 - (x * 256.0).floor()
+    let b = z * 256.0 - (z * 256.0).floor()
+    shade.mix1(shade.mix1(field[first + i + 256 * j], field[first + u + 256 * j], a), shade.mix1(field[first + i + 256 * v], field[first + u + 256 * v], a), b)
 }
 
 priv fn phase(p: simd<f32, 2>, basin: Basin) -> f32 {
     shade.dot2(p, shade.xy(basin.swell)) - basin.time.lane(1) * basin.swell.lane(3)
 }
 
-priv fn sea_height(p: simd<f32, 2>, basin: Basin, weights: [simd<f32, 4>], changed: [simd<f32, 4>]) -> f32 {
+priv fn downwind(p: simd<f32, 2>, wind: simd<f32, 4>) -> simd<f32, 2> {
+    shade.vec2(wind.lane(1) * p.lane(0) - wind.lane(0) * p.lane(1), shade.dot2(p, shade.xy(wind)))
+}
+
+priv fn world_slope(s: simd<f32, 2>, wind: simd<f32, 4>) -> simd<f32, 2> {
+    shade.vec2(wind.lane(1) * s.lane(0) + wind.lane(0) * s.lane(1), wind.lane(1) * s.lane(1) - wind.lane(0) * s.lane(0))
+}
+
+priv fn footprint(p: simd<f32, 2>, ground: simd<f32, 4>, basin: Basin) -> simd<f32, 4> {
+    let wind = shade.xy(basin.wind)
+    let edge = p - shade.xz(basin.middle)
+    let dx = (basin.half.lane(0) + shade.sign(wind.lane(0)) * edge.lane(0)) / wind.lane(0).abs().max(0.000001)
+    let dz = (basin.half.lane(1) + shade.sign(wind.lane(1)) * edge.lane(1)) / wind.lane(1).abs().max(0.000001)
+    let fetch = dx.min(dz).max(0.0)
+    let h = ground.lane(0).max(0.0)
+    let sheltered = shade.smoothstep(0.0, 0.04, h) * shade.smoothstep(0.0, 1.0, fetch)
+    let outside: f32 = 1.0
+    if basin.patch.lane(3) > 0.0 {
+        let d = p - shade.xy(basin.patch)
+        let edge_distance = basin.patch.lane(2) - d.lane(0).abs().max(d.lane(1).abs())
+        outside = 1.0 - shade.smoothstep(0.0, 4.0 * basin.patch.lane(3), edge_distance)
+    }
+    let grade = shade.yz(ground)
+    let bend = shade.dot2(grade, wind) / (shade.dot2(grade, grade) + 0.0025)
+    let delay = square((1.0 - (h * 0.25).sqrt()).max(0.0)) * 4.0 * bend
+    let uv = downwind(p, basin.wind) + shade.vec2(0.0, delay)
+    let long = outside * shade.smoothstep(0.0, 16.0, fetch)
+    shade.vec4(uv.lane(0), uv.lane(1), sheltered, long)
+}
+
+priv fn breakers(foot: simd<f32, 4>, distance: f32, basin: Basin, deltas: [simd<f32, 4>]) -> simd<f32, 4> {
+    let amplitude = basin.wind.lane(2) * foot.lane(3)
+    let wave = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if amplitude > 0.0 {
+        let first = basin.wind.lane(3).to_u32()
+        let width = distance * 0.035
+        for i in 0u32..256 {
+            let mode = deltas[first + i]
+            let k = shade.xy(mode)
+            let k2 = shade.dot2(k, k)
+            let gain = 1.0 - shade.smoothstep(1.0, 9.0, width * width * k2)
+            let a = shade.dot2(k, shade.xy(foot)) + mode.lane(2) - basin.time.lane(1) * mode.lane(3)
+            let d = k * (-a.sin() * gain * amplitude)
+            let lost = 0.5 * k2 * amplitude * amplitude * (1.0 - gain * gain)
+            wave += shade.vec4(a.cos() * gain * amplitude, d.lane(0), d.lane(1), lost)
+        }
+    }
+    wave
+}
+
+priv fn band_weight(foot: simd<f32, 4>, basin: Basin) -> f32 {
+    if basin.time.lane(3) > 0.0 && basin.patch.lane(3) <= 0.5 { return foot.lane(3) }
+    foot.lane(2)
+}
+
+priv fn sea_height(p: simd<f32, 2>, foot: simd<f32, 4>, basin: Basin, weights: [f32], changed: [f32]) -> f32 {
     let h: f32 = 0.0
     if basin.half.lane(3) > 0.0 {
         let first = basin.field.lane(0).to_u32() * 262144
-        h = height(weights, first, p / basin.half.lane(2))
-        if basin.time.lane(3) > 0.0 { h += height(changed, first, p / 8.0) }
+        let two = basin.time.lane(3) > 0.0
+        h = height(weights, first, shade.xy(foot) / basin.half.lane(2)) * band_weight(foot, basin)
+        if two { h += height(changed, first, downwind(p, basin.wind) / 8.0) * foot.lane(2) }
     }
     if basin.swell.lane(2) > 0.0 { h += phase(p, basin).cos() * basin.swell.lane(2) }
     h
 }
 
 priv fn tile(sheet: shade.Texture, sharp: shade.Sampler, uv: simd<f32, 2>, first: simd<f32, 2>, side: f32, level: f32) -> simd<f32, 4> {
-    let span = (512.0 * (-level).exp2()).max(1.0)
+    let span = (256.0 * (-level).exp2()).max(1.0)
     let n = (span / side).max(1.0)
     let q = uv * n - 0.5
     let x = q.lane(0) - (q.lane(0) / n).floor() * n
@@ -58,7 +114,7 @@ priv fn sample_wind(sheet: shade.Texture, sharp: shade.Sampler, uv: simd<f32, 2>
     let p = shade.vec3(uv.lane(0), uv.lane(1), 0.0)
     let dx = shade.dfdx(p)
     let dz = shade.dfdy(p)
-    let pixels = 512.0 / side
+    let pixels = 256.0 / side
     let radius = shade.dot(dx, dx).max(shade.dot(dz, dz)).sqrt() * pixels
     let level = radius.clamp(1.0, pixels).log2()
     let lo = level.floor()
@@ -74,7 +130,7 @@ priv fn axes(v: simd<f32, 2>) -> simd<f32, 2> {
 }
 
 priv fn moments(slope: simd<f32, 2>) -> simd<f32, 4> {
-    let p = axes(slope)
+    let p = slope
     shade.vec3(square(p.lane(0)), p.lane(0) * p.lane(1), square(p.lane(1)))
 }
 
@@ -91,15 +147,24 @@ priv fn projected(m: simd<f32, 4>, v: simd<f32, 2>) -> f32 {
     shade.dot(m, shade.vec3(x * x, 2.0 * x * y, y * y))
 }
 
+priv fn to_axes(m: simd<f32, 4>, wind: simd<f32, 4>) -> simd<f32, 4> {
+    let x = downwind(shade.vec2(0.434965534, 0.900447102), wind)
+    let y = shade.vec2(x.lane(1), -x.lane(0))
+    let cross = (m.lane(0) - m.lane(2)) * x.lane(0) * x.lane(1) + m.lane(1) * (square(x.lane(1)) - square(x.lane(0)))
+    shade.vec3(projected(m, x), cross, projected(m, y))
+}
+
 priv fn along(m: simd<f32, 4>, v: simd<f32, 2>) -> f32 { projected(m, v) / shade.dot2(v, v).max(0.0000001) }
 
 priv fn facing_seen(facing: f32, variance: f32) -> f32 { 0.5 * (facing + (facing * facing + 4.0 * variance).sqrt()) }
 
-priv fn detail_moment(sampled: simd<f32, 4>) -> simd<f32, 4> {
+priv fn detail_moment(sampled: simd<f32, 4>, energy: f32, phase: f32) -> simd<f32, 4> {
     let slope = (shade.xy(sampled) * 255.0 - 128.0) / 32.0
-    let square = shade.zw(sampled) * (255.0 / 32.0)
-    let lost = (square.lane(0) + square.lane(1) - shade.dot2(slope, slope)).max(0.0)
-    shade.vec3(slope.lane(0), slope.lane(1), lost)
+    let second = sampled.lane(3) * (255.0 / 16.0)
+    let lost = (second - shade.dot2(slope, slope)).max(0.0)
+    let power = energy * square(phase.sin() / phase)
+    let mean = slope * power.sqrt()
+    shade.vec3(mean.lane(0), mean.lane(1), power * (1.0 - lost))
 }
 
 @derive(Copy)
@@ -110,12 +175,17 @@ priv struct Wave {
     priv seen: simd<f32, 2>
     priv kept: f32
     priv radius: f32
+    priv height: f32
+    priv white: simd<f32, 2>
 }
 
 priv fn normal(slope: simd<f32, 2>) -> simd<f32, 4> { shade.normalize(shade.vec3(-slope.lane(0), 1.0, -slope.lane(1))) }
 
 priv fn wave(
     p: simd<f32, 2>,
+    foot: simd<f32, 4>,
+    offshore: simd<f32, 4>,
+    column: [simd<f32, 4>],
     current: simd<f32, 2>,
     distance: f32,
     view: simd<f32, 4>,
@@ -128,48 +198,66 @@ priv fn wave(
     creases: shade.Texture,
     detail: shade.Texture,
 ) -> Wave {
-    let rough = basin.half.lane(3)
+    let rough = basin.half.lane(3) * square(foot.lane(2))
     let two_bands = basin.time.lane(3) > 0.0
     let s = shade.vec2(0.0, 0.0)
     let lost = shade.vec3(0.0, 0.0, 0.0)
-    if rough > 0.0 {
-        let uv = p / basin.half.lane(2) + 0.0009765625
-        s = shade.yz(sample_wind(base_color_map, sharp, uv, basin.field))
-        lost = shade.xyz(sample_wind(variance, sharp, uv, basin.field)) - moments(s)
+    let swell = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let spread = swell
+    if basin.half.lane(3) > 0.0 {
+        let uv = shade.xy(foot) / basin.half.lane(2) + 0.001953125
+        swell = sample_wind(base_color_map, sharp, uv, basin.field)
+        spread = sample_wind(variance, sharp, uv, basin.field)
+        s = shade.yz(swell)
+        let weight = band_weight(foot, basin)
+        lost = (shade.xyz(spread) - moments(s)) * square(weight)
+        s = s * weight + shade.yz(offshore)
         if two_bands {
-            let small = p / 8.0 + 0.0009765625
+            let small = downwind(p, basin.wind) / 8.0 + 0.001953125
             let r = shade.yz(sample_wind(ripples, sharp, small, basin.field))
-            lost += shade.xyz(sample_wind(creases, sharp, small, basin.field)) - moments(r)
-            s += r
+            lost += (shade.xyz(sample_wind(creases, sharp, small, basin.field)) - moments(r)) * square(foot.lane(2))
+            s += r * foot.lane(2)
         }
     }
+    s = world_slope(s, basin.wind)
     if basin.swell.lane(2) > 0.0 { s -= shade.xy(basin.swell) * (phase(p, basin).sin() * basin.swell.lane(2)) }
     s += current
-    let m = covariance(lost, rough)
+    let m = covariance(to_axes(lost, basin.wind), rough + offshore.lane(3))
     let meter = basin.time.lane(0)
     let level_view = shade.xz(view)
     let level_part = shade.dot2(level_view, level_view)
     let open = facing_seen(view.lane(1) - shade.dot2(s, level_view), 0.5 * projected(m, axes(level_view)))
     let radius = distance * frame.ground_color.lane(3) / (meter * open.max(0.001))
-    let covered = 1.0 - shade.smoothstep(5.0, 16.0, distance / meter)
+    let covered = foot.lane(2) * (1.0 - shade.smoothstep(0.03, 0.125, radius))
+    if basin.drops.lane(0) > 0.0 || basin.drops.lane(2) > 0.0 {
+        let d = rings(p, radius, basin, column)
+        s += shade.xy(d)
+        m += shade.vec3(d.lane(2), 0.0, d.lane(2))
+    }
     let tilt = s
     let seen = s
     let kept: f32 = 0.0
-    if rough > 0.0 {
+    if basin.half.lane(3) > 0.0 {
         let time = basin.time.lane(1)
-        let uv = (p - shade.vec2(0.022, 0.255) * time) / 0.768
-        let other = (p - shade.vec2(0.224, 0.156) * time) / 0.768
-        let turned = shade.vec2(-other.lane(1) + 0.375, other.lane(0) + 0.21875)
-        let a = detail_moment(detail.sample(sharp, uv))
-        let b = detail_moment(detail.sample(sharp, turned))
-        let power = 0.47046 * rough * covered * covered
-        tilt = s + (shade.xy(a) + shade.vec2(b.lane(1), -b.lane(0))) * power.sqrt()
-        kept = power * (2.0 - a.lane(2) - b.lane(2)).max(0.0)
+        let local = downwind(p, basin.wind)
+        let ratio: f32 = 2.61611934
+        let first = shade.vec4(0.14780941, 0.98901586, 0.0, 0.0)
+        let second = shade.vec4(-0.14780941, 0.98901586, 0.0, 0.0)
+        let uv = (downwind(local, first) - shade.vec2(0.0, 0.356) * time) / 1.536
+        let turned = (downwind(local, second) - shade.vec2(0.0, 0.248) * time) * (ratio / 1.536) + shade.vec2(0.375, 0.21875)
+        let last = (local - shade.vec2(0.0, 0.240) * time) * (ratio * ratio / 1.536)
+        let shutter = basin.fine.lane(3)
+        let a = detail_moment(detail.sample(sharp, uv), basin.fine.lane(0), shutter * 28.9)
+        let b = detail_moment(detail.sample(sharp, turned), basin.fine.lane(1), shutter * 52.8)
+        let c = detail_moment(detail.sample(sharp, last), basin.fine.lane(2), shutter * 133.0)
+        let end = world_slope(shade.xy(a), first) + world_slope(shade.xy(b), second) + shade.xy(c)
+        tilt = s + world_slope(end, basin.wind) * covered
+        kept = (a.lane(2) + b.lane(2) + c.lane(2)).max(0.0) * covered * covered
         seen = tilt
         if two_bands {
             let facing = view.lane(1) - shade.dot2(tilt, level_view)
             seen -= level_view * ((facing_seen(facing, 0.5 * kept * level_part) - facing) / level_part.max(0.000001))
         }
     }
-    Wave { covariance: shade.with_w(m, 0.0), slope: s, tilt, seen, kept, radius }
+    Wave { covariance: shade.with_w(m, 0.0), slope: s, tilt, seen, kept, radius, height: swell.lane(0) + offshore.lane(0), white: shade.vec2(swell.lane(3), spread.lane(3)) * band_weight(foot, basin) }
 }
