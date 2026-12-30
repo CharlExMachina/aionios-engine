@@ -54,25 +54,13 @@ priv fn judge_library(name: [u8], line: u32, mut facts: Facts) {
     if among(BANNED_LIBRARIES, lower) || of_family(lower, BANNED_LIBRARY_FAMILIES) { facts.hit(.Wrapper, line) }
 }
 
-priv fn judge_flag(flag: [u8], line: u32, mut facts: Facts) {
-    let from: u64 = 0
-    while from <= flag.len() {
-        let to = std.bytes.find_byte2(flag, from, flag.len(), ',', ' ')
-        let word = flag[from..to]
-        let named = if word.starts_with("-l:") { word[3..] } else if word.starts_with("-l") { word[2..] } else { word }
-        if named.len() > 0 && named[0] != '-' { judge_library(named, line, mut facts) }
-        from = to + 1
-    }
-}
-
 priv fn judge_link(t: Tree, k: u64, mut facts: Facts) {
     let c = t.code
     if !c.punct(k + 1, ':') || !c.punct(k + 2, '[') { return }
-    let flags = c.ident(k, "ld_flags")
-    if !flags && !c.ident(k, "libs") && !c.ident(k, "frameworks") { return }
+    if !c.ident(k, "libs") && !c.ident(k, "frameworks") { return }
     for j in k + 3..t.close(k + 2) {
         if !c.kind(j, .Text) { continue }
-        if flags { judge_flag(c.literal(j), c.line(j), mut facts) } else { judge_library(c.literal(j), c.line(j), mut facts) }
+        judge_library(c.literal(j), c.line(j), mut facts)
     }
 }
 
@@ -98,8 +86,7 @@ priv fn examine_manifest(world: World, s: Source, t: Tree, mut facts: Facts) {
         among(["aion.core", "aion.input", "aion.graphics", "aion.sound", "shade", HANDED_ON], world.packages[i].name)
     if pure && t.field(1, "caps") is .None { facts.hit(.Permissions, 1) }
     let gpu = !s.game && s.path == GPU_MANIFEST
-    let native: Option<u64> = if gpu { t.gpu_source() } else { .None }
-    if gpu && native.is_none() { facts.hit(.Native, 1) }
+    if gpu && !holds_link(c.text) { facts.hit(.Native, 1) }
     for k in 0..c.len() {
         if c.kind(k, .Text) && listed(t, k) {
             judge_symbol(world, s, c.literal(k), c.line(k), false, mut facts)
@@ -108,15 +95,18 @@ priv fn examine_manifest(world: World, s: Source, t: Tree, mut facts: Facts) {
             if !is_plain(c.literal(k)) { facts.hit(.Unspelled, c.line(k)) }
         }
         if !c.kind(k, .Ident) || !c.punct(k + 1, ':') { continue }
-        if c.ident(k, "c_sources") && native != .Some(k + 2) || among(["archives", "c_flags", "include_dirs", "lib_dirs", "ld_flags"], c.spelling(k)) {
-            facts.hit(.Native, c.line(k))
-        }
-        judge_link(t, k, mut facts)
         let name = c.spelling(k)
+        if !gpu && among(NATIVE_FIELDS, name) { facts.hit(.Native, c.line(k)) }
+        judge_link(t, k, mut facts)
         if pure && name.eq("caps") && !(c.punct(k + 2, '[') && c.punct(k + 3, ']')) { facts.hit(.Permissions, c.line(k)) }
         let harmless = name.eq("allow_callbacks") && !pure && trusts_engine(t, k) || name.eq("ffi") && c.punct(k + 3, '{') && c.punct(k + 4, '}')
         if !s.boundary && among(FOREIGN_FIELDS, name) && !harmless { facts.hit(.ForeignHere, c.line(k)) }
         if name.eq("toolchain") && s.path == "workspace.blood" && !c.literal(k + 2).eq(SKILL_VERSION) { facts.hit(.SkillBehind, c.line(k)) }
+        if world.repo is .Engine && s.path == "workspace.blood" && name.eq("members") {
+            for j in k + 3..t.close(k + 2) {
+                if c.kind(j, .Text) && !HOMES.any({ home => c.literal(j).eq("$home/*") }) { facts.hit(.ExtraPackage, c.line(j)) }
+            }
+        }
         if name.eq("allow_ffi") && !c.ident(k + 2, "false") {
             if pure { facts.hit(.ForeignHere, c.line(k)) }
             else if !trusts_engine(t, k) { facts.hit(.ForeignTrust, c.line(k)) }
@@ -176,10 +166,8 @@ priv fn conclude_foreign(world: World, facts: Vec<Facts>, mut out: Vec<Finding>)
     let needed = [Vec.filled(count, false) for count in listed]
     for (owner, k) in named {
         for name in facts[k].foreign {
-            if name.text.starts_with(RAY_PREFIX) {
-                if world.repo is .Game || world.files.files[k].path != RAY_BINDINGS || !entries[owner].any({ admitted => admitted.text == name.text }) {
-                    add(mut out, .Native, world.files.files[k].path, name.line)
-                }
+            if name.text.starts_with(RAY_PREFIX) && !entries[owner].any({ admitted => admitted.text == name.text }) {
+                add(mut out, .Native, world.files.files[k].path, name.line)
             }
             if admitting(entries[owner], name.text) is .Some(at) {
                 if at < listed[owner] { needed[owner][at] = true }
@@ -197,18 +185,8 @@ priv fn conclude_foreign(world: World, facts: Vec<Facts>, mut out: Vec<Finding>)
     }
 }
 
-priv fn Tree.gpu_source(t: Tree) -> Option<u64> {
-    let ffi = t.field(1, "ffi") ?? return .None
-    let linux = t.field(ffi + 1, "linux") ?? return .None
-    let libs = t.field(linux + 1, "libs") ?? return .None
-    let source = t.field(linux + 1, "c_sources") ?? return .None
-    let c = t.code
-    if !c.ident(ffi, "Ffi") || !c.ident(linux, "Link") || !c.punct(libs, '[') || !c.punct(source, '[') { return .None }
-    if t.close(libs) != libs + GPU_LIBS.len() * 2 || t.close(source) != source + 2 { return .None }
-    for i in 0..GPU_LIBS.len() {
-        let k = libs + 1 + 2 * i
-        if !c.kind(k, .Text) || !c.literal(k).eq(GPU_LIBS[i]) { return .None }
-    }
-    if !c.kind(source + 1, .Text) || !c.literal(source + 1).eq(aion.tools.vk.SOURCE) { return .None }
-    .Some(source)
+priv fn holds_link(text: [u8]) -> bool {
+    let from = std.bytes.find(text, 0, text.len(), GPU_FFI)
+    if from == text.len() || !text.ends_with(GPU_LINK) { return false }
+    std.bytes.find_byte(text, from + GPU_FFI.len(), text.len(), ']') == text.len() - GPU_LINK.len()
 }
