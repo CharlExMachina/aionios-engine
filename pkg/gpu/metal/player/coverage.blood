@@ -95,7 +95,7 @@ priv fn Program.probes(p: Program, order: Vec<u64>, mut lines: Vec<str>) -> str 
     helpers
 }
 
-priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32) -> str {
+priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primitives: u64) -> str {
     let lines = p.lines.clone()
     let entry = p.routines[p.entry]
     let order = p.order()
@@ -118,6 +118,7 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32) -> str 
     let where = if kernel { "uint2 replay_position [[thread_position_in_grid]]" } else { "float4 replay_position [[position]]" }
     let arguments = if position.is_some() { "" } else { ", $where" }
     let bindings = "$arguments, device atomic_uint* replay_pixels [[buffer($slot)]]"
+    if primitives > 0 { bindings.push(", uint replay_face [[primitive_id]]") }
     if kernel {
         let head = lines[entry.head]
         let comma = if head.ends_with("() {") { bindings[2..].clone() } else { bindings }
@@ -128,6 +129,10 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32) -> str 
     lines[entry.open].push("\n    uint2 replay_xy = uint2($xy.xy);\n    uint replay_at = replay_xy.y * ${width}u + replay_xy.x;")
     lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + min(replay_at, ${width * height}u) * ${2 * words + 1}u;")
     lines[entry.open].push("\n    atomic_fetch_add_explicit(replay_pixel, 1u, memory_order_relaxed);")
+    if primitives > 0 {
+        let after = (width.to_u64() * height.to_u64() + 1) * (2 * words + 1)
+        lines[entry.open].push("\n    if (replay_face < ${primitives}u) atomic_fetch_or_explicit(replay_pixels + ${after}u + replay_face / 32u, 1u << (replay_face % 32u), memory_order_relaxed);")
+    }
     std.text.join(lines, "\n")
 }
 
@@ -166,12 +171,34 @@ priv fn Forge.observer(mut f: Forge, gpu: aion.gpu.metal.Gpu, mold: Mold, text: 
     f.version(gpu, mold, vertex, text)?
 }
 
-priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size: u64, count: u64, n: u64) -> aion.system.profile.ShaderPixels
+priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size: u64, count: u64, n: u64, primitives: u64) -> aion.system.profile.ShaderPixels
     needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error }
 {
     let bytes: Vec<u8> = Vec.filled(size * 4, 0)
     look.streams[stream].read(mut gpu, 0, mut bytes[0..])?
-    counted(bytes, count, n)
+    let result = counted(bytes, count, n)
+    if primitives > 0 {
+        let visible = 0u64
+        for i in size - (primitives + 31) / 32..size { visible += std.bytes.load_u32_le(bytes, i * 4).popcount().to_u64() }
+        result.triangles = .Some(primitives)
+        result.without_pixels = .Some(primitives - visible)
+    }
+    result
+}
+
+priv fn SceneResources.primitives(r: SceneResources, mut gpu: aion.gpu.metal.Gpu, frame: aion.core.Frame, seat: u64) -> u64 needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+    let look: view Look = r.look[0]
+    let total = 0u64
+    for draw in frame.engine.draws {
+        if look.fits.seat(draw) != seat { continue }
+        if total != 0 { return 0 }
+        let count = if aion.core.engine.inspect.Command.of(draw.part, look.brush(draw).told) is .Some(command) {
+            look.indirect(mut gpu, command)?
+        } else { aion.core.engine.inspect.Triangles.draw(draw.part) { mesh => r.stock.meshes.cost(mesh) } }
+        if count.instances != 1 { return 0 }
+        total = count.count ?? 0
+    }
+    total
 }
 
 priv fn Look.grid(look: Look, mut gpu: aion.gpu.metal.Gpu, frame: aion.core.Frame, seat: u64) -> Option<(u32, u32)> needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
@@ -205,7 +232,10 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
         } else { stage.canvas.size }
         let count = width.to_u64() * height.to_u64()
         let n = stage.ladders[0].single.len()
-        let size = (count + 1) * (1 + 2 * ((n + 31) / 32))
+        let primitives = if kernel || stage.ladders.len() != 1 { 0u64 } else {
+            stage.resources.primitives(mut stage.gpu, frame, stage.ladders[0].steps[0].seat)?
+        }
+        let size = (count + 1) * (1 + 2 * ((n + 31) / 32)) + (primitives + 31) / 32
         let stream = stage.resources.look[0].streams.len_linear()
         let paints: Vec<u64> = []
         for ladder in stage.ladders {
@@ -225,7 +255,7 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
                 if binding == 0 { return .None }
                 binding -= 1
             }
-            let code = p.observed(binding, width, height)
+            let code = p.observed(binding, width, height, primitives)
             if kernel {
                 let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
                 defer vertices.drain_with() { move v => v.release() }
@@ -247,7 +277,7 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
         stage.resources.look[0].strides.push(0)
         stage.render(frame, .Timing)?
         let look: view Look = stage.resources.look[0]
-        let pixels = look.coverage(mut stage.gpu, stream, size, count, n)?
+        let pixels = look.coverage(mut stage.gpu, stream, size, count, n, primitives)?
         .Some(pixels)
     } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text }, _ => ? }
 }
