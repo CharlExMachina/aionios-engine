@@ -106,10 +106,19 @@ priv fn resolved(mut s: Surface, mut frame: aion.core.Frame, draws: aion.core.en
     require(s.light()?.finite(), "nonfinite resolved pixel")?
 }
 
-priv fn read_times(mut t: aion.core.engine.inspect.Times, trace: aion.core.engine.Trace, w: aion.desktop.screen.Workload, assets: aion.core.RenderAssets) {
+priv fn read_times(mut t: aion.core.engine.inspect.Times, trace: aion.core.engine.Trace, w: aion.desktop.screen.Workload, assets: aion.core.RenderAssets, live: bool) {
+    t.cpu_ns = trace.total().ns
     for phase in aion.core.engine.PHASES {
         let ns = trace.cost(phase).ns
-        if ns > 0 { t.processor.push(aion.core.engine.inspect.Bar { name: phase.name().clone(), ns }) }
+        if ns == 0 { continue }
+        let name = match phase {
+            .Synchronize => if live { "Input and HUD" } else { "Frame setup" },
+            .Display if !live => "Pipelines",
+            .Wait if !live => "GPU wait",
+            .Image if !live => "Readback",
+            _ => phase.name().clone(),
+        }
+        t.processor.push(aion.core.engine.inspect.Bar { name, ns })
     }
     for slot in w.intervals {
         if slot.samples == 0 || slot.total_ns == 0 { continue }
@@ -124,7 +133,7 @@ priv fn read_times(mut t: aion.core.engine.inspect.Times, trace: aion.core.engin
 
 fn question<X, R, T: aion.core.engine.Roster<X, R>>(
     scenes: T, scene: u64, stage: X, mut frame: aion.core.Frame, mut surface: Surface,
-    sheet: Sheet, q: QuestionAt, mut panel: aion.core.engine.inspect.Panel,
+    sheet: Sheet, q: QuestionAt, mut panel: aion.core.engine.inspect.Panel, live: bool = false,
 ) -> aion.core.engine.json.Canonical needs { Easel, aion.desktop.screen.Watch, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { aion.core.Error } {
     let tick = frame.tick
     let draws = transformed<X, R, T>(scenes, scene, stage, q.view)
@@ -139,15 +148,21 @@ fn question<X, R, T: aion.core.engine.Roster<X, R>>(
                 surface.resolve(frame, true)?
                 return resolution<X, R, T>(scenes, scene, stage, mut frame, pass, mut panel)?
             }
-            surface.resolve(frame, false)?
+            if live { surface.resolve(frame, false)? }
+            else {
+                let trace = std.mem.replace(mut frame.engine.trace, aion.core.engine.Trace {})
+                aion.desktop.screen.Easels.draw(frame, mut surface.halves, mut trace)?
+                trace.end(.Synchronize)
+                frame.engine.trace = trace
+            }
             let times = aion.core.engine.inspect.Times { gpu_ns: aion.desktop.screen.Easels.measure(frame, mut w)? }
             let memory = aion.desktop.screen.Watch.process_work().map({ move work => work.footprint_bytes })
             aion.core.engine.Roster.offer(scenes, scene, stage) { assets =>
-                read_times(mut times, frame.engine.trace, w, assets)
+                read_times(mut times, frame.engine.trace, w, assets, live)
                 panel.stats = aion.core.engine.inspect.Stats.read(frame, aion.core.engine.inspect.meshes(assets), frame.engine.trace.total().ns / 1000, memory)
             }
             if panel.stats.indirect > 0 { panel.stats.include(aion.desktop.screen.Easels.indirect(frame)?) }
-            if times.gpu_ns is .Some(ns) { panel.lines.push("GPU total   ${ns / 1000} us     Tick $tick") }
+            panel.lines.push("Tick $tick    GPU passes may overlap")
             let answer = canonical(FrameStats { tick, view: q.view.name(), stats: panel.stats, times: times.clone(), panel_ns: panel.panel_ns })?
             panel.times = times
             return answer
@@ -211,6 +226,7 @@ fn Desk.inspect<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + aion
     let start = std.sys.Clock.now()
     if q.tab == .Time {
         picture.frame.engine.trace.start_frame()
+        picture.frame.engine.trace.begin(.Synchronize)
         picture.frame.engine.trace.begin(.Look)
     }
     surface.freeze(mut d.run, stage, mut picture) catch { problem => {
