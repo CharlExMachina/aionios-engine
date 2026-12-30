@@ -55,6 +55,33 @@ priv fn price(c: Comparison) -> str {
     "${ms(c.change.median_ns)}$mark"
 }
 
+@derive(std.Json)
+struct Charge {
+    part: ShaderPart
+    step: Option<Comparison>
+    alone: Option<Comparison>
+    shared_ns: Option<i64>
+    with_steps: Vec<str>
+}
+
+@derive(std.Json)
+struct Attribution {
+    ok: bool
+    whole: Comparison
+    pixels: Option<ShaderPixels>
+    steps: Vec<Charge>
+    tree: Vec<ShaderPart>
+    unexplained_ns: i64
+}
+
+priv fn interaction(a: Comparison, b: Comparison) -> Option<i64> {
+    let bound = a.resolution_ns + b.resolution_ns
+    if a.change.low_ns - b.change.high_ns > bound || b.change.low_ns - a.change.high_ns > bound {
+        return .Some(a.change.median_ns - b.change.median_ns)
+    }
+    .None
+}
+
 fn Evidence.inside(e: Evidence, name: str, explain: bool) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
     let path = std.path.join(e.folder, INSIDE)
     let bytes = std.sys.Fs.read_regular_bounded(path, LARGEST) catch { problem => fail refuse("cannot read shader replay $problem") }
@@ -65,6 +92,9 @@ fn Evidence.inside(e: Evidence, name: str, explain: bool) -> aion.system.project
     let text = "${whole.device} · ${whole.scene} tick ${whole.tick} · $name · GPU ms\nWhole ${price(whole)}, A/A ${ms(whole.resolution_ns)}\n"
     let rows: Vec<(i64, str)> = []
     let sum = 0i64
+    let steps: Vec<Charge> = []
+    let previous: Vec<str> = []
+    let incomplete = false
     if b.pixels is .Some(p) {
         text.push("${p.covered} covered pixels, ${p.fragments} fragment invocations, ${p.repeated} pixels shaded more than once\n")
     }
@@ -73,25 +103,40 @@ fn Evidence.inside(e: Evidence, name: str, explain: bool) -> aion.system.project
         let activity = if b.pixels is .Some(p) && index < p.ran.len() { "${p.ran[index]}/${p.nonzero[index]}" } else { "—" }
         index += 1
         let part = cut.part
-        let .Ok(step) = try cut.step.comparison(path, 8) else {
+        let alone: Option<Comparison> = if cut.alone is .Some(pair) { try pair.comparison(path, 8) } else { .None }
+        let paired: Option<Comparison> = try cut.step.comparison(path, 8)
+        let overlap: Option<i64> = if paired is .Some(step) && alone is .Some(r) { interaction(r, step) } else { .None }
+        let with_steps: Vec<str> = if overlap.is_some() { previous.clone() } else { [] }
+        steps.push(Charge { part: part.clone(), step: paired.clone(), alone: alone.clone(), shared_ns: overlap, with_steps })
+        previous.push(part.name.clone())
+        let .Some(step) = paired else {
+            incomplete = true
             rows.push((0, "?  ${part.name}  insufficient stable samples"))
             continue
         }
-        let alone = if cut.alone is .Some(pair) && (try pair.comparison(path, 8)) is .Ok(r) { price(r) } else { "—" }
+        let other = if alone is .Some(r) { price(r) } else { "—" }
+        let shared = if overlap is .Some(ns) {
+            let range = if index == 2 { previous[0].clone() } else { "steps 1–${index - 1}" }
+            "  ${ms(ns)} shared with $range"
+        } else { "" }
         let delta = step.change.median_ns
         sum += delta
         let share = if total == 0 { "?" } else { "${(delta.to_f64() * 100.0 / total.to_f64()).round().to_i64()}%" }
-        rows.push((-delta, "${price(step)}  $share  $alone  $activity  ${part.name}  ${part.file} ${part.first}–${part.last}  ${part.work}"))
+        let source = if part.first == 0 { "" } else { "  ${part.file} ${part.first}–${part.last}" }
+        rows.push((-delta, "${price(step)}  $share  $other  $activity  #$index ${part.name}$source  ${part.work}$shared"))
     }
     rows.sort_by_key({ row => row.0 })
     text.push("Step  share  alone  ran/nonzero  part  shader lines  evidence\n")
     for row in rows { text.push("${row.1}\n") }
     let rest = total - sum
-    text.push("Remainder ${ms(rest)} ms. ? marks unresolved paired effects.\n")
+    let ok = !incomplete && rest.abs().to_f64() <= total.abs().to_f64() * 0.05
+    let status = if ok { "within 5%" } else { "profiler bug" }
+    text.push("Unexplained ${ms(rest)} ms ($status). ? marks unresolved paired effects.\n")
+    text.push("Shared effects compare the isolated cut with its step after earlier cuts. A source operation alone cannot establish a hardware stall.\n")
     for node in b.tree {
         if !node.calls.is_empty() { text.push("${node.name} → ${std.text.join(node.calls, ", ")}\n") }
     }
     text.push(path)
-    if explain { return aion.system.project.Answer { ok: true, text } }
-    aion.system.project.Answer.of(true, b)?
+    if explain { return aion.system.project.Answer { ok, text } }
+    aion.system.project.Answer.of(ok, Attribution { ok, whole, pixels: b.pixels, steps, tree: b.tree, unexplained_ns: rest })?
 }
