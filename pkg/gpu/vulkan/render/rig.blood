@@ -1,0 +1,85 @@
+namespace aion.gpu.vulkan
+
+priv const STRIP: u32 = aion.core.shaders.rays.motion.STRIP
+priv const ACROSS: u32 = aion.core.shaders.rays.motion.ACROSS
+priv const BEND_GROUP: u32 = 64
+
+linear struct Rig {
+    press: Press
+    pool: Pool
+    table: aion.gpu.vk.DescriptorSet
+    limbs: Mapped
+    rows: Vec<[u32; 4]>
+    posed: bool
+}
+
+fn Gpu.rig(mut gpu: Gpu, look: Look, store: Store) -> Rig needs { Live, aion.core.engine.shade.Shaders } fails { aion.gpu.vk.Refused, Error } {
+    let stage = aion.gpu.vk.ShaderStageFlags.COMPUTE
+    let slots = [
+        aion.core.shaders.rays.motion.POINTS, aion.core.shaders.rays.motion.BONES, aion.core.shaders.rays.motion.CLIPS,
+        aion.core.shaders.rays.motion.BENT, aion.core.shaders.rays.motion.LIMBS,
+    ]
+    let walls = gpu.set_layout([])?
+    errdefer walls.release(gpu)
+    let tables = gpu.set_layout(bindings(slots.to_vec(), aion.gpu.vk.DescriptorType.STORAGE_BUFFER, stage))?
+    errdefer tables.release(gpu)
+    let layout = gpu.layout([walls.raw, tables.raw], aion.gpu.vk.PushConstantRange { stage_flags: stage, size: 8 })?
+    errdefer layout.release(gpu)
+    let pool = gpu.pool(1, [aion.gpu.vk.DescriptorPoolSize { r#type: aion.gpu.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: slots.len.to_u32() }])?
+    errdefer pool.release(gpu)
+    let table = pool.set(mut gpu, tables)?
+    gpu.bind_list(table, aion.core.shaders.rays.motion.POINTS, store.buffer.raw, 0)
+    gpu.bind_list(table, aion.core.shaders.rays.motion.CLIPS, store.buffer.raw, look.laid.clips)
+    let limbs = gpu.place(PAGE, aion.gpu.vk.BufferUsageFlags.STORAGE_BUFFER)?
+    errdefer limbs.release(gpu)
+    let stamp = Stamp { layout: layout.raw, words: module(aion.core.engine.shade.RAY_MOTION)?, group: [BEND_GROUP, 1], narrow: false }
+    let pipeline = Pipeline { raw: stamp.compile(gpu.device)?, layout: layout.raw }
+    Rig { press: Press { walls, tables, layout, pipeline }, pool, table, limbs, rows: [], posed: look.troupe.len_linear() > 0 }
+}
+
+fn Rig.release(move rig: Rig, gpu: Gpu) needs { Live } {
+    let Rig { press, pool, limbs, .. } = rig
+    limbs.release(gpu)
+    pool.release(gpu)
+    press.release(gpu)
+}
+
+fn Rig.prepare(mut rig: Rig, mut gpu: Gpu, poses: [aion.core.engine.rays.Pose], meshes: [Mesh], points: aion.gpu.vk.Buffer, look: Look) needs { Live } fails { aion.gpu.vk.Refused, Error } {
+    rig.rows.clear()
+    if poses.is_empty() { return }
+    rig.rows.push([0; 4])
+    for pose in poses {
+        let mesh = meshes[pose.mesh]
+        let from = (mesh.vertices / 4).to_u32()
+        let shares = ((mesh.influences ?? 0) / 4).to_u32()
+        let at = 0u32
+        while at < mesh.points {
+            let width = std.num.min(STRIP, mesh.points - at)
+            rig.rows.push([from + at * 9, shares + at * 5, pose.first + at * 9, width | if pose.played { 1 << 16 } else { 0 }])
+            rig.rows.push(pose.cue)
+            at += width
+        }
+    }
+    rig.rows[0][0] = (rig.rows.len() / 2).to_u32()
+    let bytes = rig.rows.len() * 16
+    let _ = rig.limbs.widen(gpu, bytes, aion.gpu.vk.BufferUsageFlags.STORAGE_BUFFER)?
+    let _ = Upload.bands(rig.limbs.room(0, bytes), rig.rows, size(bytes))
+    let bones = if rig.posed { look.troupe.view_linear()[0].bones.raw } else { rig.limbs.raw }
+    gpu.bind_list(rig.table, aion.core.shaders.rays.motion.BONES, bones, 0)
+    gpu.bind_list(rig.table, aion.core.shaders.rays.motion.BENT, points, 0)
+    gpu.bind_list(rig.table, aion.core.shaders.rays.motion.LIMBS, rig.limbs.raw, 0)
+}
+
+fn Rig.record(rig: Rig, work: Recording, gpu: Gpu) needs { Live, Gauge } {
+    if rig.rows.is_empty() { return }
+    let strips = rig.rows[0][0]
+    let width = std.num.min(strips, ACROSS) * STRIP
+    let height = (strips + ACROSS - 1) / ACROSS
+    let layout = rig.press.layout.raw
+    Gauge.sample(work, gpu, .Motion, true)
+    work.raw.bind_pipeline(COMPUTE, rig.press.pipeline.raw)
+    work.raw.bind_descriptor_sets(COMPUTE, layout, 1, [rig.table], [])
+    work.raw.push_constants(layout, aion.gpu.vk.ShaderStageFlags.COMPUTE, 0, [width, height])
+    work.raw.dispatch(width / BEND_GROUP, height, 1)
+    Gauge.sample(work, gpu, .Motion, false)
+}
