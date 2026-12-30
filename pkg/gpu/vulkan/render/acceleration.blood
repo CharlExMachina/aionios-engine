@@ -58,6 +58,7 @@ linear struct Acceleration {
     held: Option<u64>
     dirty: bool
     scratch: Vec<Buffer>
+    first_build: bool
     instances: Mapped
     jobs: Vec<Job>
     infos: Vec<aion.gpu.vk.AccelerationStructureBuildGeometryInfo>
@@ -81,6 +82,7 @@ fn Gpu.accelerate(gpu: Gpu, store: Store, meshes: [Mesh], limits: RayLimits) -> 
         held: .None
         dirty: false
         scratch: Vec.new_linear()
+        first_build: false
         instances: gpu.place(PAGE, RAY_INPUT)?
         jobs: []
         infos: []
@@ -242,11 +244,17 @@ priv fn Acceleration.bottom(mut a: Acceleration, mut gpu: Gpu, mesh: Mesh, model
     made.address
 }
 
-fn Acceleration.arrange(mut a: Acceleration, mut forest: aion.core.engine.rays.Forest, frame: aion.core.Frame) -> bool {
+fn Acceleration.arrange(mut a: Acceleration, gpu: Gpu, mut forest: aion.core.engine.rays.Forest, frame: aion.core.Frame) -> bool needs { Live } {
     if frame.rays.rebuild_fixed { a.held = .None }
     a.scene.rigged = a.rig.len_linear() > 0 && (a.rig.view_linear()[0].posed || frame.bones.is_empty())
     a.dirty = forest.update(mut a.scene, frame, a.indices) || a.dirty
+    if !a.dirty && a.first_build { a.drop_scratch(gpu) }
     a.dirty
+}
+
+priv fn Acceleration.drop_scratch(mut a: Acceleration, gpu: Gpu) needs { Live } {
+    std.mem.replace(mut a.scratch, Vec.new_linear()).drain_with() { move b => b.release(gpu) }
+    a.first_build = false
 }
 
 fn Acceleration.pending(a: Acceleration) -> bool { a.dirty }
@@ -283,11 +291,14 @@ fn Acceleration.prepare(mut a: Acceleration, mut gpu: Gpu, meshes: [Mesh], point
     let old = a.top
     let top = a.make(mut gpu, build, 0, old, .None)?
     let room = a.bytes + a.limits.alignment
-    if a.scratch.len_linear() == 0 || room > a.scratch.view_linear()[0].bytes {
-        let buffer = gpu.reserve(power_of_two(room), WORKSPACE, aion.gpu.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.gpu.vk.MemoryPropertyFlags {})?
-        std.mem.replace(mut a.scratch, Vec.new_linear()).drain_with() { move b => b.release(gpu) }
+    let held = if a.scratch.len_linear() == 0 { 0 } else { a.scratch.view_linear()[0].bytes }
+    if room > held || a.first_build && room <= held / 2 {
+        if held > 0 { a.drop_scratch(gpu) }
+        let bytes = if a.top.is_none() { room } else { power_of_two(room) }
+        let buffer = gpu.reserve(bytes, WORKSPACE, aion.gpu.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.gpu.vk.MemoryPropertyFlags {})?
         a.scratch.push_linear(buffer)
-    }
+        a.first_build = a.jobs.any({ job => !job.build.top && job.prior.is_none() })
+    } else { a.first_build = false }
     if !(old is .Some(was) && was.raw == top.raw) { look.bind_models(mut gpu, top.raw) }
 }
 
