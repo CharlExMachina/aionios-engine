@@ -21,7 +21,7 @@ struct Bands {
     priv correction: [f32; 7]
 }
 
-fn Bands.new(period: u64, depth: f32, mut filter: Filter) -> Bands {
+priv fn coefficients(period: u64, depth: f32) -> Bands {
     let j = 1u64
     while j < 9 && depth > MATCHED[j][0] { j += 1 }
     let a = MATCHED[j - 1]
@@ -29,14 +29,12 @@ fn Bands.new(period: u64, depth: f32, mut filter: Filter) -> Bands {
     let t = ((depth - a[0]) / (b[0] - a[0])).max(0.0).min(1.0)
     let bands = Bands { count: 0, coarse: period > 1, weight: [0.0; 5], correction: [0.0; 7] }
     let first = if period == 1 { 1u64 } else { 6 + 11 * (period - 2) }
-    let sum = 0.0f32
     for l in 0u64..5 {
         let k = first + l
         let c = depth * ((1.0 - t) * a[k] + t * b[k])
         if c == 0.0 || (period > 1 && l == 4) { break }
         bands.count += 1
         bands.weight[l] = c
-        sum += c
     }
     if period > 1 {
         for i in 0u64..7 {
@@ -44,6 +42,13 @@ fn Bands.new(period: u64, depth: f32, mut filter: Filter) -> Bands {
             bands.correction[i] = (1.0 - t) * a[k] + t * b[k]
         }
     }
+    bands
+}
+
+fn Bands.new(period: u64, depth: f32, mut filter: Filter) -> Bands {
+    let bands = coefficients(period, depth.min(8.0))
+    let sum = 0.0f32
+    for v in bands.weight { sum += v }
     for v in mut filter.rest { v = sum }
     filter.row = Vec.filled(filter.row.len() + 8, 0.0)
     bands
@@ -225,17 +230,24 @@ fn Bands.filter(w: Bands, g: Grid, mut f: Filter, mut axis: Axis, extent: Rectan
         let value = std.mem.take(mut f.levels[l].value)
         if l == 0 { grid.down(axis.slope, mut value, mut f.row, width, pressure) }
         else { grid.down(f.levels[l - 1].value, mut value, mut f.row, width, pressure) }
-        if l + 1 == w.count {
+        if !f.varying && l + 1 == w.count {
             for i in 0..value.len() { value[i] *= w.weight[l] }
         }
         f.levels[l].value = move value
         grid = f.levels[l].grid
     }
+    if f.varying {
+        for l in 0..w.count {
+            let value = std.mem.take(mut f.levels[l].value)
+            for i in 0..value.len() { value[i] *= f.levels[l].weight[i] }
+            f.levels[l].value = move value
+        }
+    }
     let l = w.count - 1
     while l > 0 {
         let value = std.mem.take(mut f.levels[l - 1].value)
         let fine = f.levels[l - 1].grid
-        fine.up(f.levels[l].value, mut value, mut f.row, w.weight[l - 1], Rectangle { x: 0, y: 0, width: fine.width, height: fine.height }, [], width, pressure)
+        fine.up(f.levels[l].value, mut value, mut f.row, if f.varying { 1.0 } else { w.weight[l - 1] }, Rectangle { x: 0, y: 0, width: fine.width, height: fine.height }, [], width, pressure)
         f.levels[l - 1].value = move value
         l -= 1
     }
@@ -245,7 +257,7 @@ fn Bands.filter(w: Bands, g: Grid, mut f: Filter, mut axis: Axis, extent: Rectan
 @inline(always)
 @overflow(wrap)
 priv fn adjust(s: [f32], k: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, i: u64, j: u64,
-        u: u64, v: u64, z: [f32; 7]) -> simd<f32, 4> {
+        u: u64, v: u64, z: [simd<f32, 4>; 7]) -> simd<f32, 4> {
     let mid = four(s, k)
     ((four(s, a) + four(s, b)) * 0.5 - mid) * z[0] + ((four(s, u) + four(s, v)) * 0.5 - mid) * z[1] +
         ((four(s, c) + four(s, d)) * 0.5 - mid) * z[2] +
@@ -273,8 +285,12 @@ fn Bands.correct(w: Bands, mut r: Ring, c: Rectangle, holes: [Rectangle]) {
                 let k = i + x
                 let a = rows[3] + x
                 let b = rows[4] + x
-                let dx = adjust(r.east.slope, k, k - 1, k + 1, k - 2, k + 2, k - 3, k + 3, k - 4, k + 4, a, b, w.correction)
-                let dy = adjust(r.north.slope, k, a, b, rows[2] + x, rows[5] + x, rows[1] + x, rows[6] + x, rows[0] + x, rows[7] + x, k - 1, k + 1, w.correction)
+                let weights = [wide(0.0); 7]
+                for n in 0u64..7 {
+                    weights[n] = if r.filter.varying { four(r.filter.curve, n * r.bed.len() + k) } else { wide(w.correction[n]) }
+                }
+                let dx = adjust(r.east.slope, k, k - 1, k + 1, k - 2, k + 2, k - 3, k + 3, k - 4, k + 4, a, b, weights)
+                let dy = adjust(r.north.slope, k, a, b, rows[2] + x, rows[5] + x, rows[1] + x, rows[6] + x, rows[0] + x, rows[7] + x, k - 1, k + 1, weights)
                 let depth = four(r.now.surface, k) - four(r.bed, k)
                 let hx = (depth + (four(r.now.surface, k + 1) - four(r.bed, k + 1))) * 0.5
                 let hy = (depth + (four(r.now.surface, b) - four(r.bed, b))) * 0.5
@@ -290,4 +306,48 @@ fn Bands.correct(w: Bands, mut r: Ring, c: Rectangle, holes: [Rectangle]) {
 
 priv fn whole(job: Projection, field: [f32], holes: [Rectangle], mut out: Vec<f32>) {
     job.chunk(field, holes, 0, mut out)
+}
+
+fn Patch.fit(mut p: Patch) {
+    let g = p.ring.grid
+    let level = p.ring.summary.level
+    let depth = [(level - b).clamp(0.0, 8.0) for b in p.ring.bed]
+    let fine = g
+    p.ring.filter.varying = true
+    if p.period > 1 {
+        let n = depth.len()
+        p.ring.filter.curve = Vec.filled(7 * n, 0.0)
+        for i in 0..n {
+            let local = coefficients(p.period, depth[i])
+            for j in 0u64..7 { p.ring.filter.curve[j * n + i] = if depth[i] == 0.0 { 0.0 } else { local.correction[j] } }
+        }
+    }
+    p.waves.count = 0
+    for l in 0u64..5 {
+        let next = p.ring.filter.levels[l].grid
+        let shallow = next.field()
+        for y in 0..next.height {
+            let i = next.row(y)
+            let a = fine.row(2 * y)
+            let b = fine.row(2 * y + 1)
+            for x in 0..next.width {
+                let j = 2 * x
+                let d = depth[a + j].min(depth[a + j + 1]).min(depth[b + j]).min(depth[b + j + 1])
+                shallow[i + x] = d
+                let local = coefficients(p.period, d)
+                p.ring.filter.levels[l].weight[i + x] = local.weight[l]
+                if local.weight[l] != 0.0 { p.waves.count = l + 1 }
+            }
+            next.wrap(mut p.ring.filter.levels[l].weight, i)
+        }
+        fine = next
+        depth = move shallow
+    }
+    let uniform = Axis.new(g)
+    if p.waves.count > 0 {
+        for v in mut uniform.slope { v = 1.0 }
+        p.waves.filter(g, mut p.ring.filter, mut uniform, Rectangle { x: 0, y: 0, width: g.width, height: g.height }, [], 1, whole)
+    }
+    for i in 0..uniform.force.len() { uniform.force[i] = uniform.force[i].max(0.0) }
+    p.ring.filter.rest = move uniform.force
 }

@@ -1,0 +1,210 @@
+namespace aion.graphics
+
+@derive(Copy)
+pub struct Pass { priv index: u64 }
+
+@derive(Copy, Eq)
+pub struct Image { priv source: ImageSource = .Scene }
+
+@derive(Copy, Eq)
+priv enum ImageSource { Scene, Depth, Own(TargetId) }
+
+@derive(Copy)
+pub struct Scene {
+    pub color: Image = Image { source: .Scene }
+    pub depth: Image = Image { source: .Depth }
+}
+
+@derive(Copy)
+pub struct Buffer { priv id: BufferId }
+
+pub struct PassGraph {
+    pub scene: Scene = Scene {}
+    priv name: str
+    priv targets: Vec<aion.core.render.Target> = []
+    priv buffers: Vec<Vec<[f32; 4]>> = []
+    priv steps: Vec<Step> = []
+}
+
+pub struct Inputs {
+    pub blend: bool = false
+    pub name: str = ""
+    pub reads: Vec<Buffer> = []
+    pub writes: Vec<Buffer> = []
+}
+
+priv struct Step {
+    priv shader: aion.graphics.features.Program
+    priv vertex: str = "aion.graphics.light.sheet_vertex"
+    priv images: Vec<Image>
+    priv target: Image
+    priv data: Inputs = Inputs {}
+    priv kernel: bool = false
+}
+
+struct Contribution { priv place: aion.core.render.PassPlace, priv graph: PassGraph }
+
+@derive(Copy)
+pub struct Commands {
+    pub vertices: u32 = 3
+    pub first: u32 = 0
+}
+
+@derive(Copy)
+priv enum Instruction {
+    Run { kernel: KernelId, target: TargetId }
+    Draw(PipelineId)
+}
+
+struct Sequence { priv jobs: Vec<Instruction> = [], priv output: TargetId = TargetId {} }
+
+pub fn PassGraph.new(move name: str) -> PassGraph { PassGraph { name } }
+
+@derive(Copy)
+pub struct Resolution { pub divide_by: aion.core.render.Dimension = 1 }
+
+pub fn PassGraph.target(mut g: PassGraph, size: Resolution = Resolution {}) -> Image {
+    g.image(if size.divide_by == 1 { .Screen } else { .ScreenDividedBy(size.divide_by) })
+}
+
+fn PassGraph.image(mut g: PassGraph, size: aion.core.render.Size) -> Image {
+    Image { source: .Own(register_target(mut g.targets, color(size))) }
+}
+
+pub fn PassGraph.buffer(mut g: PassGraph, move data: Vec<[f32; 4]>) -> Buffer {
+    let id = BufferId { index: g.buffers.len().to_u32() }
+    g.buffers.push(data)
+    Buffer { id }
+}
+
+pub fn PassGraph.compute<K: shade.Kernel>(mut g: PassGraph, move images: Vec<Image>, target: Image, move data: Inputs = Inputs {}) fails { aion.core.Error } {
+    g.steps.push(Step { shader: program(shade.Kernel.kernel<K>())?, images, target, kernel: true, data })
+}
+
+pub fn PassGraph.fullscreen<F: shade.Fragment>(mut g: PassGraph, move images: Vec<Image>, target: Image, move data: Inputs = Inputs {}) fails { aion.core.Error } {
+    g.steps.push(Step { shader: program(shade.Fragment.fragment<F>())?, images, target, data })
+}
+
+pub fn PassGraph.pipeline<V: shade.Vertex, F: shade.Fragment>(mut g: PassGraph, move images: Vec<Image>, target: Image, move data: Inputs = Inputs {}) fails { aion.core.Error } {
+    let v = program(shade.Vertex.vertex<V>())?
+    g.steps.push(Step { shader: program(shade.Fragment.fragment<F>())?, vertex: "${v.space}.${v.name}", images, target, data })
+}
+
+priv fn Step.check(step: Step, g: PassGraph, place: aion.core.render.PassPlace, at: u64) fails { aion.core.Error } {
+    let s = step.shader
+    let site = "${s.source} ${g.name}"
+    if step.images.len() != s.textures.len() { fail aion.core.Error { reason: "$site needs ${s.textures.len()} images for `${s.name}`, in shader argument order" } }
+    if s.samplers.len() > s.textures.len() { fail aion.core.Error { reason: "$site needs a texture for each sampler in `${s.name}`" } }
+    if step.data.reads.len() != s.reads.len() || step.data.writes.len() != s.writes.len() {
+        fail aion.core.Error { reason: "$site needs ${s.reads.len()} read buffers and ${s.writes.len()} write buffers for `${s.name}`" }
+    }
+    for b in step.data.reads {
+        if b.id.index.to_u64() >= g.buffers.len() || step.data.writes.any({ other => other.id == b.id }) { fail aion.core.Error { reason: "$site needs a separate buffer from this graph for reading" } }
+    }
+    for b in step.data.writes { if b.id.index.to_u64() >= g.buffers.len() { fail aion.core.Error { reason: "$site needs a write buffer from this graph" } } }
+    if step.kernel && (s.targets.len() != 1 || !(step.target.source is .Own(_))) { fail aion.core.Error { reason: "$site needs one writable shade.Canvas and a target from this graph" } }
+    if step.target.source is .Depth || step.target.source is .Scene && place == .BeforeShadows { fail aion.core.Error { reason: "$site must write to a new target or to scene.color after opaque rendering" } }
+    if step.target.source is .Own(id) && id.index.to_u64() >= g.targets.len() { fail aion.core.Error { reason: "$site needs a target from this graph" } }
+    for input in step.images {
+        if input == step.target { fail aion.core.Error { reason: "$site reads its own output in `${s.name}`, so write to a separate target" } }
+        if input.source is .Own(_) {
+            if !g.steps[..at].any({ earlier => earlier.target == input }) { fail aion.core.Error { reason: "$site must write the image before `${s.name}` reads it" } }
+        } else if place == .BeforeShadows { fail aion.core.Error { reason: "$site needs the scene, so create this pass at .AfterOpaque or later" } }
+    }
+}
+
+pub fn Assets.create_pass(mut s: Assets, place: aion.core.render.PassPlace, move graph: PassGraph) -> Pass fails { aion.core.Error } {
+    if graph.steps.is_empty() { fail aion.core.Error { reason: "Add a pipeline or kernel to `${graph.name}` before creating the pass" } }
+    for i in 0..graph.steps.len() { graph.steps[i].check(graph, place, i)? }
+    let index = s.programs.items[0].passes.len()
+    s.programs.items[0].passes.push(Contribution { place, graph })
+    Pass { index }
+}
+
+pub fn World.draw_pass(mut w: World, pass: Pass, commands: Commands = Commands {}) {
+    if !aion.graphics.features.PASSES { return }
+    w.showing.items[0].requested[pass.index] = .Some(commands)
+}
+
+priv fn Image.bind(image: Image, scene: SceneImages, targets: Vec<TargetId>) -> TargetId {
+    match image.source {
+        .Scene => scene.color
+        .Depth => scene.depth
+        .Own(id) => targets[id.index]
+    }
+}
+
+priv fn Step.textures(s: Step, scene: SceneImages, targets: Vec<TargetId>) -> Vec<aion.core.render.TextureBinding> {
+    let textures: Vec<aion.core.render.TextureBinding> = []
+    for i in 0..s.images.len() {
+        let (name, slot) = s.shader.textures[i]
+        let target = s.images[i].bind(scene, targets)
+        let texture = read(name, slot.to_u64(), target.index)
+        if !s.shader.samplers.is_empty() {
+            let sampler = s.shader.samplers[std.num.min(i, s.shader.samplers.len() - 1)]
+            texture.sampler = .Some(aion.core.render.Sampler { slot: sampler.to_u64(), filter: if target == scene.depth { .Nearest } else { .Linear } })
+        }
+        textures.push(texture)
+    }
+    textures
+}
+
+priv fn stores(bindings: Vec<(str, u32)>, data: Vec<Buffer>, buffers: Vec<BufferId>) -> Vec<aion.core.render.StorageBufferBinding> {
+    [list_of(bindings[i].0, bindings[i].1.to_u64(), buffers[data[i].id.index].index) for i in 0..data.len()]
+}
+
+fn Assembly.contribute(mut a: Assembly, place: aion.core.render.PassPlace, g: PassGraph, scene: SceneImages, buffers: Vec<BufferId>, mut pictures: Vec<aion.core.render.Target>, mut paints: Vec<aion.core.render.Pipeline>, mut kernels: Vec<aion.core.render.Kernel>) -> Sequence {
+    let targets = [register_target(mut pictures, image) for image in g.targets]
+    let sequence = Sequence {}
+    let waiting = kernels.len()
+    let first = true
+    for step in g.steps {
+        let s = step.shader
+        let textures = step.textures(scene, targets)
+        let target = step.target.bind(scene, targets)
+        if step.kernel {
+            let (name, slot) = s.targets[0]
+            let kernel = register_kernel(mut kernels, aion.core.render.Kernel {
+                before_pass: 0
+                shader_namespace: s.space.clone()
+                name: s.name.clone()
+                textures
+                storage_textures: [canvas(name, slot.to_u64(), target.index)]
+                read_buffers: stores(s.reads, step.data.reads, buffers)
+                write_buffers: stores(s.writes, step.data.writes, buffers)
+            })
+            sequence.jobs.push(.Run { kernel, target })
+            continue
+        }
+        let name: view str = if step.data.name != "" { step.data.name } else if first { g.name } else { s.name }
+        first = false
+        let pass = a.fullscreen(place, name, target)
+        if step.data.blend {
+            a.passes[a.passes.len() - 1].load_previous_pass = step.target == g.scene.color
+            a.passes[a.passes.len() - 1].engine.overwrites_target = false
+        }
+        for i in waiting..kernels.len() { kernels[i].before_pass = pass.index }
+        waiting = kernels.len()
+        let bindings: Vec<aion.core.render.BufferBinding> = []
+        for i in 0..step.data.reads.len() {
+            bindings.push(aion.core.render.BufferBinding { kind: .FragmentStorage, slot: s.reads[i].1.to_u64(), buffer: buffers[step.data.reads[i].id.index].index })
+        }
+        let paint = register_pipeline(mut paints, aion.core.render.Pipeline { pass: pass.index, shader_namespace: s.space.clone(), vertex: step.vertex.clone(), fragment: s.name.clone(), textures, alpha_blend: step.data.blend, buffers: bindings })
+        sequence.output = target
+        sequence.jobs.push(.Draw(paint))
+    }
+    if waiting != kernels.len() {
+        let before = a.here(place)
+        for i in waiting..kernels.len() { kernels[i].before_pass = before.index }
+    }
+    sequence
+}
+
+fn Sequence.draw(seq: Sequence, commands: Commands, mut out: aion.core.Frame, start: KernelId = KernelId {}) {
+    for job in seq.jobs {
+        match job {
+            .Run { kernel, target } => out.run(start.index + kernel.index, .RenderTarget(target.index))
+            .Draw(paint) => out.draw(paint.index, .Vertices { first: commands.first, count: commands.vertices })
+        }
+    }
+}

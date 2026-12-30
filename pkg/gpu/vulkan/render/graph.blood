@@ -153,7 +153,8 @@ struct Bound {
 linear struct Look {
     laid: Laid
     live: Mapped
-    growing: Vec<Mapped>
+    growing: Vec<Store>
+    blanks: Vec<u64>
     ink: Mapped
     plans: Vec<aion.core.render.Target>
     passes: Vec<aion.core.render.Pass>
@@ -678,13 +679,13 @@ fn Look.new(
     let live = gpu.place(laid.live, aion.gpu.vk.BufferUsageFlags.VERTEX_BUFFER.with(FED))?
     errdefer live.release(gpu)
     laid.stock(look, live)
-    let growing: Vec<Mapped> = Vec.new_linear()
+    let growing: Vec<Store> = Vec.new_linear()
     errdefer growing.drain_with() { move room => room.release(gpu) }
     for i in 0..laid.strips.len() {
         if laid.strips[i].room.is_none() { continue }
         let room = gpu.place(laid.strips[i].bytes, FED)?
         place(look.buffers[i].data, room, 0)
-        growing.push_linear(room)
+        growing.push_linear(room.store())
     }
     let troupe: Vec<Troupe> = Vec.new_linear()
     errdefer troupe.drain_with() { move each => each.release(gpu) }
@@ -712,6 +713,7 @@ fn Look.new(
     Look {
         laid
         growing
+        blanks: []
         live
         ink
         plans: look.render_targets.clone()
@@ -861,6 +863,15 @@ fn shrinking(make: Make, size: (u32, u32), smaller: u32, climbed: bool) -> Make 
     Make { usage: if climbed { make.usage } else { HALVED }, levels: std.num.min(smaller + 1, aion.system.texture.levels(size)), ..make }
 }
 
+priv fn Gpu.expanded(gpu: Gpu, bytes: u64, live: bool) -> Store needs { Live } fails { aion.gpu.vk.Refused, Error } {
+    if live || reaches(gpu.memory) {
+        let room = gpu.place(bytes, FED)?
+        let _ = Upload.zero(room.at, 0, size(bytes))
+        return room.store()
+    }
+    gpu.store(bytes, false, FED.with(aion.gpu.vk.BufferUsageFlags.TRANSFER_DST))?
+}
+
 fn Look.pose(mut look: Look, mut gpu: Gpu, shelf: Shelf, frame: aion.core.Frame) -> bool needs { Live } fails { aion.gpu.vk.Refused, Error } {
     let moved = look.troupe.len_linear() == 1 && look.troupe[0].pose(gpu, frame)?
     if look.company.len_linear() == 1 && look.company[0].play(gpu, frame)? { moved = true }
@@ -868,11 +879,13 @@ fn Look.pose(mut look: Look, mut gpu: Gpu, shelf: Shelf, frame: aion.core.Frame)
     let resized = false
     for (stream, words) in frame.engine.rooms {
         let strip = look.laid.strips[stream.to_u64()]
-        if strip.room is .Some(i) && look.growing[i].widen(gpu, words * 4, FED)? {
-            let room = look.growing.view_linear()[i]
-            let _ = Upload.zero(room.at, 0, size(room.bytes))
-            resized = true
-        }
+        let .Some(i) = strip.room else { continue }
+        let held = look.growing.view_linear()[i].buffer.bytes
+        if words * 4 <= held { continue }
+        let room = gpu.expanded(aion.core.engine.stream_capacity(words * 4, held), strip.live)?
+        if room.at.is_none() && !look.blanks.contains(i) { look.blanks.push(i) }
+        std.mem.replace(mut look.growing[i], room).release(gpu)
+        resized = true
     }
     if resized { look.stock_mills(mut gpu, shelf) }
     if moved || resized { look.enlist(mut gpu, shelf.stores[0]) }
@@ -1063,6 +1076,7 @@ fn Look.sides(look: Look) -> u64 { if look.plans.any({ plan => plan.keeps_previo
 fn Look.take_turns(mut look: Look) { if look.sides() == 2 { look.late = !look.late } }
 
 fn Look.repeats(look: Look) -> bool {
+    if !look.blanks.is_empty() { return false }
     for k in 0..look.plans.len() { if look.plans[k].keeps_previous_frame && !look.leaf(k.to_u32(), !look.late).seen { return false } }
     look.passes.all({ pass => !aion.core.engine.lasts(pass.tiles) || look.is_seen(pass.target) })
 }
@@ -1135,12 +1149,16 @@ fn Look.feed(mut look: Look, gpu: Gpu, frame: aion.core.Frame) needs { Live } fa
         let strip = look.laid.strips[feed.stream.to_u64()]
         let bytes = feed.words.count * 4
         let offset = feed.first.to_u64() * strip.stride
-        let into = if strip.room is .Some(i) { look.growing.view_linear()[i].room(offset, bytes) } else { look.live.room(strip.at + offset, bytes) }
+        let into = if strip.room is .Some(i) && look.growing.view_linear()[i].at is .Some(base) {
+            aion.gpu.vk.Address { raw: base.raw + offset }
+        } else { look.live.room(strip.at + offset, bytes) }
         aion.gpu.vk.Memory.put_words(into, feed.words.of(frame.buffer_words), size(bytes))
     }
     let end: u64 = 0
     for repaint in frame.engine.repaints { end = look.inked(end, repaint) }
-    let _ = look.ink.grow(gpu, end, aion.gpu.vk.BufferUsageFlags.TRANSFER_SRC)?
+    let blank = if look.blanks.is_empty() { 0u64 } else { TRAY }
+    let _ = look.ink.grow(gpu, end + blank, aion.gpu.vk.BufferUsageFlags.TRANSFER_SRC)?
+    if blank > 0 { let _ = Upload.zero(look.ink.room(end, blank), 0, size(blank)) }
     end = 0
     for repaint in frame.engine.repaints {
         let texels = repaint.texels.of(frame.texels)
@@ -1178,6 +1196,19 @@ fn Look.repaint(look: Look, gpu: Gpu, work: Recording, images: Vec<Image>, frame
         at = look.inked(at, repaint)
     }
     if frame.engine.repaints.len() > 0 { look.settle_sheets(work) }
+    if look.blanks.is_empty() { return }
+    Gauge.sample(work, gpu, .Clearing, true)
+    for i in look.blanks {
+        let buffer = look.growing.view_linear()[i].buffer
+        let to = 0u64
+        while to < buffer.bytes {
+            let bytes = std.num.min(TRAY, buffer.bytes - to)
+            work.raw.copy_buffer(look.ink.raw, buffer.raw, [aion.gpu.vk.BufferCopy { src_offset: at, dst_offset: to, size: bytes }])
+            to += bytes
+        }
+    }
+    work.settle(TOLD.with(COMPUTING).with(aion.gpu.vk.PipelineStageFlags.FRAGMENT_SHADER), TOLD_READS.with(REWRITTEN))
+    Gauge.sample(work, gpu, .Clearing, false)
 }
 
 fn Look.draw(
@@ -1464,7 +1495,7 @@ fn Look.paint(
             on.draw_indexed(count, look.laid.nets[net.to_u64()] + first)
         }
         .IndexedIndirect { index_buffer: net, command: call, .. } => if aion.core.engine.Kernels.are_kept() && brush.told is .Some(told) && look.laid.strips[told].room is .Some(room) {
-            on.obey(shelf.stores[0].buffer.raw, look.laid.nets[net.to_u64()], look.growing.view_linear()[room].raw, call)
+            on.obey(shelf.stores[0].buffer.raw, look.laid.nets[net.to_u64()], look.growing.view_linear()[room].buffer.raw, call)
         }
         .Instances { mesh, instances: places } => {
             on.stream(1, shelf.places, 0)
