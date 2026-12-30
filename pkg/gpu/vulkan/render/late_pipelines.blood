@@ -3,12 +3,24 @@ namespace aion.gpu.vulkan
 @derive(Copy)
 enum Place {
     Paint(aion.core.engine.Fit)
+    Kernel(aion.core.engine.Fit)
     Face { front: u64, format: aion.gpu.vk.Format }
 }
 
 struct Spare {
     paint: u64
     recipe: Recipe
+}
+
+struct Cut {
+    kernel: u64
+    stamp: Stamp
+}
+
+struct Order {
+    places: Vec<Place>
+    recipes: Vec<Recipe>
+    stamps: Vec<Stamp>
 }
 
 linear struct Awaited {
@@ -19,12 +31,13 @@ linear struct Awaited {
 linear struct Baking {
     priv device: aion.gpu.vk.Device
     priv recipes: Vec<Recipe>
+    priv stamps: Vec<Stamp>
     priv made: std.sync.Sink<std.Result<Vec<aion.gpu.vk.Pipeline>, aion.gpu.vk.Refused>>
 }
 
-fn Baking.run(move baking: Baking) needs { Live, std.tasks.Tasks } {
-    let Baking { device, recipes, made } = baking
-    let baked: std.Result<Vec<aion.gpu.vk.Pipeline>, aion.gpu.vk.Refused> = try compiled(device, recipes)
+fn Baking.run(move baking: Baking) needs { Live, aion.core.engine.Kernels, std.tasks.Tasks } {
+    let Baking { device, recipes, stamps, made } = baking
+    let baked: std.Result<Vec<aion.gpu.vk.Pipeline>, aion.gpu.vk.Refused> = try built(device, recipes, stamps)
     let _ = made.send(baked)
     made.release()
 }
@@ -42,21 +55,25 @@ fn Awaited.release(move awaited: Awaited, gpu: Gpu) needs { Live } {
 
 fn Look.brush(look: Look, draw: aion.core.engine.Draw) -> view Brush from { look } { look.brushes[look.fits.paint(draw)] }
 
-fn Look.recipes(look: Look, fits: Vec<aion.core.engine.Fit>) -> (Vec<Place>, Vec<Recipe>) {
-    let (places, recipes): (Vec<Place>, Vec<Recipe>) = ([], [])
+fn Look.order(look: Look, fits: Vec<aion.core.engine.Fit>, kernels: Vec<aion.core.engine.Fit>) -> Order {
+    let (places, recipes, stamps): (Vec<Place>, Vec<Recipe>, Vec<Stamp>) = ([], [], [])
     for fit in fits {
         let .Some(spare) = look.spares.find({ each => each.paint == fit.paint }) else { continue }
         places.push(.Paint(fit))
         recipes.push(Recipe { raster: Raster { uses: fit.uses, ..spare.recipe.raster.clone() }, ..spare.recipe.clone() })
     }
-    if look.faced == aion.gpu.vk.Format.UNDEFINED { return (places, recipes) }
     for i in 0..look.front.len_linear() {
         let paint = look.front.view_linear()[i].paint
-        if !fits.any({ fit => fit.paint == paint }) { continue }
+        if look.faced == aion.gpu.vk.Format.UNDEFINED || !fits.any({ fit => fit.paint == paint }) { continue }
         places.push(.Face { front: i, format: look.faced })
         recipes.push(look.facade(i, look.faced))
     }
-    (places, recipes)
+    for fit in kernels {
+        let .Some(cut) = look.cuts.find({ each => each.kernel == fit.paint }) else { continue }
+        places.push(.Kernel(fit))
+        stamps.push(Stamp { uses: fit.uses, ..cut.stamp.clone() })
+    }
+    Order { places, recipes, stamps }
 }
 
 fn Look.wear(mut look: Look, gpu: Gpu, places: [Place], made: [aion.gpu.vk.Pipeline]) needs { Live } fails { aion.gpu.vk.Refused } {
@@ -66,6 +83,12 @@ fn Look.wear(mut look: Look, gpu: Gpu, places: [Place], made: [aion.gpu.vk.Pipel
                 let layout = look.pipelines.view_linear()[fit.seat].layout
                 std.mem.replace(mut look.pipelines[fit.seat], Pipeline { raw: made[i], layout }).release(gpu)
                 look.fits.arrive([fit])
+            }
+            .Kernel(fit) => {
+                let at = fit.seat - look.mills.len_linear()
+                let layout = look.fitted.view_linear()[at].layout
+                std.mem.replace(mut look.fitted[at], Pipeline { raw: made[i], layout }).release(gpu)
+                look.kernel_fits.arrive([fit])
             }
             .Face { front, format } => {
                 look.front[front].face.raw = made[i]
@@ -77,19 +100,21 @@ fn Look.wear(mut look: Look, gpu: Gpu, places: [Place], made: [aion.gpu.vk.Pipel
     look.face(gpu, format)?
 }
 
-fn Look.dress(mut look: Look, gpu: Gpu, frame: aion.core.Frame, waits: bool) -> bool needs { Live, std.tasks.Tasks } fails { aion.gpu.vk.Refused } {
+fn Look.dress(mut look: Look, gpu: Gpu, frame: aion.core.Frame, waits: bool) -> bool needs { Live, aion.core.engine.Kernels, std.tasks.Tasks } fails { aion.gpu.vk.Refused } {
     let taken = look.take(gpu)?
     let made = (!waits || !look.is_drawn) && look.make(gpu, frame, !waits)?
     look.is_drawn = true
     look.fits.drawn(frame)
+    look.kernel_fits.ran(frame)
     taken || made
 }
 
-fn Look.make(mut look: Look, gpu: Gpu, frame: aion.core.Frame, exact: bool) -> bool needs { Live, std.tasks.Tasks } fails { aion.gpu.vk.Refused } {
+fn Look.make(mut look: Look, gpu: Gpu, frame: aion.core.Frame, exact: bool) -> bool needs { Live, aion.core.engine.Kernels, std.tasks.Tasks } fails { aion.gpu.vk.Refused } {
     let fits = look.fits.now(frame, exact)
-    if fits.is_empty() { return false }
-    let (places, recipes) = look.recipes(fits)
-    look.wear(gpu, places, compiled(gpu.device, recipes)?)?
+    let kernels = if exact { look.kernel_fits.launched(frame) } else { [] }
+    if fits.is_empty() && kernels.is_empty() { return false }
+    let order = look.order(fits, kernels)
+    look.wear(gpu, order.places, built(gpu.device, order.recipes, order.stamps)?)?
     true
 }
 
@@ -103,13 +128,14 @@ fn Look.take(mut look: Look, gpu: Gpu) -> bool needs { Live } fails { aion.gpu.v
     true
 }
 
-fn Look.asks(mut look: Look, gpu: Gpu, frame: aion.core.Frame) -> Option<Baking> {
+fn Look.asks(mut look: Look, gpu: Gpu, frame: aion.core.Frame) -> Option<Baking> needs { aion.core.engine.Kernels } {
     if look.awaited.len_linear() > 0 { return .None }
     let fits = look.fits.later(frame)
-    if fits.is_empty() { return .None }
-    let (places, recipes) = look.recipes(fits)
+    let kernels = look.kernel_fits.launched(frame)
+    if fits.is_empty() && kernels.is_empty() { return .None }
+    let Order { places, recipes, stamps } = look.order(fits, kernels)
     let made: std.sync.Channel<std.Result<Vec<aion.gpu.vk.Pipeline>, aion.gpu.vk.Refused>> = std.sync.Channel.new(1)
     let sink = made.sink()
     look.awaited.push_linear(Awaited { places, made })
-    .Some(Baking { device: gpu.device, recipes, made: sink })
+    .Some(Baking { device: gpu.device, recipes, stamps, made: sink })
 }
