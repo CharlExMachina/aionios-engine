@@ -1,0 +1,125 @@
+namespace aion.studio.debug
+
+priv fn contrast(mut frame: aion.core.Frame, mut change: Omission, base: aion.system.profile.Pairs, name: str, count: u64, warm: u64) -> aion.system.profile.Pairs needs { Easel } fails { aion.core.Error } {
+    let pair = aion.system.profile.Pairs { without: name.clone(), ..base.clone() }
+    while pair.groups.len() < count {
+        let n = std.num.min(if pair.groups.is_empty() { 20u64 } else { 8u64 }, count - pair.groups.len())
+        pair.groups.append_move(samples(mut frame, mut change, n, if pair.groups.is_empty() { warm } else { 0 })?)
+        if pair.clear() { break }
+    }
+    pair
+}
+
+fn raster(mut frame: aion.core.Frame, mut missing: Omission, trial: Trial, entry: str, scene: str, requested: u32) -> aion.system.profile.RasterPrice needs { Easel } fails { aion.core.Error } {
+    let (device, driver) = aion.desktop.screen.Easels.chip()?
+    let base = aion.system.profile.Pairs {
+        device, driver, backend: aion.desktop.screen.Renderer.name(), scene: scene.clone(), tick: frame.tick,
+        without: "", draws: missing.indices.clone(), groups: [],
+    }
+    let samples = aion.desktop.screen.Easels.raster(frame, missing.indices, false)?
+    let full = contrast(mut frame, mut missing, base, entry, trial.frames, trial.warm_up)?
+    let same = Omission { indices: [], draws: frame.engine.draws.clone() }
+    let separate = contrast(mut frame, mut same, base, "separate triangles", trial.frames, 4)?
+    let _ = aion.desktop.screen.Easels.raster(frame, missing.indices, true)?
+    let flat = contrast(mut frame, mut missing, base, "flat color", trial.frames, 4)?
+    aion.system.profile.RasterPrice { requested, samples, full, flat, separate }
+}
+
+fn inside<X, R, T: aion.core.engine.Roster<X, R>>(scenes: T, at: u64, stage: X, mut frame: aion.core.Frame, trial: Trial, entry: str, last_pass: Option<u32>, mut controls: Vec<aion.system.profile.RasterPrice>)
+    needs { Room } fails { aion.core.Error }
+{
+    let pipelines = draw_pipelines<X, R, T>(scenes, at, stage)
+    let name = entry.clone()
+    let stop: Option<(u64, u32)> = .None
+    let missing = if pipelines.any({ pair => pair.1 == entry }) { omission(frame, pipelines, entry)? } else {
+        let kernels: Vec<(str, u32)> = []
+        aion.core.engine.Roster.lend(scenes, at, stage) { assets =>
+            if assets.render_graph is .Some(graph) { kernels = [(k.name.clone(), k.before_pass) for k in graph.kernels] }
+        }
+        let launches = frame.engine.launches.clone()
+        let .Some(first) = launches.find_index({ launch => kernels[launch.kernel.to_u64()].0 == entry || entry == "kernel:${launch.kernel}" }) else {
+            fail refuse("no draw or launch uses '$entry' in this frame")
+        }
+        let selected = launches[first].kernel
+        name = kernels[selected.to_u64()].0.clone()
+        launches.retain() { launch => launch.kernel != selected && kernels[launch.kernel.to_u64()].0 != entry }
+        let count = frame.engine.launches.len() - launches.len()
+        require(frame.engine.launches[first..first + count].all({ launch => launch.kernel == selected }), "choose one kernel by index with --inside kernel:N and keep its launches adjacent")?
+        stop = .Some((first + count, kernels[selected.to_u64()].1))
+        Omission { indices: [], draws: [], launches, kernel: true }
+    }
+    let (device, driver) = aion.desktop.screen.Easels.chip()?
+    let base = aion.system.profile.Pairs {
+        device, driver, backend: aion.desktop.screen.Renderer.name(),
+        scene: "${aion.core.engine.Roster.info(scenes, at).identity.scene}", tick: frame.tick,
+        without: "", draws: missing.indices.clone(), groups: [],
+    }
+    if !missing.kernel && !trial.activity { controls.push(raster(mut frame, mut missing, trial, entry, base.scene, aion.core.engine.present.samples(aion.desktop.screen.DRAWN))?) }
+    let (plan, tree) = aion.desktop.screen.Easels.dissect(frame, missing.indices, entry)?
+    require(!plan.is_empty(), "no shader variants matched '$entry'")?
+    if trial.activity {
+        let pixels = aion.desktop.screen.Easels.coverage(frame, name)?
+        require(pixels.is_some(), "this launch has no countable positions")?
+        let path = std.path.join(trial.folder, aion.system.profile.INSIDE)
+        let record = aion.system.profile.ShaderBreakdown {
+            entry: entry.clone(), whole: base, tree, pixels, cuts: [], observed: plan,
+        }
+        place(path, std.bytes.of_str(std.json.encode(record)))?
+        aion.desktop.player.say(canonical(Measured { measurement: path, ok: true })?)?
+        return
+    }
+    let count = plan.find_index({ part => part.experiment }) ?? plan.len()
+    let complete: Option<aion.system.profile.Pairs> = .None
+    if stop is .Some((end, pass)) {
+        complete = .Some(contrast(mut frame, mut missing, base, entry, trial.frames, trial.warm_up)?)
+        frame.engine.launches.truncate(end)
+        frame.engine.draws.retain() { draw => pipelines[draw.paint.to_u64()].0 < pass }
+    }
+    let unchanged = omission(frame, pipelines, "none")?
+    let whole = if missing.kernel {
+        aion.desktop.screen.Easels.select(count - 1, false)?
+        contrast(mut frame, mut unchanged, base, "dispatch above empty", trial.frames, 4)?
+    } else {
+        aion.desktop.screen.Easels.select(0, false)?
+        contrast(mut frame, mut missing, base, entry, trial.frames, 4)?
+    }
+    let cuts: Vec<aion.system.profile.ShaderCut> = []
+    let experiments: Vec<aion.system.profile.ShaderCut> = []
+    for i in count..plan.len() {
+        let part = plan[i]
+        std.sys.Stdio.eprintln("Measuring ${part.name}")
+        aion.desktop.screen.Easels.select(i, false)?
+        let step = contrast(mut frame, mut unchanged, base, part.name, trial.frames, 4)?
+        experiments.push(aion.system.profile.ShaderCut { part: part.clone(), step, alone: .None })
+    }
+    let measured = if missing.kernel { count - 1 } else { count }
+    for i in 0..measured {
+        let part = plan[i]
+        std.sys.Stdio.eprintln("Measuring ${part.name} (${i + 1}/$measured)")
+        aion.desktop.screen.Easels.select(i, false)?
+        let step = if i + 1 == count {
+            contrast(mut frame, mut missing, base, part.name, trial.frames, 4)?
+        } else { contrast(mut frame, mut unchanged, base, part.name, trial.frames, 4)? }
+        cuts.push(aion.system.profile.ShaderCut { part: part.clone(), step, alone: .None })
+    }
+    for i in 0..count - 1 {
+        let part = plan[i]
+        if trial.steps { break }
+        if part.name == name { continue }
+        let alone = if i == 0 { cuts[0].step.clone() }
+        else {
+            std.sys.Stdio.eprintln("Measuring ${part.name} alone")
+            aion.desktop.screen.Easels.select(i, true)?
+            contrast(mut frame, mut unchanged, base, part.name, trial.frames, 4)?
+        }
+        cuts[i].alone = .Some(alone)
+    }
+    let path = std.path.join(trial.folder, aion.system.profile.INSIDE)
+    let record = aion.system.profile.ShaderBreakdown { entry: entry.clone(), whole, last_pass, omission: complete, tree, cuts, experiments, pixels: .None, controls: controls.clone() }
+    record.pixels = aion.desktop.screen.Easels.coverage(frame, name) catch { problem => {
+        place(path, std.bytes.of_str(std.json.encode(record)))?
+        fail problem
+    } }
+    place(path, std.bytes.of_str(std.json.encode(record)))?
+    aion.desktop.player.say(canonical(Measured { measurement: path, ok: true })?)?
+}

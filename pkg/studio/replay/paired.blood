@@ -3,6 +3,8 @@ namespace aion.studio.debug
 struct Omission {
     indices: Vec<u64>
     draws: Vec<aion.core.engine.Draw>
+    launches: Vec<aion.core.engine.Dispatch> = []
+    kernel: bool = false
 }
 
 priv fn omission(frame: aion.core.Frame, pipelines: [(u32, str)], part: str) -> Omission needs { aion.desktop.screen.Easels } fails { aion.core.Error } {
@@ -43,26 +45,71 @@ priv fn omission(frame: aion.core.Frame, pipelines: [(u32, str)], part: str) -> 
     Omission { indices, draws }
 }
 
+priv fn Omission.exchange(mut change: Omission, mut frame: aion.core.Frame) {
+    if change.kernel { std.mem.swap(mut frame.engine.launches, mut change.launches) }
+    else { std.mem.swap(mut frame.engine.draws, mut change.draws) }
+}
+
 priv fn sample(mut frame: aion.core.Frame, mut change: Omission, replay: aion.desktop.screen.Replay) -> u64 needs { aion.desktop.screen.Easels } fails { aion.core.Error } {
-    if replay == .Without { std.mem.swap(mut frame.engine.draws, mut change.draws) }
+    if replay == .Without { change.exchange(mut frame) }
     let time = try aion.desktop.screen.Easels.time(frame, replay)
-    if replay == .Without { std.mem.swap(mut frame.engine.draws, mut change.draws) }
+    if replay == .Without { change.exchange(mut frame) }
     let .Some(ns) = time? else { fail refuse("GPU timestamps are unavailable for this frame") }
     require(ns > 0, "empty GPU timestamp interval")?
     ns
+}
+
+fn frozen<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.core.engine.Kept<X>, T: aion.core.engine.Roster<X, R>>(
+    scenes: T, at: u64, stage: X, trial: Trial, edges: aion.core.present.Antialiasing,
+) -> Picture needs { Room } fails { aion.core.Error } {
+    let run: R = aion.core.engine.Roster.open(scenes, at, stage, if trial.demo { .Demo("") } else { .Live })?
+    let surface = Surface.open<X, R, T>(scenes, at, stage, Sheet { width: 2560, height: 1440, repeats: false }, .Shaded, edges)?
+    errdefer aion.desktop.screen.Easels.close()
+    let picture = Picture.new()
+    for i in 0..trial.tick {
+        aion.core.engine.Kept.step(mut run, stage, [])?
+        surface.freeze(mut run, stage, mut picture, .None, false, 0.0, i == 0)?
+        surface.render(picture, i + 1 == trial.tick)?
+    }
+    picture
+}
+
+priv fn through_draw<X, R, T: aion.core.engine.Roster<X, R>>(scenes: T, at: u64, stage: X, mut frame: aion.core.Frame, part: str) -> Option<u32> needs { Easel } {
+    let pipelines = draw_pipelines<X, R, T>(scenes, at, stage)
+    let last: Option<u32> = .None
+    for draw in frame.engine.draws {
+        let paint = pipelines[draw.paint.to_u64()]
+        if paint.1 == part { last = .Some(paint.0) }
+    }
+    let .Some(pass) = last else { return .None }
+    frame.engine.draws.retain() { draw => pipelines[draw.paint.to_u64()].0 <= pass }
+    aion.core.engine.Roster.lend(scenes, at, stage) { assets =>
+        if assets.render_graph is .Some(graph) {
+            frame.engine.launches.retain() { launch => graph.kernels[launch.kernel.to_u64()].before_pass <= pass }
+        }
+    }
+    last
 }
 
 fn paired<X, R: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.core.engine.Kept<X>, T: aion.core.engine.Roster<X, R>>(
     scenes: T, stage: X, trial: Trial, part: str,
 ) needs { Room } fails { aion.core.Error } {
     let at = aion.core.engine.Roster.find(scenes, aion.desktop.player.named(trial.scene))?
-    let run: R = aion.core.engine.Roster.open(scenes, at, stage, if trial.demo { .Demo("") } else { .Live })?
-    let surface = Surface.open<X, R, T>(scenes, at, stage, Sheet { width: 2560, height: 1440 })?
+    let controls: Vec<aion.system.profile.RasterPrice> = []
+    if trial.inside && !trial.activity && draw_pipelines<X, R, T>(scenes, at, stage).any({ pair => pair.1 == part }) {
+        let one = frozen<X, R, T>(scenes, at, stage, trial, .Off)?
+        defer aion.desktop.screen.Easels.close()
+        let _ = through_draw<X, R, T>(scenes, at, stage, mut one.frame, part)
+        let missing = omission(one.frame, draw_pipelines<X, R, T>(scenes, at, stage), part)?
+        controls.push(raster(mut one.frame, mut missing, trial, part, "${aion.core.engine.Roster.info(scenes, at).identity.scene}", 1)?)
+    }
+    let picture = frozen<X, R, T>(scenes, at, stage, trial, aion.desktop.screen.DRAWN)?
     defer aion.desktop.screen.Easels.close()
-    let picture = Picture.new()
-    aion.core.engine.Kept.step(mut run, stage, [])?
-    surface.freeze(mut run, stage, mut picture)?
-    surface.render(picture, true)?
+    if trial.inside {
+        let last: Option<u32> = if trial.activity { .None } else { through_draw<X, R, T>(scenes, at, stage, mut picture.frame, part) }
+        inside<X, R, T>(scenes, at, stage, mut picture.frame, trial, part, last, mut controls)?
+        return
+    }
     std.sys.Stdio.eprintln("Replaying tick ${picture.frame.tick} with and without $part.")
     let record = replay<X, R, T>(scenes, at, stage, mut picture.frame, part, trial.frames, trial.warm_up)?
     let path = std.path.join(trial.folder, aion.system.profile.PAIRS)
@@ -74,12 +121,26 @@ fn replay<X, R, T: aion.core.engine.Roster<X, R>>(
     scenes: T, at: u64, stage: X, mut frame: aion.core.Frame, part: str,
     count: u64 = 512, warm_up: u64 = WARM_FRAMES,
 ) -> aion.system.profile.Pairs needs { Easel } fails { aion.core.Error } {
+    let pipelines = draw_pipelines<X, R, T>(scenes, at, stage)
+    let change = omission(frame, pipelines, part)?
+    let (device, driver) = aion.desktop.screen.Easels.chip()?
+    let groups = samples(mut frame, mut change, count, warm_up)?
+    aion.system.profile.Pairs {
+        device, driver, backend: aion.desktop.screen.Renderer.name(),
+        scene: "${aion.core.engine.Roster.info(scenes, at).identity.scene}", tick: frame.tick,
+        without: part.clone(), draws: change.indices, groups,
+    }
+}
+
+fn draw_pipelines<X, R, T: aion.core.engine.Roster<X, R>>(scenes: T, at: u64, stage: X) -> Vec<(u32, str)> needs { Easel } {
     let pipelines: Vec<(u32, str)> = []
     aion.core.engine.Roster.lend(scenes, at, stage) { assets =>
         if assets.render_graph is .Some(graph) { pipelines = [(p.pass, p.fragment.clone()) for p in graph.pipelines] }
     }
-    let change = omission(frame, pipelines, part)?
-    let (device, driver) = aion.desktop.screen.Easels.chip()?
+    pipelines
+}
+
+fn samples(mut frame: aion.core.Frame, mut change: Omission, count: u64, warm_up: u64) -> Vec<Vec<u64>> needs { Easel } fails { aion.core.Error } {
     for i in 0..warm_up { let _ = sample(mut frame, mut change, if i % 2 == 0 { .Without } else { .Full })? }
     let groups: Vec<Vec<u64>> = []
     for i in 0..count {
@@ -91,9 +152,5 @@ fn replay<X, R, T: aion.core.engine.Roster<X, R>>(
         }
         groups.push(times.to_vec())
     }
-    aion.system.profile.Pairs {
-        device, driver, backend: aion.desktop.screen.Renderer.name(),
-        scene: "${aion.core.engine.Roster.info(scenes, at).identity.scene}", tick: frame.tick,
-        without: part.clone(), draws: change.indices, groups,
-    }
+    groups
 }
