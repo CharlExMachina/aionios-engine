@@ -43,8 +43,12 @@ priv fn resistance(h: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
-priv fn pressure(slope: simd<f32, 4>, force: simd<f32, 4>, used: simd<f32, 4>, depth: simd<f32, 4>, local: simd<f32, 4>) -> simd<f32, 4> {
-    local + (force - used * slope) / depth.max(used).max(wide(1.0e-9))
+priv fn pressure(slope: simd<f32, 4>, force: simd<f32, 4>, used: simd<f32, 4>, depth: simd<f32, 4>, inverse: simd<f32, 4>) -> simd<f32, 4> {
+    let share = (depth * inverse).min(wide(1.0))
+    share *= share
+    share *= share
+    share *= share
+    slope + (force - used * slope) / depth.max(used).max(wide(1.0e-9)) * share
 }
 
 @inline(always)
@@ -77,9 +81,9 @@ priv fn Grid.strip(g: Grid, field: [f32], i: u64) -> [f32] from { field } {
 }
 
 @inline
-fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: Axis, north: Axis, rest: [f32], y: u64, first: u64, end: u64) -> (simd<u32, 4>, bool) {
+fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: Axis, north: Axis, filter: Filter, y: u64, first: u64, end: u64) -> (simd<u32, 4>, bool) {
     let i = g.row(y)
-    let hash = p.kick(g, s, bed, east, north, rest, Span { y, first, end },
+    let hash = p.kick(g, s, bed, east, north, filter, Span { y, first, end },
         mut out.u[i..i + g.width], mut out.v[i..i + g.width], mut out.qx[i..i + g.width], mut out.qy[i..i + g.width])
     if end == g.width / 4 { out.wrap_motion(g, i) }
     hash
@@ -94,7 +98,7 @@ fn State.wrap_motion(mut out: State, g: Grid, i: u64) {
 }
 
 @inline(never)
-fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, rest: [f32], span: Span,
+fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, filter: Filter, span: Span,
     mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> (simd<u32, 4>, bool) {
     let y = span.y
     let fastest = wide(0.0)
@@ -121,7 +125,9 @@ fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, re
     let east_force = g.strip(east.force, i)
     let north_slope = g.strip(north.slope, i)
     let north_force = g.strip(north.force, i)
-    let used_rest = g.strip(rest, i)
+    let used_rest = g.strip(filter.rest, i)
+    let here = g.strip(filter.inverse, i)
+    let over = g.strip(filter.inverse, above)
     for lane in span.first..span.end {
         let k = lane * 4 + 1
         let level = four(surface_in, k)
@@ -151,10 +157,9 @@ fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, re
         let used = four(used_rest, k)
         let sill_x = bottom.max(four(floor_in, k + 1))
         let sill_y = bottom.max(four(floor_above, k))
-        let local_x = four(surface_in, k + 1).max(sill_x) - level.max(sill_x)
-        let local_y = four(surface_above, k).max(sill_y) - level.max(sill_y)
-        let a = u + ax * p.ratio / hx.max(wide(1.0e-9)) - pressure(four(east_slope, k), four(east_force, k), used, hx, local_x) * (p.ratio * G)
-        let c = v + ay * p.ratio / hy.max(wide(1.0e-9)) - pressure(four(north_slope, k), four(north_force, k), used, hy, local_y) * (p.ratio * G)
+        let scale = four(here, k)
+        let a = u + ax * p.ratio / hx.max(wide(1.0e-9)) - pressure(four(east_slope, k), four(east_force, k), used, hx, scale.min(four(here, k + 1))) * (p.ratio * G)
+        let c = v + ay * p.ratio / hy.max(wide(1.0e-9)) - pressure(four(north_slope, k), four(north_force, k), used, hy, scale.min(four(over, k))) * (p.ratio * G)
         if s.breaking {
             let (dx, dy) = diffuse(s, i + lane * 4, below + lane * 4, above + lane * 4)
             a += (wide(1.0) / hx.max(wide(p.dry))) * p.diffusion * dx
@@ -172,18 +177,15 @@ fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, re
         let qy = c * std.simd.f32x4.select(c >= wide(0.0), h, top)
         if (squared.max(wide(p.dry * G)) >= h.min(right).min(top) * G).any() {
             let index = i + lane * 4
-            let above_index = above + lane * 4
             let fan_x = (h != right) & ((u * u >= h.min(right) * G) | (h.min(right) <= wide(p.dry)))
             let fan_y = (h != top) & ((v * v >= h.min(top) * G) | (h.min(top) <= wide(p.dry)))
             if fan_x.any() {
-                let (normal, flux) = p.wet_front(std.simd.boolx4.bitmask(fan_x), index - 1, index, index + 1, index + 2,
-                    s.surface, bed, s.u, s.qx, a, qx)
+                let (normal, flux) = p.wet_front(g, s, bed, index, false, std.simd.boolx4.bitmask(fan_x), a, qx)
                 a = normal
                 qx = flux
             }
             if fan_y.any() {
-                let (normal, flux) = p.wet_front(std.simd.boolx4.bitmask(fan_y), below + lane * 4, index, above_index, g.row(y + 2) + lane * 4,
-                    s.surface, bed, s.v, s.qy, c, qy)
+                let (normal, flux) = p.wet_front(g, s, bed, index, true, std.simd.boolx4.bitmask(fan_y), c, qy)
                 c = normal
                 qy = flux
             }
@@ -257,6 +259,12 @@ priv fn carried(age: [f32], k: u64, b: u64, t: u64, x: simd<f32, 4>, y: simd<f32
 }
 
 @inline(always)
+fn Step.compression(p: Step, rate: simd<f32, 4>, before: simd<f32, 4>, u: [f32], v: [f32], k: u64, b: u64) -> simd<f32, 4> {
+    let divergence = four(u, k) - four(u, k - 1) + four(v, k) - four(v, b)
+    std.simd.f32x4.select((divergence < wide(0.0)) & (before > wide(p.dry)), rate, wide(0.0))
+}
+
+@inline(always)
 fn Step.breaker(p: Step, rate: simd<f32, 4>, age: simd<f32, 4>, h: simd<f32, 4>, c: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
     let progress = (age * c / (h * 5.0)).min(wide(1.0))
     let threshold = (wide(0.65) - progress * 0.5) * c
@@ -312,7 +320,8 @@ fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u6
             continue
         }
         let age = if s.breaking { carried(age_in, k, b, above + lane * 4, x, z) } else { wide(0.0) }
-        let (next, mixing) = p.breaker(rate, age, h, c)
+        let gain = p.compression(rate, four(s.surface, k) - four(bed, k), out.u, out.v, k, b)
+        let (next, mixing) = p.breaker(gain, age, h, c)
         let incoming_x = four(qx, k - 1).max(wide(0.0)) - x.min(wide(0.0))
         let incoming_y = four(qy, b).max(wide(0.0)) - z.min(wide(0.0))
         let retained = (depth - (incoming_x + incoming_y) * p.ratio).max(wide(0.0))
