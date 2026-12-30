@@ -1,0 +1,134 @@
+namespace aion.web
+
+struct Inspector {
+    pick: Option<(f64, f64)> = .None
+    pixel: str = ""
+    node: aion.web.wasm.Ref
+    open: bool = false
+    held: bool = false
+    last: u32 = 0
+    cost_us: u64 = 0
+    view: aion.core.engine.inspect.View = .Shaded
+}
+
+fn Inspector.attach(dom: Dom) -> Inspector needs { aion.core.engine.build.Dev, aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    aion.core.engine.build.Dev.only()
+    let node = keep(dom.element("pre")?)
+    attribute(node, "style", "position:absolute;z-index:8;left:12px;top:12px;margin:0;padding:18px 20px;max-width:calc(100% - 64px);max-height:calc(100% - 64px);overflow:auto;border-radius:12px;color:#e6f7ef;background:rgba(16,22,29,.96);font:13px/1.65 ui-monospace,monospace;text-align:left;white-space:pre")?
+    attribute(node, "aria-label", "Frame inspector")?
+    node.set(.hidden, flag(true))?
+    node.set(.textContent, text("Inspector    Waiting for the next frame"))?
+    let _ = dom.at(.Stage).call(.append, [.Of(node)])?
+    Inspector { node }
+}
+
+fn Page.inspect_key<P: aion.core.engine.Player>(mut p: Page<P>, event: aion.web.wasm.Ref, down: bool) -> bool needs { aion.core.engine.build.Dev, Drawing, Ears } fails { aion.web.wasm.Thrown } {
+    aion.core.engine.build.Dev.only()
+    let code = event.get(.code)?.text()
+    let .Some(gauge) = p.gauge.take() else { return false }
+    let active = gauge.panel.open && (code == "Escape" || code == "Space" || code == "ArrowUp" || code == "ArrowDown")
+    if code != "F3" && !active {
+        p.gauge = .Some(gauge)
+        return false
+    }
+    ignore(event)?
+    let reload = false
+    if down && !event.flag(.repeat)? {
+        if code == "F3" || code == "Escape" {
+            gauge.panel.open = !gauge.panel.open
+            gauge.panel.held = false
+            gauge.panel.pixel = ""
+            gauge.panel.pick = .None
+            gauge.panel.view = Looks.selection(p.dom.at(.Game))?
+            gauge.panel.node.set(.hidden, flag(!gauge.panel.open))?
+        } else if code == "Space" { gauge.panel.held = !gauge.panel.held }
+        else if !p.lost && p.ready() && !p.renderer.look.is_empty() {
+            let views = [v for v in aion.core.engine.inspect.VIEWS if v.available()]
+            let current = views.find_index({ v => v == gauge.panel.view }) ?? 0
+            let next = if code == "ArrowDown" { 1u64 } else { views.len() - 1 }
+            gauge.panel.view = views[(current + next) % views.len()]
+            gauge.panel.held = false
+            gauge.panel.pixel = ""
+            gauge.panel.pick = .None
+            p.dom.at(.Game).get(.dataset)?.assign(text("view"), text(gauge.panel.view.name()))?
+            reload = true
+        }
+    }
+    p.gauge = .Some(gauge)
+    if reload { p.renew()? }
+    if down { p.redraw()? }
+    true
+}
+
+priv fn bar(mut out: str, label: str, ns: u64, high: u64) {
+    out.push("\n")
+    let n = (ns.to_f64() * 15.0 / high.to_f64()).round().to_u64()
+    for j in 0u64..15 { out.push(if j < n { "▰" } else { "·" }) }
+    out.push("   ${millis(ns)} ms   $label")
+}
+
+fn Inspector.render(mut panel: Inspector, watch: Stamps, dom: Dom) needs { aion.core.engine.build.Dev, aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    aion.core.engine.build.Dev.only()
+    if !panel.open || panel.held || !watch.reporting || watch.sample.submission <= panel.last { return }
+    panel.last = watch.sample.submission
+    let start = dom.now()?
+    let f = watch.sample
+    let out = "Inspector    Tick ${f.tick}              F3 hide\n"
+    out.push("View   ${panel.view.name()}     ↑ ↓ change   Space hold\n")
+    if watch.triangles() is .Some(count) { out.push("${watch.geometry.len()} draws    $count triangles\n") }
+    if watch.pixel is .Some(pixel) {
+        let rgb = [std.text.fmt_f64_fixed_ties_even(c.to_f64(), 3) for c in pixel.rgb]
+        panel.pixel = "Pixel ${pixel.x},${pixel.y}    RGB ${rgb[0]}  ${rgb[1]}  ${rgb[2]}    Tick ${f.tick}"
+    }
+    out.push(if panel.pixel.is_empty() { "Click a pixel for linear RGB\n" } else { "${panel.pixel}\n" })
+    out.push("Panel CPU   ${panel.cost_us} us\n\nProcessor   ${millis(f.cpu_ns)} ms")
+    let peak = std.num.max(1u64, f.cpu_ns)
+    for part in f.passes { peak = std.num.max(peak, part.end_ns - part.start_ns) }
+    if f.step_ns is .Some(ns) { bar(mut out, "Rules", ns, peak) }
+    bar(mut out, "Present", f.present_ns, peak)
+    bar(mut out, "Unexplained", f.cpu_ns.saturating_sub(f.step_ns ?? 0).saturating_sub(f.present_ns), peak)
+    if f.gpu_ns is .Some(ns) {
+        out.push("\n\nGraphics    ${millis(ns)} ms")
+        for part in f.passes { bar(mut out, part.part, part.end_ns - part.start_ns, peak) }
+    } else if f.queue_ns is .Some(ns) { out.push("\n\nQueue completion    ${millis(ns)} ms\nNo pass timestamps") }
+    else { out.push("\n\nGraphics    Waiting for timestamps") }
+    panel.node.set(.textContent, text(out))?
+    panel.cost_us = dom.now()? - start
+}
+
+@derive(Copy)
+struct Pixel { x: u32, y: u32, rgb: [f32; 3] = [0.0; 3] }
+
+fn Pixel.read(pixel: Pixel, mapped: [u8], start: u64) -> Pixel {
+    let value = pixel
+    for i in 0u64..3 { value.rgb[i] = std.f16.from_bits(std.bytes.load_u16_le(mapped, start + i * 2)).to_f32() }
+    value
+}
+
+fn Page.inspect_point<P>(mut p: Page<P>, event: aion.web.wasm.Ref, down: bool) -> bool needs { aion.core.engine.build.Dev, aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    aion.core.engine.build.Dev.only()
+    let .Some(gauge) = p.gauge.take() else { return false }
+    let open = gauge.panel.open
+    if down && open {
+        let canvas = p.dom.at(.World)
+        let x = event.number(.offsetX)? / canvas.number(.clientWidth)?
+        let y = event.number(.offsetY)? / canvas.number(.clientHeight)?
+        if x >= 0.0 && y >= 0.0 && x < 1.0 && y < 1.0 {
+            gauge.panel.pick = .Some((x, y))
+            gauge.panel.held = false
+            p.redraw()?
+        }
+    }
+    p.gauge = .Some(gauge)
+    open
+}
+
+fn Stamps.copy_pixel(mut s: Stamps, encoder: aion.web.wasm.Ref, easel: Easel, across: f64, down: f64) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let x = (easel.size.0.to_f64() * across).floor()
+    let y = (easel.size.1.to_f64() * down).floor()
+    let source = aion.web.wasm.record([(.texture, .Of(easel.light.image)), (.origin, listed_of([.Num(x), .Num(y)])?)])?
+    let into = aion.web.wasm.record([(.buffer, .Of(s.read))])?
+    into.assign(text("offset"), .Num(s.color_at().to_f64()))?
+    let _ = send(encoder, "copyTextureToBuffer", [.Of(source), .Of(into), listed_of([.Num(1.0), .Num(1.0)])?])?
+    s.pixel = .Some(Pixel { x: x.to_u32(), y: y.to_u32() })
+}
