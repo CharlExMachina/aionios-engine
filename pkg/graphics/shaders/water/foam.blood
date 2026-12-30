@@ -5,40 +5,50 @@ priv struct Foam {
     priv cover: f32
     priv fresh: f32
     priv bubbles: f32
+    priv relief: f32
 }
 
-priv fn lace(at: simd<f32, 2>, radius: f32, cover: f32, detail: shade.Texture, sharp: shade.Sampler) -> f32 {
-    if radius >= 0.14 || cover < 0.002 || cover >= 0.998 { return cover }
-    let broad = shade.xy(detail.sample_level(sharp, at * 0.047, 0.0))
-    let holes = shade.xy(detail.sample_level(sharp, at * 0.23 + broad * 0.032, 0.0)) - 0.502
-    let bank = broad - 0.502
-    let pore = shade.dot2(holes, holes)
-    let rank = pore / (pore + shade.dot2(bank, bank)).max(0.000001)
-    let softness = cover.min(1.0 - cover).min(0.08)
-    let broken = shade.smoothstep(rank - softness, rank + softness, cover)
-    shade.mix1(broken, cover, shade.smoothstep(0.012, 0.14, radius))
+priv fn lace(at: simd<f32, 2>, radius: f32, cap: Foam, detail: shade.Texture, sharp: shade.Sampler) -> Foam {
+    if radius >= 0.11 { return cap }
+    let large = detail.sample_level(sharp, at * 0.097, 0.0)
+    let drift = shade.xy(large) - 0.502
+    let small = detail.sample_level(sharp, at * 0.51 + drift * 0.029, 0.0)
+    let thin = shade.zw(small)
+    if radius < 0.009 {
+        let grains = shade.zw(detail.sample_level(sharp, at * 2.7 + drift * 0.038, 0.0))
+        thin += (grains - thin) * (0.43 * (1.0 - shade.smoothstep(0.001, 0.009, radius)))
+    }
+    let rank = large.lane(2) + (thin.lane(0) - 0.5) * 0.66 + drift.lane(1) * 0.41
+    let edge = cap.cover - 1.0 + rank
+    let soft = 0.085 + 0.13 * (1.0 - cap.fresh) + radius * 2.4
+    let veil = shade.smoothstep(-soft, soft, edge)
+    let slope = (large.lane(3) + thin.lane(1) - 1.0) * 0.45
+    let glint = (1.0 - shade.smoothstep(0.0, soft, edge.abs())) * thin.lane(0)
+    let amount = shade.mix1(veil, cap.cover, shade.smoothstep(0.012, 0.11, radius))
+    let relief = 1.0 + (slope + glint * 0.55) * (1.0 - shade.smoothstep(0.01, 0.1, radius))
+    Foam { cover: amount, fresh: cap.fresh, bubbles: cap.bubbles, relief }
 }
 
 priv fn foam(p: simd<f32, 2>, wave: Wave, depth: f32, front: simd<f32, 2>, basin: Basin, detail: shade.Texture, sharp: shade.Sampler) -> Foam {
-    if basin.drift.lane(2) == 0.0 && basin.roller.lane(2) == 0.0 && front.lane(1) == 0.0 { return Foam { cover: 0.0, fresh: 0.0, bubbles: 0.0 } }
-    let fresh = wave.white.lane(0) * 0.45
-    let old = wave.white.lane(1) * 0.55
-    let at = p - shade.xy(basin.drift) * basin.time.lane(1)
+    let empty = Foam { cover: 0.0, fresh: 0.0, bubbles: 0.0, relief: 1.0 }
     let rise = wave.height.max(0.0)
-    if basin.drift.lane(2) == 0.0 {
-        fresh = 0.0
-        old = 0.0
-    } else if basin.shore.lane(2) == 0.0 && depth < 5.0 * rise {
-        let ratio = 2.0 * rise / (depth - rise).max(0.01)
-        let breaker = shade.smoothstep(0.72, 1.06, ratio)
-        let roller = breaker * shade.smoothstep(0.0, 0.95, depth / rise)
-        fresh = fresh.max(0.64 * roller)
-        old = old.max((0.48 * breaker - 0.36 * roller) * shade.smoothstep(0.0, 0.06, depth))
+    let spectral = basin.drift.lane(2) > 0.0
+    let shore = spectral && basin.shore.lane(2) == 0.0 && depth < 5.0 * rise
+    let white = if spectral { wave.white } else { shade.vec2(0.0, 0.0) }
+    if white.lane(0).max(white.lane(1)) < 0.004 && !shore && front.lane(1) == 0.0 && basin.roller.lane(2) == 0.0 { return empty }
+    let fresh = white.lane(0) * 0.72
+    let old = white.lane(1) * 0.29
+    let at = p - shade.xy(basin.drift) * basin.time.lane(1)
+    if shore {
+        let ratio = depth / rise
+        let roller = shade.smoothstep(0.0, 0.55, ratio) * (1.0 - shade.smoothstep(0.61, 1.34, ratio))
+        fresh = fresh.max(0.88 * roller)
+        old = old.max(0.23 * (1.0 - shade.smoothstep(1.2, 3.6, ratio)) * shade.smoothstep(0.0, 0.06, depth))
     }
     if front.lane(1) > 0.0 {
         let wet = shade.smoothstep(0.0, 0.025, depth)
-        fresh = fresh.max(0.76 * front.lane(0) * wet)
-        old = old.max(0.3 * front.lane(1) * (0.32 + 0.68 * wet))
+        fresh = fresh.max(0.91 * front.lane(0) * wet)
+        old = old.max(0.28 * front.lane(1) * (0.32 + 0.68 * wet))
     }
     if basin.roller.lane(2) > 0.0 {
         let delta = p - shade.xy(basin.plunge)
@@ -48,13 +58,15 @@ priv fn foam(p: simd<f32, 2>, wave: Wave, depth: f32, front: simd<f32, 2>, basin
         let width = basin.roller.lane(1)
         let dist = (across * across + along * along) / (width * width)
         let plume = basin.roller.lane(2) * (-dist).exp()
-        fresh = fresh.max(0.7 * plume)
+        let boil = ((dist + 0.01).sqrt() * 14.0 - basin.time.lane(1) * 9.5).sin()
+        fresh = fresh.max((0.85 + 0.21 * boil) * plume)
         old = old.max(basin.roller.lane(2) * 0.31 * (-0.32 * dist).exp())
         at -= dir * (basin.roller.lane(3) * basin.time.lane(1))
     }
     let total = fresh + old
-    let cover = lace(at, wave.radius, total.min(1.0), detail, sharp)
-    Foam { cover, fresh: fresh / total.max(0.0001), bubbles: 5.0 * fresh + 9.0 * old }
+    if total < 0.002 { return empty }
+    let cap = Foam { cover: total.min(0.97), fresh: fresh / total, bubbles: 5.0 * fresh + 9.0 * old, relief: 1.0 }
+    lace(at, wave.radius, cap, detail, sharp)
 }
 
 priv fn aerated(body: simd<f32, 4>, light: simd<f32, 4>, bubbles: f32, distance: f32, absorption: simd<f32, 4>) -> simd<f32, 4> {
@@ -69,6 +81,7 @@ priv fn aerated(body: simd<f32, 4>, light: simd<f32, 4>, bubbles: f32, distance:
 }
 
 priv fn covered_by_foam(surface: simd<f32, 4>, light: simd<f32, 4>, cap: Foam) -> simd<f32, 4> {
+    if cap.cover == 0.0 { return surface }
     let reflectance = shade.mix(shade.vec3(0.170, 0.176, 0.179), shade.vec3(0.519, 0.538, 0.546), cap.fresh)
-    shade.mix(surface, light * reflectance, cap.cover)
+    shade.mix(surface, light * reflectance * cap.relief, cap.cover)
 }
