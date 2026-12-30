@@ -127,23 +127,81 @@ priv fn count_paths(r: Routine, mut body: Vec<str>, first: u64, mut labels: Vec<
     }
 }
 
+priv fn Program.reproject(p: Program, s: Search, first: u64, mut labels: Vec<str>) -> str {
+    let entry = p.routines[p.entry]
+    let .Ok(found) = try p.lines[s.call].trim().split_once(" = ") else { return "" }
+    let result = found.before.split(" ")
+    let vectors = found.after.split("float4(")
+    if vectors.len() != 3 || result.len() != 2 { return "" }
+    let start = vectors[1].split(",")[0]
+    let direction = vectors[2].split(",")[0]
+    let hit = result[1]
+    let (frame, depth) = ("", "")
+    for line in p.lines[entry.open + 1..s.call] {
+        let .Ok(value) = try line.split_once(" = ") else { continue }
+        if (try value.after.split_once(".view_projection_[3].z")) is .Ok(projection) {
+            frame = projection.before.replace("(", "")
+        }
+        if (try value.after.split_once(".read(")) is .Ok(texture) && value.after.ends_with(").x;") {
+            depth = texture.before.clone()
+        }
+    }
+    if frame.is_empty() || depth.is_empty() || !p.lines[entry.head].contains(" $depth [[texture(") { return "" }
+    if !p.lines[s.call + 1..entry.end].any({ line => line.contains("$hit.away_") }) { return "" }
+    let inside = increment(mut labels, first, "true hit inside viewport")
+    let strict = increment(mut labels, first, "passes reverse Z at containing texel")
+    let visible = increment(mut labels, first, "passes reverse Z within one pixel footprint")
+    let same = increment(mut labels, first, "agrees with surface depth within one pixel footprint")
+    let clear = increment(mut labels, first, "true hit projects to clear depth")
+    let matched = increment(mut labels, first, "agrees with bilinear depth within 0.01 percent")
+    let front = increment(mut labels, first, "passes bilinear reverse Z within 0.01 percent")
+    let plane = increment(mut labels, first, "passes interpolated reverse Z on a continuous surface")
+    """
+{
+    float4 clip = $frame.view_projection_ * float4($start + $direction * $hit.away_, 1.0);
+    float3 projected = clip.xyz / clip.w;
+    float2 uv = projected.xy * float2(0.5, -0.5) + 0.5;
+    if (clip.w > 0.0 && projected.z > 0.0 && projected.z <= 1.0 && all(uv >= 0.0) && all(uv < 1.0)) {
+        $inside
+        float2 sz = float2($depth.get_width(), $depth.get_height());
+        float z = $depth.read(uint2(uv * sz)).x;
+        float tolerance = projected.z * $frame.ground_color_.w;
+        if (z == 0.0) $clear
+        if (z <= projected.z) $strict
+        if (z <= projected.z + tolerance) $visible
+        if (abs(z - projected.z) <= tolerance) $same
+        constexpr sampler bilinear(coord::normalized, address::clamp_to_edge, filter::linear);
+        float4 taps = $depth.gather(bilinear, uv, int2(0), component::x);
+        float2 f = fract(uv * sz - 0.5);
+        float surface = mix(mix(taps.w, taps.z, f.x), mix(taps.x, taps.y, f.x), f.y);
+        if (fabs(surface - projected.z) <= projected.z * 1e-4) $matched
+        if (surface <= projected.z * 1.0001) {
+            $front
+            if (max(max(taps.x,taps.y),max(taps.z,taps.w)) - min(min(taps.x,taps.y),min(taps.z,taps.w)) <= 4.0 * tolerance) $plane
+        }
+    }
+}
+"""
+}
+
 priv fn Program.count_directions(p: Program, mut body: Vec<str>, first: u64, mut labels: Vec<str>) {
     let s = p.search() ?? return
     let (start, index) = p.directions(s) ?? return
     if start == 0 { return }
     let entry = p.routines[p.entry]
     let .Ok(prefix) = try p.lines[start].split_once("for (") else { return }
+    body[start - entry.open - 1].push("\nreplay_pixel = replay_origin + (1u + $index) * replay_span;")
     for i in start + 1..entry.end {
         let line = p.lines[i]
-        if line == "${prefix.before}}" { break }
-        let site = if i == s.call { "nearest rays" }
-        else if line.contains(" = ${p.routines[s.shade].name}(") { "shaded hits" }
-        else if line.contains(".sample(") { "texture samples" }
-        else { continue }
-        let a = increment(mut labels, first, "first path $site")
-        let b = increment(mut labels, first, "second path $site")
         let row = i - entry.open - 1
-        body[row] = "if ($index == 0u) $a else $b\n${body[row]}"
+        if line == "${prefix.before}}" {
+            body[row].push("\nreplay_pixel = replay_origin;")
+            break
+        }
+        if line.contains(" = ${p.routines[s.shade].name}(") {
+            let code = p.reproject(s, first, mut labels)
+            body[row] = "$code\n${body[row]}"
+        }
     }
 }
 
@@ -231,7 +289,7 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primiti
     lines[entry.open].push("\n    uint2 replay_xy = uint2($xy.xy);\n    uint replay_at = replay_xy.y * ${width}u + replay_xy.x;")
     if kernel {
         lines[entry.open].push("\n    atomic_fetch_add_explicit(replay_pixels + min(replay_at, ${width * height}u), 1u, memory_order_relaxed);")
-        lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + ${width * height + 1}u + (replay_at % ${STRIPES}u) * ${stride}u;")
+        lines[entry.open].push("\n    uint replay_span = ${STRIPES / 3 * stride}u;\n    device atomic_uint* replay_origin = replay_pixels + ${width * height + 1}u + (replay_at % ${STRIPES / 3}u) * ${stride}u;\n    device atomic_uint* replay_pixel = replay_origin;")
         return std.text.join(lines, "\n")
     }
     lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + min(replay_at, ${width * height}u) * ${stride}u;")
@@ -243,7 +301,7 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primiti
     std.text.join(lines, "\n")
 }
 
-priv const STRIPES: u64 = 1024
+priv const STRIPES: u64 = 768
 
 priv fn dispatched(bytes: [u8], count: u64, n: u64, labels: Vec<str>) -> aion.system.profile.ShaderPixels {
     let result = aion.system.profile.ShaderPixels { ran: Vec.filled(n, 0), nonzero: Vec.filled(n, 0) }
@@ -254,6 +312,8 @@ priv fn dispatched(bytes: [u8], count: u64, n: u64, labels: Vec<str>) -> aion.sy
         result.fragments += value.to_u64()
     }
     for site in labels { result.activity.push(aion.system.profile.Activity { site: site.clone(), count: 0 }) }
+    let first: Vec<u64> = Vec.filled(labels.len(), 0)
+    let second: Vec<u64> = Vec.filled(labels.len(), 0)
     for stripe in 0..STRIPES {
         let at = count + 2 + stripe * (1 + 2 * n + labels.len())
         for i in 0..n {
@@ -261,8 +321,16 @@ priv fn dispatched(bytes: [u8], count: u64, n: u64, labels: Vec<str>) -> aion.sy
             result.nonzero[i] += std.bytes.load_u32_le(bytes, (at + n + i) * 4).to_u64()
         }
         for i in 0..labels.len() {
-            result.activity[i].count += std.bytes.load_u32_le(bytes, (at + 2 * n + i) * 4).to_u64()
+            let value = std.bytes.load_u32_le(bytes, (at + 2 * n + i) * 4).to_u64()
+            result.activity[i].count += value
+            if stripe >= STRIPES * 2 / 3 { second[i] += value }
+            else if stripe >= STRIPES / 3 { first[i] += value }
         }
+    }
+    for i in 0..labels.len() {
+        if first[i] + second[i] == 0 { continue }
+        result.activity.push(aion.system.profile.Activity { site: "first path ${labels[i]}", count: first[i] })
+        result.activity.push(aion.system.profile.Activity { site: "second path ${labels[i]}", count: second[i] })
     }
     result
 }
@@ -451,12 +519,12 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
         stage.resources.look[0].streams.push_linear(stage.gpu.zeroed<u32>(size)?)
         stage.resources.look[0].strides.push(0)
         let trace = aion.core.engine.Trace {}
-        stage.render(frame, .Timing, mut trace)?
+        stage.render(frame, .Observe, mut trace)?
         if !rates.is_empty() {
             for rate in rates { stage.resources.look[0].plates[rate.0] = rate.1 }
-            stage.render(frame, .Timing, mut trace)?
+            stage.render(frame, .Observe, mut trace)?
             for rate in rates { stage.resources.look[0].plates[rate.0] = rate.2 }
-            stage.render(frame, .Timing, mut trace)?
+            stage.render(frame, .Observe, mut trace)?
         }
         let look: view Look = stage.resources.look[0]
         let pixels = look.coverage(mut stage.gpu, stream, size, count, n, primitives, labels, kernel)?
