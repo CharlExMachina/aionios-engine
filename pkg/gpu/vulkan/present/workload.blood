@@ -48,7 +48,7 @@ priv fn Results.sample(r: Results, unit: Unit, id: u64) -> Option<aion.desktop.s
     let at = stamp.to_u64() * 2
     let .Some(span) = r.span(at) else { return .None }
     let sample = aion.desktop.screen.PassSample { submission: id, start_ns: span.start_ns, end_ns: span.end_ns }
-    if unit.is_copy() { return .Some(sample) }
+    if unit.is_copy() || unit.is_build() { return .Some(sample) }
     let row = index.to_u64() * 4
     if unit is .Draw(_) || unit is .Extra(_) {
         sample.vertex = r.span(at + 4)
@@ -91,7 +91,7 @@ priv fn Report.record(
     move sample: aion.desktop.screen.PassSample,
     from: u64,
     kernel: Option<u32> = .None,
-    copy: bool = false,
+    operation: str = "draw",
 ) {
     let (name, path): (Option<str>, Option<str>) = (.None, .None)
     if kernel.is_some() {
@@ -99,7 +99,7 @@ priv fn Report.record(
         path = .Some(report.work.work[from].shader_path.clone())
     } else { sample.completion_step = step(mut report.previous, pass, compute, .None, sample.end_ns) }
     if report.longest {
-        let stage = if kernel.is_some() { "kernel" } else if compute { "compute" } else if copy { "copy" } else { "draw" }
+        let stage = if kernel.is_some() { "kernel" } else if compute { "compute" } else { operation.clone() }
         report.trace.events.push(aion.desktop.screen.Timed {
             pass, stage, kernel: name.clone(), kernel_index: kernel, kernel_path: path.clone()
             start_ns: sample.start_ns, end_ns: sample.end_ns, completion_step: sample.completion_step.clone()
@@ -190,6 +190,9 @@ priv fn Report.other(mut report: Report, mut w: aion.desktop.screen.Workload, r:
     let scene: view Scene = stage.scenes[0].scene
     let pass = r.slots.index(unit)
     let (name, path) = match unit {
+        .Motion => ("bend ray meshes", aion.core.engine.shade.RAY_MOTION)
+        .Geometry => ("build ray meshes", "aion.gpu.vulkan.Acceleration.record")
+        .Instances => ("build ray instances", "aion.gpu.vulkan.Acceleration.record")
         .Repaint(i) => ("copy sheet ${frame.engine.repaints[i].sheet}", "aion.gpu.vulkan.Look.repaint")
         .Mipmaps(i) => ("copy mipmaps after pass $i", "aion.gpu.vulkan.Recording.shrink")
         .Extra(.Prime) => ("clear storage images", "aion.gpu.vulkan.Look.prime")
@@ -212,7 +215,7 @@ priv fn Report.other(mut report: Report, mut w: aion.desktop.screen.Workload, r:
         scene.ink_work(frame, pass, mut report.work, true)
     }
     if unit is .Extra(.Present) || unit is .Extra(.Smooth) && !stage.worded { scene.ink_work(frame, pass, mut report.work, false) }
-    report.record(mut w, pass, false, sample, job, .None, unit.is_copy())
+    report.record(mut w, pass, unit is .Motion, sample, job, .None, if unit.is_copy() { "copy" } else if unit.is_build() { "build" } else { "draw" })
 }
 
 fn Stage.measure(mut stage: Stage, frame: aion.core.Frame, id: u64, mut w: aion.desktop.screen.Workload) needs { Gauge, Live } fails { aion.gpu.vk.Refused } {
@@ -226,6 +229,11 @@ fn Stage.measure(mut stage: Stage, frame: aion.core.Frame, id: u64, mut w: aion.
         longest: if w.longest is .Some(prior) { prior.span_ns < span_ns } else { true }
     }
     let scene: view Scene = stage.scenes[0].scene
+    if r.slots.acceleration {
+        report.other(mut w, r, .Motion, stage, frame)
+        report.other(mut w, r, .Geometry, stage, frame)
+        report.other(mut w, r, .Instances, stage, frame)
+    }
     for i in 0..frame.engine.repaints.len() { report.other(mut w, r, .Repaint(i), stage, frame) }
     report.other(mut w, r, .Extra(.Prime), stage, frame)
     for pass in 0..r.slots.draws {
@@ -246,4 +254,17 @@ fn Stage.measure(mut stage: Stage, frame: aion.core.Frame, id: u64, mut w: aion.
         for item in move report.work.work { report.trace.work.push(aion.desktop.screen.Work { active_frames: 1, ..move item }) }
         w.longest = .Some(move report.trace)
     }
+}
+
+fn Offscreen.measure(mut s: Offscreen, frame: aion.core.Frame, mut w: aion.desktop.screen.Workload) -> Option<u64> needs { Live, Gauge, std.tasks.Tasks } fails { Error } {
+    s.gpu.queries.asked = true
+    let .Some(span_ns) = s.time(frame)? else { return .None }
+    if !s.gpu.queries.active { return .Some(span_ns) }
+    let r = s.gpu.queries.results(s.gpu.device) catch { aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status) }
+    let report = Report { trace: aion.desktop.screen.Timeline { submission: frame.tick, span_ns }, longest: false }
+    for pass in 0..r.slots.draws {
+        if r.slots.kernels > 0 { s.scene.look.view_linear()[0].compute_work(s.gpu, frame, pass, r, mut report, mut w) }
+        if r.sample(.Draw(pass), frame.tick) is .Some(sample) { report.record(mut w, pass, false, sample, report.work.work.len()) }
+    }
+    .Some(span_ns)
 }
