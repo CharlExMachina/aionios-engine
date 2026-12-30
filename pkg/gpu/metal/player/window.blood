@@ -89,6 +89,7 @@ fn SceneWindow.open(
     size: (u32, u32),
     wishes: aion.core.Options,
 ) -> SceneWindow needs { Playing, aion.core.engine.build.Kind, std.sys.Env } fails { aion.core.Error } {
+    Gauge.mark("before window")
     let window = aion.gpu.mac.Window.open(aion.core.engine.build.Kind.title(title), size.0.to_f64(), size.1.to_f64()) catch { problem =>
         fail aion.core.Error { reason: problem.message() }
     }
@@ -98,11 +99,13 @@ fn SceneWindow.open(
         let player = window.player(app_id)?
         errdefer player.release(mut window)
         let hdr = offers_hdr && player.word(aion.desktop.screen.BRIGHT) != .Some(aion.desktop.screen.OFF)
-        let gpu = aion.gpu.metal.Gpu.open()?
+        Gauge.mark("window")
+        let gpu = aion.gpu.metal.Gpu.observed({ step => Gauge.mark(step) })?
         errdefer gpu.close()
         let output = Output.open(mut window, mut gpu, hdr, edges)?
         errdefer output.release()
         gpu.flush()
+        Gauge.mark("presentation pass")
         SceneWindow {
             player
             window
@@ -123,10 +126,24 @@ fn SceneWindow.open(
 fn SceneWindow.close(move live: SceneWindow) needs { Playing } {
     let SceneWindow { window, player, gpu, output, scene, .. } = live
     player.release(mut window)
+    if Gauge.tracing_memory() {
+        let _ = try gpu.finish()
+        Gauge.mark("drain frames")
+        for i in 0..scene.len_linear() { scene[i].release_measured(mut gpu) }
+    }
     scene.drain_with() { move resources => resources.release() }
+    if Gauge.tracing_memory() {
+        let _ = try gpu.finish()
+        Gauge.mark("release scene")
+    }
     output.release()
-    gpu.close()
+    if Gauge.tracing_memory() {
+        let _ = try gpu.finish()
+        Gauge.mark("release output")
+    }
+    gpu.close_observed({ step => Gauge.mark(step) })
     window.close()
+    Gauge.mark("release window")
 }
 
 fn SceneWindow.clear(mut live: SceneWindow) needs { aion.gpu.metal.Live } {
@@ -145,9 +162,11 @@ fn SceneWindow.prepare(
         let edges = live.edges
         let _ = live.wish(edges)?
         let _ = live.output.fit(mut live.gpu)?
+        Gauge.mark("output targets")
         live.furnish(aion.core.engine.drawn_with(assets, live.output.smoothing.taken), ready)?
         live.face()?
-        live.scene[0].stock.forge.start(live.gpu)?
+        if Gauge.tracing_memory() { live.scene[0].stock.forge.measured(live.gpu)? }
+        else { live.scene[0].stock.forge.start(live.gpu)? }
     } catch {
         aion.gpu.metal.Error { text, full } => {
             live.full = full
@@ -164,7 +183,9 @@ fn SceneWindow.furnish(
 ) needs { aion.core.engine.build.Kind, Playing } fails { aion.gpu.metal.Error, aion.core.Error } {
     let resources = SceneResources.new(mut live.gpu, assets, ready, false)?
     errdefer resources.release()
+    Gauge.mark("assets and uploads")
     resources.wear(mut live.gpu, assets, live.output.canvas[0], true)?
+    Gauge.mark("scene targets and bindings")
     live.scene.push_linear(resources)
 }
 
@@ -356,6 +377,7 @@ fn SceneWindow.present(
         }
         if live.output.fit(mut live.gpu)? { live.face()? }
         live.scene[0].fit_look(mut live.gpu, live.output.size)?
+        if Gauge.tracing_memory() && frame.tick <= 1 { Gauge.mark("fit scene targets") }
         live.scene[0].heat(live.gpu, frame)?
         for i in 0..live.output.smoother.len_linear() { live.output.smoother[i].heat(live.gpu)? }
         let .Some(id) = live.player.begin(mut live.window, mut live.gpu) else { return false }
@@ -365,6 +387,12 @@ fn SceneWindow.present(
         fail told(problem)
     } }
     live.finish(frame, mut trace)?
+    if Gauge.tracing_memory() && (frame.tick <= 3 || frame.tick % 100 == 0) {
+        let scene: view SceneResources = live.scene[0]
+        let bytes = aion.desktop.screen.Memory {}
+        scene.measure_memory(mut bytes)
+        Gauge.mark("tick ${frame.tick}, ${scene.stock.forge.count()} pipelines, ${bytes.acceleration} ray bytes, ${live.gpu.command_bytes()} command bytes")
+    }
     true
 }
 
