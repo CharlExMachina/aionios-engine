@@ -1,6 +1,6 @@
 namespace aion.graphics.water
 
-priv fn height(field: [simd<f32, 4>], p: simd<f32, 2>) -> f32 {
+priv fn height(field: [simd<f32, 4>], first: u32, p: simd<f32, 2>) -> f32 {
     let x = p.lane(0) - p.lane(0).floor()
     let z = p.lane(1) - p.lane(1).floor()
     let i = (x * 512.0).to_u32() & 511
@@ -9,7 +9,64 @@ priv fn height(field: [simd<f32, 4>], p: simd<f32, 2>) -> f32 {
     let v = (j + 1) & 511
     let a = x * 512.0 - (x * 512.0).floor()
     let b = z * 512.0 - (z * 512.0).floor()
-    shade.mix1(shade.mix1(field[i + 512 * j].lane(0), field[u + 512 * j].lane(0), a), shade.mix1(field[i + 512 * v].lane(0), field[u + 512 * v].lane(0), a), b)
+    shade.mix1(shade.mix1(field[first + i + 512 * j].lane(0), field[first + u + 512 * j].lane(0), a), shade.mix1(field[first + i + 512 * v].lane(0), field[first + u + 512 * v].lane(0), a), b)
+}
+
+priv fn phase(p: simd<f32, 2>, basin: Basin) -> f32 {
+    shade.dot2(p, shade.xy(basin.swell)) - basin.time.lane(1) * basin.swell.lane(3)
+}
+
+priv fn sea_height(p: simd<f32, 2>, basin: Basin, weights: [simd<f32, 4>], changed: [simd<f32, 4>]) -> f32 {
+    let h: f32 = 0.0
+    if basin.half.lane(3) > 0.0 {
+        let first = basin.field.lane(0).to_u32() * 262144
+        h = height(weights, first, p / basin.half.lane(2))
+        if basin.time.lane(3) > 0.0 { h += height(changed, first, p / 8.0) }
+    }
+    if basin.swell.lane(2) > 0.0 { h += phase(p, basin).cos() * basin.swell.lane(2) }
+    h
+}
+
+priv fn tile(sheet: shade.Texture, sharp: shade.Sampler, uv: simd<f32, 2>, first: simd<f32, 2>, side: f32, level: f32) -> simd<f32, 4> {
+    let span = (512.0 * (-level).exp2()).max(1.0)
+    let n = (span / side).max(1.0)
+    let q = uv * n - 0.5
+    let x = q.lane(0) - (q.lane(0) / n).floor() * n
+    let z = q.lane(1) - (q.lane(1) / n).floor() * n
+    let u = x.min(n - 1.0)
+    let v = z.min(n - 1.0)
+    let base = first / side + 0.5 / span
+    let a = sheet.sample_level(sharp, base + shade.vec2(u, v) / span, level)
+    if x > u {
+        let b = sheet.sample_level(sharp, base + shade.vec2(0.0, v) / span, level)
+        a += (b - a) * (x - u)
+    }
+    if z > v {
+        let c = sheet.sample_level(sharp, base + shade.vec2(u, 0.0) / span, level)
+        if x > u {
+            let d = sheet.sample_level(sharp, base, level)
+            c += (d - c) * (x - u)
+        }
+        a += (c - a) * (z - v)
+    }
+    a
+}
+
+priv fn sample_wind(sheet: shade.Texture, sharp: shade.Sampler, uv: simd<f32, 2>, field: simd<f32, 4>) -> simd<f32, 4> {
+    let side = field.lane(1)
+    if side == 1.0 { return sheet.sample(sharp, uv) }
+    let p = shade.vec3(uv.lane(0), uv.lane(1), 0.0)
+    let dx = shade.dfdx(p)
+    let dz = shade.dfdy(p)
+    let pixels = 512.0 / side
+    let radius = shade.dot(dx, dx).max(shade.dot(dz, dz)).sqrt() * pixels
+    let level = radius.clamp(1.0, pixels).log2()
+    let lo = level.floor()
+    let first = shade.vec2(field.lane(2), field.lane(3))
+    let a = tile(sheet, sharp, uv, first, side, lo)
+    if level == lo { return a }
+    let b = tile(sheet, sharp, uv, first, side, lo + 1.0)
+    a + (b - a) * (level - lo)
 }
 
 priv fn axes(v: simd<f32, 2>) -> simd<f32, 2> {
@@ -38,12 +95,11 @@ priv fn along(m: simd<f32, 4>, v: simd<f32, 2>) -> f32 { projected(m, v) / shade
 
 priv fn facing_seen(facing: f32, variance: f32) -> f32 { 0.5 * (facing + (facing * facing + 4.0 * variance).sqrt()) }
 
-priv const RETAINED: [f32; 10] = [0.94092, 0.87012, 0.67676, 0.4104, 0.19238, 0.04907, 0.0034, 0.00051, 0.00002, 0.0]
-
-priv fn remaining(level: f32) -> f32 {
-    let i = level.min(8.0).to_u32()
-    let t = (level - i.to_f32()).min(1.0)
-    shade.mix1(RETAINED[i], RETAINED[i + 1], t)
+priv fn detail_moment(sampled: simd<f32, 4>) -> simd<f32, 4> {
+    let slope = (shade.xy(sampled) * 255.0 - 128.0) / 32.0
+    let square = shade.zw(sampled) * (255.0 / 32.0)
+    let lost = (square.lane(0) + square.lane(1) - shade.dot2(slope, slope)).max(0.0)
+    shade.vec3(slope.lane(0), slope.lane(1), lost)
 }
 
 @derive(Copy)
@@ -71,17 +127,22 @@ priv fn wave(
     creases: shade.Texture,
     detail: shade.Texture,
 ) -> Wave {
-    let uv = p / basin.half.lane(2) + 0.0009765625
-    let s = shade.yz(base_color_map.sample(sharp, uv))
-    let lost = shade.xyz(variance.sample(sharp, uv)) - moments(s)
-    let two_bands = basin.time.lane(3) > 0.0
-    if two_bands {
-        let small = p / 8.0 + 0.0009765625
-        let r = shade.yz(ripples.sample(sharp, small))
-        lost += shade.xyz(creases.sample(sharp, small)) - moments(r)
-        s += r
-    }
     let rough = basin.half.lane(3)
+    let two_bands = basin.time.lane(3) > 0.0
+    let s = shade.vec2(0.0, 0.0)
+    let lost = shade.vec3(0.0, 0.0, 0.0)
+    if rough > 0.0 {
+        let uv = p / basin.half.lane(2) + 0.0009765625
+        s = shade.yz(sample_wind(base_color_map, sharp, uv, basin.field))
+        lost = shade.xyz(sample_wind(variance, sharp, uv, basin.field)) - moments(s)
+        if two_bands {
+            let small = p / 8.0 + 0.0009765625
+            let r = shade.yz(sample_wind(ripples, sharp, small, basin.field))
+            lost += shade.xyz(sample_wind(creases, sharp, small, basin.field)) - moments(r)
+            s += r
+        }
+    }
+    if basin.swell.lane(2) > 0.0 { s -= shade.xy(basin.swell) * (phase(p, basin).sin() * basin.swell.lane(2)) }
     let m = covariance(lost, rough)
     let meter = basin.time.lane(0)
     let level_view = shade.xz(view)
@@ -94,12 +155,14 @@ priv fn wave(
     let kept: f32 = 0.0
     if rough > 0.0 {
         let time = basin.time.lane(1)
-        let level = (radius.max(0.004) * 666.66667).log2().max(0.0)
-        let a = shade.xy(detail.sample(sharp, (p - shade.vec2(0.022, 0.255) * time) / 0.768))
-        let b = shade.xy(detail.sample(sharp, (p - shade.vec2(0.224, 0.156) * time) / 0.768))
-        let resolved = RETAINED[0]
-        tilt = s + ((a + b) * 255.0 - 256.0) * ((0.5 * resolved * rough).sqrt() * covered / 32.0)
-        kept = rough * covered * covered * remaining(level)
+        let uv = (p - shade.vec2(0.022, 0.255) * time) / 0.768
+        let other = (p - shade.vec2(0.224, 0.156) * time) / 0.768
+        let turned = shade.vec2(-other.lane(1) + 0.375, other.lane(0) + 0.21875)
+        let a = detail_moment(detail.sample(sharp, uv))
+        let b = detail_moment(detail.sample(sharp, turned))
+        let power = 0.47046 * rough * covered * covered
+        tilt = s + (shade.xy(a) + shade.vec2(b.lane(1), -b.lane(0))) * power.sqrt()
+        kept = power * (2.0 - a.lane(2) - b.lane(2)).max(0.0)
         seen = tilt
         if two_bands {
             let facing = view.lane(1) - shade.dot2(tilt, level_view)

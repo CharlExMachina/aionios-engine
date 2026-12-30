@@ -1,0 +1,168 @@
+namespace aion.graphics
+
+struct WaterSurface {
+    priv words: Vec<u32> = []
+    priv columns: u32 = 1
+    priv rows: u32 = 1
+    priv projected: bool = false
+    priv first: u64 = 0
+    priv bed: u64 = 0
+    priv changed: bool = true
+}
+
+priv fn WaterSurface.corner(mut s: WaterSurface, p: [f32; 3]) {
+    for x in p { s.words.push(x.to_bits()) }
+    s.words.push(0)
+}
+
+priv fn turn_at(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    (b[0].to_f64() - a[0].to_f64()) * (c[1].to_f64() - a[1].to_f64()) - (b[1].to_f64() - a[1].to_f64()) * (c[0].to_f64() - a[0].to_f64())
+}
+
+priv fn WaterSurface.outline(mut s: WaterSurface, points: [[f32; 2]], at: [f32; 3]) -> bool {
+    let order = [i for i in 0..points.len]
+    let area = 0.0f64
+    for i in 2..points.len { area += turn_at(points[0], points[i - 1], points[i]) }
+    let sign = if area < 0.0 { -1.0f64 } else { 1.0f64 }
+    while order.len() > 2 {
+        let count = order.len()
+        for i in 0..count {
+            let a = points[order[(i + count - 1) % count]]
+            let b = points[order[i]]
+            let c = points[order[(i + 1) % count]]
+            let turn = sign * turn_at(a, b, c)
+            if turn < 0.0 { continue }
+            if turn > 0.0 {
+                if order.any({ k =>
+                    let p = points[k]
+                    p != a && p != b && p != c && sign * turn_at(a, b, p) >= 0.0 && sign * turn_at(b, c, p) >= 0.0 && sign * turn_at(c, a, p) >= 0.0
+                }) { continue }
+                for v in [a, b, c, c] { s.corner([at[0] + v[0], at[1], at[2] + v[1]]) }
+            }
+            for j in i + 1..count { order[j - 1] = order[j] }
+            order.truncate(count - 1)
+            break
+        }
+        if order.len() == count { return false }
+    }
+    s.columns = 0
+    s.rows = (s.words.len() / 16).to_u32()
+    s.rows > 0
+}
+
+priv fn path_side(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    unit([a[2] - b[2], 0.0, b[0] - a[0]])
+}
+
+priv fn WaterSurface.channel(mut s: WaterSurface, points: [[f32; 3]], at: [f32; 3], width: f32) {
+    let side = path_side(points[0], points[1])
+    let a = sum(at, points[0], 1.0)
+    let left = sum(a, side, -0.5 * width)
+    let right = sum(a, side, 0.5 * width)
+    for i in 1..points.len {
+        let next = if i + 1 < points.len { path_side(points[i], points[i + 1]) } else { side }
+        let joint = sum(side, next, 1.0)
+        let radius = 0.5 * width / (1.0 + dot(side, next)).max(0.5)
+        let b = sum(at, points[i], 1.0)
+        let end_left = sum(b, joint, -radius)
+        let end_right = sum(b, joint, radius)
+        let delta = sum(b, a, -1.0)
+        let count = (dot(delta, delta).sqrt() / width).ceil().clamp(1.0, 256.0).to_u32()
+        for part in 0u32..count {
+            for t in [part.to_f32() / count.to_f32(), (part + 1).to_f32() / count.to_f32()] {
+                s.corner(sum(left, sum(end_left, left, -1.0), t))
+                s.corner(sum(right, sum(end_right, right, -1.0), t))
+            }
+        }
+        a = b
+        left = end_left
+        right = end_right
+        side = next
+    }
+    s.columns = 0
+    s.rows = (s.words.len() / 16).to_u32()
+}
+
+fn WaterSurface.make(w: aion.core.Water) -> Option<WaterSurface> {
+    let s = WaterSurface {}
+    let o = w.options()
+    let windy = o.wind != [0.0; 2] || o.swell > 0.0
+    match w.shape() {
+        .Horizon => { s.projected = true }
+        .Rect(size) => {
+            if windy {
+                s.projected = size[0].max(size[1]) > 64.0
+                s.columns = (size[0] / 4.0).ceil().to_u32()
+                s.rows = (size[1] / 4.0).ceil().to_u32()
+            }
+        }
+        .Outline(points) => { if !s.outline(points, o.at) { return .None } }
+        .Path { points, width } => s.channel(points, o.at, width)
+    }
+    if s.projected {
+        s.columns = if windy || w.bed().is_some() { 24 } else { 1 }
+        s.rows = if windy || w.bed().is_some() { 24 } else { 1 }
+    }
+    .Some(s)
+}
+
+fn Tide.send_surfaces(mut t: Tide, beds: [aion.core.Bed], full: bool, mut out: aion.core.Frame) {
+    let stream = t.streams + BANDS * SPAN + 1
+    let words = 0u64
+    for bed in beds {
+        let key = bed.identity()
+        if t.sites.any({ w => w.bed() == .Some(key) }) { words += aion.core.engine.heights(bed).len / 4 }
+    }
+    for s in t.surfaces { words += s.words.len() }
+    if words == 0 { return }
+    out.reserve_buffer(stream, words)
+    let send = full || words > t.capacity
+    t.capacity = words
+    let first = 0u64
+    let used = 0u64
+    for bed in beds {
+        let key = bed.identity()
+        let found = false
+        for i in 0..t.sites.len() {
+            if t.sites[i].bed() == .Some(key) {
+                t.surfaces[i].bed = first + 1
+                found = true
+            }
+        }
+        if !found { continue }
+        if used == t.beds.len() {
+            t.beds.push(key)
+            send = true
+        } else if t.beds[used] != key {
+            t.beds[used] = key
+            send = true
+        }
+        let heights = aion.core.engine.heights(bed)
+        if send {
+            out.buffer_words.reserve(heights.len / 4)
+            for i in 0..heights.len / 4 { out.buffer_words.push(std.bytes.load_u32_le(heights, i * 4)) }
+            out.update_buffer(stream, first.to_u32())
+        }
+        used += 1
+        first += heights.len / 16
+    }
+    t.beds.truncate(used)
+    for s in mut t.surfaces {
+        if s.words.is_empty() { continue }
+        if send || s.changed || s.first != first {
+            out.buffer_words.reserve(s.words.len())
+            for word in s.words { out.buffer_words.push(word) }
+            out.update_buffer(stream, first.to_u32())
+            s.changed = false
+            s.first = first
+        }
+        first += s.words.len() / 4
+    }
+}
+
+fn WaterSurface.layout(s: WaterSurface) -> [f32; 4] {
+    let columns = s.columns.to_f32()
+    [if s.projected { -columns } else { columns }, s.rows.to_f32(), s.first.to_f32(), s.bed.to_f32()]
+}
+
+fn WaterSurface.tiles(s: WaterSurface) -> u64 { std.num.max(s.columns, 1).to_u64() * s.rows.to_u64() }

@@ -1,53 +1,107 @@
 namespace aion.graphics
 
-fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, mut out: aion.core.Frame) {
-    if full { t.sent = [.None; 2] }
-    t.colors.begin()
-    for b in t.waves { t.colors.include(b) }
-    t.colors.send(t.streams + BANDS * SPAN, sun, full, mut out)
-    for b in t.waves {
-        let long = b.long_waves()
-        let index = start_band(long).to_u64()
-        let changed = t.sent[index] != .Some(b.identity)
+@derive(Copy, Eq)
+priv struct Spectrum {
+    priv wind: [f32; 2]
+    priv fetch: f64
+    priv depth: f32
+}
+
+struct Fields {
+    priv active: Vec<Spectrum> = []
+    priv sent: Vec<Spectrum> = []
+    priv across: u32 = 1
+}
+
+priv fn Fields.include(mut f: Fields, b: WaterDraw) -> u32 {
+    let key = Spectrum { wind: b.wind, fetch: b.fetch(), depth: b.depth }
+    if f.active.find_index({ k => k == key }) is .Some(i) { return i.to_u32() }
+    f.active.push(key)
+    (f.active.len() - 1).to_u32()
+}
+
+priv fn Fields.send(mut f: Fields, full: bool, long: bool, streams: u32, mut out: aion.core.Frame) {
+    f.across = 1
+    while f.across.to_u64() * f.across.to_u64() < f.active.len() { f.across *= 2 }
+    let grew = f.active.len() > f.sent.len()
+    for i in 0..f.active.len() {
+        let k = f.active[i]
+        if !full && !grew && f.sent[i] == k { continue }
         let r = aion.graphics.engine.WindSeed {}
+        let (x, z) = (k.wind[0].to_f64(), k.wind[1].to_f64())
+        let speed = (x * x + z * z).sqrt()
         for j in 0u32..(if long { 2 } else { 1 }) {
             let band = start_band(long) + j
-            if changed {
-                let modes = r.band(if j == 1 { 8.0 } else if long { 128.0 } else { 12.0 }, j == 1, b.speed(), aion.core.libm.atan2(b.wind[0].to_f64(), b.wind[1].to_f64()), b.fetch(), b.depth.to_f64())
-                for v in modes { for value in v { out.buffer_words.push(value.to_bits()) } }
-                out.update_buffer(t.streams + band * SPAN, 0)
-            }
-            t.run(band, tick, hz, mut out)
+            let modes = r.band(if j == 1 { 8.0 } else if long { 128.0 } else { 12.0 }, j == 1, speed, aion.core.libm.atan2(x, z), k.fetch, k.depth.to_f64())
+            for v in modes { for value in v { out.buffer_words.push(value.to_bits()) } }
+            out.update_buffer(streams + band * SPAN, (i * aion.graphics.engine.WAVE_ROWS).to_u32())
         }
-        t.sent[index] = .Some(b.identity)
+        if i == f.sent.len() { f.sent.push(k) } else { f.sent[i] = k }
     }
+    f.sent.truncate(f.active.len())
+}
+
+fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, mut out: aion.core.Frame) {
+    t.colors.begin()
+    for f in mut t.fields { f.active.clear() }
+    for b in mut t.waves {
+        t.colors.include(b)
+        if b.wind != [0.0; 2] { b.field = t.fields[start_band(b.long_waves()).to_u64()].include(b) }
+    }
+    t.colors.send(t.streams + BANDS * SPAN, sun, full, mut out)
+    for long in [false, true] {
+        let band = start_band(long)
+        let i = band.to_u64()
+        t.fields[i].send(full, long, t.streams, mut out)
+        let count = t.fields[i].active.len()
+        if count == 0 { continue }
+        for j in 0u32..(if long { 2 } else { 1 }) {
+            t.run(band + j, count, t.fields[i].across, tick, hz, mut out)
+        }
+    }
+}
+
+priv fn WaterDraw.swell_wave(b: WaterDraw) -> [f32; 4] {
+    if b.swell == 0.0 { return [0.0; 4] }
+    let k = 2.0 * std.f64.PI / 64.0
+    let omega = (aion.core.shaders.water.GRAVITY.to_f64() * k * aion.core.libm.tanh(k * b.depth.to_f64())).sqrt()
+    let speed = b.speed()
+    let direction = if speed == 0.0 { [1.0f32, 0.0] } else { [b.wind[0] / speed.to_f32(), b.wind[1] / speed.to_f32()] }
+    [direction[0] * k.to_f32(), direction[1] * k.to_f32(), b.swell, omega.to_f32()]
 }
 
 fn Tide.draw(mut t: Tide, air: u32, veil: Option<u32>, joins: bool, tick: u64, hz: u32, meter: f32, gaze: Gaze, mut out: aion.core.Frame) {
     let route = if joins { 1u64 } else { 0 }
     let first = t.paint[route]
-    let part: aion.core.render.Part = .ProceduralInstances { mesh: t.mesh, count: 1 }
     let base = out.uniform_rows.len().to_u32()
     let stride = shade.row_count<aion.graphics.water.Basin>().to_u32()
     let at = aion.graphics.water.Basin_ROW
-    for b in t.waves {
+    for i in 0..t.waves.len() {
+        let b: view WaterDraw = t.waves[i]
         let speed = b.speed()
         let long = b.long_waves()
         let rough = 0.0018 * speed
         let block = out.uniform_rows.len().to_u32()
         let rows = out.reserve_uniforms(stride)
-        rows[at.middle] = row(b.center, if t.tracing { 1.0 } else { 0.0 })
+        rows[at.grid] = t.surfaces[i].layout()
+        rows[at.middle] = row(b.center, if b.bed.is_some() { 0.0 } else { b.depth })
+        rows[at.tracing] = [if t.tracing { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
         rows[at.half] = [b.half[0], b.half[1], if long { 128.0 } else { 12.0 }, rough.to_f32()]
         rows[at.right] = row(gaze.right, gaze.wide)
         rows[at.time] = [meter, tick.to_f32() / hz.to_f32(), gaze.high, if long { 1.0 } else { 0.0 }]
+        let across = t.fields[start_band(long).to_u64()].across
+        rows[at.field] = [b.field.to_f32(), across.to_f32(), (b.field % across).to_f32(), (b.field / across).to_f32()]
+        rows[at.swell] = b.swell_wave()
         let color = t.colors.at(b)
         rows[at.column] = color.0
         rows[at.absorption] = color.1
+        let part: aion.core.render.Part = .ProceduralInstances { mesh: t.mesh, count: t.surfaces[i].tiles() }
         out.draw(t.transmission[route].first.index + start_band(long), part, uniforms: [air, block])
     }
     for i in 0..t.waves.len() {
         let long = t.waves[i].long_waves()
         let block = base + i.to_u32() * stride
+        let part: aion.core.render.Part = .ProceduralInstances { mesh: t.mesh, count: t.surfaces[i].tiles() }
         if t.veils && veil is .Some(suit) { out.draw(first + WAVE_ROUTES + start_band(long), part, uniforms: [air, block, suit]) } else { out.draw(first + start_band(long), part, uniforms: [air, block]) }
     }
     t.waves.clear()

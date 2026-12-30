@@ -23,10 +23,14 @@ pub enum Maps {
 
 @repr(C) @derive(Copy, shade.Rows)
 pub struct Basin {
+    pub grid: simd<f32, 4>
     pub middle: simd<f32, 4>
     pub half: simd<f32, 4>
     pub right: simd<f32, 4>
     pub time: simd<f32, 4>
+    pub field: simd<f32, 4>
+    pub swell: simd<f32, 4>
+    pub tracing: simd<f32, 4>
     pub column: simd<f32, 4>
     pub absorption: simd<f32, 4>
 }
@@ -35,35 +39,63 @@ pub struct Basin {
 pub struct Crest {
     pub position: simd<f32, 4>
     pub place: simd<f32, 4>
+    pub ground: simd<f32, 4>
+}
+
+priv fn horizon(uv: simd<f32, 2>, basin: Basin, eye: simd<f32, 4>) -> simd<f32, 2> {
+    let right = shade.xyz(basin.right)
+    let along = shade.vec3(right.lane(2), 0.0, -right.lane(0))
+    let reach = (eye.lane(1) - basin.middle.lane(1)).abs().max(1.0)
+    let row = uv.lane(1)
+    let z = if row < 0.75 { (row * 6.0).exp() * 0.3 - 0.3 } else { 26.70514 * ((row - 0.75) * 28.0).exp() }
+    let depth = (z - basin.time.lane(2)) * reach
+    let wide = (z + 1.0) * reach * basin.right.lane(3)
+    let world = shade.xyz(eye) + along * depth + right * ((2.0 * uv.lane(0) - 1.0) * wide)
+    let center = shade.xz(basin.middle)
+    let half = shade.xy(basin.half)
+    shade.xz(world).max(center - half).min(center + half)
+}
+
+priv fn position(uv: simd<f32, 2>, tile: u32, heights: [simd<u32, 4>], basin: Basin, eye: simd<f32, 4>) -> simd<f32, 4> {
+    let across = basin.grid.lane(0)
+    if across == 0.0 {
+        let first = basin.grid.lane(2).to_u32() + 4 * tile
+        let u = uv.lane(0)
+        let v = uv.lane(1)
+        let a = shade.from_bits(heights[first]) * (1.0 - u) + shade.from_bits(heights[first + 1]) * u
+        let b = shade.from_bits(heights[first + 2]) * (1.0 - u) + shade.from_bits(heights[first + 3]) * u
+        return a * (1.0 - v) + b * v
+    }
+    let columns = across.abs().to_u32()
+    let offset = shade.vec2((tile % columns).to_f32(), (tile / columns).to_f32())
+    let grid = (uv + offset) / shade.vec2(across.abs(), basin.grid.lane(1))
+    let p = if across < 0.0 { horizon(grid, basin, eye) } else { shade.xz(basin.middle) + shade.xy(basin.half) * (grid * 2.0 - 1.0) }
+    shade.vec4(p.lane(0), basin.middle.lane(1), p.lane(1), 1.0)
 }
 
 pub fn waves_vertex(
     vertex_index: u32,
+    instance_index: u32,
     points: [aion.graphics.light.Vertex],
+    heights: [simd<u32, 4>],
     weights: [simd<f32, 4>],
     changed: [simd<f32, 4>],
     frame: aion.graphics.light.FrameUniforms,
     basin: Basin,
 ) -> Crest {
-    let uv = shade.unpack2(points[vertex_index].uv)
     let meter = basin.time.lane(0)
-    let right = shade.xyz(basin.right)
-    let along = shade.vec3(right.lane(2), 0.0, -right.lane(0))
-    let middle = shade.xyz(basin.middle) * meter
-    let y = (frame.camera_position.lane(1) - middle.lane(1)) / meter
-    let reach = y.abs().max(1.0)
-    let row = uv.lane(1)
-    let z = if row < 0.75 { (row * 6.0).exp() * 0.3 - 0.3 } else { 26.70514 * ((row - 0.75) * (if basin.time.lane(3) > 0.0 { 20.0 } else { 80.0 })).exp() }
-    let depth = (z - basin.time.lane(2)) * reach
-    let wide = (z + 1.0) * reach * basin.right.lane(3)
-    let world = shade.xyz(frame.camera_position) + (along * depth + right * ((2.0 * uv.lane(0) - 1.0) * wide)) * meter
-    let center = shade.xz(basin.middle)
-    let half = shade.xy(basin.half)
-    let p = (shade.xz(world) / meter).max(center - half).min(center + half)
-    let h = height(weights, p / basin.half.lane(2))
-    if basin.time.lane(3) > 0.0 { h += height(changed, p / 8.0) }
-    let place = shade.vec4(p.lane(0) * meter, middle.lane(1) + h * meter, p.lane(1) * meter, 1.0)
-    Crest { position: frame.view_projection.apply(place), place }
+    let rest = position(shade.unpack2(points[vertex_index].uv), instance_index, heights, basin, frame.camera_position / meter)
+    let p = shade.xz(rest)
+    let first = basin.grid.lane(3).to_u32()
+    let ground = shade.vec4(basin.middle.lane(3), 0.0, 0.0, rest.lane(1))
+    if first > 0 {
+        let floor = aion.core.shaders.relief.ground(heights, first - 1, p.lane(0), p.lane(1))
+        ground = shade.vec4(rest.lane(1) - floor.lane(0), floor.lane(1), floor.lane(2), rest.lane(1))
+    }
+    let limit = 0.39 * ground.lane(0).max(0.0)
+    let h = sea_height(p, basin, weights, changed).clamp(-limit, limit)
+    let place = shade.vec4(p.lane(0) * meter, (rest.lane(1) + h) * meter, p.lane(1) * meter, 1.0)
+    Crest { position: frame.view_projection.apply(place), place, ground }
 }
 
 priv const PI: f32 = 3.14159265
@@ -154,6 +186,7 @@ pub fn entry_fragment(
     let waves = wave(p, distance, view, frame, sharp, base_color_map, basin, variance, ripples, creases, detail)
     let shown = normal(waves.seen)
     let direction = refract(view, shown, shade.dot(shown, view).max(0.0001))
+    if v.ground.lane(0) <= 0.0 { shade.discard() }
     let start = depths.read(shade.to_uvec2(shade.xy(v.position))).lane(0)
     if start >= v.position.lane(2) { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
     let hit = crossing(shade.xy(v.position), v.position.lane(2), start, ray.lane(1) * v.position.lane(3), direction, frame.view_projection, depths)
@@ -161,7 +194,7 @@ pub fn entry_fragment(
         let color = background.sample_level(soft, shade.xy(hit) / background.size(), 0.0)
         return shade.with_w(shade.xyz(color) / frame.camera_position.lane(3), hit.lane(2) / meter)
     }
-    if basin.middle.lane(3) == 0.0 {
+    if basin.tracing.lane(0) == 0.0 {
         if start <= 0.0 { return shade.vec4(0.0, 0.0, 0.0, 2000.0) }
         let original = background.read(shade.to_uvec2(shade.xy(v.position)))
         let path = distance * (v.position.lane(2) / start - 1.0)
@@ -202,5 +235,6 @@ pub fn waves_fragment(
     let body = body_light(floor.depth, radiance, down, sun, light, diffuse, column, basin.column)
     let surface = mirrored(room, view, shown, shade.xyz(waves.covariance), waves.kept, body) + light * (PI * glitter)
     let color = foam(p, waves.radius, surface)
+    if v.ground.lane(0) <= 0.0 { shade.discard() }
     shade.with_w(shade.xyz(haze(color, v, view, distance, over, room)) * room.frame.camera_position.lane(3), 1.0)
 }
