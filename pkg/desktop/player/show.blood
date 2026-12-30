@@ -30,6 +30,7 @@ pub struct Show<R> {
     priv again: bool = false
     priv next_us: u64 = 0
     priv frame: aion.core.Frame
+    pub trace: aion.core.engine.Trace = aion.core.engine.Trace {}
     priv origin: u64
     priv full_redraw: bool
     priv audible: Option<bool>
@@ -286,7 +287,7 @@ pub fn Show.hear<R>(
     .Some(now)
 }
 
-pub fn Show.finish_frame<R>(s: Show<R>) needs { aion.desktop.screen.Windows } fails { aion.core.Error } { aion.desktop.screen.Windows.finish(s.frame)? }
+pub fn Show.finish_frame<R>(mut s: Show<R>) needs { aion.desktop.screen.Windows } fails { aion.core.Error } { aion.desktop.screen.Windows.finish(s.frame, mut s.trace)? }
 
 pub fn Show.measure_frames<R>(mut s: Show<R>) { s.frame.engine.measuring = true }
 
@@ -315,7 +316,7 @@ pub fn Show.update<X, R: aion.core.engine.Running + aion.core.engine.Playing<X>,
     scenes: T,
     stage: X,
     move command: aion.core.engine.Command,
-) -> aion.core.engine.Turn needs { aion.core.engine.audio.Rooms, aion.input.engine.Pads, aion.input.engine.Vibration, aion.core.engine.audio.Speakers, aion.desktop.screen.Windows, std.sys.Stdio } fails { aion.core.Error } {
+) -> aion.core.engine.Turn needs { std.tasks.Tasks, aion.core.engine.audio.Rooms, aion.input.engine.Pads, aion.input.engine.Vibration, aion.core.engine.audio.Speakers, aion.desktop.screen.Windows, std.sys.Stdio } fails { aion.core.Error } {
     match command {
         .Focus { .. } => {
             s.seats.in_front = true
@@ -328,7 +329,11 @@ pub fn Show.update<X, R: aion.core.engine.Running + aion.core.engine.Playing<X>,
     let advances = command is .Advance { .. }
     let pressed = command is .Input { event, .. } && event.input is .Key { down: true, cancel: false, .. }
     let (epoch, paused) = (s.play.status().epoch, s.play.status().paused)
-    let turn = s.play.update(stage, aion.core.engine.Roster.scenes(scenes), move command)?
+    let turn = s.play.update(stage, aion.core.engine.Roster.scenes(scenes), move command) { mut water, hz =>
+        aion.core.engine.propagate(mut water, hz, std.tasks.Tasks.width()) { step, ring, rows, mut work =>
+            std.tasks.par_for_chunks_mut(mut work[..rows.len], 8) { part, mut band => step.band(ring, rows, part * 8, mut band) }
+        }
+    }?
     if s.play.status().epoch != epoch || s.play.status().paused != paused { s.seats.renews = true }
     if turn is .Played(status) && s.audible.is_some() {
         s.pending.add(status.tick, aion.core.engine.Running.identity(s.play.run).hz, status.orders.clone(), aion.core.engine.audio.Speakers.follows())
@@ -347,6 +352,12 @@ pub fn Show.update<X, R: aion.core.engine.Running + aion.core.engine.Playing<X>,
         if status.keys is .Some(word) { keep(KEYS, word, "The keys") }
     }
     turn
+}
+
+pub fn Show.play_sound<R: aion.core.engine.Running>(mut s: Show<R>, move orders: Vec<(u64, aion.core.AudioCommand)>) needs { aion.core.engine.audio.Rooms, aion.core.engine.audio.Speakers, std.sys.Stdio } {
+    if !s.is_heard() { return }
+    s.pending.add(aion.core.engine.Running.tick(s.play.run), aion.core.engine.Running.identity(s.play.run).hz, move orders, aion.core.engine.audio.Speakers.follows())
+    s.sound(false)
 }
 
 fn Show.sound<R>(mut s: Show<R>, paused: bool) needs { aion.core.engine.audio.Rooms, aion.core.engine.audio.Speakers, std.sys.Stdio } {
@@ -592,7 +603,7 @@ pub fn Show.paint<X, R: aion.core.engine.Running + aion.core.engine.Shown<X>>(
     thinner: aion.desktop.screen.Thinner,
     sign: str,
     overlay: (mut aion.core.Frame) -> (),
-) -> Option<Painted> needs { aion.core.engine.audio.Rooms, aion.core.engine.audio.Speakers, aion.input.engine.Vibration, aion.desktop.screen.Windows, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { aion.core.Error } {
+) -> Option<Painted> needs { aion.core.engine.build.Kind, aion.core.engine.audio.Rooms, aion.core.engine.audio.Speakers, aion.input.engine.Vibration, aion.desktop.screen.Windows, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { aion.core.Error } {
     let (width, height) = aion.desktop.screen.Windows.size()
     let wants_bright = aion.desktop.screen.Windows.wants_bright()
     if std.mem.replace(mut s.wants_bright, wants_bright) != wants_bright { keep(aion.desktop.screen.BRIGHT, switched(wants_bright), "HDR") }
@@ -613,13 +624,23 @@ pub fn Show.paint<X, R: aion.core.engine.Running + aion.core.engine.Shown<X>>(
     let view = aion.core.Viewport { width, height, full_redraw: s.full_redraw, hdr: s.bright, audible: s.audible.map({ move on => on && !s.muted }), quits: true, uses_taa: s.joins, supports_ray_tracing: aion.desktop.screen.Windows.traces(), supports_gpu_culling: aion.desktop.screen.Windows.culls(), samples, settings, needs_sound_geometry: listens, engine: aion.core.engine.ViewState { making: aion.desktop.screen.Windows.is_making(), near_first: aion.desktop.screen.Windows.near_first() } }
     aion.core.engine.Frames.grade(mut s.frame, tier)
     s.frame.engine.late = aion.desktop.screen.Windows.late()
+    if aion.core.engine.build.Kind.dev() {
+        s.trace.begin(.Look)
+        std.mem.swap(mut s.frame.engine.trace, mut s.trace)
+    }
     s.play.frame(stage, view, sign, mut s.frame)
+    if aion.core.engine.build.Kind.dev() {
+        std.mem.swap(mut s.frame.engine.trace, mut s.trace)
+        s.trace.end(.Look)
+    }
     aion.core.engine.check_frame(s.frame)?
+    if aion.core.engine.build.Kind.dev() { s.trace.begin(.Acoustics) }
     if listens { aion.core.engine.audio.Rooms.ask(s.echoes.ask(mut s.pending, mut s.frame, { name => aion.core.engine.audio.Speakers.frames(name) })) }
+    if aion.core.engine.build.Kind.dev() { s.trace.end(.Acoustics) }
     fill(s.play.run, mut s.frame)
     overlay(mut s.frame)
     let submitted = std.sys.Clock.now()
-    s.full_redraw = !aion.desktop.screen.Windows.present(s.frame)?
+    s.full_redraw = !aion.desktop.screen.Windows.present(s.frame, mut s.trace)?
     if s.full_redraw { return .None }
     let finished = std.sys.Clock.now()
     let now = (finished - s.origin) / 1_000
@@ -638,7 +659,7 @@ pub fn Show.settle<X, R: aion.core.engine.Running + aion.core.engine.Playing<X>,
     mut s: Show<R>,
     scenes: T,
     stage: X,
-) needs { aion.core.engine.audio.Rooms, aion.input.engine.Pads, aion.input.engine.Vibration, aion.core.engine.audio.Speakers, aion.desktop.screen.Windows, std.sys.Clock, std.sys.Stdio } fails { aion.core.Error } {
+) needs { aion.core.engine.audio.Rooms, aion.input.engine.Pads, aion.input.engine.Vibration, aion.core.engine.audio.Speakers, aion.desktop.screen.Windows, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { aion.core.Error } {
     if s.play.status().phase is .WaitingForFrame {
         let _ = s.update(scenes, stage, .FrameReady { epoch: s.frame.engine.epoch, tick: s.frame.tick })?
     }
@@ -654,7 +675,7 @@ pub fn Show.recover<X, R: aion.core.engine.Running + aion.core.engine.Playing<X>
     stage: X,
     move problem: aion.core.Error,
 ) needs {
-    aion.core.engine.audio.Rooms, aion.input.engine.Pads, aion.input.engine.Vibration, aion.core.engine.audio.Speakers, aion.desktop.screen.Windows, std.sys.Clock, std.sys.Stdio,
+    aion.core.engine.audio.Rooms, aion.input.engine.Pads, aion.input.engine.Vibration, aion.core.engine.audio.Speakers, aion.desktop.screen.Windows, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
 } fails { aion.core.Error } {
     if aion.desktop.screen.Windows.step_down()? { return }
     if !aion.desktop.screen.Windows.lost() { fail problem }
