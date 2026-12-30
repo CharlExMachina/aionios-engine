@@ -1,0 +1,221 @@
+namespace aion.core.engine
+
+priv const WATER: str = "aion.core.Water"
+priv const BODY: str = "aion.core.Body"
+
+priv fn append_field<T: bind.Pack>(field: T, mut out: buf<u8>) { field.pack(mut out) }
+
+priv fn scalar_name(kind: std.meta.Scalar) -> str {
+    match kind {
+        .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64",
+        .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+        .F32 => "f32", .F64 => "f64", .F16 => "f16", .Bool => "bool",
+    }
+}
+
+priv fn saved_fields(s: std.meta.Schema, fields: [std.meta.Field], mut seen: Set<str>, mut text: str) fails { std.meta.Refused } {
+    text.push("{")
+    for f in fields {
+        text.push("${f.name}:")
+        saved_type(s, f.ty, mut seen, mut text)?
+        text.push(",")
+    }
+    text.push("}")
+}
+
+priv fn saved_type(s: std.meta.Schema, ty: std.meta.Ty, mut seen: Set<str>, mut text: str) fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => text.push("()")
+        .Bool => text.push("bool")
+        .Str => text.push("str")
+        .Scalar(kind) => text.push(scalar_name(kind))
+        .Param(index) => text.push("#$index")
+        .Array { len, elem } => {
+            text.push("[$len:")
+            saved_type(s, elem, mut seen, mut text)?
+            text.push("]")
+        }
+        .Buf(elem) => {
+            text.push("buf<")
+            saved_type(s, elem, mut seen, mut text)?
+            text.push(">")
+        }
+        .Tuple(items) => {
+            text.push("(")
+            for item in items {
+                saved_type(s, item, mut seen, mut text)?
+                text.push(",")
+            }
+            text.push(")")
+        }
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            match info.path {
+                "aion.core.Water" => return text.push("aion.core.Water")
+                "aion.core.PersistentField" => text.push("aion.core.Persistent<")
+                "aion.core.replay.Digest" => text.push("aion.core.Digest<")
+                "aion.core.Fx" => text.push("aion.math.Fx<")
+                "aion.core.Vec3" => text.push("aion.math.Vec3<")
+                "aion.core.MathError" => text.push("aion.math.Error<")
+                "aion.core.engine.session.Counters" => text.push("aion.session.Counters<")
+                "aion.core.render.Target" => text.push("aion.core.RenderTarget<")
+                "aion.core.render.Graph" => text.push("aion.core.RenderGraph<")
+                _ => {
+                    if (try std.text.strip_prefix(info.path, "aion.core.engine.")) is .Ok(name) { text.push("aion.core.$name<") }
+                    else if (try std.text.strip_prefix(info.path, "aion.core.render.")) is .Ok(name) { text.push("aion.core.$name<") }
+                    else { text.push("${info.path}<") }
+                }
+            }
+            for arg in args {
+                saved_type(s, arg, mut seen, mut text)?
+                text.push(",")
+            }
+            text.push(">")
+            if !seen.insert(info.path.clone()) { return }
+            match info.shape {
+                .Struct { fields, .. } => saved_fields(s, fields, mut seen, mut text)?
+                .Enum { variants, .. } => {
+                    text.push("[")
+                    for v in variants {
+                        text.push(v.name)
+                        saved_fields(s, v.fields, mut seen, mut text)?
+                    }
+                    text.push("]")
+                }
+                .Refined(value) => saved_type(s, value.base, mut seen, mut text)?
+                _ => fail std.meta.Refused { field: info.path, reason: "GameState needs a visible state layout" }
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "GameState needs named fields made of plain values" }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Held { Other, Water, Waters, Bodies }
+
+priv fn is_named(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> bool {
+    std.meta.ty_node(s, ty) is .Named { def, .. } && std.meta.def_info(s, def).path == path
+}
+
+priv fn held(s: std.meta.Schema, ty: std.meta.Ty) -> Held {
+    if is_named(s, ty, WATER) { return .Water }
+    match std.meta.ty_node(s, ty) {
+        .Array { elem, .. } => if is_named(s, elem, BODY) { .Bodies } else { .Other }
+        .Named { def, args } if args.len() == 1 => match std.meta.def_info(s, def).path {
+            "std.Vec" => if is_named(s, args[0], WATER) { .Waters } else if is_named(s, args[0], BODY) { .Bodies } else { .Other }
+            _ => .Other
+        }
+        _ => .Other
+    }
+}
+
+priv fn hides(s: std.meta.Schema, ty: std.meta.Ty, wanted: str, mut seen: Set<str>) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Array { elem, .. } | .Buf(elem) => hides(s, elem, wanted, mut seen)
+        .Tuple(items) => items.any({ item => hides(s, item, wanted, mut seen) })
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == wanted { return true }
+            if info.path == WATER || args.any({ arg => hides(s, arg, wanted, mut seen) }) { return info.path != WATER }
+            if !seen.insert(info.path.clone()) { return false }
+            match info.shape {
+                .Struct { fields, .. } => fields.any({ f => hides(s, f.ty, wanted, mut seen) })
+                .Enum { variants, .. } => variants.any({ v => v.fields.any({ f => hides(s, f.ty, wanted, mut seen) }) })
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+@budget(max_steps: 8000000)
+pub fn state_plan(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "derive GameState on the game state struct" }
+    }
+    let b = std.meta.builder(s)
+    let layout = "state"
+    let tail: Vec<std.meta.Expr> = []
+    let visits: Vec<std.meta.Expr> = []
+    let seen: Set<str> = Set.new()
+    let roles = [held(s, field.ty) for field in fields]
+    let wet = roles.any({ role => role == .Water || role == .Waters })
+    let floating: Option<u64> = .None
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if roles[i] == .Bodies && wet {
+            if floating.is_some() { return .Refuse { field: field.name.clone(), reason: "Water moves the bodies of one list. Keep them all in one `Vec<aion.core.Body>`" } }
+            floating = .Some(i)
+        }
+        if roles[i] != .Other { continue }
+        let visited: Set<str> = Set.new()
+        if hides(s, field.ty, WATER, mut visited) { return .Refuse { field: field.name.clone(), reason: "The engine moves water that is a field of the game state itself: a `Water` or a `Vec` of them" } }
+        let known: Set<str> = Set.new()
+        if wet && hides(s, field.ty, BODY, mut known) { return .Refuse { field: field.name.clone(), reason: "Water moves the bodies in a `Vec<aion.core.Body>` of the game state itself" } }
+    }
+    for i in 0..fields.len() {
+        let field = fields[i]
+        layout.push("\n${field.name}:")
+        saved_type(s, field.ty, mut seen, mut layout) catch { std.meta.Refused { reason, .. } => return .Refuse { field: field.name.clone(), reason } }
+        let initial = std.meta.param(mut b, 0)
+        let count = std.meta.param(mut b, 1)
+        let out = std.meta.param(mut b, 2)
+        let item = std.meta.field_expr(mut b, initial, field.name)
+        let at = std.meta.u64_lit(mut b, i)
+        tail.push(match roles[i] {
+            .Water => quote { if $count <= $at { aion.core.engine.append_water($item, mut $out) } }
+            .Waters => quote { if $count <= $at { aion.core.engine.append_waters($item, mut $out) } }
+            _ => quote { if $count <= $at { aion.core.engine.append_field($item, mut $out) } }
+        })
+        if roles[i] == .Other || roles[i] == .Bodies { continue }
+        let state = std.meta.param(mut b, 0)
+        let each = std.meta.param(mut b, 1)
+        let water = std.meta.field_expr(mut b, state, field.name)
+        let whole = std.meta.param(mut b, 0)
+        visits.push(match (floating, roles[i]) {
+            (.Some(list), .Waters) => {
+                let bodies = std.meta.field_expr(mut b, whole, fields[list].name)
+                quote { aion.core.engine.pools(mut $water, mut $bodies[..], $each) }
+            }
+            (.Some(list), _) => {
+                let bodies = std.meta.field_expr(mut b, whole, fields[list].name)
+                quote { aion.core.engine.pool(mut $water, mut $bodies[..], $each) }
+            }
+            (.None, .Waters) => quote { aion.core.engine.empty_pools(mut $water, $each) }
+            (.None, _) => quote { aion.core.engine.empty_pool(mut $water, $each) }
+        })
+    }
+    let signature = std.meta.str_lit(mut b, layout)
+    let append = std.meta.block_stmts(mut b, tail)
+    let waters = std.meta.block_stmts(mut b, visits)
+    let has_water = std.meta.bool_lit(mut b, wet)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "layout", overflow: .Default, body: signature },
+        std.meta.ImplFn { name: "append", overflow: .Default, body: append },
+        std.meta.ImplFn { name: "has_water", overflow: .Default, body: has_water, always_inline: true },
+        std.meta.ImplFn { name: "waters", overflow: .Default, body: waters },
+    ])
+}
+
+priv fn append_water(w: aion.core.Water, mut out: buf<u8>) { w.checkpoint(mut out) }
+
+priv fn append_waters(all: Vec<aion.core.Water>, mut out: buf<u8>) {
+    all.len().pack(mut out)
+    for w in all { w.checkpoint(mut out) }
+}
+
+priv fn pool(mut w: aion.core.Water, mut bodies: [aion.core.Body], each: (mut aion.core.Water, mut [aion.core.Body]) -> ()) { each(mut w, mut bodies[..]) }
+
+priv fn pools(mut all: Vec<aion.core.Water>, mut bodies: [aion.core.Body], each: (mut aion.core.Water, mut [aion.core.Body]) -> ()) {
+    for w in mut all { each(mut w, mut bodies[..]) }
+}
+
+priv fn empty_pools(mut all: Vec<aion.core.Water>, each: (mut aion.core.Water, mut [aion.core.Body]) -> ()) {
+    let none: [aion.core.Body; 0] = []
+    pools(mut all, mut none[..], each)
+}
+
+priv fn empty_pool(mut w: aion.core.Water, each: (mut aion.core.Water, mut [aion.core.Body]) -> ()) {
+    let none: [aion.core.Body; 0] = []
+    each(mut w, mut none[..])
+}
