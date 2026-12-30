@@ -1,0 +1,172 @@
+namespace aion.web
+
+@derive(Copy)
+struct Region { x: u32 = 0, y: u32 = 0, width: u32 = 1, height: u32 = 1 }
+
+fn Region.stride(r: Region) -> u64 { multiple(r.width.to_u64() * 8, 256) }
+fn Region.bytes(r: Region) -> u64 { r.stride() * (r.height.to_u64() - 1) + r.width.to_u64() * 8 }
+
+fn Region.transfer(r: Region, encoder: aion.web.wasm.Ref, easel: Easel, read: aion.web.wasm.Ref, offset: u64) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let source = aion.web.wasm.record([(.texture, .Of(easel.light.image)), (.origin, listed_of([.Num(r.x.to_f64()), .Num(r.y.to_f64())])?)])?
+    let into = aion.web.wasm.record([(.buffer, .Of(read))])?
+    into.assign(text("offset"), .Num(offset.to_f64()))?
+    into.assign(text("bytesPerRow"), .Num(r.stride().to_f64()))?
+    let _ = send(encoder, "copyTextureToBuffer", [.Of(source), .Of(into), listed_of([.Num(r.width.to_f64()), .Num(r.height.to_f64())])?])?
+}
+
+fn Region.unpack(r: Region, mapped: [u8], offset: u64) -> Vec<u8> {
+    let size = r.width.to_u64() * 8
+    let out: Vec<u8> = Vec.filled(size * r.height.to_u64(), 0)
+    for y in 0..r.height.to_u64() {
+        let at = offset + y * r.stride()
+        let _ = std.slice.copy_from(mut out[y * size..(y + 1) * size], mapped[at..at + size])
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum Reading { Screen, Hdr, Muted(u64), Object, Other }
+
+struct Inquiry {
+    frame: aion.core.Frame
+    size: (u32, u32)
+    area: Region
+    reading: Reading = .Screen
+    change: bool = false
+    waiting: Option<u32> = .None
+    canvas: aion.web.wasm.Ref = aion.web.wasm.NOTHING
+    bindings: aion.core.engine.inspect.Bindings = aion.core.engine.inspect.Bindings.new()
+    lighting: aion.core.engine.inspect.Lighting = aion.core.engine.inspect.Lighting.new()
+    rgb: [f32; 3] = [0.0; 3]
+    hdr: [f32; 3] = [0.0; 3]
+    first: Vec<u8> = []
+    passes: Vec<aion.core.engine.inspect.Bar> = []
+}
+
+fn Gauge.ask<P: aion.core.engine.Player>(mut g: Gauge, mut p: Page<P>) {
+    if !p.ticked || p.lost || p.canvas.0 == 0 || p.canvas.1 == 0 { g.panel.lines = ["Waiting for a drawn frame"]; return }
+    g.panel.erase(mut p.frame.engine.ink)
+    let (width, height) = p.canvas
+    let area = if g.panel.tab == .Compare { Region { width, height } } else {
+        Region { x: (g.panel.pick[0] * width.to_f32()).to_u32(), y: (g.panel.pick[1] * height.to_f32()).to_u32() }
+    }
+    let q = Inquiry { frame: std.mem.replace(mut p.frame, aion.core.Frame.default()), size: p.canvas, area }
+    aion.core.engine.Player.assets(p.player) { assets =>
+        if g.panel.view.changes_draws() { aion.core.engine.inspect.Draws.of(assets, g.panel.view).remove(mut q.frame) }
+        if g.panel.tab == .Pixel && g.panel.view == .Shaded { q.bindings.read(assets, q.frame) }
+    }
+    g.panel.lines = ["Reading tick ${q.frame.tick}"]
+    g.inquiry = .Some(q)
+}
+
+fn Page.inquiring<P: aion.core.engine.Player>(mut p: Page<P>) -> bool needs { Drawing, Ears, aion.core.engine.build.Kind, aion.core.engine.build.Dev } fails { aion.web.wasm.Thrown } {
+    aion.core.engine.build.Dev.only()
+    let g = std.hot.box_take<Gauge>(p.gauge)
+    defer { std.hot.box_put(p.gauge, move g) }
+    let .Some(q) = g.inquiry.take() else { return false }
+    defer { g.inquiry = .Some(q) }
+    p.ticket = .None
+    if q.waiting.is_some() { return true }
+    let view: aion.core.engine.inspect.View = match q.reading {
+        .Other => g.panel.other,
+        .Hdr | .Muted(_) => .HdrHeat,
+        .Object => .Triangles,
+        .Screen => g.panel.view,
+    }
+    if q.change {
+        q.change = false
+        q.canvas = aion.web.wasm.NOTHING
+        p.open_view(view, q.reading)?
+    }
+    if !p.renderer.stamps.enabled || !p.ready() || !p.renderer.desk.ferry.is_afloat()? {
+        p.schedule()?
+        return true
+    }
+    p.renderer.stamps.pick = .Some(if q.reading == .Object { Region {} } else { q.area })
+    let size = if q.reading == .Object { (1u32, 1u32) } else { q.size }
+    let show = p.output.faced ?? .Plain
+    let rows = q.frame.uniform_rows.clone()
+    let draws = q.frame.engine.draws.clone()
+    let end = q.frame.engine.blocks.len()
+    defer { q.frame.uniform_rows = rows }
+    defer { q.frame.engine.draws = draws }
+    defer { q.frame.engine.blocks.truncate(end) }
+    if q.reading is .Muted(i) { q.bindings.mute(aion.core.engine.inspect.SOURCES[i], mut q.frame) }
+    if view.changes_draws() {
+        aion.core.engine.Player.assets(p.player) { assets =>
+            if q.reading == .Object {
+                let probe = aion.core.engine.inspect.Probe.new()
+                let _ = probe.prepare(assets)
+                probe.select(mut q.frame, q.area.x, q.area.y, q.size.0, q.size.1)
+            }
+            aion.core.engine.inspect.Draws.of(assets, view).draw(mut q.frame)
+        }
+    }
+    let way = p.renderer.way(show, p.renderer.captions(q.frame, show))
+    if !p.renderer.gather(q.frame, way)? { p.schedule()?; return true }
+    if q.canvas.is_none() {
+        p.renderer.fit(size, way)?
+        q.canvas = p.renderer.desk.easel.leaf(show.grain(), DRAWN)?.clean
+    }
+    if !p.renderer.draw(q.frame, size, show, q.canvas)? { p.schedule()? }
+    true
+}
+
+priv fn rgb(bytes: [u8]) -> [f32; 3] {
+    let values = [0.0f32; 3]
+    for i in 0u64..3 { values[i] = std.f16.from_bits(std.bytes.load_u16_le(bytes, i * 2)).to_f32() }
+    values
+}
+
+fn Inquiry.next<P: aion.core.engine.Player>(
+    mut q: Inquiry, mut panel: aion.core.engine.inspect.Panel, player: P, move bytes: Vec<u8>,
+) -> bool needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let tick = q.frame.tick
+    match q.reading {
+        .Screen if panel.tab == .Compare => {
+            q.first = move bytes
+            q.reading = .Other
+            q.change = panel.view != panel.other
+            return true
+        }
+        .Other => {
+            let (w, h) = q.size
+            let (peak, at) = aion.core.engine.inspect.compare(q.first, mut bytes, w.to_u64(), h.to_u64(), panel.difference)
+            let light = aion.core.engine.capture.Light.framed(bytes, w, h, w, h) catch { problem => fail aion.web.wasm.thrown(problem.reason) }
+            panel.lines.clear()
+            panel.preview(light, peak, at, tick)
+            return false
+        }
+        .Screen => {
+            q.rgb = rgb(bytes)
+            q.hdr = q.rgb
+            if !q.frame.engine.draws.is_empty() {
+                q.reading = if panel.view == .Shaded { .Hdr } else { .Object }
+                q.change = true
+                return true
+            }
+        }
+        .Hdr => {
+            q.hdr = rgb(bytes)
+            q.reading = .Muted(0)
+            return true
+        }
+        .Muted(i) => {
+            q.lighting.record(aion.core.engine.inspect.SOURCES[i], q.hdr, rgb(bytes))
+            q.change = i + 1 == aion.core.engine.inspect.SOURCES.len
+            q.reading = if q.change { .Object } else { .Muted(i + 1) }
+            return true
+        }
+        .Object => {}
+    }
+    let hit: Option<aion.core.engine.inspect.Hit> = .None
+    if q.reading == .Object { aion.core.engine.Player.assets(player) { assets => hit = aion.core.engine.inspect.Hit.read(bytes, assets, q.frame) } }
+    let pass: Option<u64> = .None
+    if hit is .Some(found) {
+        for part in q.passes { if part.name == found.pass { pass = .Some(part.ns) } }
+    }
+    let measured = std.mem.replace(mut q.lighting, aion.core.engine.inspect.Lighting.new())
+    panel.lines.clear()
+    let _ = panel.pixel(pass, measured, q.hdr, q.rgb, [q.area.x.to_u64(), q.area.y.to_u64()], move hit, panel.view, tick)
+    false
+}
