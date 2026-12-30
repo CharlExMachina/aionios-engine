@@ -1,0 +1,57 @@
+namespace aion.system.profile
+
+@derive(std.Json)
+struct Allocation {
+    name: str
+    source: str
+    count: u64
+    bytes: u64
+}
+
+@derive(std.Json)
+struct Sites {
+    rows: Vec<Allocation> = []
+    incomplete: bool = false
+}
+
+priv fn allocation_run(command: std.sys.Command, baseline: bool) -> Sites
+    needs { std.sys.Process } fails { aion.system.project.Refused }
+{
+    let args: Vec<str> = ["profile", "--json", "--alloc", "--limit", "16384", "--bin", command.program.clone(), "--runs", "1", "--warmup", "0", "--no-checksum", "--"]
+    args.append_move(command.args.clone())
+    if baseline { args.push("--baseline") }
+    let raw = executed(std.sys.Command { program: "blood", args, cwd: command.cwd.clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 0 })?
+    let data = std.json.Value.parse(raw) catch { bad => fail refuse("reading allocation sites. $bad") }
+    let .Some(alloc) = data.get_view("alloc") else { fail refuse("missing allocation profile") }
+    let .Some(sites) = alloc.get_view("runtime_sites") else { fail refuse("missing runtime allocation sites") }
+    let rows: Vec<Allocation> = []
+    for i in 0..sites.len() {
+        let .Some(site) = sites.at_view(i) else { continue }
+        let name = function_name(field(site, "first_non_std") ?? field(site, "caller") ?? field(site, "fn_name") ?? "unknown")
+        let source = field(site, "loc") ?? "unresolved"
+        let count = number(site, "count") ?? 0
+        let bytes = number(site, "bytes") ?? 0
+        if rows.find_index({ r => r.name == name && r.source == source }) is .Some(n) {
+            rows[n].count += count
+            rows[n].bytes += bytes
+        } else { rows.push(Allocation { name, source, count, bytes }) }
+    }
+    let incomplete = (number(alloc, "overflow_count") ?? 0) > 0 || (number(alloc, "overflow_bytes") ?? 0) > 0 || alloc.get_view("incomplete") is .Some(.Bool(true))
+    Sites { rows, incomplete }
+}
+
+fn allocations(command: std.sys.Command) -> Sites needs { std.sys.Process } fails { aion.system.project.Refused } {
+    let control = allocation_run(command, true)?
+    let active = allocation_run(command, false)?
+    let rows: Vec<Allocation> = []
+    for site in active.rows {
+        let row = site.clone()
+        if control.rows.find_index({ r => r.name == site.name && r.source == site.source }) is .Some(i) {
+            row.count = row.count.saturating_sub(control.rows[i].count)
+            row.bytes = row.bytes.saturating_sub(control.rows[i].bytes)
+        }
+        if row.count > 0 { rows.push(move row) }
+    }
+    rows.sort_by({ a, b => std.Ord.cmp(b.bytes, a.bytes) })
+    Sites { rows, incomplete: active.incomplete || control.incomplete }
+}

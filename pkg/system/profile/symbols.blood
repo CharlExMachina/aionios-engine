@@ -1,0 +1,225 @@
+namespace aion.system.profile
+
+fn function_name(line: str) -> str {
+    let name = line.split(" ")[0]
+    if name == "[unknown]" || name.starts_with("0x") || name.starts_with("??") { return "" }
+    let parts = name.split("$")
+    let symbol = if parts.len() >= 3 && parts[0] == "blood" { parts[1] } else { name }
+    if !symbol.contains(".") { return symbol.clone() }
+    let qualified = std.text.split_once(symbol, "_") catch { std.NotFound => return symbol.clone() }
+    let full = qualified.after
+    if !full.starts_with("${qualified.before}.") { return symbol.clone() }
+    if (try full.rfind("_")) is .Ok(at) {
+        let suffix = full[at + 1..]
+        if suffix.len() >= 14 && std.bytes.of_str(suffix).all({ c => std.enc.hex_nibble(c).is_some() }) { return full[..at].clone() }
+    }
+    full
+}
+
+priv fn counted(mut totals: Map<str, u64>, name: str, count: u64) {
+    totals.insert(name.clone(), (totals.lookup(name) ?? 0) + count)
+}
+
+priv fn stacks(mut child: std.sys.IoChild, window: str) -> Map<str, u64> fails { std.sys.IoError } {
+    let totals: Map<str, u64> = Map.new()
+    let input = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let leaf: Option<str> = .None
+    let inside = false
+    loop {
+        input.clear()
+        if child.read_stdout_some(mut input)? == 0 { break }
+        for byte in input.view_of() {
+            if byte != '\n' { line.push_byte(byte); continue }
+            if line.is_empty() {
+                if inside && leaf is .Some(name) { counted(mut totals, name, 1) }
+                leaf = .None
+                inside = false
+            } else if !inside {
+                let fields = std.text.split_whitespace(std.text.from_utf8_lossy(line.view_of()))
+                if fields.len() >= 2 {
+                    if leaf.is_none() { leaf = .Some(function_name(fields[1])) }
+                    inside = fields[1].contains(window) && function_name(fields[1]).ends_with(window)
+                }
+            }
+            line.clear()
+        }
+    }
+    if inside && leaf is .Some(name) { counted(mut totals, name, 1) }
+    totals
+}
+
+priv fn discard_samples(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    if (try std.sys.Fs.remove(path)) is .Err(problem) { std.sys.Stdio.eprintln("Cannot remove $path. $problem") }
+}
+
+priv fn mac_hits(command: std.sys.Command, folder: str, window: str) -> Map<str, u64>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused }
+{
+    let path = std.path.join(folder, "stacks.folded")
+    defer discard_samples(path)
+    let args: Vec<str> = ["profile", "--bin", command.program.clone(), "--sample", "--folded", path.clone(), "--runs", "1", "--warmup", "0", "--no-checksum", "--"]
+    args.append_move(command.args.clone())
+    let profile = std.sys.Command { program: "blood", args, cwd: command.cwd.clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    let totals: Map<str, u64> = Map.new()
+    let .Ok(ran) = try std.sys.Process.run_status(profile) else { return totals }
+    if ran.status != .Code(0) || !(std.sys.Fs.exists(path) ?? false) { return totals }
+    let bytes = std.sys.Fs.read_regular_bounded(path, LARGEST) catch { problem => fail refuse("reading sample stacks. $problem") }
+    for line in std.text.from_utf8_lossy(bytes.view_of()).lines() {
+        if !line.contains(window) { continue }
+        let .Ok(at) = try line.rfind(" ") else { fail refuse("sample stack without weight") }
+        let count = std.text.parse_u64(line[at + 1..]) catch { _ => fail refuse("invalid sample weight") }
+        let .Ok(last) = try line.rfind(";") else { fail refuse("sample stack without leaf") }
+        counted(mut totals, function_name(line[last + 1..at].clone()), count)
+    }
+    totals
+}
+
+priv fn linux_hits(command: std.sys.Command, folder: str, window: str) -> Map<str, u64>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused }
+{
+    let path = std.path.join(folder, "perf.data")
+    let args: Vec<str> = ["record", "-q", "--no-buildid-cache", "-e", "cycles:u", "-F", "9973", "-g", "--user-callchains", "-o", path.clone(), "--", command.program.clone()]
+    args.append_move(command.args.clone())
+    let record = std.sys.Command { program: "perf", args, cwd: command.cwd.clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    defer discard_samples(path)
+    let .Ok(ran) = try std.sys.Process.run_status(record) else { return Map.new() }
+    if ran.status != .Code(0) { return Map.new() }
+    let script = std.sys.Command {
+        program: "perf", args: ["script", "--no-inline", "-F", "ip,sym", "-i", path.clone()],
+        cwd: command.cwd.clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 0,
+    }
+    let child = launch_pair(script)?
+    let totals = try stacks(mut child, window)
+    let status = std.sys.IoChild.close_exit(move child) catch { problem => fail refuse("reading perf stacks. $problem") }
+    if status != .Code(0) { fail refuse("perf script could not read user call chains") }
+    match move totals {
+        .Ok(rows) => move rows
+        .Err(problem) => fail refuse("reading perf stacks. $problem")
+    }
+}
+
+@derive(std.Json)
+struct Function {
+    name: str
+    samples: u64
+    percent: f64
+    self_ns: f64
+    error_ns: f64
+}
+
+@derive(std.Json)
+struct WorkerSample {
+    job: str
+    thread: u64
+    measured_ns: u64
+    functions: Vec<Function>
+    unexplained: Function
+}
+
+@derive(std.Json)
+struct Breakdown {
+    program: str
+    scene: str
+    tick: u64
+    through: u64
+    passes: u64
+    frame: bool
+    step_ns: u64
+    recording_ns: u64
+    phases: Vec<Task>
+    workers: Vec<Task>
+    slowest: Option<WorkerSample>
+    sites: Sites
+    worker_passes: u64
+    sample_passes: u64
+    functions: Vec<Function>
+    samples: u64
+    unexplained: Function
+    profiler_bug: bool
+}
+
+priv fn estimate(name: str, count: u64, all: u64, ns: u64) -> Function {
+    let p = if all > 0 { count.to_f64() / all.to_f64() } else { 1.0 }
+    let error = if all > 0 { 1.96 * (p * (1.0 - p) / all.to_f64()).sqrt() } else { 1.0 }
+    Function { name: name.clone(), samples: count, percent: p * 100.0, self_ns: p * ns.to_f64(), error_ns: error * ns.to_f64() }
+}
+
+priv fn typical(times: [u64], ticks: u64, passes: u64) -> u64 fails { aion.system.project.Refused } {
+    if passes == 0 || times.len != ticks * passes { fail refuse("missing timings in processor replay") }
+    let averages: Vec<u64> = []
+    for i in 0..passes {
+        let total = 0u64
+        for j in 0..ticks { total += times[i * ticks + j] }
+        averages.push(total / ticks)
+    }
+    median(mut averages)
+}
+
+priv fn sampled(command: std.sys.Command, folder: str, window: str, step_ns: u64) -> (Vec<Function>, Function, u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused }
+{
+    let totals = if std.os.target() is .Linux { linux_hits(command, folder, window)? } else { mac_hits(command, folder, window)? }
+    let samples = 0u64
+    totals.for_each { _, count => samples += count }
+    let missing = totals.lookup("") ?? 0
+    let functions: Vec<Function> = []
+    totals.for_each { name, count => if !name.is_empty() { functions.push(estimate(name, count, samples, step_ns)) } }
+    functions.sort_by({ a, b => std.Ord.cmp(b.samples, a.samples) })
+    let unexplained = estimate("unexplained", missing, samples, step_ns)
+    (functions, unexplained, samples)
+}
+
+priv fn slowest(command: std.sys.Command, folder: str, workers: [Task]) -> Option<WorkerSample>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused }
+{
+    let peak = 0u64
+    let index = 0u64
+    for i in 0..workers.len {
+        if workers[i].peak_ns > peak && !workers[i].part.ends_with(" inclusive") {
+            peak = workers[i].peak_ns
+            index = i
+        }
+    }
+    if peak == 0 { return .None }
+    let worker: view Task = workers[index]
+    let job = "${worker.part} index ${worker.peak_index}"
+    let replay = command.clone()
+    replay.args.append_move(["--job", job.clone()])
+    let (functions, unexplained, _) = sampled(replay, folder, ".worker_window", peak)?
+    .Some(WorkerSample { job, thread: worker.thread, measured_ns: peak, functions, unexplained })
+}
+
+fn Rules.measure(r: Rules, project: aion.system.project.Project, binary: Option<str>, folder: str) -> Breakdown
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { aion.system.project.Refused }
+{
+    let run = read_run(r.launch(project, binary, "", r.passes)?)?
+    let ticks = r.last - r.tick + 1
+    if run.tasks.len() != (if r.frame { 1u64 } else { 2u64 }) || run.last - run.first + 1 != ticks || run.passes != r.passes { fail refuse("different processor interval") }
+    let step_ns = typical(run.steps, ticks, run.passes)?
+    let recording_ns = if r.frame { 0u64 } else { typical(run.records, ticks, run.passes)? }
+    let sample_passes = std.num.max(r.passes, 512 / (if r.frame { run.last } else { ticks }))
+    let command = r.launch(project, .Some(run.program.clone()), "--sample", sample_passes)?
+    let window = if r.frame { ".frame_window" } else { ".rule_window" }
+    let (functions, unexplained, samples) = sampled(command, folder, window, step_ns)?
+    let worker_passes = if r.frame { 0u64 } else { std.num.min(8, r.passes) }
+    let workers: Vec<Task> = if worker_passes > 0 {
+        let jobs = read_run(r.launch(project, .Some(run.program.clone()), "--workers", worker_passes)?)?
+        if jobs.tasks.len() < 2 { fail refuse("missing worker measurements") }
+        let rows = jobs.tasks.slice(2, jobs.tasks.len())
+        if !rows.is_empty() { rows.push(jobs.tasks[0].clone()) }
+        rows
+    } else { [] }
+    workers.sort_by({ a, b => std.Ord.cmp(b.ns, a.ns) })
+    let focus = slowest(command, folder, workers)?
+    let profiler_bug = unexplained.percent > 5.0 || (focus is .Some(f) && f.unexplained.percent > 5.0)
+    let sites = if run.tasks[0].allocations > 0 {
+        allocations(r.launch(project, .Some(run.program.clone()), "--alloc-sites", 1)?)?
+    } else { Sites {} }
+    Breakdown {
+        slowest: focus, sites,
+        program: run.program, scene: run.scene, tick: r.tick, through: r.last, passes: r.passes, frame: r.frame, step_ns,
+        recording_ns, phases: run.tasks, workers, worker_passes, sample_passes, functions, samples, unexplained, profiler_bug,
+    }
+}

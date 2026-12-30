@@ -1,0 +1,261 @@
+namespace aion.studio.debug
+
+struct Processor {
+    path: str
+    first: u64
+    last: u64
+    passes: u64
+    sample: bool
+    paired: bool
+    allocations: bool
+    baseline: bool
+    focus: str
+    workers: bool
+    frame: bool
+}
+
+fn Processor.read(mut args: aion.desktop.player.Args) -> Processor fails { aion.core.Error } {
+    let path = args.free()?
+    let first = args.number("--tick")? ?? 1
+    let last = args.number("--through")? ?? first
+    let passes = args.number("--repeat")? ?? 1
+    let allocations = args.flag("--alloc-sites")
+    let baseline = args.flag("--baseline")
+    let focus = args.text("--job")? ?? ""
+    let sample = args.flag("--sample") || allocations
+    let paired = args.flag("--paired")
+    let workers = args.flag("--workers")
+    let frame = args.flag("--frame")
+    args.finish()?
+    require(first > 0 && last >= first && passes > 0 && last - first < MOST_FRAMES / passes, "select 1 to 1000000 tick executions")?
+    Processor { path, first, last, passes, sample, paired, allocations, baseline, focus, workers, frame }
+}
+
+priv struct Job {
+    part: str = ""
+    index: u64 = 0
+    wait: aion.system.profile.Wait
+    thread: u64
+    finish: u64
+    cost: aion.core.engine.Cost
+    counts: std.perf.HwSample
+}
+
+priv fn measured(hw: aion.system.start.Group, work: () -> aion.system.profile.Wait) -> Job needs { aion.system.start.Counters } {
+    let thread = std.perf.thread_id()
+    let counters = aion.system.start.Counters.read(hw)
+    let before = aion.core.engine.Cost.now()
+    let wait = work()
+    let after = aion.core.engine.Cost.now()
+    let counts = aion.system.start.Counters.read(hw).diff(counters)
+    Job { thread, wait, finish: after.ns, cost: after.since(before), counts }
+}
+
+priv fn gap(job: Job, finish: u64) -> aion.system.profile.Wait {
+    let ns = job.finish.saturating_sub(finish)
+    if ns == 0 { return aion.system.profile.Wait {} }
+    if job.wait.longest > 0 {
+        return aion.system.profile.Wait { ns, longest: ns, job: job.wait.job.clone(), worker: job.wait.worker }
+    }
+    aion.system.profile.Wait { ns, longest: ns, job: "${job.part} index ${job.index}", worker: job.thread }
+}
+
+priv fn add_jobs(mut tasks: Vec<aion.system.profile.Task>, jobs: [Job], start: u64) -> aion.system.profile.Wait {
+    let caller = std.perf.thread_id()
+    let wait = aion.system.profile.Wait {}
+    if jobs.len == 0 { return wait }
+    let last: Map<u64, (u64, u64)> = Map.new()
+    let end = 0u64
+    for j in 0..jobs.len {
+        let job: view Job = jobs[j]
+        let i = tasks.find_index({ t => t.thread == job.thread && t.part == job.part }) ?? tasks.len()
+        if i == tasks.len() { tasks.push(aion.system.profile.Task { part: job.part.clone(), thread: job.thread }) }
+        tasks[i].add(job.cost, job.counts)
+        tasks[i].wait.add(job.wait)
+        if job.cost.ns > tasks[i].peak_ns {
+            tasks[i].peak_ns = job.cost.ns
+            tasks[i].peak_index = job.index
+        }
+        if job.finish >= (last.lookup(job.thread) ?? (0, 0)).1 { last.insert(job.thread, (i, job.finish)) }
+        if job.finish > jobs[end].finish { end = j }
+        if job.thread == caller { wait.add(job.wait) }
+    }
+    last.for_each { _, done => tasks[done.0].wait.add(gap(jobs[end], done.1)) }
+    wait.add(gap(jobs[end], (last.lookup(caller) ?? (0, start)).1))
+    wait
+}
+
+@inline(never)
+priv fn worker_window(work: () -> aion.system.profile.Wait) {
+    let result = work()
+    let _ = result.ns.black_box()
+}
+
+priv fn timed(part: str, index: u64, focus: str, jobs: std.sync.Mutex<Vec<Job>>, work: () -> aion.system.profile.Wait) needs { aion.system.start.Counters } {
+    if !focus.is_empty() {
+        if focus == "$part index $index" { worker_window(work) }
+        else { let _ = work() }
+        return
+    }
+    let hw = aion.system.start.Counters.open()
+    defer aion.system.start.Counters.close(move hw)
+    let job = measured(hw, work)
+    job.part = part.clone()
+    job.index = index
+    jobs.with { mut all => all.push(move job) }
+}
+
+priv fn grids(mut w: aion.core.Water, hz: aion.core.Hertz, focus: str, mut tasks: Vec<aion.system.profile.Task>) -> aion.system.profile.Wait needs { std.tasks.Tasks, aion.system.start.Counters } {
+    let joined = aion.system.profile.Wait {}
+    aion.core.engine.propagate(mut w, hz) { mut levels, part =>
+        let parents: std.sync.Mutex<Vec<Job>> = std.sync.Mutex.new([])
+        let children: std.sync.Mutex<Vec<aion.system.profile.Task>> = std.sync.Mutex.new(std.mem.take(mut tasks))
+        let start = aion.core.engine.Cost.now().ns
+        std.tasks.par_for_chunks_mut(mut levels, 1) { level, mut group =>
+            for patch in 0..group[0].len() {
+                let grid = "level $level grid $patch"
+                timed("$grid inclusive", patch, focus, parents) { =>
+                    let nested = aion.system.profile.Wait {}
+                    let pressure = aion.system.profile.Wait {}
+                    part.patch(mut group[0][patch], std.tasks.Tasks.width(),
+                        { step, ring, rows, mut work =>
+                            let jobs: std.sync.Mutex<Vec<Job>> = std.sync.Mutex.new(Vec.with_capacity((rows.len + 7) / 8))
+                            let begin = aion.core.engine.Cost.now().ns
+                            std.tasks.par_for_chunks_mut(mut work[..rows.len], 8) { index, mut data =>
+                                timed("$grid Step.band", index, focus, jobs) { => step.band(ring, rows, index * 8, mut data); aion.system.profile.Wait {} }
+                            }
+                            let finished = std.sync.Mutex.into_inner(jobs)
+                            children.with { mut all => nested.add(add_jobs(mut all, finished, begin)) }
+                        },
+                        { job, field, holes, mut out =>
+                            let jobs: std.sync.Mutex<Vec<Job>> = std.sync.Mutex.new([])
+                            let begin = aion.core.engine.Cost.now().ns
+                            std.tasks.par_for_chunks_mut(mut out[0..], job.size()) { n, mut rows =>
+                                timed("$grid Projection.chunk", n, focus, jobs) { => job.chunk(field, holes, n, mut rows); aion.system.profile.Wait {} }
+                            }
+                            let finished = std.sync.Mutex.into_inner(jobs)
+                            children.with { mut all => pressure.add(add_jobs(mut all, finished, begin)) }
+                        })
+                    nested.add(pressure)
+                    nested
+                }
+            }
+        }
+        tasks = std.sync.Mutex.into_inner(children)
+        let all = std.sync.Mutex.into_inner(parents)
+        joined.add(add_jobs(mut tasks, all, start))
+    }
+    joined
+}
+
+priv fn prepare_picture<X, F: aion.core.engine.Running + aion.core.engine.Shown<X>>(mut surface: Surface, mut film: F, stage: X, mut picture: Picture)
+    needs { aion.desktop.screen.Easels }
+{
+    let Crop { center, zoom } = picture.shot()
+    let first = std.mem.replace(mut surface.is_bare, false)
+    let view = aion.core.Viewport {
+        title: surface.title, width: surface.columns, height: surface.rows, center, zoom, full_redraw: first,
+        show_hud: picture.show_hud, audible: surface.audible, samples: aion.core.engine.present.samples(aion.desktop.screen.DRAWN),
+        supports_ray_tracing: aion.desktop.screen.Easels.traces(), supports_gpu_culling: aion.desktop.screen.Easels.culls(),
+    }
+    aion.core.engine.Shown.frame(mut film, stage, view, "", mut picture.frame)
+    aion.core.engine.fill(film, mut picture.frame)
+    picture.trim()
+}
+
+@inline(never)
+priv fn frame_window<X, F: aion.core.engine.Running + aion.core.engine.Shown<X>>(mut surface: Surface, mut film: F, stage: X, mut picture: Picture)
+    needs { aion.desktop.screen.Easels }
+{
+    prepare_picture(mut surface, mut film, stage, mut picture)
+    let _ = picture.frame.tick.black_box()
+}
+
+priv fn interval<X, R, F: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.core.engine.Filmed<X>, T: aion.core.engine.Roster<X, R> + aion.core.engine.Archive<X, F>>(
+    scenes: T, at: u64, show: Option<X>, bytes: [u8], span: aion.core.engine.Interval,
+    advance: (mut aion.core.Water, aion.core.Hertz) -> (),
+    counters: () -> std.perf.HwSample,
+    log: (aion.core.engine.Operation, aion.core.engine.Cost, std.perf.HwSample) -> (),
+) needs { Room } fails { aion.core.Error } {
+    let .Some(stage) = show else { return aion.core.engine.Archive.repeat(scenes, at, bytes, span, advance, counters, log)? }
+    let surface = Surface.open<X, R, T>(scenes, at, stage, Sheet { width: 2560, height: 1440 })?
+    defer aion.desktop.screen.Easels.close()
+    for _ in 0..span.passes {
+        let film: F = aion.core.engine.Archive.film(scenes, at, stage, bytes)?
+        let picture = Picture.new()
+        surface.is_bare = true
+        while aion.core.engine.Running.tick(film) < span.last {
+            aion.core.engine.Filmed.step(mut film, stage)?
+            let tick = aion.core.engine.Running.tick(film)
+            picture.direct(aion.core.engine.Filmed.history(film), tick)
+            if tick < span.first { prepare_picture(mut surface, mut film, stage, mut picture) }
+            else if !span.baseline {
+                let start = counters()
+                let before = aion.core.engine.Cost.now()
+                frame_window(mut surface, mut film, stage, mut picture)
+                let cost = aion.core.engine.Cost.now().since(before)
+                log(.Step, cost, counters().diff(start))
+            }
+            let now = moment(film)
+            aion.core.engine.Running.submitted(mut film, now)
+        }
+    }
+}
+
+fn processor<X, R, F: aion.core.engine.Running + aion.core.engine.Shown<X> + aion.core.engine.Filmed<X>, T: aion.core.engine.Roster<X, R> + aion.core.engine.Archive<X, F>>(
+    scenes: T, stage: Option<X>, cpu: Processor, sites: Sites,
+) needs { Room, std.tasks.Tasks, aion.system.start.Counters } fails { aion.core.Error } {
+    let (take, _) = load(cpu.path)?
+    let start = take.position(.at(cpu.first)) catch { problem => fail capture(problem) }
+    let end = take.position(.at(cpu.last)) catch { problem => fail capture(problem) }
+    require(start.segment == end.segment, "choose a range within one scene")?
+    let segment: view aion.core.engine.capture.Segment = take.segments()[start.segment]
+    let scene = "${segment.identity().scene}"
+    let at = aion.core.engine.Roster.find(scenes, .Some(scene))?
+    let span = aion.core.engine.Interval { first: start.local.tick, last: end.local.tick, passes: cpu.passes, allocations: cpu.allocations, baseline: cpu.baseline }
+    let program = std.sys.Process.self_path() catch { problem => fail told(problem) }
+    let report = aion.system.profile.Processor { program, scene, rule: if cpu.frame { "Presenter.frame" } else if sites.rule.is_empty() { "Game.step" } else { sites.rule.clone() }, first: span.first, last: span.last, passes: cpu.passes }
+    let hw = aion.system.start.Counters.open()
+    defer aion.system.start.Counters.close(move hw)
+    let jobs: Vec<aion.system.profile.Task> = []
+    let main = std.perf.thread_id()
+    let waits = aion.system.profile.Wait {}
+    let step = aion.system.profile.Task { part: report.rule.clone(), thread: main }
+    let record = aion.system.profile.Task { part: "Recorder.observe", thread: main }
+    loop {
+        if cpu.paired {
+            let request = std.bytes.Bytes.new()
+            if (std.sys.Stdio.read_in(mut request) catch { issue => fail told(issue) }) == 0 { break }
+        }
+        let batch: Vec<u64> = []
+        interval<X, R, F, T>(scenes, at, stage, segment.recording(), span,
+            { mut water, hz =>
+                if cpu.workers || !cpu.focus.is_empty() { waits.add(grids(mut water, hz, cpu.focus, mut jobs)) }
+                else { aion.desktop.player.advance_water(mut water, hz) }
+            },
+            { => if cpu.sample || cpu.paired { std.perf.HwSample.empty() } else { aion.system.start.Counters.read(hw) } },
+            { operation, cost, counts =>
+                if cpu.paired {
+                    if operation is .Step { batch.push(cost.ns) }
+                } else if !cpu.sample {
+                    if operation is .Step {
+                        report.steps.push(cost.ns)
+                        step.add(cost, counts)
+                    } else {
+                        report.records.push(cost.ns)
+                        record.add(cost, counts)
+                    }
+                }
+            })?
+        if !cpu.paired { break }
+        require(!batch.is_empty(), "empty paired interval")?
+        aion.desktop.player.say(aion.system.profile.median(mut batch))?
+    }
+    if !cpu.paired && !cpu.sample {
+        step.wait = move waits
+        report.tasks.push(move step)
+        if !cpu.frame { report.tasks.push(move record) }
+        report.tasks.append_move(move jobs)
+        aion.desktop.player.say(report)?
+    }
+}
