@@ -37,15 +37,16 @@ priv fn seed(h: f32) -> f32 { std.f32.from_bits(0x54a2fa8e - h.to_bits() / 3) }
 priv fn resistance(h: simd<f32, 4>) -> simd<f32, 4> {
     let x = std.simd.f32x4.to_array(h)
     let y = std.simd.f32x4.from_array([seed(x[0]), seed(x[1]), seed(x[2]), seed(x[3])])
-    for _ in 0..3 { y = y * (wide(4.0) - h * y * y * y) * (1.0 / 3.0) }
+    for _ in 0..2 { y = y * (wide(4.0) - h * y * y * y) * (1.0 / 3.0) }
     y *= y
     y * y
 }
 
 @inline(always)
-priv fn pressure(local: simd<f32, 4>, slope: simd<f32, 4>, force: simd<f32, 4>, used: simd<f32, 4>, depth: simd<f32, 4>) -> simd<f32, 4> {
-    let correction = (force - used * slope) / depth.max(wide(1.0e-9))
-    local + std.simd.f32x4.select(depth >= used, correction, wide(0.0))
+priv fn Step.acceleration(p: Step, advection: simd<f32, 4>, local: simd<f32, 4>, slope: simd<f32, 4>, force: simd<f32, 4>,
+    used: simd<f32, 4>, depth: simd<f32, 4>) -> simd<f32, 4> {
+    let correction = std.simd.f32x4.select(depth >= used, force - used * slope, wide(0.0))
+    (advection - G * correction) * p.ratio / depth.max(wide(1.0e-9)) - local * (p.ratio * G)
 }
 
 @inline(always)
@@ -162,8 +163,8 @@ fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, re
         let sill_y = bottom.max(four(floor_above, k))
         let local_x = four(surface_in, k + 1).max(sill_x) - level.max(sill_x)
         let local_y = four(surface_above, k).max(sill_y) - level.max(sill_y)
-        let a = u + ax * p.ratio / hx.max(wide(1.0e-9)) - pressure(local_x, four(east_slope, k), four(east_force, k), used, hx) * (p.ratio * G)
-        let c = v + ay * p.ratio / hy.max(wide(1.0e-9)) - pressure(local_y, four(north_slope, k), four(north_force, k), used, hy) * (p.ratio * G)
+        let a = u + p.acceleration(ax, local_x, four(east_slope, k), four(east_force, k), used, hx)
+        let c = v + p.acceleration(ay, local_y, four(north_slope, k), four(north_force, k), used, hy)
         if s.breaking && (four(s.viscosity, i + lane * 4).max(four(s.viscosity, i + lane * 4 + 1)).max(four(s.viscosity, above + lane * 4)) > wide(0.0)).any() {
             let (dx, dy) = diffuse(s, i + lane * 4, below + lane * 4, above + lane * 4)
             a += (wide(1.0) / hx.max(wide(p.dry))) * p.diffusion * dx
@@ -276,29 +277,30 @@ fn Step.compression(p: Step, rate: simd<f32, 4>, before: simd<f32, 4>, u: [f32],
 }
 
 @inline(always)
-fn Step.breaker(p: Step, rate: simd<f32, 4>, age: simd<f32, 4>, h: simd<f32, 4>, c: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+fn Step.breaker(p: Step, rate: simd<f32, 4>, age: simd<f32, 4>, h: simd<f32, 4>, c: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
     let progress = (age * c / (h * 5.0)).min(wide(1.0))
     let threshold = (wide(0.65) - progress * 0.5) * c
     let strength = (rate / threshold - wide(1.0)).max(wide(0.0)).min(wide(1.0))
     let next = std.simd.f32x4.select(strength > wide(0.0), age + wide(p.seconds), wide(0.0))
     let viscosity = (strength * 1.2 * h * rate.max(wide(0.0))).min(wide(p.cap))
-    (next, viscosity)
+    (next, viscosity, strength)
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn transport(mut volume: [i64], mut surface: [f32], qx: [f32], qy: [f32], below: [f32], scale: f32, inverse: f32) {
-    let west = (qx[0] * scale).to_i64()
-    for k in 0..volume.len {
-        let east = (qx[k + 1] * scale).to_i64()
-        let z = volume[k] + west - east + (below[k] * scale).to_i64() - (qy[k] * scale).to_i64()
-        volume[k] = z
-        surface[k] = z.to_f32() * inverse
-        west = east
-    }
+priv fn transport(mut amounts: [i32], k: u64, mut previous: simd<i32, 4>, x: simd<f32, 4>, z: simd<f32, 4>, below: simd<f32, 4>, scale: f32) -> simd<i32, 4> {
+    let east = (x * scale).to_i32()
+    let left = std.simd.i32x4.to_array(previous)
+    let next = std.simd.i32x4.to_array(east)
+    let west = std.simd.i32x4.from_array([left[3], next[0], next[1], next[2]])
+    previous = east
+    let amount = std.simd.i32x4.load_slice(amounts, k) + west - east + (below * scale).to_i32() - (z * scale).to_i32()
+    std.simd.i32x4.store_slice(amount, mut amounts, k)
+    amount
 }
 
 @inline(never)
-fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u64, clearing: bool, mut marks: [u8], mut amounts: [i64], area: f32) {
+fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u64, clearing: bool, mut marks: [u8], mut amounts: [i32], area: f32, rest: f32) {
     let hash = std.simd.u32x4.splat(2166136261)
     let i = g.row(y)
     let above = g.row(y + 1)
@@ -310,8 +312,8 @@ fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u6
     let viscosity_out = out.viscosity.slice_mut(i, i + g.width)
     let qx = out.qx.view_of()
     let qy = out.qy.view_of()
-    transport(mut amounts[i..i + g.width], mut surface_out, qx[i - 1..i + g.width],
-        qy[i..i + g.width], qy[below..below + g.width], p.ratio * area, 1.0 / area)
+    let scale = p.ratio * area
+    let west = std.simd.i32x4.splat((qx[i - 1] * scale).to_i32())
     let age_in = s.age.view_of()
     for lane in 0..g.width / 4 {
         let k = i + lane * 4
@@ -319,8 +321,9 @@ fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u6
         let x = four(qx, k)
         let z = four(qy, k)
         let change = (four(qx, k - 1) - x + four(qy, b) - z) * p.ratio
-        let level = four(surface_out, lane * 4)
-        hash = stamp_volume(hash, amounts, k)
+        let amount = transport(mut amounts, k, mut west, x, z, four(qy, b), scale)
+        let level = wide(rest) + amount.to_f32() * (1.0 / area)
+        put(mut surface_out, lane * 4, level)
         let depth = level - four(bed, k)
         highest = highest.max(depth)
         let h = depth.max(wide(p.dry))
@@ -331,12 +334,12 @@ fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u6
                 put(mut age_out, lane * 4, wide(0.0))
                 put(mut viscosity_out, lane * 4, wide(0.0))
             }
-            hash = heights(hash, level, wide(0.0), wide(0.0))
+            hash = heights(hash, amount, wide(0.0), wide(0.0))
             continue
         }
         let age = if s.breaking { carried(age_in, k, b, above + lane * 4, x, z) } else { wide(0.0) }
         let gain = p.compression(rate, four(s.surface, k) - four(bed, k), out.u, out.v, k, b)
-        let (next, mixing) = p.breaker(gain, age, h, c)
+        let (next, mixing, _) = p.breaker(gain, age, h, c)
         let incoming_x = four(qx, k - 1).max(wide(0.0)) - x.min(wide(0.0))
         let incoming_y = four(qy, b).max(wide(0.0)) - z.min(wide(0.0))
         let retained = (depth - (incoming_x + incoming_y) * p.ratio).max(wide(0.0))
@@ -344,7 +347,7 @@ fn Step.continuity(p: Step, g: Grid, s: State, mut out: State, bed: [f32], y: u6
         oldest = oldest.max(next)
         put(mut age_out, lane * 4, next)
         put(mut viscosity_out, lane * 4, viscosity)
-        hash = heights(hash, level, next, viscosity)
+        hash = heights(hash, amount, next, viscosity)
     }
     std.simd.u32x4.store(hash, mut marks, y * 32 + 16)
     out.wet[y] = (highest > wide(0.0)).any()

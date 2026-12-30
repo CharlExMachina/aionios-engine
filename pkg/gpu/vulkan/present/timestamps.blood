@@ -8,16 +8,18 @@ priv const STATISTICS: aion.gpu.vk.QueryPipelineStatisticFlags = aion.gpu.vk.Que
 enum Extra { Prime, Judge, Smooth, Caption, Present, Header }
 
 @derive(Copy)
-enum Unit { Draw(u64), Extra(Extra), Kernel(u64), Mipmaps(u64), Repaint(u64) }
+enum Unit { Draw(u64), Extra(Extra), Kernel(u64), Mipmaps(u64), Repaint(u64), Geometry, Instances }
 
 fn Unit.is_copy(unit: Unit) -> bool { unit is .Mipmaps(_) || unit is .Repaint(_) }
 
+fn Unit.is_build(unit: Unit) -> bool { unit is .Geometry || unit is .Instances }
+
 @derive(Copy, Eq)
-struct Slots { draws: u64, kernels: u64, repaints: u64 = 0 }
+struct Slots { draws: u64, kernels: u64, repaints: u64 = 0, acceleration: bool = false }
 
 fn Slots.graphics(s: Slots) -> u64 { s.draws + Extra.values().len() }
 
-fn Slots.timestamps(s: Slots) -> u32 { (6 * s.graphics() + 2 * (s.kernels + s.draws + s.repaints)).to_u32() }
+fn Slots.timestamps(s: Slots) -> u32 { (6 * s.graphics() + 2 * (s.kernels + s.draws + s.repaints) + if s.acceleration { 4 } else { 0 }).to_u32() }
 
 fn Slots.statistics(s: Slots) -> u32 { (s.graphics() + s.kernels).to_u32() }
 
@@ -28,6 +30,8 @@ fn Slots.index(s: Slots, unit: Unit) -> u64 {
         .Kernel(i) => s.graphics() + i
         .Mipmaps(i) => s.graphics() + s.kernels + i
         .Repaint(i) => s.graphics() + s.kernels + s.draws + i
+        .Geometry => s.graphics() + s.kernels + s.draws + s.repaints
+        .Instances => s.graphics() + s.kernels + s.draws + s.repaints + 1
     }
 }
 
@@ -92,6 +96,22 @@ fn Queries.offset(q: Queries, tick: u64) -> u64 { (tick - q.origin) & q.mask }
 
 fn Queries.nanoseconds(q: Queries, ticks: u64) -> f64 { (ticks.to_f64() * q.period).round() }
 
+fn Queries.prepare(mut q: Queries, device: aion.gpu.vk.Device, scene: Scene, frame: aion.core.Frame, rays: bool) -> bool needs { Live } fails { aion.gpu.vk.Refused } {
+    let active = std.mem.replace(mut q.asked, false) && q.frame.raw != 0
+    if !active && !q.active { return false }
+    let slots = q.slots
+    if active {
+        slots = if scene.look.len_linear() == 0 { Slots { draws: 1, kernels: 0 } } else {
+            let look: view Look = scene.look[0]
+            Slots { draws: look.passes.len(), kernels: look.mills.len_linear(), repaints: std.num.max(slots.repaints, frame.engine.repaints.len()), acceleration: rays }
+        }
+    }
+    if active == q.active && slots == q.slots { return false }
+    if slots != q.slots { q.reserve(device, slots)? }
+    q.active = active
+    true
+}
+
 pub service Gauge {
     fn statistics() -> bool
     fn open(mut gpu: Gpu) fails { aion.gpu.vk.Refused }
@@ -120,19 +140,8 @@ layer Gauge.Development: Gauge needs { Live, aion.gpu.vk.Statistics, aion.core.e
         gpu.queries.frame = gpu.device.create_query_pool(aion.gpu.vk.QueryPoolCreateInfo { query_type: aion.gpu.vk.QueryType.TIMESTAMP, query_count: 2 })?
     }
     fn prepare(mut stage: Stage, frame: aion.core.Frame) fails { aion.gpu.vk.Refused } {
-        let active = std.mem.replace(mut stage.gpu.queries.asked, false) && stage.gpu.queries.frame.raw != 0
-        if !active && !stage.gpu.queries.active { return }
-        let slots = stage.gpu.queries.slots
-        if active {
-            let scene: view Scene = stage.scenes[0].scene
-            slots = if scene.look.len_linear() == 0 { Slots { draws: 1, kernels: 0 } } else {
-                let look: view Look = scene.look[0]
-                Slots { draws: look.passes.len(), kernels: look.mills.len_linear(), repaints: std.num.max(slots.repaints, frame.engine.repaints.len()) }
-            }
-        }
-        if active == stage.gpu.queries.active && slots == stage.gpu.queries.slots { return }
-        if slots != stage.gpu.queries.slots { stage.gpu.queries.reserve(stage.gpu.device, slots)? }
-        stage.gpu.queries.active = active
+        let rays = stage.gpu.queries_rays()
+        if !stage.gpu.queries.prepare(stage.gpu.device, stage.scenes[0].scene, frame, rays)? { return }
         stage.scenes[0].scene.reel.forget()
         stage.forget()
     }
@@ -151,8 +160,8 @@ layer Gauge.Development: Gauge needs { Live, aion.gpu.vk.Statistics, aion.core.e
         if !q.active { return }
         let (at, counter) = q.slots.indices(unit)
         if first {
-            work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.TOP_OF_PIPE, q.times, at)
-            if q.statistics && !unit.is_copy() { aion.gpu.vk.Statistics.begin(work.raw, q.counts, counter, aion.gpu.vk.QueryControlFlags {}) }
+            work.raw.write_timestamp(if unit is .Instances { aion.gpu.vk.PipelineStageFlags.BOTTOM_OF_PIPE } else { aion.gpu.vk.PipelineStageFlags.TOP_OF_PIPE }, q.times, at)
+            if q.statistics && !unit.is_copy() && !unit.is_build() { aion.gpu.vk.Statistics.begin(work.raw, q.counts, counter, aion.gpu.vk.QueryControlFlags {}) }
         }
         if unit is .Draw(_) || unit is .Extra(_) {
             let offset = if first { at + 2 } else { at + 3 }
@@ -160,7 +169,7 @@ layer Gauge.Development: Gauge needs { Live, aion.gpu.vk.Statistics, aion.core.e
             work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.FRAGMENT_SHADER, q.times, offset + 2)
         }
         if !first {
-            if q.statistics && !unit.is_copy() { aion.gpu.vk.Statistics.end(work.raw, q.counts, counter) }
+            if q.statistics && !unit.is_copy() && !unit.is_build() { aion.gpu.vk.Statistics.end(work.raw, q.counts, counter) }
             work.raw.write_timestamp(aion.gpu.vk.PipelineStageFlags.BOTTOM_OF_PIPE, q.times, at + 1)
         }
     }

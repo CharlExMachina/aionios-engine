@@ -27,7 +27,7 @@ pub struct Ring {
     priv cell: f32
     priv bed: Vec<f32>
     priv area: f32
-    priv amounts: Vec<i64> = []
+    priv amounts: Vec<i32> = []
     priv now: State
     priv previous: State
     priv east: Axis
@@ -36,8 +36,6 @@ pub struct Ring {
     priv marks: Vec<u8>
     priv filter: Filter
     priv active: bool
-    priv hz: u64 = 0
-    priv steps: u64 = 1
     priv work: Vec<Motion> = []
     priv rows: Vec<Span> = []
 }
@@ -64,17 +62,12 @@ priv fn State.new(g: Grid) -> State {
 }
 
 fn Ring.new(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
-    let bound = level.abs()
-    for b in bottom { bound = bound.max(b.abs()) }
-    let area = std.f32.from_bits((QUANTA * cell * cell).to_bits() & 0x7f80_0000).max(QUANTA * 0.25)
-    while bound * area >= 4611686018427387904.0 { area *= 0.5 }
-    let inverse = 1.0 / area
     let bed = grid.field()
     let now = State.new(grid)
     for y in 0..grid.height {
         let i = grid.row(y)
         for x in 0..grid.width {
-            let b = (bottom[y * grid.width + x] * area).to_i64().to_f32() * inverse
+            let b = bottom[y * grid.width + x]
             bed[i + x] = b
             now.surface[i + x] = b.max(level)
         }
@@ -83,27 +76,66 @@ fn Ring.new(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
     }
     let filter = Filter.new(grid, cell, level, bed)
     Ring {
-        grid, cell, bed, area, previous: now.clone(), now, east: Axis.new(grid), north: Axis.new(grid), filter, active: false,
+        grid, cell, bed, area: QUANTA * cell * cell, previous: now.clone(), now, east: Axis.new(grid), north: Axis.new(grid), filter, active: false,
         summary: Summary.new(grid, cell, level, bottom), marks: Vec.filled(grid.height * 32, 0)
     }
 }
 
+priv fn precision(bound: f64) -> f32 {
+    let scale = QUANTA
+    while bound * scale.to_f64() >= 1073741824.0 { scale *= 0.5 }
+    scale
+}
+
+fn Ring.energy(r: Ring) -> (f64, f64) {
+    let energy = 0.0f64
+    let reach = 0.0f64
+    for y in 0..r.grid.height {
+        let row = r.grid.row(y)
+        for k in row..row + r.grid.width {
+            let floor = (r.bed[k] - r.summary.level).to_f64()
+            let surface = (r.now.surface[k] - r.summary.level).to_f64()
+            let dry = floor.max(0.0)
+            let u = r.now.u[k].to_f64()
+            let v = r.now.v[k].to_f64()
+            energy += (surface - dry) * (surface + dry) + (surface - floor) * (u * u + v * v) / G.to_f64()
+            reach = reach.max(floor.abs())
+        }
+    }
+    (energy.max(0.0), reach)
+}
+
+@inline
+fn Ring.count(r: Ring, height: f32) -> i32 { ((height - r.summary.level) * r.area).round().to_i32() }
+
+@inline
+fn Ring.elevation(r: Ring, amount: i32) -> f32 { r.summary.level + amount.to_f32() * (1.0 / r.area) }
+
+fn Ring.align_bed(mut r: Ring) {
+    let level = r.summary.level
+    for i in 0..r.bed.len() { r.bed[i] = r.elevation(((r.bed[i] - level) * r.area).ceil().to_i32()) }
+}
+
 fn Ring.claim(mut r: Ring) {
-    r.amounts = [(level * r.area).to_i64() for level in r.now.surface]
-    let inverse = 1.0 / r.area
-    for i in 0..r.amounts.len() { r.now.surface[i] = r.amounts[i].to_f32() * inverse }
+    r.align_bed()
+    r.amounts = [r.count(r.now.surface[i].max(r.bed[i])) for i in 0..r.bed.len()]
+    for i in 0..r.amounts.len() { r.now.surface[i] = r.elevation(r.amounts[i]) }
 }
 
 fn Ring.volume(r: Ring) -> i64 {
     let sum = 0i64
     for y in 0..r.grid.height {
         let i = r.grid.row(y)
-        for k in i..i + r.grid.width { sum += r.amounts[k] - (r.bed[k] * r.area).to_i64() }
+        for k in i..i + r.grid.width { sum += r.amounts[k].to_i64() - r.count(r.bed[k]).to_i64() }
     }
     sum
 }
 
-fn Ring.start(mut r: Ring) {
+fn Ring.start(mut r: Ring, area: f32 = 0.0) {
+    if area == 0.0 {
+        let (energy, reach) = r.energy()
+        r.area = precision(reach + energy.sqrt())
+    } else { r.area = area }
     let g = r.grid
     r.active = false
     for y in 0..g.height { g.wrap(mut r.now.surface, g.row(y)) }
@@ -207,7 +239,7 @@ fn Ring.advance(mut r: Ring, seconds: f32, manning: f32, width: u64, bands: (Ste
     let clearing = r.previous.breaking
     r.previous.breaking = false
     for row in rows {
-        update.continuity(g, r.now, mut r.previous, r.bed, row.y, clearing, mut r.marks, mut r.amounts, r.area)
+        update.continuity(g, r.now, mut r.previous, r.bed, row.y, clearing, mut r.marks, mut r.amounts, r.area, r.summary.level)
     }
     r.rows = move rows
     r.summary.digest = aion.core.replay.Digest.of(r.marks)
