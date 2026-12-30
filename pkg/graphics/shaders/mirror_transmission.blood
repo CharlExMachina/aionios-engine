@@ -3,7 +3,7 @@ namespace aion.graphics.mirror
 pub const ENTRY: u64 = 0
 pub const DEPTHS: u64 = 1
 pub const BACKGROUND: u64 = 2
-pub const ANSWER: u64 = 7
+pub const HIDDEN: u64 = 7
 
 priv fn through_other_air(
     c: simd<f32, 4>,
@@ -38,6 +38,150 @@ priv fn through_other_air(
     (c.max(shade.xyz(own)) - shade.xyz(own)) * ((1.0 - next.lane(3)) / clear.max(0.0001)) + shade.xyz(next)
 }
 
+pub const MIRRORED: u64 = 8
+pub const ASKS: u64 = 24
+pub const TILE_ROWS: u32 = 2048
+priv const SUMS: u32 = 4
+priv const MASKS: u32 = SUMS + TILE_ROWS
+priv const UPWARD: u32 = 0x80000000
+
+priv fn tiles_of(size: simd<f32, 2>) -> simd<u32, 4> { shade.to_uvec2((size + 7.0) * 0.125) }
+
+priv fn clear_of(low: simd<f32, 4>, high: simd<f32, 4>, from: simd<f32, 4>, direction: simd<f32, 4>) -> bool {
+    let back = shade.splat3(1.0) / direction
+    let a = (low - from) * back
+    let b = (high - from) * back
+    let near = a.min(b)
+    let far = a.max(b)
+    let enter = near.lane(0).max(near.lane(1)).max(near.lane(2).max(0.0))
+    let leave = far.lane(0).min(far.lane(1)).min(far.lane(2))
+    enter > leave
+}
+
+priv fn is_sky(from: simd<f32, 4>, direction: simd<f32, 4>) -> bool {
+    clear_of(shade.vec3(-6.3, -2.0, -3.3), shade.vec3(6.3, 2.6, -0.8), from, direction) && clear_of(shade.vec3(-2.7, -2.0, 1.0), shade.vec3(4.1, 0.7, 3.0), from, direction) && clear_of(shade.vec3(-30.5, -2.0, 5.0), shade.vec3(30.5, 2.5, 15.5), from, direction)
+}
+
+pub fn sorted_kernel(
+    entry: shade.Numbers,
+    depths: shade.Texture,
+    background: shade.Texture,
+    soft: shade.Sampler,
+    frame: aion.graphics.light.FrameUniforms,
+    mut hidden: shade.Canvas,
+    mut mirrored: shade.Canvas,
+    mut asks: [u32],
+    thread: simd<u32, 4>,
+) {
+    let pixel = shade.uvec2(thread.lane(0), thread.lane(1))
+    let size = depths.size()
+    let asked: f32 = 0.0
+    if pixel.lane(0) < size.lane(0).to_u32() && pixel.lane(1) < size.lane(1).to_u32() {
+        let skin = aion.graphics.water.skin(entry.read(pixel))
+        let below = shade.vec4(0.0, 0.0, 0.0, 0.0)
+        let above = below
+        if skin.inverse != 0.0 {
+            below = shade.vec4(0.0, 0.0, 0.0, FAR)
+            above = below
+            let meter = frame.nooks.lane(2)
+            let inverse = skin.inverse.abs()
+            let at = middle_of(pixel)
+            let ray = aion.graphics.light.ray(shade.vec4(at.lane(0), at.lane(1), 0.0, 0.0), frame)
+            let view = -shade.normalize(ray)
+            let path = aion.graphics.water.water_paths(view, skin.slope, skin.inverse < 0.0)
+            let found = aion.graphics.water.crossing(at, frame.view_projection.w.lane(2) * inverse, depths.read(pixel).lane(0), ray.lane(1), shade.xyz(path), frame, depths, soft)
+            if found.lane(2) > 0.0 { below = shade.with_w(shade.xyz(background.sample_level(soft, shade.xy(found) / size, 0.0)) / frame.camera_position.lane(3), -(found.lane(2) / meter).max(aion.graphics.water.TOUCHING)) }
+            else { asked = 1.0 }
+            if path.lane(3) >= 1.0 / 255.0 {
+                let n = shade.normalize(shade.vec3(-skin.slope.lane(0), 1.0, -skin.slope.lane(1)))
+                let up = aion.graphics.water.leaving(shade.reflect(-view, n), skin.inverse < 0.0)
+                if !is_sky(shade.xyz(frame.camera_position) + ray / inverse, up) { asked += 2.0 }
+            }
+        }
+        hidden.write(pixel, below)
+        mirrored.write(pixel, above)
+    }
+    let spot = thread.lane(1) % 8 * 8 + thread.lane(0) % 8
+    shade.group_store(spot, shade.vec4(asked, 0.0, 0.0, 0.0))
+    shade.barrier()
+    if spot == 0 {
+        let masks = [0u32; 4]
+        for i in 0u32..64 {
+            let wanted = shade.group_read(i).lane(0).to_u32()
+            masks[i / 32] = masks[i / 32] | (wanted & 1) << (i % 32)
+            masks[2 + i / 32] = masks[2 + i / 32] | (wanted >> 1) << (i % 32)
+        }
+        let first = MASKS + (thread.lane(1) / 8 * tiles_of(size).lane(0) + thread.lane(0) / 8) * 4
+        for i in 0u32..4 { asks[first + i] = masks[i] }
+    }
+}
+
+pub fn tallied_kernel(depths: shade.Texture, mut asks: [u32], thread: simd<u32, 4>) {
+    let across = tiles_of(depths.size()).lane(0)
+    let first = MASKS + thread.lane(0) * across * 4
+    let sum = 0u32
+    for i in 0u32..across * 2 {
+        if (asks[first + i * 2] | asks[first + i * 2 + 1]) != 0 { sum += 1 }
+    }
+    asks[SUMS + thread.lane(0)] = sum
+}
+
+pub fn queued_kernel(depths: shade.Texture, mut asks: [u32], thread: simd<u32, 4>) {
+    let sum = thread.lane(0)
+    for i in 0u32..tiles_of(depths.size()).lane(1) {
+        let here = asks[SUMS + i]
+        asks[SUMS + i] = sum
+        sum += here
+    }
+    asks[0] = sum
+    asks[1] = 1
+    asks[2] = 1
+}
+
+pub fn listed_kernel(depths: shade.Texture, mut asks: [u32], thread: simd<u32, 4>) {
+    let tiles = tiles_of(depths.size())
+    let across = tiles.lane(0)
+    let row = thread.lane(0)
+    let first = MASKS + row * across * 4
+    let at = MASKS + across * tiles.lane(1) * 4 + asks[SUMS + row]
+    for i in 0u32..across * 2 {
+        if (asks[first + i * 2] | asks[first + i * 2 + 1]) != 0 {
+            asks[at] = row * across + i / 2 + (i % 2) * UPWARD
+            at += 1
+        }
+    }
+}
+
+pub fn traced_kernel(
+    world: aion.core.shaders.rays.ask.World,
+    entry: shade.Numbers,
+    depths: shade.Texture,
+    background: shade.Texture,
+    grounds: Grounds,
+    soft: shade.Sampler,
+    nearer: shade.Sampler,
+    stuffs: [simd<f32, 4>],
+    asks: [u32],
+    frame: aion.graphics.light.FrameUniforms,
+    dress: aion.graphics.dress.Dress,
+    lit: Bulbed,
+    mut hidden: shade.Canvas,
+    mut mirrored: shade.Canvas,
+    thread: simd<u32, 4>,
+) {
+    let tiles = tiles_of(depths.size())
+    let asked = asks[MASKS + tiles.lane(0) * tiles.lane(1) * 4 + thread.lane(0) / 8]
+    let upward = asked >= UPWARD
+    let tile = asked & (UPWARD - 1)
+    let spot = thread.lane(1) * 8 + thread.lane(0) % 8
+    let mask = asks[MASKS + tile * 4 + (asked >> 31) * 2 + spot / 32]
+    if (mask >> (spot % 32) & 1) == 1 {
+        let pixel = shade.uvec2(tile % tiles.lane(0) * 8 + spot % 8, tile / tiles.lane(0) * 8 + spot / 8)
+        let answer = through(upward, pixel, world, entry, depths, background, grounds, soft, nearer, stuffs, frame, dress, lit)
+        if upward { mirrored.write(pixel, answer) } else { hidden.write(pixel, answer) }
+    }
+}
+
 @inline
 priv fn through(
     upward: bool,
@@ -55,7 +199,6 @@ priv fn through(
     lit: Bulbed,
 ) -> simd<f32, 4> {
     let skin = aion.graphics.water.skin(entry.read(pixel))
-    if skin.inverse == 0.0 { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
     let clear = shade.vec4(0.0, 0.0, 0.0, FAR)
     let meter = frame.nooks.lane(2)
     let inverse = skin.inverse.abs()
@@ -66,12 +209,6 @@ priv fn through(
     let n = shade.normalize(shade.vec3(-skin.slope.lane(0), 1.0, -skin.slope.lane(1)))
     let path = aion.graphics.water.water_paths(view, skin.slope, skin.inverse < 0.0)
     let direction = if upward { aion.graphics.water.leaving(shade.reflect(-view, n), skin.inverse < 0.0) } else { shade.xyz(path) }
-    if upward {
-        if path.lane(3) < 1.0 / 255.0 { return clear }
-    } else {
-        let found = aion.graphics.water.crossing(at, frame.view_projection.w.lane(2) * inverse, depths.read(pixel).lane(0), ray.lane(1), direction, frame, depths, soft)
-        if found.lane(2) > 0.0 { return shade.with_w(shade.xyz(background.sample_level(soft, shade.xy(found) / depths.size(), 0.0)) / frame.camera_position.lane(3), -(found.lane(2) / meter).max(aion.graphics.water.TOUCHING)) }
-    }
     let met = aion.core.shaders.rays.ask.nearest(world, shade.with_w(start, 0.0), shade.with_w(direction, FAR * meter), aion.core.engine.rays.walk.SOLID)
     if met.away >= FAR * meter { return clear }
     let shown = aion.graphics.water.on_screen(if upward { 0.0 } else { 1.0 }, ray / inverse + direction * met.away, shade.xyz(met.side), frame, depths, soft)
@@ -82,44 +219,4 @@ priv fn through(
     }
     let spot = Spot { at: shade.with_w(start, 1.0), normal: shade.with_w(n, 0.0), ahead: shade.with_w(-view, 0.0), distance: shade.dot(ray, ray).sqrt() / inverse, soft: 0.0 }
     shade.with_w(shade.xyz(seen_there(direction.lane(1) > 0.0, spot, start, direction, met, world, grounds, soft, nearer, stuffs, frame, dress, lit)), met.away / meter)
-}
-
-pub fn refracted_kernel(
-    world: aion.core.shaders.rays.ask.World,
-    entry: shade.Numbers,
-    depths: shade.Texture,
-    background: shade.Texture,
-    grounds: Grounds,
-    soft: shade.Sampler,
-    nearer: shade.Sampler,
-    stuffs: [simd<f32, 4>],
-    frame: aion.graphics.light.FrameUniforms,
-    dress: aion.graphics.dress.Dress,
-    lit: Bulbed,
-    mut answer: shade.Canvas,
-    thread: simd<u32, 4>,
-) {
-    let pixel = shade.uvec2(thread.lane(0), thread.lane(1))
-    let size = depths.size()
-    if pixel.lane(0) < size.lane(0).to_u32() && pixel.lane(1) < size.lane(1).to_u32() { answer.write(pixel, through(false, pixel, world, entry, depths, background, grounds, soft, nearer, stuffs, frame, dress, lit)) }
-}
-
-pub fn reflected_kernel(
-    world: aion.core.shaders.rays.ask.World,
-    entry: shade.Numbers,
-    depths: shade.Texture,
-    background: shade.Texture,
-    grounds: Grounds,
-    soft: shade.Sampler,
-    nearer: shade.Sampler,
-    stuffs: [simd<f32, 4>],
-    frame: aion.graphics.light.FrameUniforms,
-    dress: aion.graphics.dress.Dress,
-    lit: Bulbed,
-    mut answer: shade.Canvas,
-    thread: simd<u32, 4>,
-) {
-    let pixel = shade.uvec2(thread.lane(0), thread.lane(1))
-    let size = depths.size()
-    if pixel.lane(0) < size.lane(0).to_u32() && pixel.lane(1) < size.lane(1).to_u32() { answer.write(pixel, through(true, pixel, world, entry, depths, background, grounds, soft, nearer, stuffs, frame, dress, lit)) }
 }
