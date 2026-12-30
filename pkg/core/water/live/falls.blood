@@ -1,5 +1,19 @@
 namespace aion.core.engine.water
 
+@derive(Copy, bind.Pack)
+struct Cargo {
+    priv flight: aion.core.water.Flight
+    priv units: i64
+}
+
+@derive(Copy)
+struct Landing {
+    priv point: [f32; 3]
+    priv k: u64
+    priv amount: f64
+    priv momentum: [f64; 3]
+}
+
 @derive(Copy)
 struct Ledge {
     priv face: u64
@@ -58,28 +72,34 @@ priv fn Ring.launch(mut r: Ring, edge: Ledge, seconds: f32) {
         lip: [u, r.now.surface[s], v], width: r.cell, discharge: edge.flow.abs() * r.cell
         velocity: if edge.north { [0.0, 0.0, speed] } else { [speed, 0.0, 0.0] }
     }
-    let area = r.cell * r.cell
-    let supply = (r.previous.surface[s] - r.bed[s]) * area
+    let scale = r.area / (r.cell * r.cell)
+    let available = r.amounts[s] - (r.bed[s] * r.area).to_i64()
+    let supply = available.to_f32() / scale
     mark(mut r.changed, y)
     if jet.release(r.now.surface[edge.below], seconds, mut supply) is .Some(flight) {
-        r.previous.surface[s] -= flight.volume / area
-        r.flying.push(flight)
+        let units = std.num.min(available, (flight.volume * scale).to_i64())
+        if units <= 0 { return }
+        r.amounts[s] -= units
+        r.previous.surface[s] = r.amounts[s].to_f32() * (1.0 / r.area)
+        r.flying.push(Cargo { flight, units })
         mark(mut r.changed, row_of(g, s))
     }
 }
 
-priv fn Ring.land(mut r: Ring, point: [f32; 3], amount: f32, momentum: [f64; 3]) {
+priv fn Ring.land(mut r: Ring, point: [f32; 3], units: i64, momentum: [f64; 3]) {
     let g = r.grid
     let x = (point[0] / r.cell + g.width.to_f32() * 0.5).clamp(0.0, (g.width - 1).to_f32()).to_u64()
     let y = (point[2] / r.cell + g.height.to_f32() * 0.5).clamp(0.0, (g.height - 1).to_f32()).to_u64()
     let k = g.row(y) + x
-    let area = r.cell * r.cell
-    let old = (r.previous.surface[k] - r.bed[k]).max(0.0) * area
-    let total = old + amount
-    r.previous.surface[k] += amount / area
+    let scale = (r.cell * r.cell) / r.area
+    let old = (r.amounts[k] - (r.bed[k] * r.area).to_i64()).to_f32() * scale
+    let total = old + units.to_f32() * scale
+    r.amounts[k] += units
+    r.previous.surface[k] = r.amounts[k].to_f32() * (1.0 / r.area)
+    if r.contacts { r.hits.push(Landing { point, k, amount: units.to_f64() * scale.to_f64(), momentum }) }
     r.previous.u[k] = (r.previous.u[k] * old + momentum[0].to_f32()) / total
     r.previous.v[k] = (r.previous.v[k] * old + momentum[2].to_f32()) / total
-    let depth = total / area
+    let depth = total / (r.cell * r.cell)
     r.previous.qx[k] = r.previous.u[k] * depth
     r.previous.qy[k] = r.previous.v[k] * depth
     r.previous.wet[y] = true
@@ -95,13 +115,19 @@ fn Ring.falls(mut r: Ring, seconds: f32) {
     }
     let count = 0u64
     for i in 0..r.flying.len() {
-        let f = r.flying[i]
+        let cargo = r.flying[i]
+        let f = cargo.flight
         let amount = 0.0f64
         let momentum = [0.0f64; 3]
         f.advance(seconds, mut amount, mut momentum)
-        if amount > 0.0 { r.land(f.impact.position, amount.to_f32(), momentum) }
-        if f.volume > 0.0 || f.spray > 0.0 {
-            r.flying[count] = f
+        let units = cargo.units
+        if amount > 0.0 {
+            let scale = r.area / (r.cell * r.cell)
+            units = std.num.min(units, ((f.volume.to_f64() + f.spray.to_f64()) * scale.to_f64()).to_i64())
+            if units < cargo.units { r.land(f.impact.position, cargo.units - units, momentum) }
+        }
+        if units > 0 {
+            r.flying[count] = Cargo { flight: f, units }
             count += 1
         }
     }
@@ -110,7 +136,7 @@ fn Ring.falls(mut r: Ring, seconds: f32) {
         let i = r.grid.row(y)
         r.grid.wrap(mut r.previous.surface, i)
         r.previous.wrap_motion(r.grid, i)
-        r.previous.seal(r.grid, y, mut r.marks)
+        r.previous.seal(r.grid, y, mut r.marks, r.amounts)
     }
 }
 
@@ -121,4 +147,33 @@ fn Ring.digest(r: Ring) -> aion.core.replay.Digest {
     grid.pack(mut bytes)
     r.flying.pack(mut bytes)
     aion.core.replay.Digest.of(bytes.view_of())
+}
+
+fn Ring.strikes(mut r: Ring, mut bodies: [aion.core.Body], origin: [f32; 3]) fails { aion.core.Halt } {
+    if r.hits.is_empty() { return }
+    r.changed.clear()
+    for hit in r.hits {
+        let p = hit.point
+        let point = [p[0].to_f64() + origin[0].to_f64(), p[1].to_f64(), p[2].to_f64() + origin[2].to_f64()]
+        let remaining = hit.momentum
+        aion.core.strike(mut bodies, point, hit.amount, mut remaining)?
+        if remaining == hit.momentum { continue }
+        let k = hit.k
+        let depth = r.now.surface[k] - r.bed[k]
+        if depth <= 0.0 { continue }
+        let volume = (r.cell * r.cell * depth).to_f64()
+        r.now.u[k] += ((remaining[0] - hit.momentum[0]) / volume).to_f32()
+        r.now.v[k] += ((remaining[2] - hit.momentum[2]) / volume).to_f32()
+        r.now.qx[k] = r.now.u[k] * depth
+        r.now.qy[k] = r.now.v[k] * depth
+        mark(mut r.changed, row_of(r.grid, k))
+    }
+    r.hits.clear()
+    if r.changed.is_empty() { return }
+    for i in 0..r.changed.len() {
+        let y = r.changed[i]
+        r.wake(y)
+        r.now.seal(r.grid, y, mut r.marks, r.amounts)
+    }
+    r.summary.digest = r.digest()
 }
