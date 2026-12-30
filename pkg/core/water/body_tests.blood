@@ -12,6 +12,171 @@ priv fn swell(p: linear.DVec3, time: f64) -> WaterPlane {
     }
 }
 
+priv fn current(r: aion.core.engine.water.Ring) -> linear.DVec3 {
+    let x = 0.0f64
+    let z = 0.0f64
+    for row in 0..r.grid.height {
+        let i = r.grid.row(row)
+        for k in i..i + r.grid.width {
+            x += r.now.qx[k].to_f64()
+            z += r.now.qy[k].to_f64()
+        }
+    }
+    linear.DVec3 { x, y: 0.0, z }.scale(WATER_DENSITY * r.cell.to_f64() * r.cell.to_f64())
+}
+
+priv fn horizontal(bodies: [Body]) -> linear.DVec3 {
+    let sum = linear.DVec3.ZERO
+    for body in bodies { sum = sum.add(body_vector(body.speed).scale(body.mass.to_f64())) }
+    sum.y = 0.0
+    sum
+}
+
+priv fn live_pool() -> Water fails { Error } {
+    let water = Water.new(.Horizon, depth: 2.0)?
+    let rings = aion.core.engine.water.Rings.new(64, 64, 1, 2.0)
+    rings.start()
+    water.live.push(move rings)
+    water
+}
+
+priv fn entry_wave() fails { Halt, Error } {
+    let pool = live_pool()?
+    let initial = pool.live[0].volume()
+    let ball = Body { shape: .Ball(Fx.new(0.32)), mass: Fx.from_int(80), place: at_height(1.0) }
+    let balls = [ball]
+    let crest = 0.0f32
+    let last = 0.0f32
+    let impact = 0.0f32
+    for tick in 0..1200 {
+        pool.animate(60, mut balls, [])?
+        if pool.impacts() is .Some(hits) { impact = impact.max(hits[0].impulse) }
+        assert pool.live[0].volume() == initial
+        let ring: view aion.core.engine.water.Ring = pool.live[0].levels[0][0].ring
+        let height = ring.now.surface[ring.grid.row(32) + 34].abs()
+        if tick < 120 { crest = crest.max(height) }
+        if tick >= 1080 { last = last.max(height) }
+    }
+    assert impact > 1.0
+    assert crest > 0.001
+    assert last < crest * 0.2
+}
+
+priv fn reaction(wake: Wake) -> linear.DVec3 {
+    linear.DVec3 { x: wake.impulse.0, y: wake.impulse.1, z: wake.impulse.2 }
+}
+
+priv fn carried(w: Water) -> linear.DVec3 {
+    let sum = current(w.live[0].levels[0][0].ring)
+    for wake in w.live[0].pending { sum = sum.add(reaction(wake)) }
+    sum.y = 0.0
+    sum
+}
+
+priv fn trade_momentum() fails { Halt, Error } {
+    let pool = live_pool()?
+    let other = live_pool()?
+    let beam = Body {
+        shape: .Box([Fx.from_int(4), Fx.ONE, Fx.new(1.5)]), mass: Fx.from_int(2500)
+        place: Vec3 { x: Fx.new(15.8), y: Fx.ZERO, z: Fx.ZERO }
+        speed: Vec3 { x: Fx.from_int(-2), y: Fx.ZERO, z: Fx.HALF }
+    }
+    let swimmer = Body {
+        shape: .Capsule([Fx.new(0.16), Fx.new(1.65)]), mass: Fx.from_int(90)
+        speed: Vec3 { x: Fx.ONE, y: Fx.ZERO, z: Fx.from_int(2) }
+    }
+    let ball = Body { shape: .Ball(Fx.new(0.25)), mass: Fx.from_int(32), speed: Vec3 { x: Fx.from_int(-3), y: Fx.ZERO, z: Fx.HALF } }
+    let bodies = [swimmer.clone(), beam.clone(), ball.clone()]
+    let backwards = [ball, beam, swimmer]
+    for tick in 0..60 {
+        let before = horizontal(bodies).add(carried(pool))
+        pool.step(60, mut bodies)?
+        let after = horizontal(bodies).add(carried(pool))
+        assert after.sub(before).length() < 0.0001
+        if tick == 0 { assert carried(pool).length() > 1.0 }
+        assert pool.live[0].pending.is_empty() == (tick % 2 == 0)
+        aion.core.engine.serial_water(mut pool, 60)
+        other.animate(60, mut backwards, [])?
+        if tick == 1 {
+            let bytes: buf<u8> = std.buf.new()
+            other.live[0].checkpoint(mut bytes)
+            let reader = aion.core.engine.sim.reader(bytes.view_of())
+            let restored = live_pool()?
+            assert (try restored.live[0].restore(bytes.view_of(), mut reader)) is .Ok
+            other = move restored
+        }
+        assert aion.core.engine.sim.fingerprint(pool) == aion.core.engine.sim.fingerprint(other)
+        assert bodies[0] == backwards[2] && bodies[1] == backwards[1] && bodies[2] == backwards[0]
+    }
+}
+
+priv fn crossing_momentum(water: aion.core.engine.water.Rings) -> f64 {
+    let patch: view aion.core.engine.water.Patch = water.levels[1][0]
+    let r: view aion.core.engine.water.Ring = patch.ring
+    let c = patch.cells
+    let edges = 0.0f64
+    for y in c.y..c.y + c.height {
+        let left = r.grid.row(y) + c.x - 1
+        edges += r.now.qx[left].to_f64() + r.now.qx[left + c.width].to_f64()
+    }
+    let area = r.cell.to_f64() * r.cell.to_f64()
+    current(water.levels[0][0].ring).x + current(r).x + 0.5 * edges * WATER_DENSITY * area
+}
+
+priv fn crossing() fails { Halt, Error } {
+    let pool = live_pool()?
+    let amount = pool.live[0].volume()
+    let water = aion.core.engine.water.Rings.new(64, 32, 2, 2.0)
+    water.refine(0, 0, 16, 0, 64, 64, 2.0)
+    water.start()
+    let initial = water.volume()
+    let gate = Body {
+        shape: .Box([Fx.new(0.4), Fx.from_int(2), Fx.from_int(3)])
+        speed: Vec3 { x: Fx.from_int(2), y: Fx.ZERO, z: Fx.ZERO }
+    }
+    let gates = [gate]
+    let wakes: Vec<Wake> = []
+    for i in 0..60 {
+        gates[0].place.x = Fx.new(14.0 + i.to_f64() / 15.0)
+        wakes.clear()
+        float_bodies(30, mut gates, { _, _ => WaterPlane {} }, true, mut wakes)?
+        let before = crossing_momentum(water)
+        water.receive(wakes, 0.0, 0.0)
+        let after = crossing_momentum(water)
+        assert (after - before - wakes[0].impulse.0).abs() < 0.0001
+        water.step()
+        assert water.volume() == initial
+        pool.animate(30, mut gates, [])?
+        assert pool.live[0].volume() == amount
+    }
+    assert current(water.levels[0][0].ring).length() > 0.1
+    assert current(water.levels[1][0].ring).length() > 0.1
+}
+
+priv fn tow_across_join() fails { Halt, Error } {
+    let pool = Water.new(.Horizon, depth: 4.0)?
+    let s = aion.core.engine.water.Rings.new(64, 32, 2, 4.0)
+    s.refine(0, 0, 16, 0, 64, 64, 4.0)
+    s.start()
+    pool.live.push(move s)
+    let tug = [Body {
+        shape: .Box([Fx.new(4.1), Fx.new(0.95), Fx.new(1.65)])
+        mass: Fx.from_int(2460)
+        place: Vec3 { x: Fx.from_int(-4), y: Fx.new(0.111364), z: Fx.ZERO }
+        speed: Vec3 { x: Fx.new(2.2197), y: Fx.ZERO, z: Fx.ZERO }
+        turn: Rotation { z: Fx.new(0.0087265355), w: Fx.new(0.999961923) }
+    }]
+    for tick in 0..840 {
+        tug[0].push(Vec3 { x: Fx.new(2508.58), y: Fx.ZERO, z: Fx.ZERO })?
+        pool.animate(60, mut tug, [])?
+        if tick >= 660 {
+            assert tug[0].turn.z.to_f64().abs() < 0.01
+            assert (tug[0].place.y.to_f64() - 0.111364).abs() < 0.035
+        }
+    }
+    assert tug[0].place.x > Fx.from_int(20)
+}
+
 test "a wave carries a swimmer and the fleet settles with the right trim, period and momentum" {
     let beam = Body {
         shape: .Box([Fx.ONE, Fx.ONE, Fx.from_int(6)])
@@ -44,6 +209,7 @@ test "a wave carries a swimmer and the fleet settles with the right trim, period
     let pair = [swimmer.clone(), swimmer.clone(), gate.clone()]
     let reverse = [gate.clone(), swimmer.clone(), swimmer.clone()]
     let crest = Fx.ZERO
+    let wakes: Vec<Wake> = []
     for tick in 0u64..360 {
         let time = tick.to_f64() / 60.0
         if tick % 60 < 20 {
@@ -52,15 +218,14 @@ test "a wave carries a swimmer and the fleet settles with the right trim, period
             reverse[2].push(stroke)?
         }
         let before = body_vector(pair[0].speed).add(body_vector(pair[1].speed))
-        let impulse = linear.DVec3.ZERO
-        let gate_push = linear.DVec3.ZERO
-        float_bodies(60, mut pair, { p, d => swell(p, time + d) }, { at, push =>
-            if at.y == gate.place.y.to_f64() { gate_push = push } else { impulse = impulse.add(push) }
-        })?
+        wakes.clear()
+        float_bodies(60, mut pair, { p, d => swell(p, time + d) }, true, mut wakes)?
+        let impulse = reaction(wakes[0]).add(reaction(wakes[1]))
+        let gate_push = reaction(wakes[2])
         let after = body_vector(pair[0].speed).add(body_vector(pair[1].speed))
         let change = after.sub(before).add(linear.DVec3.Y.scale(2.0 * GRAVITY / 60.0))
         assert impulse.add(change.scale(swimmer.mass.to_f64())).length() < 0.000001
-        float_bodies(60, mut reverse, { p, d => swell(p, time + d) }, { _, _ => () })?
+        float_bodies(60, mut reverse, { p, d => swell(p, time + d) }, false, mut wakes)?
         assert pair[0] == reverse[2] && pair[1] == reverse[1] && pair[2] == reverse[0]
         assert pair[2] == gate
         if tick == 0 { assert gate_push.x > 0.0 }
@@ -68,4 +233,13 @@ test "a wave carries a swimmer and the fleet settles with the right trim, period
     }
     assert pair[0].place.x.sub(pair[1].place.x)? > Fx.ONE
     assert crest > Fx.new(0.1)
+    let strike_pair = [swimmer.clone(), swimmer.clone()]
+    let jet = [0.0f64, -1.14, 0.0]
+    Body.strike(mut strike_pair, [0.0, 0.0, 0.0], 0.19, mut jet)?
+    assert strike_pair[0] == strike_pair[1] && strike_pair[0].speed.y == Fx.from_int(-3)
+    assert (jet[1] + 0.57).abs() < 1.0e-12
+    trade_momentum()?
+    entry_wave()?
+    tow_across_join()?
+    crossing()?
 }
