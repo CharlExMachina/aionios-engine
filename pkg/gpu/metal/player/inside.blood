@@ -130,18 +130,44 @@ priv fn Program.plan(p: Program) -> Vec<aion.system.profile.ShaderPart> {
     parts
 }
 
-priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, mold: Mold, p: Program) -> Ladder
+enum ShaderBuild {
+    Raster(Mold)
+    Compute { home: str, name: str, still: bool }
+}
+
+priv fn Forge.variation(mut f: Forge, gpu: aion.gpu.metal.Gpu, build: ShaderBuild, vertices: Vec<aion.gpu.metal.Library>, text: str) -> u64
+    needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error }
+{
+    match build {
+        .Raster(mold) => f.version(gpu, mold, vertices[0], text)?,
+        .Compute { home, name, still } => {
+            let library = gpu.library_later(text, still).library()?
+            defer library.release()
+            let task = gpu.compute_pipeline_later(library, name)?.compute_pipeline(gpu)?
+            let made: Vec<aion.gpu.metal.ComputePipeline> = Vec.new_linear()
+            made.push_linear(task)
+            f.stones.push_linear(Stone { home: home.clone(), name: name.clone(), still, asked: Vec.new_linear(), made })
+            f.stones.len_linear() - 1
+        }
+    }
+}
+
+priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, build: ShaderBuild, p: Program) -> Ladder
     needs { aion.gpu.metal.Live, aion.core.engine.shade.Shaders } fails { aion.gpu.metal.Error }
 {
-    let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, f.repeats, mold.still)?
-    let vertex = gpu.library_later(entry, mold.still).library()?
-    defer vertex.release()
+    let kernel = build is .Compute { .. }
+    let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
+    defer vertices.drain_with() { move vertex => vertex.release() }
+    if build is .Raster(mold) {
+        let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, f.repeats, mold.still)?
+        vertices.push_linear(gpu.library_later(entry, mold.still).library()?)
+    }
     let steps: Vec<Alternatives> = []
     let single: Vec<Alternatives> = []
     let lines = p.lines.clone()
     let normal = std.text.join(lines, "\n")
-    let first = f.version(gpu, mold, vertex, normal)?
-    let repeat = f.version(gpu, mold, vertex, "$normal\n")?
+    let first = f.variation(gpu, build, vertices, normal)?
+    let repeat = f.variation(gpu, build, vertices, "$normal\n")?
     let (full, control) = (first, repeat)
     let order = p.order()
     order.push(p.entry)
@@ -150,20 +176,20 @@ priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, mold: Mol
         let cut = p.cut(k)
         lines[line].push(cut)
         let version = std.text.join(lines, "\n")
-        let without = f.version(gpu, mold, vertex, version)?
-        steps.push(Alternatives { seat, full, without, control })
+        let without = f.variation(gpu, build, vertices, version)?
+        steps.push(Alternatives { kernel, seat, full, without, control })
         if k != p.entry {
             let second = if full == first { without } else {
                 let alone = p.lines.clone()
                 alone[line].push(cut)
-                f.version(gpu, mold, vertex, std.text.join(alone, "\n"))?
+                f.variation(gpu, build, vertices, std.text.join(alone, "\n"))?
             }
-            single.push(Alternatives { seat, full: first, without: second, control: repeat })
+            single.push(Alternatives { kernel, seat, full: first, without: second, control: repeat })
         }
         full = without
-        control = f.version(gpu, mold, vertex, "$version\n")?
+        control = f.variation(gpu, build, vertices, "$version\n")?
     }
-    steps.push(Alternatives { seat, full, without: full, control })
+    steps.push(Alternatives { kernel, seat, full, without: full, control })
     Ladder { steps, single }
 }
 
@@ -173,6 +199,26 @@ fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64],
     try {
         stage.heat(frame)?
         let (plan, tree): (Vec<aion.system.profile.ShaderPart>, Vec<aion.system.profile.ShaderPart>) = ([], [])
+        if draws.is_empty() {
+            for launch in frame.engine.launches {
+                let seat = launch.kernel.to_u64()
+                let index = stage.resources.look[0].mills[seat].stone
+                let stone: view Stone = stage.resources.stock.forge.stones.view_linear()[index]
+                if stone.name != entry || stage.ladders.any({ ladder => ladder.steps[0].seat == seat }) { continue }
+                let (home, still) = (stone.home.clone(), stone.still)
+                let text = source(home, aion.core.render.ALL_SHADER_FEATURES, stage.resources.stock.forge.repeats, still)?
+                let p = program(text, entry)?
+                if plan.is_empty() {
+                    plan = p.plan()
+                    tree = p.tree()
+                    let last = plan.len() - 1
+                    plan[last].name = "empty kernel"
+                    plan[last].work = "dispatch and dependencies"
+                }
+                let build: ShaderBuild = .Compute { home, name: entry.clone(), still }
+                stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, build, p)?)
+            }
+        }
         for at in draws {
             let seat = stage.resources.look[0].fits.seat(frame.engine.draws[at])
             if stage.ladders.any({ ladder => ladder.steps[0].seat == seat }) { continue }
@@ -182,7 +228,7 @@ fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64],
             let p = program(text, entry)?
             if plan.is_empty() { plan = p.plan(); tree = p.tree() }
             else if plan.len() != p.plan().len() { fail aion.gpu.metal.Error { text: "Select one shader library for this entry" } }
-            stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, mold, p)?)
+            stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, .Raster(mold), p)?)
         }
         (plan, tree)
     } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text } }
