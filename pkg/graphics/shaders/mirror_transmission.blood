@@ -40,12 +40,10 @@ priv fn through_other_air(
 
 pub const MIRRORED: u64 = 8
 pub const ASKS: u64 = 24
-pub const TILE_ROWS: u32 = 2048
-priv const SUMS: u32 = 4
-priv const MASKS: u32 = SUMS + TILE_ROWS
+pub const HEAD: u32 = 4
 priv const UPWARD: u32 = 0x80000000
 
-priv fn tiles_of(size: simd<f32, 2>) -> simd<u32, 4> { shade.to_uvec2((size + 7.0) * 0.125) }
+pub fn blocks(size: simd<f32, 2>) -> simd<u32, 4> { shade.to_uvec2((size + shade.vec2(7.0, 3.0)) * shade.vec2(0.125, 0.25)) }
 
 priv fn clear_of(low: simd<f32, 4>, high: simd<f32, 4>, from: simd<f32, 4>, direction: simd<f32, 4>) -> bool {
     let back = shade.splat3(1.0) / direction
@@ -58,8 +56,14 @@ priv fn clear_of(low: simd<f32, 4>, high: simd<f32, 4>, from: simd<f32, 4>, dire
     enter > leave
 }
 
+priv fn tilted(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(v.lane(0), 0.98479 * v.lane(1) + 0.17374 * v.lane(2), 0.98479 * v.lane(2) - 0.17374 * v.lane(1)) }
+
+priv fn asking(block: u32, bit: u32, upward: u32, last: u32, mut asks: shade.Atomics) {
+    if asks.add(HEAD + block, 1 << bit) == 0 { asks.or(last + asks.add(0, 1), upward | block) }
+}
+
 priv fn is_sky(from: simd<f32, 4>, direction: simd<f32, 4>) -> bool {
-    clear_of(shade.vec3(-6.3, -2.0, -3.3), shade.vec3(6.3, 2.6, -0.8), from, direction) && clear_of(shade.vec3(-2.7, -2.0, 1.0), shade.vec3(4.1, 0.7, 3.0), from, direction) && clear_of(shade.vec3(-30.5, -2.0, 5.0), shade.vec3(30.5, 2.5, 15.5), from, direction)
+    clear_of(shade.vec3(-6.3, -2.0, -3.3), shade.vec3(6.3, 2.6, -0.8), from, direction) && clear_of(shade.vec3(-2.7, -2.0, 1.0), shade.vec3(4.1, 0.7, 3.0), from, direction) && clear_of(shade.vec3(-30.0, -0.5, -13.0), shade.vec3(30.0, 0.5, 13.0), tilted(from - shade.vec3(0.0, -1.35, 2.0)), tilted(direction))
 }
 
 pub fn sorted_kernel(
@@ -70,12 +74,15 @@ pub fn sorted_kernel(
     frame: aion.graphics.light.FrameUniforms,
     mut hidden: shade.Canvas,
     mut mirrored: shade.Canvas,
-    mut asks: [u32],
+    mut asks: shade.Atomics,
     thread: simd<u32, 4>,
 ) {
     let pixel = shade.uvec2(thread.lane(0), thread.lane(1))
     let size = depths.size()
-    let asked: f32 = 0.0
+    let all = blocks(size)
+    let count = all.lane(0) * all.lane(1)
+    let block = pixel.lane(1) / 4 * all.lane(0) + pixel.lane(0) / 8
+    let bit = pixel.lane(1) % 4 * 8 + pixel.lane(0) % 8
     if pixel.lane(0) < size.lane(0).to_u32() && pixel.lane(1) < size.lane(1).to_u32() {
         let skin = aion.graphics.water.skin(entry.read(pixel))
         let below = shade.vec4(0.0, 0.0, 0.0, 0.0)
@@ -91,65 +98,21 @@ pub fn sorted_kernel(
             let path = aion.graphics.water.water_paths(view, skin.slope, skin.inverse < 0.0)
             let found = aion.graphics.water.crossing(at, frame.view_projection.w.lane(2) * inverse, depths.read(pixel).lane(0), ray.lane(1), shade.xyz(path), frame, depths, soft)
             if found.lane(2) > 0.0 { below = shade.with_w(shade.xyz(background.sample_level(soft, shade.xy(found) / size, 0.0)) / frame.camera_position.lane(3), -(found.lane(2) / meter).max(aion.graphics.water.TOUCHING)) }
-            else { asked = 1.0 }
+            else { asking(block, bit, 0, HEAD + 2 * count, mut asks) }
             if path.lane(3) >= 1.0 / 255.0 {
                 let n = shade.normalize(shade.vec3(-skin.slope.lane(0), 1.0, -skin.slope.lane(1)))
                 let up = aion.graphics.water.leaving(shade.reflect(-view, n), skin.inverse < 0.0)
-                if !is_sky(shade.xyz(frame.camera_position) + ray / inverse, up) { asked += 2.0 }
+                if !is_sky(shade.xyz(frame.camera_position) + ray / inverse, up) { asking(count + block, bit, UPWARD, HEAD + 2 * count, mut asks) }
             }
         }
         hidden.write(pixel, below)
         mirrored.write(pixel, above)
     }
-    let spot = thread.lane(1) % 8 * 8 + thread.lane(0) % 8
-    shade.group_store(spot, shade.vec4(asked, 0.0, 0.0, 0.0))
-    shade.barrier()
-    if spot == 0 {
-        let masks = [0u32; 4]
-        for i in 0u32..64 {
-            let wanted = shade.group_read(i).lane(0).to_u32()
-            masks[i / 32] = masks[i / 32] | (wanted & 1) << (i % 32)
-            masks[2 + i / 32] = masks[2 + i / 32] | (wanted >> 1) << (i % 32)
-        }
-        let first = MASKS + (thread.lane(1) / 8 * tiles_of(size).lane(0) + thread.lane(0) / 8) * 4
-        for i in 0u32..4 { asks[first + i] = masks[i] }
-    }
 }
 
-pub fn tallied_kernel(depths: shade.Texture, mut asks: [u32], thread: simd<u32, 4>) {
-    let across = tiles_of(depths.size()).lane(0)
-    let first = MASKS + thread.lane(0) * across * 4
-    let sum = 0u32
-    for i in 0u32..across * 2 {
-        if (asks[first + i * 2] | asks[first + i * 2 + 1]) != 0 { sum += 1 }
-    }
-    asks[SUMS + thread.lane(0)] = sum
-}
-
-pub fn queued_kernel(depths: shade.Texture, mut asks: [u32], thread: simd<u32, 4>) {
-    let sum = thread.lane(0)
-    for i in 0u32..tiles_of(depths.size()).lane(1) {
-        let here = asks[SUMS + i]
-        asks[SUMS + i] = sum
-        sum += here
-    }
-    asks[0] = sum
-    asks[1] = 1
-    asks[2] = 1
-}
-
-pub fn listed_kernel(depths: shade.Texture, mut asks: [u32], thread: simd<u32, 4>) {
-    let tiles = tiles_of(depths.size())
-    let across = tiles.lane(0)
-    let row = thread.lane(0)
-    let first = MASKS + row * across * 4
-    let at = MASKS + across * tiles.lane(1) * 4 + asks[SUMS + row]
-    for i in 0u32..across * 2 {
-        if (asks[first + i * 2] | asks[first + i * 2 + 1]) != 0 {
-            asks[at] = row * across + i / 2 + (i % 2) * UPWARD
-            at += 1
-        }
-    }
+pub fn wiped_kernel(mut asks: [u32], thread: simd<u32, 4>) {
+    let at = thread.lane(1) * 1024 + thread.lane(0)
+    asks[at] = if at == 1 || at == 2 { 1 } else { 0 }
 }
 
 pub fn traced_kernel(
@@ -169,14 +132,15 @@ pub fn traced_kernel(
     mut mirrored: shade.Canvas,
     thread: simd<u32, 4>,
 ) {
-    let tiles = tiles_of(depths.size())
-    let asked = asks[MASKS + tiles.lane(0) * tiles.lane(1) * 4 + thread.lane(0) / 8]
+    let all = blocks(depths.size())
+    let count = all.lane(0) * all.lane(1)
+    let asked = asks[HEAD + 2 * count + thread.lane(0) / 8]
     let upward = asked >= UPWARD
-    let tile = asked & (UPWARD - 1)
-    let spot = thread.lane(1) * 8 + thread.lane(0) % 8
-    let mask = asks[MASKS + tile * 4 + (asked >> 31) * 2 + spot / 32]
-    if (mask >> (spot % 32) & 1) == 1 {
-        let pixel = shade.uvec2(tile % tiles.lane(0) * 8 + spot % 8, tile / tiles.lane(0) * 8 + spot / 8)
+    let block = asked & (UPWARD - 1)
+    let bit = thread.lane(1) * 8 + thread.lane(0) % 8
+    if (asks[HEAD + block] >> bit & 1) == 1 {
+        let at = if upward { block - count } else { block }
+        let pixel = shade.uvec2(at % all.lane(0) * 8 + bit % 8, at / all.lane(0) * 4 + bit / 8)
         let answer = through(upward, pixel, world, entry, depths, background, grounds, soft, nearer, stuffs, frame, dress, lit)
         if upward { mirrored.write(pixel, answer) } else { hidden.write(pixel, answer) }
     }
