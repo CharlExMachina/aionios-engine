@@ -54,6 +54,12 @@ priv fn Program.at_pixel(p: Program) -> Option<str> {
     .None
 }
 
+priv fn grid_position(head: str) -> Option<str> {
+    let .Ok(field) = try head.split_once(" [[thread_position_in_grid]]") else { return .None }
+    let .Ok(at) = try field.before.rfind(" ") else { return .None }
+    .Some(field.before[at + 1..].clone())
+}
+
 priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32) -> str {
     let lines = p.lines.clone()
     let entry = p.routines[p.entry]
@@ -73,10 +79,19 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32) -> str 
             if lines[k].contains("${r.name}(") { lines[k] = wrap_call(lines[k], r.name, watcher) }
         }
     }
-    let position = p.at_pixel()
+    let kernel = lines[entry.head].starts_with("kernel ")
+    let position = if kernel { grid_position(lines[entry.head]) } else { p.at_pixel() }
     let xy = position ?? "replay_position"
-    let added = if position.is_some() { "" } else { ", float4 replay_position [[position]]" }
-    lines[entry.head] = "$watchers[[early_fragment_tests]] ${lines[entry.head]}$added, device atomic_uint* replay_pixels [[buffer($slot)]]"
+    let where = if kernel { "uint2 replay_position [[thread_position_in_grid]]" } else { "float4 replay_position [[position]]" }
+    let arguments = if position.is_some() { "" } else { ", $where" }
+    let bindings = "$arguments, device atomic_uint* replay_pixels [[buffer($slot)]]"
+    if kernel {
+        let head = lines[entry.head]
+        let comma = if head.ends_with("() {") { bindings[2..].clone() } else { bindings }
+        lines[entry.head] = "$watchers${head[..head.len() - 3]}$comma) {"
+    } else {
+        lines[entry.head] = "$watchers[[early_fragment_tests]] ${lines[entry.head]}$bindings"
+    }
     lines[entry.open].push("\n    uint2 replay_xy = uint2($xy.xy);\n    uint replay_at = replay_xy.y * ${width}u + replay_xy.x;")
     lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + min(replay_at, ${width * height}u) * ${2 * words + 1}u;")
     lines[entry.open].push("\n    atomic_fetch_add_explicit(replay_pixel, 1u, memory_order_relaxed);")
@@ -126,12 +141,35 @@ priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size
     counted(bytes, count, n)
 }
 
+priv fn Look.grid(look: Look, mut gpu: aion.gpu.metal.Gpu, frame: aion.core.Frame, seat: u64) -> Option<(u32, u32)> needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error } {
+    let shape: Option<(u32, u32)> = .None
+    for launch in frame.engine.launches {
+        if launch.kernel.to_u64() != seat { continue }
+        if shape.is_some() { return .None }
+        let kernel: view aion.core.render.Kernel = look.mills[seat].kernel
+        let (width, height) = aion.core.engine.threads(kernel, launch.grid, look.pictures, look.easel.size)
+        if launch.grid is .Indirect(args) {
+            let (x, y, z) = look.arguments(mut gpu, args.buffer.to_u64(), args.first_word.to_u64())?
+            if z != 1 { return .None }
+            width *= x.to_u32()
+            height *= y.to_u32()
+        }
+        shape = .Some((width, height))
+    }
+    shape
+}
+
 fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) -> Option<aion.system.profile.ShaderPixels>
     needs { aion.gpu.metal.Live, aion.core.engine.Kernels, aion.core.engine.shade.Shaders } fails { aion.core.Error }
 {
     try {
-        if stage.ladders.is_empty() || stage.ladders[0].steps[0].kernel { return .None }
-        let (width, height) = stage.canvas.size
+        if stage.ladders.is_empty() { return .None }
+        let kernel = stage.ladders[0].steps[0].kernel
+        let (width, height) = if kernel {
+            if stage.ladders.len() != 1 { return .None }
+            let look: view Look = stage.resources.look[0]
+            look.grid(mut stage.gpu, frame, stage.ladders[0].steps[0].seat)? ?? return .None
+        } else { stage.canvas.size }
         let count = width.to_u64() * height.to_u64()
         let n = stage.ladders[0].single.len()
         let size = (count + 1) * (1 + 2 * ((n + 31) / 32))
@@ -139,16 +177,32 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
         let paints: Vec<u64> = []
         for ladder in stage.ladders {
             let base = ladder.steps[0]
-            let mold = stage.resources.stock.forge.plates.view_linear()[base.full].mold.clone()
-            let text = source(mold.fragments, mold.uses, stage.resources.stock.forge.repeats, mold.still)?
+            let build: ShaderBuild = if kernel {
+                let stone: view Stone = stage.resources.stock.forge.stones.view_linear()[base.full]
+                .Compute { home: stone.home.clone(), name: entry.clone(), still: stone.still }
+            } else { .Raster(stage.resources.stock.forge.plates.view_linear()[base.full].mold.clone()) }
+            let repeats = stage.resources.stock.forge.repeats
+            let text = match build {
+                .Raster(mold) => source(mold.fragments, mold.uses, repeats, mold.still)?,
+                .Compute { home, still, .. } => source(home, aion.core.render.ALL_SHADER_FEATURES, repeats, still)?,
+            }
             let p = program(text, entry)?
-            let paint = stage.resources.look[0].fits.owner(base.seat)
             let binding = 30u64
             while text.contains("[[buffer($binding)]]") {
                 if binding == 0 { return .None }
                 binding -= 1
             }
             let code = p.observed(binding, width, height)
+            if kernel {
+                let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
+                defer vertices.drain_with() { move v => v.release() }
+                let variant = stage.resources.stock.forge.variation(stage.gpu, build, vertices, code)?
+                stage.resources.look[0].mills[base.seat].stone = variant
+                stage.resources.look[0].mills[base.seat].lists.push(Lane { slot: slot(binding)?, stream })
+                continue
+            }
+            let .Raster(mold) = build else { return .None }
+            let paint = stage.resources.look[0].fits.owner(base.seat)
             let variant = stage.resources.stock.forge.observer(stage.gpu, mold, code)?
             stage.resources.look[0].plates[base.seat] = variant
             if !paints.contains(paint) {
