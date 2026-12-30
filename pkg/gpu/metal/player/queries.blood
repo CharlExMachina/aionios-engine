@@ -1,0 +1,121 @@
+namespace aion.gpu.metal.player
+
+struct Search {
+    query: u64
+    hit: u64
+    nearest: u64
+    shade: u64
+    call: u64
+}
+
+fn Program.search(p: Program) -> Option<Search> {
+    let entry = p.routines[p.entry]
+    if !p.lines[entry.head].starts_with("kernel ") { return .None }
+    for nearest in entry.calls {
+        let r = p.routines[nearest]
+        if r.calls.len() != 1 { continue }
+        let hit = r.calls[0]
+        let h = p.routines[hit]
+        if h.result != r.result || r.result == "bool" { continue }
+        let .Some(index) = h.calls.find_index({ k => p.routines[k].name == "ask_" }) else { continue }
+        let .Some(at) = entry.calls.find_index({ k => p.lines[p.routines[k].head].contains(", ${r.result} ") || p.lines[p.routines[k].head].contains("(${r.result} ") }) else { continue }
+        let calls = [i for i in entry.open + 1..entry.end if p.lines[i].contains(" = ${r.name}(")]
+        if calls.len() == 1 { return .Some(Search { query: h.calls[index], hit, nearest, shade: entry.calls[at], call: calls[0] }) }
+    }
+    .None
+}
+
+fn Program.query_order(p: Program, search: Search) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let lamps: Vec<u64> = []
+    let visibility: Vec<u64> = []
+    let light: Vec<u64> = []
+    for k in p.routines[search.shade].calls {
+        let r = p.routines[k]
+        let head = p.lines[r.head]
+        if head.contains("World_ ") {
+            if r.result == "bool" { visibility.push(k) }
+            else if r.calls.len() > 1 { lamps.push(k) }
+            else { order.push(k) }
+        } else if head.contains("texture2d<") && !r.calls.is_empty() || r.calls.len() > 3 {
+            light.push(k)
+        }
+    }
+    order.append_move(lamps)
+    order.append_move(visibility)
+    order.append_move(light)
+    order.push(search.shade)
+    order.push(search.nearest)
+    let rest = p.routines[p.entry].calls.clone()
+    rest.reverse()
+    for k in rest { if !order.contains(k) { order.push(k) } }
+    order
+}
+
+priv fn Program.overload(p: Program, k: u64, inner: u64) -> str {
+    let r = p.routines[k]
+    let body = p.lines[r.head..r.end + 1].to_vec()
+    body[0] = body[0].replace("${r.name}(", "${r.name}(device uint* replay_pixel, ")
+    for i in 1..body.len() { body[i] = wrap_call(body[i], p.routines[inner].name, "") }
+    std.text.join(body, "\n")
+}
+
+priv fn Program.find_only(p: Program, s: Search, binding: u64, width: u32, paths: u64, path: str) -> Option<str> {
+    let entry = p.routines[p.entry]
+    let position = grid_position(p.lines[entry.head]) ?? return .None
+    let query = p.routines[s.query]
+    let body = p.lines[query.head..query.end]
+    let end = body.find_index({ line => line.contains("if (met.away == toward.w) return ") }) ?? return .None
+    let raw = std.text.join(body[..end].to_vec(), "\n").replace("ask_(", "ask_(device uint* replay_pixel, ")
+    raw.push("\n    replay_pixel[0] = met.body; replay_pixel[1] = met.triangle;\n    replay_pixel[2] = as_type<uint>(met.at.x); replay_pixel[3] = as_type<uint>(met.at.y);\n    replay_pixel[4] = as_type<uint>(met.away); return float4x4(0.0);\n}\n")
+    raw.push(p.overload(s.hit, s.query))
+    raw.push("\n${p.overload(s.nearest, s.hit)}\n")
+    let lines = p.lines.clone()
+    let head = lines[entry.head]
+    lines[entry.head] = "$raw${head[..head.len() - 3]}, device uint* replay_hits [[buffer($binding)]]) {"
+    for i in entry.open + 1..entry.end {
+        if lines[i].contains(".write(") { lines[i] = ";" }
+    }
+    let pointer = "device uint* replay_pixel = replay_hits + 5u * ((${position}.y * ${width}u + ${position}.x) * ${paths}u + $path);"
+    lines[s.call] = "$pointer\n${wrap_call(lines[s.call], p.routines[s.nearest].name, "")}"
+    .Some(std.text.join(lines, "\n"))
+}
+
+fn Offscreen.queries(mut stage: Offscreen, frame: aion.core.Frame, build: ShaderBuild, p: Program, mut ladder: Ladder, mut plan: Vec<aion.system.profile.ShaderPart>)
+    needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error }
+{
+    let s = p.search() ?? return
+    let base = ladder.steps[0].clone()
+    let look: view Look = stage.resources.look[0]
+    let (width, height) = look.grid(mut stage.gpu, frame, base.seat)? ?? return
+    let entry = p.routines[p.entry]
+    let head = p.lines[entry.head]
+    let binding = 30u64
+    while head.contains("[[buffer($binding)]]") {
+        if binding == 0 { return }
+        binding -= 1
+    }
+    let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
+    defer vertices.drain_with() { move v => v.release() }
+    let (paths, path) = (1u64, "0u")
+    for i in entry.open + 1..s.call {
+        let .Ok(bounds) = try p.lines[i].trim().strip_prefix("for (uint ") else { continue }
+        let index = bounds.split(" ")[0]
+        if bounds != "$index = 0u; $index < 2u; $index++) {" || paths > 1 { return }
+        paths = 2
+        path = index.clone()
+        let lines = p.lines.clone()
+        lines[i] = lines[i].replace(" < 2u;", " < 1u;")
+        let without = stage.resources.stock.forge.variation(stage.gpu, build, vertices, std.text.join(lines, "\n"))?
+        ladder.steps.push(Alternatives { without, ..base.clone() })
+        plan.push(aion.system.profile.ShaderPart { experiment: true, name: "first path only", first: 0, last: 0, calls: [], work: "omit the second iteration and its writes" })
+    }
+    let code = p.find_only(s, binding, width, paths, path) ?? return
+    let without = stage.resources.stock.forge.variation(stage.gpu, build, vertices, code)?
+    let stream = stage.resources.look[0].streams.len_linear()
+    stage.resources.look[0].streams.push_linear(stage.gpu.zeroed<u32>(width.to_u64() * height.to_u64() * paths * 5)?)
+    stage.resources.look[0].strides.push(0)
+    let output: Option<Lane> = .Some(Lane { slot: slot(binding)?, stream })
+    ladder.steps.push(Alternatives { without, output, ..base })
+    plan.push(aion.system.profile.ShaderPart { experiment: true, name: "find and store", first: 0, last: 0, calls: [], work: "same search, store instance, triangle, barycentrics and distance only" })
+}
