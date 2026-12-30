@@ -8,13 +8,21 @@ priv fn fourth(v: simd<f32, 4>) -> simd<f32, 4> {
     square * square
 }
 
-priv fn sample_depth(column: [simd<f32, 4>], first: u32, fraction: f32) -> simd<f32, 4> {
-    let a = column[first]
-    a + (column[first + STRIDE] - a) * fraction
-}
+pub const COSINES: u32 = 16
+pub const TERMS: u32 = 5
+pub const LAYER_ROWS: u32 = 24
+pub const LAYERS_ACROSS: u32 = 6
+pub const SHADES_SIDE: u32 = 512
+priv const STEEPEST: f32 = 0.6
 
-priv fn sample_angle(column: [simd<f32, 4>], first: u32, fraction: f32, weights: simd<f32, 4>) -> simd<f32, 4> {
-    sample_depth(column, first, fraction) * weights.lane(0) + sample_depth(column, first + 1, fraction) * weights.lane(1) + sample_depth(column, first + 2, fraction) * weights.lane(2)
+pub fn shades_kernel(thread: simd<u32, 4>, column: [simd<f32, 4>], mut shades: shade.Canvas) {
+    let layer = thread.lane(1) / LAYER_ROWS * LAYERS_ACROSS + thread.lane(0) / (TERMS * COSINES)
+    let term = thread.lane(0) / COSINES % TERMS
+    let first = (layer * LAYER_ROWS + thread.lane(1) % LAYER_ROWS) * STRIDE + 3 * term
+    let x = -STEEPEST * (thread.lane(0) % COSINES).to_f32() / (COSINES - 1).to_f32()
+    let near = (x + 0.2639191624) * (x + 0.0554149503) * 9.06777057
+    let far = (x + 0.5077319816) * (x + 0.2639191624) * 10.60332875
+    shades.write(shade.uvec2(thread.lane(0), thread.lane(1)), column[first] * near + column[first + 1] * (1.0 - near - far) + column[first + 2] * far)
 }
 
 @derive(Copy)
@@ -79,22 +87,21 @@ priv fn body_light(
     horizon: simd<f32, 2>,
     sunlight: simd<f32, 4>,
     diffuse: simd<f32, 4>,
-    column: [simd<f32, 4>],
+    shades: shade.Texture,
+    sharp: shade.Sampler,
     index: simd<f32, 4>,
 ) -> simd<f32, 4> {
     let row = depth_row(depth, index)
-    let first = row.first
-    let t = row.fraction
+    let layer = row.first / (LAYER_ROWS * STRIDE)
     let cosine = -view_down.lane(1)
-    let x = cosine.max(0.32).log2()
-    let near = (x + 0.2639191624) * (x + 0.0554149503) * 9.06777057
-    let far = (x + 0.5077319816) * (x + 0.2639191624) * 10.60332875
-    let weights = shade.vec3(near, 1.0 - near - far, far)
+    let across = (layer % LAYERS_ACROSS * TERMS * COSINES).to_f32() + 0.5 + (cosine.log2() * (-1.0 / STEEPEST)).clamp(0.0, 1.0) * (COSINES - 1).to_f32()
+    let at = shade.vec2(across, (layer / LAYERS_ACROSS * LAYER_ROWS + row.first % (LAYER_ROWS * STRIDE) / STRIDE).to_f32() + 0.5 + row.fraction) / SHADES_SIDE.to_f32()
+    let next = shade.vec2(COSINES.to_f32() / SHADES_SIDE.to_f32(), 0.0)
     let along = shade.dot2(horizon, shade.xz(view_down))
     let twice = 2.0 * along * along + cosine * cosine - 1.0
-    let beam = sample_angle(column, first, t, weights) + sample_angle(column, first + 3, t, weights) * along + sample_angle(column, first + 6, t, weights) * twice
-    let sky = sample_angle(column, first + 9, t, weights)
-    let up = fourth(sample_angle(column, first + 12, t, weights))
+    let beam = shades.sample_level(sharp, at, 0.0) + shades.sample_level(sharp, at + next, 0.0) * along + shades.sample_level(sharp, at + next * 2.0, 0.0) * twice
+    let sky = shades.sample_level(sharp, at + next * 3.0, 0.0)
+    let up = fourth(shades.sample_level(sharp, at + next * 4.0, 0.0))
     let skylight = aion.core.shaders.water.bands(diffuse)
     aion.core.shaders.water.linear_color(beam * sunlight + sky * skylight + up * radiance) * (ETA * ETA)
 }
