@@ -1,0 +1,133 @@
+namespace aion.core.engine.water
+
+priv const PULL: f64 = aion.core.shaders.water.GRAVITY.to_f64()
+priv const TAU: f64 = 6.283185307179586
+priv const CAPILLARY: f64 = 0.07174 / aion.core.shaders.water.DENSITY.to_f64()
+pub const FINE: f64 = TAU / 0.125
+pub const BAND_RATIO: f64 = 2.616119339
+
+@derive(Copy)
+pub struct Wind {
+    priv fetch: f64
+    priv peak: f64
+    priv depth: f64
+    priv alpha: f64
+    priv friction: f64
+    priv tail: f64 = 1.0
+}
+
+priv fn Wind.sea(speed: f64, fetch: f64, depth: f64) -> Wind {
+    let u = speed.clamp(0.001, 35.0)
+    let peak = 22.0 * aion.core.libm.cbrt(PULL * PULL / (u * fetch))
+    let alpha = 0.076 * aion.core.libm.pow(u * u / (PULL * fetch), 0.22)
+    let exposed = 1.0 - aion.core.libm.exp(-fetch / 10.0)
+    let friction = exposed * u * (0.0001 * (8.058 + u * (0.967 - 0.016 * u))).sqrt()
+    Wind { fetch, peak, depth, alpha, friction }
+}
+
+pub fn Wind.new(speed: f64, fetch: f64, depth: f64) -> Wind {
+    let w = Wind.sea(speed, fetch, depth)
+    let open = Wind.sea(speed, 25000.0, 80.0)
+    let step = aion.core.libm.ln(900.0 * 1024.0 / TAU) / 128.0
+    let (long, short) = (0.0f64, 0.0f64)
+    for i in 0..128 {
+        let k = TAU / 1024.0 * aion.core.libm.exp((i.to_f64() + 0.5) * step)
+        let (a, b) = open.branches(k)
+        long += a * step
+        short += b * step
+    }
+    let u = speed.clamp(1.0, 14.0)
+    let total = (0.003 + 0.00512 * u / 0.98) * speed.min(1.0)
+    w.tail = if short > 0.0 { ((total - long) / short).clamp(0.0, 1.0) } else { 0.0 }
+    w
+}
+
+pub fn Wind.frequency(w: Wind, k: f64) -> f64 {
+    ((PULL + CAPILLARY * k * k) * k * aion.core.libm.tanh(k * w.depth)).sqrt()
+}
+
+priv fn Wind.saturation(w: Wind, k: f64) -> f64 {
+    let l = aion.core.libm.ln(k.min(500.0))
+    let p = -3.3179 + l * (-2.2193 + l * (1.3888 + l * (-0.36789 + l * (0.041084 - l * 0.0016356))))
+    let q = 0.023808 + l * (-0.75202 + l * (-0.13020 + l * (0.15739 + l * (-0.026997 + l * 0.0014013))))
+    if k > 500.0 {
+        let t = 500.0 / k
+        p = t * p + (1.0 - t) * aion.core.libm.ln(0.002)
+        q = t * q + (1.0 - t) * aion.core.libm.ln(3.0)
+    }
+    let speed = (PULL / k + CAPILLARY * k).sqrt()
+    aion.core.libm.exp(p) * aion.core.libm.pow((w.friction / speed).min(3.0), aion.core.libm.exp(q))
+}
+
+priv fn Wind.branches(w: Wind, k: f64) -> (f64, f64) {
+    let start = (2.0 * w.peak * w.peak / PULL).clamp(1.0, FINE * 0.25)
+    if k >= 4.0 * start { return (0.0, w.saturation(k)) }
+    let omega = (PULL * k * aion.core.libm.tanh(k * w.depth)).sqrt()
+    let p = (omega / w.peak - 1.0) / (if omega < w.peak { 0.07 } else { 0.09 })
+    let ratio = w.peak / omega
+    let gravity = 0.5 * w.alpha * aion.core.libm.exp(-1.25 * ratio * ratio * ratio * ratio) * aion.core.libm.pow(3.3, aion.core.libm.exp(-0.5 * p * p))
+    if k <= start { return (gravity, 0.0) }
+    let x = aion.core.libm.ln(k / start) / aion.core.libm.ln(4.0)
+    let gain = x * x * (3.0 - 2.0 * x)
+    (gravity * (1.0 - gain), w.saturation(k) * gain)
+}
+
+pub fn Wind.energy(w: Wind, k: f64) -> f64 {
+    let (a, b) = w.branches(k)
+    let omega = w.frequency(k)
+    let speed = omega / k
+    let stress = w.friction / speed
+    let onset = (w.friction / 0.145).min(1.0)
+    let group = 0.5 * speed * (PULL + 3.0 * CAPILLARY * k * k) / (PULL + CAPILLARY * k * k)
+    let growth = 32.0 * 0.0012 * omega * stress * stress * onset * onset * onset
+    let supplied = 1.0 - aion.core.libm.exp(-growth * w.fetch / group)
+    a + w.tail * b * supplied
+}
+
+pub fn Wind.detail(w: Wind) -> [f32; 4] {
+    let powers = [0.0f32; 4]
+    let step = aion.core.libm.ln(BAND_RATIO) / 16.0
+    for i in 0..48 {
+        let k = FINE * aion.core.libm.exp((i.to_f64() + 0.5) * step)
+        powers[i / 16] += (w.energy(k) * step).to_f32()
+    }
+    powers
+}
+
+pub fn resolved(length: f64, cell: f64, joined: bool) -> f64 {
+    let cells = length / (if joined { 2.0 * cell } else { cell })
+    let weight = ((cells - 3.0) * 0.5).clamp(0.0, 1.0)
+    weight * weight * (3.0 - 2.0 * weight)
+}
+
+priv fn cycle_part(v: f64) -> f64 { v - v.floor() }
+
+pub fn Wind.train(w: Wind, count: u64, shortest: f64, cell: f64, mut waves: Vec<[f32; 4]>) -> f32 {
+    let step = aion.core.libm.ln(1024.0 / shortest) / 512.0
+    let sum = 0.0f64
+    let cdf = Vec.with_capacity<f64>(512)
+    for i in 0..512 {
+        let k = TAU / 1024.0 * aion.core.libm.exp((i.to_f64() + 0.5) * step)
+        let owned = if cell == 0.0 { 1.0 } else { resolved(TAU / k, cell, cell > 0.5) }
+        sum += w.energy(k) * owned * step / (k * k)
+        cdf.push(sum)
+    }
+    if sum == 0.0 { return 0.0 }
+    let bin = 0u64
+    for i in 0..count {
+        let u = (i.to_f64() + 0.5) * sum / count.to_f64()
+        while bin < 511 && u > cdf[bin] { bin += 1 }
+        let before: f64 = if bin == 0 { 0.0 } else { cdf[bin - 1] }
+        let k = TAU / 1024.0 * aion.core.libm.exp(step * (bin.to_f64() + (u - before) / (cdf[bin] - before)))
+        let a = std.f64.PI * (cycle_part(0.5 + i.to_f64() * 0.6180339887498949) - 0.5)
+        let (left, right) = (-0.5 * std.f64.PI, 0.5 * std.f64.PI)
+        for _ in 0..16 {
+            let t = 0.5 * (left + right)
+            if t + 0.5 * aion.core.libm.sin(2.0 * t) < a { left = t } else { right = t }
+        }
+        let (s, c) = aion.core.libm.sin_cos(0.5 * (left + right))
+        let phase = TAU * cycle_part((i + 1).to_f64() * (i + 1).to_f64() * 0.7548776662466927)
+        waves.push([(k * s).to_f32(), (k * c).to_f32(), phase.to_f32(), w.frequency(k).to_f32()])
+    }
+    (2.0 * sum / count.to_f64()).sqrt().to_f32()
+}

@@ -1,7 +1,7 @@
 namespace aion.graphics.spectrum
 
 @derive(Copy, shade.Slot)
-pub enum Bindings { SourceRows, Destination, Control, Prior, Squares, Slopes, Spread, White }
+pub enum Bindings { SourceRows, Destination, Control, Prior, Squares, Slopes, Spread, White, History, Coarse, Second }
 
 @repr(C) @derive(Copy)
 pub struct Control { pub phase: simd<f32, 4> }
@@ -17,57 +17,26 @@ priv fn spin(v: simd<f32, 4>, angle: f32) -> simd<f32, 4> {
     v * angle.cos() + quarter(v) * angle.sin()
 }
 
-pub fn phases_kernel(source_rows: [simd<f32, 4>], mut destination: [simd<f32, 4>], control: Control, thread: simd<u32, 4>) {
-    let x = thread.lane(0)
-    let field = thread.lane(1) / 64
-    let z = thread.lane(1) % 64
-    let first = field * control.phase.lane(1).to_u32()
-    let span = source_rows[first + z]
-    let low = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    let positive = low
-    let negative = low
-    for i in 0u32..span.lane(1).to_u32() {
-        let at = first + span.lane(0).to_u32() + 2 * i
-        let m = source_rows[at]
-        let k = source_rows[at + 1]
-        let angle = m.lane(1) + m.lane(2) * control.phase.lane(0) + m.lane(3) * x.to_f32()
-        let c = m.lane(0) * angle.cos()
-        let s = m.lane(0) * angle.sin()
-        let value = shade.vec4(c * k.lane(0), s * k.lane(0), -s * k.lane(1), c * k.lane(1))
-        if k.lane(2) == 0.0 { low = low + value }
-        else if k.lane(2) == 1.0 { positive = positive + value }
-        else { negative = negative + value }
-    }
-    let sum = positive + negative
-    let difference = quarter(positive - negative)
-    let up = (sum + difference) * HALF_DIAGONAL
-    let down = (difference - sum) * HALF_DIAGONAL
-    let at = field * 262144 + x + 4096 * z
-    destination[at] = low + sum
-    destination[at + 512] = low + up
-    destination[at + 1024] = low + difference
-    destination[at + 1536] = low + down
-    destination[at + 2048] = low - sum
-    destination[at + 2560] = low - up
-    destination[at + 3072] = low - difference
-    destination[at + 3584] = low - down
+priv struct Eight {
+    priv a: simd<f32, 4>
+    priv b: simd<f32, 4>
+    priv c: simd<f32, 4>
+    priv d: simd<f32, 4>
+    priv e: simd<f32, 4>
+    priv f: simd<f32, 4>
+    priv g: simd<f32, 4>
+    priv h: simd<f32, 4>
 }
 
-pub fn rows_kernel(source_rows: [simd<f32, 4>], mut destination: [simd<f32, 4>], control: Control, thread: simd<u32, 4>) {
-    let x = thread.lane(0)
-    let field = thread.lane(1) / 64
-    let y = thread.lane(1) % 64
-    let j = y % control.phase.lane(0).to_u32()
-    let start = field * 262144 + x + y * 512
-    let theta = TURN * j.to_f32() / (8.0 * control.phase.lane(0).to_u32().to_f32())
-    let a = source_rows[start]
-    let b = spin(source_rows[start + 32768], theta)
-    let c = spin(source_rows[start + 65536], theta * 2.0)
-    let d = spin(source_rows[start + 98304], theta * 3.0)
-    let e = spin(source_rows[start + 131072], theta * 4.0)
-    let f = spin(source_rows[start + 163840], theta * 5.0)
-    let g = spin(source_rows[start + 196608], theta * 6.0)
-    let h = spin(source_rows[start + 229376], theta * 7.0)
+priv fn butterfly(v: Eight, theta: f32) -> Eight {
+    let a = v.a
+    let b = spin(v.b, theta * 1.0)
+    let c = spin(v.c, theta * 2.0)
+    let d = spin(v.d, theta * 3.0)
+    let e = spin(v.e, theta * 4.0)
+    let f = spin(v.f, theta * 5.0)
+    let g = spin(v.g, theta * 6.0)
+    let h = spin(v.h, theta * 7.0)
     let even0 = (a + e) + (c + g)
     let even1 = (a - e) + quarter(c - g)
     let even2 = (a + e) - (c + g)
@@ -78,37 +47,135 @@ pub fn rows_kernel(source_rows: [simd<f32, 4>], mut destination: [simd<f32, 4>],
     let odd1 = (p + quarter(p)) * HALF_DIAGONAL
     let odd2 = quarter((b + f) - (d + h))
     let odd3 = (quarter(q) - q) * HALF_DIAGONAL
-    let at = field * 262144 + x + ((y - j) * 8 + j) * 512
-    let step = 512 * control.phase.lane(0).to_u32()
-    destination[at] = even0 + odd0
-    destination[at + step] = even1 + odd1
-    destination[at + 2 * step] = even2 + odd2
-    destination[at + 3 * step] = even3 + odd3
-    destination[at + 4 * step] = even0 - odd0
-    destination[at + 5 * step] = even1 - odd1
-    destination[at + 6 * step] = even2 - odd2
-    destination[at + 7 * step] = even3 - odd3
+    Eight {
+        a: even0 + odd0
+        b: even1 + odd1
+        c: even2 + odd2
+        d: even3 + odd3
+        e: even0 - odd0
+        f: even1 - odd1
+        g: even2 - odd2
+        h: even3 - odd3
+    }
 }
 
+pub fn spectrum_kernel(source_rows: [simd<f32, 4>], mut destination: [f32], control: Control, thread: simd<u32, 4>, white: Whitecaps, mut history: [f32], mut slopes: shade.Canvas, mut spread: shade.Canvas) {
+    let x = thread.lane(0)
+    let field = thread.lane(1) / 32
+    let y = thread.lane(1) % 32
+    let column = (x % 4) * 256
+    let first = field * control.phase.lane(1).to_u32()
+    for part in 0u32..2 {
+        let z = y + 32 * part
+        let span = source_rows[first + z]
+        let low = shade.vec4(0.0, 0.0, 0.0, 0.0)
+        let positive = low
+        let negative = low
+        for i in 0u32..span.lane(1).to_u32() {
+            let at = first + span.lane(0).to_u32() + 2 * i
+            let m = source_rows[at]
+            let k = source_rows[at + 1]
+            let angle = m.lane(1) + m.lane(2) * control.phase.lane(0) + m.lane(3) * x.to_f32()
+            let c = m.lane(0) * angle.cos()
+            let s = m.lane(0) * angle.sin()
+            let value = shade.vec4(c * k.lane(0), s * k.lane(0), -s * k.lane(1), c * k.lane(1))
+            if k.lane(2) == 0.0 { low = low + value }
+            else if k.lane(2) == 1.0 { positive = positive + value }
+            else { negative = negative + value }
+        }
+        let sum = positive + negative
+        let difference = quarter(positive - negative)
+        let at = column + z * 4
+        shade.group_store(at, low + sum)
+        shade.group_store(at + 1, low + difference)
+        shade.group_store(at + 2, low - sum)
+        shade.group_store(at + 3, low - difference)
+    }
+    shade.barrier()
+    let read = column + y
+    let j = y % 4
+    let mid = butterfly(Eight {
+        a: shade.group_read(read)
+        b: shade.group_read(read + 32)
+        c: shade.group_read(read + 64)
+        d: shade.group_read(read + 96)
+        e: shade.group_read(read + 128)
+        f: shade.group_read(read + 160)
+        g: shade.group_read(read + 192)
+        h: shade.group_read(read + 224)
+    }, TURN * j.to_f32() / 32.0)
+    shade.barrier()
+    let write = column + (y - j) * 8 + j
+    shade.group_store(write, mid.a)
+    shade.group_store(write + 4, mid.b)
+    shade.group_store(write + 8, mid.c)
+    shade.group_store(write + 12, mid.d)
+    shade.group_store(write + 16, mid.e)
+    shade.group_store(write + 20, mid.f)
+    shade.group_store(write + 24, mid.g)
+    shade.group_store(write + 28, mid.h)
+    shade.barrier()
+    let out = butterfly(Eight {
+        a: shade.group_read(read)
+        b: shade.group_read(read + 32)
+        c: shade.group_read(read + 64)
+        d: shade.group_read(read + 96)
+        e: shade.group_read(read + 128)
+        f: shade.group_read(read + 160)
+        g: shade.group_read(read + 192)
+        h: shade.group_read(read + 224)
+    }, TURN * y.to_f32() / 256.0)
+    let single = control.phase.lane(2) == 1.0
+    publish(x, y + 0, field, out.a, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 32, field, out.b, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 64, field, out.c, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 96, field, out.d, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 128, field, out.e, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 160, field, out.f, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 192, field, out.g, single, white, mut destination, mut history, mut slopes, mut spread)
+    publish(x, y + 224, field, out.h, single, white, mut destination, mut history, mut slopes, mut spread)
+}
+
+priv fn publish(x: u32, z: u32, field: u32, v: simd<f32, 4>, single: bool, white: Whitecaps, mut destination: [f32], mut history: [f32], mut slopes: shade.Canvas, mut spread: shade.Canvas) {
+    let i = field * 65536 + x + 256 * z
+    let base = field * 196608 + i
+    destination[base] = v.lane(0)
+    if single {
+        let caps = whitecap(shade.uvec4(x, z, 0, 0), v.lane(3), white, mut history)
+        let at = shade.uvec2(x, z)
+        slopes.write(at, shade.with_w(shade.xyz(v), caps.lane(0)))
+        spread.write(at, shade.with_w(shade.xyz(moments(v)), caps.lane(1)))
+    } else {
+        let j = base + 65536
+        destination[j] = v.lane(1)
+        destination[j + 65536] = v.lane(2)
+        destination[j + 131072] = v.lane(3)
+    }
+}
+
+priv fn stored(source_rows: [f32], index: u32, field: u32) -> simd<f32, 4> {
+    let j = index + field * 196608
+    shade.vec4(source_rows[j], source_rows[j + 65536], source_rows[j + 131072], source_rows[j + 196608])
+}
 
 priv fn moments(v: simd<f32, 4>) -> simd<f32, 4> {
-    let along = v.lane(1) * 0.434965534 + v.lane(2) * 0.900447102
-    let across = v.lane(1) * 0.900447102 - v.lane(2) * 0.434965534
+    let along = v.lane(1)
+    let across = v.lane(2)
     shade.vec4(along * along, along * across, across * across, 0.0)
 }
 
-pub fn slopes_kernel(thread: simd<u32, 4>, source_rows: [simd<f32, 4>], control: Control, white: Whitecaps, mut destination: [f32], mut slopes: shade.Canvas, mut spread: shade.Canvas) {
+pub fn atlas_kernel(thread: simd<u32, 4>, source_rows: [f32], control: Control, white: Whitecaps, mut destination: [f32], mut slopes: shade.Canvas, mut spread: shade.Canvas) {
     let x = thread.lane(0)
     let z = thread.lane(1)
     let step = control.phase.lane(0).to_u32()
     let field = control.phase.lane(1).to_u32()
-    let side = 512 / step
-    let first = field * 262144 + (x + 512 * z) * step
-    let sum = source_rows[first]
+    let side = 256 / step
+    let first = field * 65536 + (x + 256 * z) * step
+    let sum = stored(source_rows, first, field)
     let square = moments(sum)
     let caps = whitecap(shade.uvec4(x * step, z * step, 0, 0), sum.lane(3), white, mut destination)
     for k in 1u32..step * step {
-        let v = source_rows[first + k % step + 512 * (k / step)]
+        let v = stored(source_rows, first + k % step + 256 * (k / step), field)
         sum += v
         square += moments(v)
         caps += whitecap(shade.uvec4(x * step + k % step, z * step + k / step, 0, 0), v.lane(3), white, mut destination)
@@ -125,15 +192,28 @@ pub fn lower_kernel(
     squares: shade.Texture,
     mut slopes: shade.Canvas,
     mut spread: shade.Canvas,
+    mut coarse: shade.Canvas,
+    mut second: shade.Canvas,
 ) {
-    let at = shade.uvec2(thread.lane(0), thread.lane(1))
-    let mean = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    let square = mean
-    for k in 0u32..4 {
-        let p = shade.uvec2(thread.lane(0) * 2 + k % 2, thread.lane(1) * 2 + k / 2)
-        mean += prior.read(p)
-        square += squares.read(p)
+    let x = thread.lane(0)
+    let z = thread.lane(1)
+    let sum = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let total = sum
+    for part in 0u32..4 {
+        let a = x * 2 + part % 2
+        let b = z * 2 + part / 2
+        let mean = shade.vec4(0.0, 0.0, 0.0, 0.0)
+        let square = mean
+        for k in 0u32..4 {
+            let p = shade.uvec2(a * 2 + k % 2, b * 2 + k / 2)
+            mean += prior.read(p)
+            square += squares.read(p)
+        }
+        slopes.write(shade.uvec2(a, b), mean * 0.25)
+        spread.write(shade.uvec2(a, b), square * 0.25)
+        sum += mean
+        total += square
     }
-    slopes.write(at, mean * 0.25)
-    spread.write(at, square * 0.25)
+    coarse.write(shade.uvec2(x, z), sum * 0.0625)
+    second.write(shade.uvec2(x, z), total * 0.0625)
 }
