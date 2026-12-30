@@ -4,7 +4,11 @@ priv const UNANSWERED: u64 = 8
 priv const ROUND: u64 = 60
 
 struct Gauge {
-    panel: Inspector
+    panel: aion.core.engine.inspect.Panel
+    inquiry: Option<Inquiry> = .None
+    latest: u32 = 0
+    tick: u64 = 0
+    sizes: Vec<u64> = []
     watch: Stamps = Stamps {}
     answer: aion.core.present.FeatureStatus
     line: aion.web.wasm.Ref
@@ -20,7 +24,7 @@ fn Page.attach_gauge<P>(p: Page<P>) -> Gauge needs { aion.core.engine.build.Dev,
     aion.core.engine.build.Dev.only()
     let line = keep(p.dom.element("p")?)
     let _ = p.dom.at(.Details).call(.append, [.Of(line)])?
-    let gauge = Gauge { answer: .Off, line, panel: Inspector.attach(p.dom)? }
+    let gauge = Gauge { answer: .Off, line, panel: aion.core.engine.inspect.Panel.new() }
     p.renew_gauge(mut gauge)?
     gauge
 }
@@ -36,9 +40,10 @@ fn Page.renew_gauge<P>(p: Page<P>, mut gauge: Gauge) needs { aion.core.engine.bu
 
 fn Page.start_timer<P>(mut p: Page<P>, mut gauge: Gauge) needs { aion.core.engine.build.Dev, aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
     aion.core.engine.build.Dev.only()
+    gauge.panel.erase(mut p.frame.engine.ink)
     let watch = gauge.free.pop() ?? Stamps {}
     let sink = member(p.dom.at(.Game), "profile")?
-    watch.reporting = !sink.is_none() || gauge.panel.open && !gauge.panel.held
+    watch.reporting = !sink.is_none() || gauge.panel.open
     watch.sample = aion.web.profile.Frame { repeat: !sink.is_none() && sink.flag(.repeat)? }
     if watch.reporting {
         if !sink.is_none() { p.driver.request_redraw() }
@@ -46,8 +51,7 @@ fn Page.start_timer<P>(mut p: Page<P>, mut gauge: Gauge) needs { aion.core.engin
     } else { gauge.previous = .None }
     watch.enabled = gauge.waiting.len() < UNANSWERED
     watch.timed = gauge.answer is .On(_) && watch.enabled
-    watch.pick = if watch.enabled { gauge.panel.pick } else { .None }
-    watch.pixel = .None
+    watch.pick = .None
     watch.device = p.gpu.device
     watch.clock = p.dom.clock
     watch.submitted = .None
@@ -59,10 +63,14 @@ fn Page.stop_timer<P>(mut p: Page<P>, mut gauge: Gauge) needs { aion.core.engine
     aion.core.engine.build.Dev.only()
     let watch = std.mem.take(mut gauge.watch)
     if watch.submitted.is_some() {
-        if watch.pixel.is_some() { gauge.panel.pick = .None }
         gauge.serial += 1
         watch.sample.submission = gauge.serial
         watch.sample.tick = p.frame.tick
+        if watch.pick.is_some() && gauge.inquiry.take() is .Some(q) {
+            q.waiting = .Some(gauge.serial)
+            watch.sample.tick = q.frame.tick
+            gauge.inquiry = .Some(q)
+        }
         if watch.reporting {
             if gauge.previous is .Some(previous) { watch.sample.interval_ns = .Some((watch.started - previous) * 1000) }
             gauge.previous = .Some(watch.started)
@@ -72,7 +80,7 @@ fn Page.stop_timer<P>(mut p: Page<P>, mut gauge: Gauge) needs { aion.core.engine
             gauge.record(watch, p.dom)?
             gauge.free.push(watch)
         } else {
-            if watch.reporting { for part in watch.parts { watch.names.push(p.renderer.name(part)) } }
+            if watch.reporting { for part in watch.parts { watch.names.push((p.renderer.name(part), p.renderer.draw_pass(part))) } }
             let ready = if watch.bytes() > 0.0 {
                 watch.read.call(.mapAsync, [.Num(MAPPED), .Num(0.0), .Num(watch.bytes())])?
             } else { p.gpu.queue.call(.onSubmittedWorkDone, [])? }
@@ -82,16 +90,39 @@ fn Page.stop_timer<P>(mut p: Page<P>, mut gauge: Gauge) needs { aion.core.engine
     } else { gauge.free.push(watch) }
 }
 
-fn Page.read_timer<P>(mut p: Page<P>, serial: u32, ok: bool, mut gauge: Gauge) needs { aion.core.engine.build.Dev, aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+fn Page.read_timer<P: aion.core.engine.Player>(mut p: Page<P>, serial: u32, ok: bool, mut gauge: Gauge) needs { aion.core.engine.build.Dev, Drawing, Ears } fails { aion.web.wasm.Thrown } {
     aion.core.engine.build.Dev.only()
     if gauge.waiting.find_index({ watch => watch.sample.submission == serial }) is .Some(at) {
         let watch = gauge.waiting.remove(at) ?? Stamps {}
+        let bytes: Vec<u8> = []
         if ok {
-            if watch.bytes() > 0.0 { watch.collect()? }
+            if watch.bytes() > 0.0 { bytes = watch.collect()? }
             if !watch.timed && watch.submitted is .Some(sent) { watch.sample.queue_ns = .Some((p.dom.now()? - sent) * 1000) }
         }
-        gauge.panel.render(watch, p.dom)?
-        gauge.record(watch, p.dom)?
+        if watch.pick.is_some() {
+            if gauge.inquiry.take() is .Some(q) {
+                if q.waiting == .Some(serial) {
+                    q.waiting = .None
+                    if q.reading == .Screen {
+                        for pass in watch.sample.passes {
+                            q.passes.push(aion.core.engine.inspect.Bar { name: pass.part.clone(), ns: pass.end_ns - pass.start_ns })
+                        }
+                    }
+                    if !ok { gauge.panel.lines = ["The GPU readback failed"] }
+                    if ok && q.next(mut gauge.panel, p.player, move bytes, watch.sample.gpu_ns)? { gauge.inquiry = .Some(q) }
+                    else {
+                        p.restore(move q.frame, gauge.panel.view)
+                        if !(q.reading is .Price(_)) { p.renew()? }
+                    }
+                    p.redraw()?
+                } else { gauge.inquiry = .Some(q) }
+            }
+        } else {
+            let time = gauge.panel.open && gauge.panel.tab == .Time && gauge.panel.lines.is_empty()
+            gauge.metrics(watch)
+            if time && !gauge.panel.lines.is_empty() { p.redraw()? }
+            gauge.record(watch, p.dom)?
+        }
         watch.parts.clear()
         watch.names.clear()
         gauge.free.push(watch)

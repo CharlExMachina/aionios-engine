@@ -1,5 +1,7 @@
 namespace aion.core.engine.water
 
+priv const QUANTA: f32 = 274877906944.0
+
 @derive(Copy)
 struct Grid {
     priv width: u64
@@ -24,6 +26,8 @@ pub struct Ring {
     priv grid: Grid
     priv cell: f32
     priv bed: Vec<f32>
+    priv area: f32
+    priv amounts: Vec<i32> = []
     priv now: State
     priv previous: State
     priv east: Axis
@@ -72,15 +76,83 @@ fn Ring.new(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
     }
     let filter = Filter.new(grid, cell, level, bed)
     Ring {
-        grid, cell, bed, previous: now.clone(), now, east: Axis.new(grid), north: Axis.new(grid), filter, active: false,
+        grid, cell, bed, area: QUANTA * cell * cell, previous: now.clone(), now, east: Axis.new(grid), north: Axis.new(grid), filter, active: false,
         summary: Summary.new(grid, cell, level, bottom), marks: Vec.filled(grid.height * 32, 0)
     }
 }
 
-fn Ring.start(mut r: Ring) {
+priv fn precision(bound: f64, stock: f64) -> f32 {
+    let scale = QUANTA
+    while bound * scale.to_f64() >= 1073741824.0 || stock * scale.to_f64() >= 4611686018427387904.0 { scale *= 0.5 }
+    scale
+}
+
+fn Ring.energy(r: Ring) -> (f64, f64, f64) {
+    let energy = 0.0f64
+    let reach = 0.0f64
+    let stock = 0.0f64
+    for y in 0..r.grid.height {
+        let row = r.grid.row(y)
+        for k in row..row + r.grid.width {
+            let floor = (r.bed[k] - r.summary.level).to_f64()
+            let surface = (r.now.surface[k] - r.summary.level).to_f64()
+            let dry = floor.max(0.0)
+            let u = r.now.u[k].to_f64()
+            let v = r.now.v[k].to_f64()
+            energy += (surface - dry) * (surface + dry) + (surface - floor) * (u * u + v * v) / G.to_f64()
+            reach = reach.max(dry)
+            stock += surface - floor
+        }
+    }
+    (energy.max(0.0), reach, stock)
+}
+
+@inline
+fn Ring.count(r: Ring, height: f32) -> i64 { ((height - r.summary.level) * r.area).round().to_i64() }
+
+@inline
+fn Ring.elevation(r: Ring, amount: i32) -> f32 { r.summary.level + amount.to_f32() * (1.0 / r.area) }
+
+fn Ring.align_bed(mut r: Ring) {
+    let level = r.summary.level
+    for i in 0..r.bed.len() { r.bed[i] = level + ((r.bed[i] - level) * r.area).ceil() * (1.0 / r.area) }
+}
+
+fn Ring.claim(mut r: Ring) {
+    r.align_bed()
+    r.amounts = Vec.filled(r.bed.len(), 0)
+    let carry = 0.0f64
+    for y in 0..r.grid.height {
+        let row = r.grid.row(y)
+        for i in row..row + r.grid.width {
+            let height = r.now.surface[i].max(r.bed[i]) - r.summary.level
+            let wanted = height.to_f64() * r.area.to_f64() + carry
+            let amount = (wanted + 0.5).floor().to_i32()
+            carry = wanted - amount.to_f64()
+            r.amounts[i] = amount
+            r.now.surface[i] = r.elevation(amount)
+        }
+        r.grid.wrap(mut r.now.surface, row)
+    }
+}
+
+fn Ring.volume(r: Ring) -> i64 {
+    let sum = 0i64
+    for y in 0..r.grid.height {
+        let i = r.grid.row(y)
+        for k in i..i + r.grid.width { sum += r.amounts[k].to_i64() - r.count(r.bed[k]) }
+    }
+    sum
+}
+
+fn Ring.start(mut r: Ring, area: f32 = 0.0) {
+    if area == 0.0 {
+        let (energy, reach, stock) = r.energy()
+        r.area = precision(reach + energy.sqrt(), stock)
+    } else { r.area = area }
     let g = r.grid
     r.active = false
-    for y in 0..g.height { g.wrap(mut r.now.surface, g.row(y)) }
+    r.claim()
     for y in 0..g.height {
         let i = g.row(y)
         let j = g.row(y + 1)
@@ -101,7 +173,7 @@ fn Ring.start(mut r: Ring) {
             }
         }
         r.now.wrap_motion(g, i)
-        r.now.seal(g, y, mut r.marks)
+        r.now.seal(g, y, mut r.marks, r.amounts)
     }
     r.summary.digest = aion.core.replay.Digest.of(r.marks)
     r.refresh()
@@ -130,7 +202,7 @@ fn Ring.refresh(mut r: Ring) {
     r.previous = r.now.clone()
 }
 
-priv fn slopes(g: Grid, s: State, cell: f32, rest: f32, bed: [f32], mut east: [f32], mut north: [f32]) {
+priv fn slopes(g: Grid, s: State, cell: f32, bed: [f32], mut east: [f32], mut north: [f32]) {
     let surface = s.surface.view_of()
     for y in 0..g.height {
         let i = g.row(y)
@@ -144,10 +216,9 @@ priv fn slopes(g: Grid, s: State, cell: f32, rest: f32, bed: [f32], mut east: [f
             let top = bottom.max(four(bed, t))
             let dx = four(surface, k + 1).max(right) - level.max(right)
             let dy = four(surface, t).max(top) - level.max(top)
-            let steep_x = (dx.abs() > wide(0.125 * cell)) & (level.min(four(surface, k + 1)) <= wide(rest))
-            let steep_y = (dy.abs() > wide(0.125 * cell)) & (level.min(four(surface, t)) <= wide(rest))
-            put(mut east, k, std.simd.f32x4.select(steep_x, wide(0.0), dx))
-            put(mut north, k, std.simd.f32x4.select(steep_y, wide(0.0), dy))
+            let limit = wide(0.125 * cell)
+            put(mut east, k, std.simd.f32x4.select(dx.abs() > limit, wide(0.0), dx))
+            put(mut north, k, std.simd.f32x4.select(dy.abs() > limit, wide(0.0), dy))
         }
         if y < g.wall_rows { east[i + g.wall - 1] = 0.0 }
         g.wrap(mut east, i)
@@ -162,7 +233,7 @@ fn Ring.step(mut r: Ring, seconds: f32, manning: f32) {
 fn Ring.advance(mut r: Ring, seconds: f32, manning: f32, width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> ()) {
     if !r.active { return }
     let g = r.grid
-    slopes(g, r.now, r.cell, r.summary.level, r.bed, mut r.east.slope, mut r.north.slope)
+    slopes(g, r.now, r.cell, r.bed, mut r.east.slope, mut r.north.slope)
     r.filter.apply(g, mut r.east, -1.0)
     r.filter.apply(g, mut r.north, 1.0)
     let update = Step.new(seconds, r.cell, manning)
@@ -175,13 +246,13 @@ fn Ring.advance(mut r: Ring, seconds: f32, manning: f32, width: u64, bands: (Ste
     if fast && update.drain(g, r.now, mut r.previous, r.bed) {
         for row in rows {
             r.previous.wrap_motion(g, g.row(row.y))
-            r.previous.seal(g, row.y, mut r.marks)
+            r.previous.seal(g, row.y, mut r.marks, r.amounts)
         }
     }
     let clearing = r.previous.breaking
     r.previous.breaking = false
     for row in rows {
-        update.continuity(g, r.now, mut r.previous, r.bed, row.y, clearing, mut r.marks)
+        update.continuity(g, r.now, mut r.previous, r.bed, row.y, clearing, mut r.marks, mut r.amounts, r.area, r.summary.level)
     }
     r.rows = move rows
     r.summary.digest = aion.core.replay.Digest.of(r.marks)

@@ -2,7 +2,16 @@ namespace aion.core.engine.water
 
 fn Rings.checkpoint(s: Rings, mut out: buf<u8>) {
     let start = out.len()
+    s.active.pack(mut out)
+    s.scale.pack(mut out)
+    s.unit.pack(mut out)
+    s.energy.pack(mut out)
+    s.remainder.pack(mut out)
+    s.pending.pack(mut out)
     s.tick.pack(mut out)
+    s.rate.pack(mut out)
+    s.hz.pack(mut out)
+    s.phase.pack(mut out)
     for level in s.levels {
         for p in level {
             let g = p.ring.grid
@@ -10,15 +19,23 @@ fn Rings.checkpoint(s: Rings, mut out: buf<u8>) {
             p.footprint.y.pack(mut out)
             p.ring.now.breaking.pack(mut out)
             p.fast.pack(mut out)
-            let tmp = Vec.zeroed_u8(g.width * g.height * 4)
-            save_plane(g, p.ring.now.surface, mut tmp, mut out)
-            save_plane(g, p.ring.now.u, mut tmp, mut out)
-            save_plane(g, p.ring.now.v, mut tmp, mut out)
-            save_plane(g, p.ring.now.qx, mut tmp, mut out)
-            save_plane(g, p.ring.now.qy, mut tmp, mut out)
-            save_plane(g, p.ring.now.age, mut tmp, mut out)
-            save_plane(g, p.ring.now.viscosity, mut tmp, mut out)
-            if p.period > 1 { save_plane(g, p.ring.north.slope, mut tmp, mut out) }
+            let history = s.phase != 0
+            history.pack(mut out)
+            let window = p.cells.border()
+            let tmp = Vec.zeroed_u8((window.width + (window.width + 31) / 32) * window.height * 4)
+            save_plane(g, window, p.ring.now.surface, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.u, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.v, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.qx, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.qy, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.age, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.viscosity, mut tmp, mut out)
+            if p.period > 1 { save_plane(g, window, p.ring.north.slope, mut tmp, mut out) }
+            if history {
+                save_plane(g, window, p.prior.surface, mut tmp, mut out)
+                save_plane(g, window, p.prior.east, mut tmp, mut out)
+                save_plane(g, window, p.prior.north, mut tmp, mut out)
+            }
             let c = p.cells
             for y in c.y..c.y + c.height {
                 let i = g.row(y) + c.x
@@ -36,18 +53,28 @@ priv fn Patch.read_fields(mut p: Patch, bytes: [u8], mut cursor: bind.Reader) fa
     let breaking: bool = bind.Pack.unpack(bytes, mut cursor)?
     p.fast = bind.Pack.unpack(bytes, mut cursor)?
     let g = p.ring.grid
-    let size = g.width * g.height * (if p.period > 1 { 32u64 } else { 28u64 })
-    if bytes.len - cursor.at < size { fail std.Malformed { at: cursor.at } }
+    let history: bool = bind.Pack.unpack(bytes, mut cursor)?
+    let window = p.cells.border()
+    let plane = window.width * window.height * 4
+    let size = plane * (7 + (if p.period > 1 { 1u64 } else { 0u64 }) + (if history { 3u64 } else { 0u64 }))
     bind.enter_record(mut cursor, size)?
-    read_plane(g, mut p.ring.now.surface, bytes, mut cursor)?
-    read_plane(g, mut p.ring.now.u, bytes, mut cursor)?
-    read_plane(g, mut p.ring.now.v, bytes, mut cursor)?
-    read_plane(g, mut p.ring.now.qx, bytes, mut cursor)?
-    read_plane(g, mut p.ring.now.qy, bytes, mut cursor)?
-    read_plane(g, mut p.ring.now.age, bytes, mut cursor)?
-    read_plane(g, mut p.ring.now.viscosity, bytes, mut cursor)?
-    if p.period > 1 { read_plane(g, mut p.ring.north.slope, bytes, mut cursor)? }
+    read_plane(g, window, mut p.ring.now.surface, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.u, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.v, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.qx, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.qy, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.age, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.viscosity, bytes, mut cursor)?
+    if p.period > 1 { read_plane(g, window, mut p.ring.north.slope, bytes, mut cursor)? }
+    p.prior = History {}
+    if history {
+        p.prior = History { surface: g.field(), east: g.field(), north: g.field() }
+        read_plane(g, window, mut p.prior.surface, bytes, mut cursor)?
+        read_plane(g, window, mut p.prior.east, bytes, mut cursor)?
+        read_plane(g, window, mut p.prior.north, bytes, mut cursor)?
+    }
     bind.leave(mut cursor)
+    p.volume = Vec.filled(p.ring.bed.len(), 0)
     let c = p.cells
     for y in c.y..c.y + c.height {
         let i = g.row(y) + c.x
@@ -80,11 +107,35 @@ priv fn Patch.attach(mut p: Patch, mut parent: Patch, at: u64) fails { std.Malfo
     }
 }
 
-fn Rings.restore(mut s: Rings, bytes: [u8], mut cursor: bind.Reader) fails { std.Malformed } {
+fn Rings.restore(mut s: Rings, bytes: [u8], mut cursor: bind.Reader, deferred: bool = false) fails { std.Malformed } {
     let start = cursor.at
+    s.active = bind.Pack.unpack(bytes, mut cursor)?
+    s.scale = bind.Pack.unpack(bytes, mut cursor)?
+    s.unit = bind.Pack.unpack(bytes, mut cursor)?
+    s.energy = bind.Pack.unpack(bytes, mut cursor)?
+    s.remainder = bind.Pack.unpack(bytes, mut cursor)?
+    if !(s.scale > 0.0 && s.scale <= QUANTA) || s.scale.to_bits() & 0x007fffff != 0 ||
+        s.unit < 1 || (s.unit & (s.unit - 1)) != 0 || s.remainder < 0 || s.remainder >= s.unit ||
+        !s.energy.is_finite() || s.energy < 0.0 { fail std.Malformed { at: start } }
+    s.pending = bind.Pack.unpack(bytes, mut cursor)?
     s.tick = bind.Pack.unpack(bytes, mut cursor)?
+    let rate: u64 = bind.Pack.unpack(bytes, mut cursor)?
+    s.hz = bind.Pack.unpack(bytes, mut cursor)?
+    s.phase = bind.Pack.unpack(bytes, mut cursor)?
+    s.rate = rate
+    if rate == 0 || rate > 2000000 || rate % 30 != 0 || s.hz > 4294967295 || s.phase >= s.hz ||
+        s.phase % s.quantum() != 0 { fail std.Malformed { at: start } }
+    s.stage = 0
     for level in mut s.levels {
-        for p in mut level { p.read_fields(bytes, mut cursor)? }
+        for p in mut level {
+            p.rate = s.rate.to_f32()
+            p.area = s.scale * p.ring.cell * p.ring.cell
+            p.ring.area = p.area
+            p.ring.align_bed()
+            p.discharge = s.scale * p.ring.cell / p.rate
+            p.read_fields(bytes, mut cursor)?
+            if s.phase != 0 && p.prior.surface.is_empty() { fail std.Malformed { at: start } }
+        }
     }
     let digest = aion.core.replay.Digest.of(bytes[start..cursor.at])
     let saved: aion.core.replay.Digest = bind.Pack.unpack(bytes, mut cursor)?
@@ -105,4 +156,38 @@ fn Rings.restore(mut s: Rings, bytes: [u8], mut cursor: bind.Reader) fails { std
             p.seal()
         }
     }
+    if !deferred { s.boundaries() }
+}
+
+fn Rings.digest(s: Rings) -> aion.core.replay.Digest {
+    let bytes: buf<u8> = std.buf.new()
+    s.active.pack(mut bytes)
+    s.scale.pack(mut bytes)
+    s.unit.pack(mut bytes)
+    s.energy.pack(mut bytes)
+    s.remainder.pack(mut bytes)
+    s.pending.pack(mut bytes)
+    s.tick.pack(mut bytes)
+    s.rate.pack(mut bytes)
+    s.hz.pack(mut bytes)
+    s.phase.pack(mut bytes)
+    for level in s.levels {
+        for p in level {
+            p.footprint.x.pack(mut bytes)
+            p.footprint.y.pack(mut bytes)
+            p.ring.summary.digest.pack(mut bytes)
+        }
+    }
+    aion.core.replay.Digest.of(bytes.view_of())
+}
+
+fn Rings.cells(s: Rings) -> u64 {
+    let count = 0u64
+    for level in s.levels {
+        for p in level {
+            count += p.cells.width * p.cells.height
+            for h in p.holes { count -= h.width * h.height }
+        }
+    }
+    count
 }
