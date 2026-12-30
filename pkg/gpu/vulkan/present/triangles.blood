@@ -1,26 +1,62 @@
 namespace aion.gpu.vulkan
 
-fn Scene.indirect(scene: Scene, frame: aion.core.Frame) -> Vec<aion.core.engine.inspect.Triangles> needs { Live } {
+priv fn counted_triangles(mesh: u32, address: aion.gpu.vk.Address) -> aion.core.engine.inspect.Triangles needs { Live } {
+    let bytes: [u8; 8] = [0; 8]
+    aion.gpu.vk.Memory.get_bytes(mut bytes[0..], address, size(8))
+    aion.core.engine.inspect.Triangles.indirect(mesh, std.bytes.load_u32_le(bytes, 0).to_u64(), std.bytes.load_u32_le(bytes, 4).to_u64())
+}
+
+priv fn Scene.indirect(scene: Scene, mut gpu: Gpu, runner: Runner, frame: aion.core.Frame) -> Vec<aion.core.engine.inspect.Triangles> needs { Live } fails { Error } {
     let counts: Vec<aion.core.engine.inspect.Triangles> = []
     if scene.look.len_linear() == 0 { return counts }
     let look: view Look = scene.look.view_linear()[0]
+    let pending: Vec<(u64, u32, Stream)> = []
     for draw in frame.engine.draws {
         let brush: view Brush = look.brushes[look.fits.paint(draw)]
         let command = aion.core.engine.inspect.Command.of(draw.part, brush.told) ?? continue
         let strip = look.laid.strips[command.stream]
-        let at = command.word * 4
-        let address = if strip.room is .Some(room) {
-            let base = look.growing[room].at ?? continue
-            aion.gpu.vk.Address { raw: base.raw + at }
-        } else { look.live.room(strip.at + at, 8) }
-        let bytes: [u8; 8] = [0; 8]
-        aion.gpu.vk.Memory.get_bytes(mut bytes[0..], address, size(8))
-        counts.push(aion.core.engine.inspect.Triangles.indirect(command.mesh, std.bytes.load_u32_le(bytes, 0).to_u64(), std.bytes.load_u32_le(bytes, 4).to_u64()))
+        let at = strip.at + command.word * 4
+        let base: Option<aion.gpu.vk.Address> = if strip.room is .Some(room) { look.growing[room].at }
+            else if strip.live { .Some(look.live.at) } else { scene.stores[0].at }
+        if base is .Some(address) {
+            counts.push(counted_triangles(command.mesh, aion.gpu.vk.Address { raw: address.raw + at }))
+        } else {
+            let source = look.fed(scene.stores[0], command.stream.to_u32())
+            pending.push((counts.len(), command.mesh, Stream { at, ..source }))
+            counts.push(aion.core.engine.inspect.Triangles { count: .None })
+        }
+    }
+    if pending.is_empty() { return counts }
+    try {
+        let rows = gpu.readback(pending.len() * 8)?
+        defer rows.release(gpu)
+        let work = gpu.record(runner.raw)?
+        work.raw.pipeline_barrier(COMPUTING.with(FILL.stages), COPY.stages, aion.gpu.vk.DependencyFlags {}, [
+            aion.gpu.vk.MemoryBarrier { src_access_mask: aion.gpu.vk.AccessFlags.SHADER_WRITE.with(FILL.access), dst_access_mask: COPY.access }
+        ], [], [])
+        for i in 0..pending.len() {
+            let source = pending[i].2
+            work.raw.copy_buffer(source.buffer, rows.raw, [aion.gpu.vk.BufferCopy { src_offset: source.at, dst_offset: i * 8, size: 8 }])
+        }
+        work.settle(aion.gpu.vk.PipelineStageFlags.HOST, aion.gpu.vk.AccessFlags.HOST_READ)
+        runner.run(mut gpu, work.finish()?)?
+        for i in 0..pending.len() {
+            let (index, mesh, _) = pending[i]
+            counts[index] = counted_triangles(mesh, rows.room(i * 8, 8))
+        }
+    } catch {
+        aion.gpu.vk.Refused { command, status } => fail Error.refused(command, status)
+        _ => ?
     }
     counts
 }
 
-fn Stage.indirect(stage: Stage, frame: aion.core.Frame) -> Vec<aion.core.engine.inspect.Triangles> needs { Live } fails { aion.gpu.vk.Refused } {
-    if stage.scenes.is_empty() || stage.drawing && !stage.gpu.is_done(stage.runner.done)? { return [] }
-    stage.scenes.view_linear()[0].scene.indirect(frame)
+fn Offscreen.indirect(mut s: Offscreen, frame: aion.core.Frame) -> Vec<aion.core.engine.inspect.Triangles> needs { Live } fails { Error } {
+    s.scene.indirect(mut s.gpu, s.runner, frame)?
+}
+
+fn Stage.indirect(mut stage: Stage, frame: aion.core.Frame) -> Vec<aion.core.engine.inspect.Triangles> needs { Live } fails { Error } {
+    if stage.scenes.is_empty() { return [] }
+    if stage.drawing && !(stage.gpu.is_done(stage.runner.done) catch { problem => fail Error.refused(problem.command, problem.status) }) { return [] }
+    stage.scenes.view_linear()[0].scene.indirect(mut stage.gpu, stage.runner, frame)?
 }
