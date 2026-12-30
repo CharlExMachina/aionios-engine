@@ -1,0 +1,153 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+priv struct Discharge {
+    priv speed: f32
+    priv flow: f32
+}
+
+priv fn fraction(t: f32, exponent: f32) -> f32 {
+    let sum = t + 1.0
+    let difference = t - 1.0
+    let even = sum * sum + ((exponent * exponent - 1.0) / 3.0) * difference * difference
+    let odd = exponent * sum * difference
+    (even + odd) / (even - odd)
+}
+
+priv fn cube_root(x: f32) -> f32 {
+    let quarter = x.sqrt().sqrt()
+    let root = quarter.sqrt().sqrt()
+    quarter * root * fraction(root, 1.0 / 3.0)
+}
+
+priv fn profile(x: f32) -> f32 {
+    let half = x.sqrt()
+    let root = half.sqrt().sqrt().sqrt()
+    half / (root * fraction(root, 1.0 / 7.0))
+}
+
+priv fn wet_share(x: f32) -> f32 {
+    let half = x.sqrt()
+    let eighth = half.sqrt().sqrt()
+    let root = eighth.sqrt()
+    half * eighth * root * fraction(root, 1.0 / 5.0)
+}
+
+priv fn volume(x: f32) -> f32 { if x > 0.0 { x * profile(x) } else { 0.0 } }
+
+priv fn drag_factor(h: f32) -> f32 {
+    let y = seed(h)
+    for _ in 0..3 { y = y * (4.0 - h * y * y * y) * (1.0 / 3.0) }
+    y *= y
+    y * y
+}
+
+priv fn fan(a: f32, b: f32, invariant: f32, ratio: f32) -> f32 {
+    let sum = a + b
+    let (slope, edge) = if a > 7.0 * b {
+        let r = cube_root(b / sum)
+        let p = 1.0 - r
+        let slope = (3.0 * sum * p * p * p).sqrt()
+        (slope, slope * ((r + r - 1.0) / p))
+    } else {
+        let drop = (a - b).max(0.0)
+        let slope = drop / (sum + (sum * sum - (4.0 / 3.0) * drop * drop).sqrt()).sqrt()
+        (slope, (b - slope * slope / 12.0).sqrt() - 0.5 * slope)
+    }
+    let end = (edge + slope * invariant * ratio) / (1.0 + 3.0 * ratio * slope)
+    (0.5 * (edge + end)).max(0.0)
+}
+
+priv fn Step.resisted(p: Step, back: f32, depth: f32, ahead: f32, rise: f32, incoming: Discharge, face: Discharge, drive: f32, factor: f32) -> Discharge {
+    let k = p.ratio
+    let (speed, flow) = if depth <= (35.0 / 6.0) * drive * factor {
+        let force = (drive + (7.0 / 11.0) * rise / factor).max(drive * 0.5)
+        let unit = profile((7.0 / 3.0) * force)
+        let width = if depth < 0.7 * unit { wet_share(depth / (0.7 * unit)) } else { 0.5 + depth / ((7.0 / 3.0) * force * factor) }
+        let moved = volume(width - 1.0 + k * incoming.speed) - volume(width - 1.0)
+        (incoming.speed, 0.7 * unit * moved / k)
+    } else {
+        let dual = 0.5 * (depth + ahead)
+        let carried = face.speed + 0.5 * k * (incoming.flow + face.flow) * (incoming.speed - face.speed) / dual
+        let speed = (carried + k * G * (depth - ahead - rise)) / (1.0 + k * G * p.drag * face.speed * drag_factor(dual))
+        (speed, speed * (depth - 0.5 * (1.0 - k * speed) * (back - depth)))
+    }
+    let forward = speed.max(0.0)
+    Discharge { speed: forward, flow: flow.max(0.0).min(forward * depth) }
+}
+
+priv fn Step.advance(p: Step, back: f32, depth: f32, ahead: f32, rise: f32, incoming: Discharge, face: Discharge) -> Option<Discharge> {
+    let k = p.ratio
+    let u = incoming.speed
+    if depth <= ahead || depth <= p.dry || face.speed < 0.0 { return .None }
+    if depth - rise <= p.dry && (u <= 0.0 || u * u <= 2.0 * G * (rise - depth)) { return .None }
+    if ahead > p.dry && face.speed * face.speed < G * ahead { return .None }
+    let factor = 0.0f32
+    if p.drag > 0.0 {
+        let upper = drag_factor(back.max(p.dry))
+        factor = drag_factor(depth)
+        let drive = p.drag * u * u
+        if u > 0.0 && (depth <= (35.0 / 6.0) * drive * factor || face.speed < u && ahead > p.dry || back - depth <= 2.0 * drive * upper) {
+            if back < depth || u * u < G * back { return .None }
+            return .Some(p.resisted(back, depth, ahead, rise, incoming, face, drive, factor))
+        }
+    }
+    let incoming_wave = if u > 0.0 { (G * incoming.flow / u).sqrt() } else { 0.0 }
+    let wave = (G * depth).sqrt()
+    let invariant = if u > 0.0 { u + 2.0 * incoming_wave } else { u + 2.0 * wave }
+    if face.speed > 0.0 {
+        let c = (G * face.flow / face.speed).sqrt()
+        let local = face.speed + 2.0 * c
+        invariant = if u >= incoming_wave && u > 0.0 {
+            local + (k * (face.speed + c)).min(1.0) * (invariant - local)
+        } else { local }
+    }
+    invariant -= k * G * rise
+    let c = if u * u >= G * depth && incoming_wave > 0.0 { fan(G * back, G * depth, invariant, k) } else { wave.min(invariant / 3.0) }
+    let speed = (invariant - 2.0 * c).max(0.0)
+    speed /= 1.0 + k * G * p.drag * speed * factor
+    .Some(Discharge { speed, flow: speed * depth.min(c * c / G) })
+}
+
+@inline(never)
+fn Step.wet_front(p: Step, mask: u32, before: u64, left: u64, right: u64, after: u64,
+    surface: [f32], bed: [f32], speed: [f32], flow: [f32], velocity: simd<f32, 4>, discharge: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let velocities = std.simd.f32x4.to_array(velocity)
+    let flows = std.simd.f32x4.to_array(discharge)
+    let marked = mask
+    while marked != 0 {
+        let lane = marked.trailing_zeros().to_u64()
+        marked &= marked - 1
+        let i = left + lane
+        let j = right + lane
+        let h = surface[i] - bed[i]
+        let r = surface[j] - bed[j]
+        let (sign, previous, up) = if h > r { (1.0f32, before + lane, before + lane) } else { (-1.0f32, after + lane, j) }
+        let incoming = Discharge { speed: sign * speed[up], flow: sign * flow[up] }
+        let face = Discharge { speed: sign * speed[i], flow: sign * flow[i] }
+        let back = surface[previous] - bed[previous]
+        let rise = sign * (bed[j] - bed[i])
+        let depth = h.max(r)
+        let ahead = h.min(r)
+        let share = 1.0f32
+        if p.drag > 0.0 && rise != 0.0 {
+            let head = (incoming.speed * incoming.speed).min(2.0 * G * back)
+            let loss = p.drag * head * drag_factor(back.max(p.dry))
+            share = 2.0 * loss / rise.abs() - 1.0
+            if share <= 0.0 { continue }
+        }
+        if p.advance(back, depth, ahead, rise, incoming, face) is .Some(next) {
+            if share >= 1.0 {
+                velocities[lane] = sign * next.speed
+                flows[lane] = sign * next.flow
+            } else {
+                let speed = (1.0 - share) * velocities[lane] * sign + share * next.speed
+                let column = if next.speed > 0.0 { next.flow / next.speed } else { 0.0 }
+                let wet = if speed > 0.0 { (1.0 - share) * depth + share * column } else { ahead }
+                velocities[lane] = sign * speed
+                flows[lane] = sign * speed * wet
+            }
+        }
+    }
+    (std.simd.f32x4.from_array(velocities), std.simd.f32x4.from_array(flows))
+}
