@@ -64,15 +64,59 @@ priv fn grid_position(head: str) -> Option<str> {
     .Some(field.before[at + 1..].clone())
 }
 
-priv fn Program.probes(p: Program, order: Vec<u64>, mut lines: Vec<str>) -> str {
+priv fn mark(mut labels: Vec<str>, first: u64, pointer: str, label: str) -> str {
+    let n = labels.len()
+    labels.push(label.clone())
+    let mask = 1u32 << (n % 32).to_u32()
+    "atomic_fetch_or_explicit($pointer + ${first + n / 32}, ${mask}u, memory_order_relaxed);"
+}
+
+priv fn fields(lines: [str], r: Routine, first: u64, mut labels: Vec<str>) -> str {
+    let .Some(start) = lines.find_index({ line => line == "struct ${r.result} {" }) else { return "" }
+    let body = ""
+    for line in lines[start + 1..] {
+        if line == "};" { break }
+        let .Ok(field) = try line.trim().split_once(" ") else { continue }
+        let member = field.after.split(";")[0].split(" ")[0]
+        if member.contains("[") { continue }
+        let condition = nonzero(lines, field.before, "answer_.$member")
+        let count = mark(mut labels, first, "seen_", "${r.name}.$member nonzero")
+        body.push("    if ($condition) $count\n")
+    }
+    body
+}
+
+priv fn count_paths(r: Routine, mut body: Vec<str>, first: u64, mut labels: Vec<str>) {
+    let returns = 0u64
+    for line in body { if line.trim().starts_with("return ") { returns += 1 } }
+    let at = ""
+    for i in 0..body.len() {
+        let line = body[i].trim()
+        if (try line.strip_prefix("#line ")) is .Ok(location) { at = location.split(" ")[0].clone(); continue }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let kind = if line.contains(".sample(") || line.contains(".read(") { "texture" }
+        else if returns > 1 && line.starts_with("return ") { "return" }
+        else { continue }
+        if at.is_empty() { at = "${r.open + i + 2}" }
+        let count = mark(mut labels, first, "replay_pixel", "${r.name} $kind line $at")
+        body[i] = "    $count\n${body[i]}"
+        at = ""
+    }
+}
+
+priv fn Program.probes(p: Program, order: Vec<u64>, mut lines: Vec<str>, first: u64, mut labels: Vec<str>) -> str {
     let reached = p.reachable()
     let copies: Vec<u64> = []
     let helpers = ""
     for k in 0..p.routines.len() {
         if !reached.contains(k) { continue }
         let r = p.routines[k]
-        if !r.calls.any({ j => order.contains(j) || copies.contains(j) }) { continue }
+        let involved = r.calls.any({ j => order.contains(j) || copies.contains(j) })
+        if !involved && !order.contains(k) && k != p.entry { continue }
         let body = p.lines[r.open + 1..r.end].to_vec()
+        let before = labels.len()
+        count_paths(r, mut body, first, mut labels)
+        if !involved && labels.len() == before { continue }
         for j in r.calls {
             let called = p.routines[j]
             let target = order.find_index({ n => n == j })
@@ -95,7 +139,7 @@ priv fn Program.probes(p: Program, order: Vec<u64>, mut lines: Vec<str>) -> str 
     helpers
 }
 
-priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primitives: u64) -> str {
+priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primitives: u64, mut labels: Vec<str>) -> str {
     let lines = p.lines.clone()
     let entry = p.routines[p.entry]
     let order = p.order()
@@ -109,9 +153,11 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primiti
         let condition = nonzero(lines, r.result, "answer_")
         watchers.push("static ${r.result} $watcher(${r.result} answer_, device atomic_uint* seen_) {\n")
         watchers.push("    atomic_fetch_or_explicit(seen_ + ${1 + i / 32}, ${mask}u, memory_order_relaxed);\n")
+        watchers.push(fields(lines, r, 1 + words * 2, mut labels))
         watchers.push("    if ($condition) atomic_fetch_or_explicit(seen_ + ${1 + words + i / 32}, ${mask}u, memory_order_relaxed);\n    return answer_;\n}\n")
     }
-    watchers.push(p.probes(order, mut lines))
+    watchers.push(p.probes(order, mut lines, 1 + words * 2, mut labels))
+    let stride = 1 + 2 * words + (labels.len() + 31) / 32
     let kernel = lines[entry.head].starts_with("kernel ")
     let position = if kernel { grid_position(lines[entry.head]) } else { p.at_pixel() }
     let xy = position ?? "replay_position"
@@ -127,10 +173,10 @@ priv fn Program.observed(p: Program, slot: u64, width: u32, height: u32, primiti
         lines[entry.head] = "$watchers[[early_fragment_tests]] ${lines[entry.head]}$bindings"
     }
     lines[entry.open].push("\n    uint2 replay_xy = uint2($xy.xy);\n    uint replay_at = replay_xy.y * ${width}u + replay_xy.x;")
-    lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + min(replay_at, ${width * height}u) * ${2 * words + 1}u;")
+    lines[entry.open].push("\n    device atomic_uint* replay_pixel = replay_pixels + min(replay_at, ${width * height}u) * ${stride}u;")
     lines[entry.open].push("\n    atomic_fetch_add_explicit(replay_pixel, 1u, memory_order_relaxed);")
     if primitives > 0 {
-        let after = (width.to_u64() * height.to_u64() + 1) * (2 * words + 1)
+        let after = (width.to_u64() * height.to_u64() + 1) * stride
         lines[entry.open].push("\n    if (replay_face < ${primitives}u) atomic_fetch_or_explicit(replay_pixels + ${after}u + replay_face / 32u, 1u << (replay_face % 32u), memory_order_relaxed);")
     }
     std.text.join(lines, "\n")
@@ -144,11 +190,13 @@ priv fn count_hits(mut totals: Vec<u64>, value: u32, first: u64) {
     }
 }
 
-priv fn counted(bytes: [u8], count: u64, n: u64) -> aion.system.profile.ShaderPixels {
+priv fn counted(bytes: [u8], count: u64, n: u64, labels: Vec<str>) -> aion.system.profile.ShaderPixels {
     let words = (n + 31) / 32
+    let extra = (labels.len() + 31) / 32
+    let hits: Vec<u64> = Vec.filled(labels.len(), 0)
     let c = aion.system.profile.ShaderPixels { ran: Vec.filled(n, 0), nonzero: Vec.filled(n, 0) }
     for i in 0..count {
-        let at = i * (1 + words * 2) * 4
+        let at = i * (1 + words * 2 + extra) * 4
         let fragments = std.bytes.load_u32_le(bytes, at)
         if fragments == 0 { continue }
         c.covered += 1
@@ -158,7 +206,11 @@ priv fn counted(bytes: [u8], count: u64, n: u64) -> aion.system.profile.ShaderPi
             count_hits(mut c.ran, std.bytes.load_u32_le(bytes, at + 4 * (1 + j)), j * 32)
             count_hits(mut c.nonzero, std.bytes.load_u32_le(bytes, at + 4 * (1 + words + j)), j * 32)
         }
+        for j in 0..extra {
+            count_hits(mut hits, std.bytes.load_u32_le(bytes, at + 4 * (1 + words * 2 + j)), j * 32)
+        }
     }
+    for j in 0..labels.len() { c.activity.push(aion.system.profile.Activity { site: labels[j].clone(), count: hits[j] }) }
     c
 }
 
@@ -171,12 +223,12 @@ priv fn Forge.observer(mut f: Forge, gpu: aion.gpu.metal.Gpu, mold: Mold, text: 
     f.version(gpu, mold, vertex, text, .Some(slot(binding)?))?
 }
 
-priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size: u64, count: u64, n: u64, primitives: u64) -> aion.system.profile.ShaderPixels
+priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size: u64, count: u64, n: u64, primitives: u64, labels: Vec<str>) -> aion.system.profile.ShaderPixels
     needs { aion.gpu.metal.Live } fails { aion.gpu.metal.Error }
 {
     let bytes: Vec<u8> = Vec.filled(size * 4, 0)
     look.streams[stream].read(mut gpu, 0, mut bytes[0..])?
-    let result = counted(bytes, count, n)
+    let result = counted(bytes, count, n, labels)
     if primitives > 0 {
         let visible = 0u64
         for i in size - (primitives + 31) / 32..size { visible += std.bytes.load_u32_le(bytes, i * 4).popcount().to_u64() }
@@ -235,7 +287,7 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
         let primitives = if kernel || stage.ladders.len() != 1 { 0u64 } else {
             stage.resources.primitives(mut stage.gpu, frame, stage.ladders[0].steps[0].seat)?
         }
-        let size = (count + 1) * (1 + 2 * ((n + 31) / 32)) + (primitives + 31) / 32
+        let labels: Vec<str> = []
         let stream = stage.resources.look[0].streams.len_linear()
         let paints: Vec<u64> = []
         for ladder in stage.ladders {
@@ -255,7 +307,10 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
                 if binding == 0 { return .None }
                 binding -= 1
             }
-            let code = p.observed(binding, width, height, primitives)
+            let counters: Vec<str> = []
+            let code = p.observed(binding, width, height, primitives, mut counters)
+            if labels.is_empty() { labels = counters }
+            else if labels != counters { fail aion.gpu.metal.Error { text: "Shader variants have different observation sites" } }
             if kernel {
                 let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
                 defer vertices.drain_with() { move v => v.release() }
@@ -273,11 +328,12 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
                 stage.resources.look[0].brushes[paint].lanes.push(Lane { table: true, slot: slot(binding)?, stream })
             }
         }
+        let size = (count + 1) * (1 + 2 * ((n + 31) / 32) + (labels.len() + 31) / 32) + (primitives + 31) / 32
         stage.resources.look[0].streams.push_linear(stage.gpu.zeroed<u32>(size)?)
         stage.resources.look[0].strides.push(0)
         stage.render(frame, .Timing)?
         let look: view Look = stage.resources.look[0]
-        let pixels = look.coverage(mut stage.gpu, stream, size, count, n, primitives)?
+        let pixels = look.coverage(mut stage.gpu, stream, size, count, n, primitives, labels)?
         .Some(pixels)
     } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text }, _ => ? }
 }
