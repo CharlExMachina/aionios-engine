@@ -1,0 +1,92 @@
+namespace aion.graphics.water
+
+@derive(Copy)
+pub struct Skin {
+    pub slope: simd<f32, 2>
+    pub inverse: f32
+    pub rough: simd<f32, 4>
+    priv foam: Foam
+}
+
+priv const LEAST_ROUGH: f32 = 0.00000006
+priv const OCTAVES: f32 = 25.0
+priv const MOST_BUBBLES: f32 = 16.0
+priv const MOST_RELIEF: f32 = 3.0
+
+priv fn steep(slope: f32) -> u32 { ((slope / (1.0 + slope.abs()) * 0.5 + 0.5) * 65535.0 + 0.5).to_u32() }
+
+priv fn slope_of(steep: u32) -> f32 {
+    let a = (steep & 65535).to_f32() / 32767.5 - 1.0
+    a / (1.0 - a.abs()).max(0.0001)
+}
+
+priv fn spread(rough: f32) -> u32 {
+    if rough <= LEAST_ROUGH { return 0 }
+    (1.5 + (rough.log2() + OCTAVES - 1.0) * (1022.0 / OCTAVES)).clamp(1.0, 1023.0).to_u32()
+}
+
+priv fn rough_of(spread: u32) -> f32 {
+    if spread == 0 { return 0.0 }
+    ((spread.to_f32() - 1.0) * (OCTAVES / 1022.0) - OCTAVES + 1.0).exp2()
+}
+
+priv fn share(word: u32, shift: u32) -> f32 { ((word >> shift) & 255).to_f32() / 255.0 }
+
+priv fn written(slope: simd<f32, 2>, inverse: f32, rough: simd<f32, 4>, foam: Foam) -> simd<u32, 4> {
+    let x = rough.lane(0)
+    let y = rough.lane(2)
+    let lean = (rough.lane(1) / (x * y).max(0.00000000000001).sqrt()).clamp(-1.0, 1.0)
+    let depth = shade.to_bits(shade.splat3(inverse)).lane(0)
+    let cap = shade.pack_unorm(shade.vec4(foam.cover, foam.fresh, foam.relief / MOST_RELIEF, (foam.bubbles / MOST_BUBBLES).sqrt()))
+    shade.uvec4(steep(slope.lane(0)) | steep(slope.lane(1)) << 16, depth, spread(x) | spread(y) << 10 | (lean * 511.0 + 512.5).to_u32() << 20, cap)
+}
+
+pub fn skin(word: simd<u32, 4>) -> Skin {
+    let x = rough_of(word.lane(2) & 1023)
+    let y = rough_of(word.lane(2) >> 10 & 1023)
+    let lean = ((word.lane(2) >> 20).to_f32() - 512.0) / 511.0
+    let bubbles = share(word.lane(3), 24)
+    Skin {
+        slope: shade.vec2(slope_of(word.lane(0)), slope_of(word.lane(0) >> 16))
+        inverse: shade.from_bits(shade.uvec4(word.lane(1), 0, 0, 0)).lane(0)
+        rough: shade.vec4(x, lean * (x * y).sqrt(), y, 0.0)
+        foam: Foam { cover: share(word.lane(3), 0), fresh: share(word.lane(3), 8), bubbles: bubbles * bubbles * MOST_BUBBLES, relief: share(word.lane(3), 16) * MOST_RELIEF }
+    }
+}
+
+pub fn below_kernel(
+    entry: shade.Numbers,
+    depths: shade.Texture,
+    background: shade.Texture,
+    soft: shade.Sampler,
+    frame: aion.graphics.light.FrameUniforms,
+    mut hidden: shade.Canvas,
+    mut reflection: shade.Canvas,
+    thread: simd<u32, 4>,
+) {
+    let pixel = shade.uvec2(thread.lane(0), thread.lane(1))
+    let size = depths.size()
+    if pixel.lane(0) < size.lane(0).to_u32() && pixel.lane(1) < size.lane(1).to_u32() {
+        let skin = skin(entry.read(pixel))
+        let answer = shade.vec4(0.0, 0.0, 0.0, 0.0)
+        if skin.inverse != 0.0 {
+            let meter = frame.nooks.lane(2)
+            let inverse = skin.inverse.abs()
+            let at = shade.vec2(pixel.lane(0).to_f32() + 0.5, pixel.lane(1).to_f32() + 0.5)
+            let ray = aion.graphics.light.ray(shade.vec4(at.lane(0), at.lane(1), 0.0, 0.0), frame)
+            let front = frame.view_projection.w.lane(2) * inverse
+            let start = depths.read(pixel).lane(0)
+            let path = water_paths(-shade.normalize(ray), skin.slope, skin.inverse < 0.0)
+            let hit = crossing(at, front, start, ray.lane(1), shade.xyz(path), frame, depths, soft)
+            let exposure = frame.camera_position.lane(3)
+            answer = shade.vec4(0.0, 0.0, 0.0, 2000.0)
+            if hit.lane(2) > 0.0 {
+                answer = shade.with_w(shade.xyz(background.sample_level(soft, shade.xy(hit) / size, 0.0)) / exposure, hit.lane(2) / meter)
+            } else if start > 0.0 {
+                answer = shade.with_w(shade.xyz(background.read(pixel)) / exposure, shade.dot(ray, ray).sqrt() / inverse * (front / start - 1.0) / meter)
+            }
+        }
+        hidden.write(pixel, answer)
+        reflection.write(pixel, shade.vec4(0.0, 0.0, 0.0, 2000.0))
+    }
+}
