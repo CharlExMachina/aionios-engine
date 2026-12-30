@@ -108,6 +108,8 @@ priv const PI: f32 = 3.14159265
 
 priv fn square(a: f32) -> f32 { a * a }
 
+pub const SUBMERGED: bool = false
+pub const GROUP_LENS: [bool; 1] = [SUBMERGED]
 pub const OVERCAST: bool = false
 priv const PHOTOGRAPHED: bool = !OVERCAST && aion.graphics.light.PHOTOGRAPHED
 
@@ -189,12 +191,16 @@ pub fn entry_fragment(
     let ray = shade.xyz(v.place) - shade.xyz(frame.camera_position)
     let distance = shade.dot(ray, ray).sqrt()
     let view = -ray / distance
-    let waves = wave(p, v.current, distance, view, frame, sharp, base_color_map, basin, variance, ripples, creases, detail)
+    let wet = SUBMERGED && inside_surface(ray)
+    let waves = wave(p, v.current, distance, if wet { -view } else { view }, frame, sharp, base_color_map, basin, variance, ripples, creases, detail)
     let shown = normal(waves.seen)
-    let direction = refract(view, shown, shade.dot(shown, view).max(0.0001))
+    let direction = if wet { shade.xyz(window_direction(view, shown)) } else { refract(view, shown, shade.dot(shown, view).max(0.0001)) }
     if v.ground.lane(0) <= 0.0 { shade.discard() }
     let start = depths.read(shade.to_uvec2(shade.xy(v.position))).lane(0)
-    if start >= v.position.lane(2) { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    if start >= v.position.lane(2) {
+        if SUBMERGED { shade.discard() }
+        return shade.vec4(0.0, 0.0, 0.0, 0.0)
+    }
     let hit = crossing(shade.xy(v.position), v.position.lane(2), start, ray.lane(1) * v.position.lane(3), direction, frame, depths, soft)
     if hit.lane(2) > 0.0 {
         let color = background.sample_level(soft, shade.xy(hit) / background.size(), 0.0)
@@ -226,21 +232,62 @@ pub fn waves_fragment(
     let distance = shade.dot(ray, ray).sqrt()
     let view = -ray / distance
     let sun = shade.xyz(room.frame.sun_direction)
-    let waves = wave(p, v.current, distance, view, room.frame, room.sharp, room.base_color_map, basin, variance, ripples, creases, detail)
+    let wet = SUBMERGED && inside_surface(ray)
+    let waves = wave(p, v.current, distance, if wet { -view } else { view }, room.frame, room.sharp, room.base_color_map, basin, variance, ripples, creases, detail)
     let share = reaches(v, view, distance, room)
     let over = over(shade.xyz(v.place), room)
     let light = shade.xyz(room.frame.sun_color) * (share * over.lane(0))
     let glitter = glint(view, sun, waves, room.frame.ground_color.lane(3))
     let shown = normal(waves.seen)
-    let face = shade.dot(shown, view).max(0.0001)
-    let down = refract(view, shown, face)
+    if v.ground.lane(0) <= 0.0 { shade.discard() }
+    let face = shade.dot(shown, if wet { -view } else { view }).max(0.0001)
+    let direction = if wet { window_direction(view, shown) } else { shade.with_w(refract(view, shown, face), 1.0) }
+    let down = shade.xyz(direction)
     let floor = through(shade.xy(v.position), down, face, waves, distance * room.frame.ground_color.lane(3) / basin.time.lane(0), below, hidden)
-    if floor.distance == 0.0 { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    if floor.distance == 0.0 {
+        if SUBMERGED { shade.discard() }
+        return shade.vec4(0.0, 0.0, 0.0, 0.0)
+    }
     let diffuse = skylight(over, room)
+    if wet {
+        let beam = refract(sun, shade.vec3(0.0, 1.0, 0.0), sun.lane(1))
+        let up = sun.lane(1).max(0.0)
+        let direct = shade.xyz(room.frame.sun_color) * (over.lane(0) * up * (1.0 - fresnel(up)))
+        let mirror = shade.reflect(-view, shown)
+        let reflected = direction.lane(3) == 0.0
+        let depth = if reflected { floor.depth } else { v.ground.lane(0) }
+        let travel = if reflected { floor.distance } else { depth / (-mirror.lane(1)).max(0.32) }
+        let bottom = if reflected { shade.xyz(floor.radiance) } else { shade.xyz(room.frame.ground_color) }
+        let back = haze(bottom, travel, 0.0, depth, mirror, beam, direct, diffuse, room.frame, column)
+        let incoming = window(room, -view, shown, shade.xyz(back), share * over.lane(0), floor)
+        let seen = water_path(foam(p, waves.radius, incoming), v, view, distance, beam, direct, diffuse, basin, room, column)
+        return shade.with_w(seen * room.frame.camera_position.lane(3), 1.0)
+    }
     let radiance = aion.core.shaders.water.bands(shade.xyz(floor.radiance))
     let body = body_light(floor.depth, radiance, down, sun, light, diffuse, column, basin.column)
     let surface = mirrored(room, view, shown, shade.xyz(waves.covariance), waves.kept, body) + light * (PI * glitter)
     let color = foam(p, waves.radius, surface)
-    if v.ground.lane(0) <= 0.0 { shade.discard() }
-    shade.with_w(shade.xyz(haze(color, v, view, distance, over, room)) * room.frame.camera_position.lane(3), 1.0)
+    shade.with_w(shade.xyz(air_path(color, v, view, distance, over, room)) * room.frame.camera_position.lane(3), 1.0)
+}
+
+pub const LENS_COLOR: u64 = 0
+pub const LENS_DEPTH: u64 = 1
+
+pub fn lens_fragment(position: simd<f32, 4>, frame: aion.graphics.light.FrameUniforms, lens_color: shade.Texture, lens_depth: shade.Texture, column: [simd<f32, 4>]) -> simd<f32, 4> {
+    let pixel = shade.to_uvec2(shade.xy(position))
+    let color = lens_color.read(pixel)
+    let depth = lens_depth.read(pixel).lane(0)
+    let ray = aion.graphics.light.ray(position, frame)
+    let length = shade.dot(ray, ray).sqrt()
+    let direction = ray / length
+    let distance = if depth > 0.0 { length * frame.view_projection.w.lane(2) / (depth * frame.nooks.lane(2)) } else { 100000.0 }
+    let exposure = frame.camera_position.lane(3)
+    let light = if depth <= 0.0 && direction.lane(1) <= 0.0 { shade.xyz(frame.ground_color) } else { shade.xyz(color) / exposure }
+    let wet = immersed(light, direction, distance, frame, column)
+    if wet.lane(3) <= 0.0 { return shade.with_w(shade.xyz(color), 0.0) }
+    shade.with_w(shade.xyz(wet) * exposure, 0.0)
+}
+
+pub fn immersed_fragment(position: simd<f32, 4>, lens_color: shade.Texture) -> simd<f32, 4> {
+    shade.with_w(shade.xyz(lens_color.read(shade.to_uvec2(shade.xy(position)))), 1.0)
 }
