@@ -22,6 +22,8 @@ priv struct FrameStats {
     priv view: str
     @std.Json(flatten: true)
     priv stats: aion.studio.debug.inspect.Stats
+    priv times: aion.studio.debug.inspect.Times
+    priv panel_ns: u64
 }
 
 @derive(std.Json)
@@ -33,6 +35,8 @@ priv struct Pixel {
     priv linear: Vec<f32>
     priv luminance: f32
     priv reason: str
+    priv pass_ns: Option<u64>
+    priv lighting: Lighting
     priv hit: Option<aion.studio.debug.inspect.Hit>
 }
 
@@ -45,7 +49,7 @@ priv struct Comparison {
     priv mode: str
     priv maximum: f32
     priv at: Vec<u64>
-    priv still: str
+    priv still: Option<str>
 }
 
 fn chosen(request: std.json.Value, key: str, fallback: aion.core.engine.inspect.View) -> aion.core.engine.inspect.View fails { aion.core.Error } {
@@ -56,17 +60,41 @@ fn chosen(request: std.json.Value, key: str, fallback: aion.core.engine.inspect.
     view
 }
 
-priv fn pixel(light: aion.core.engine.capture.Light, move at: Vec<u64>, move hit: Option<aion.studio.debug.inspect.Hit>, view: aion.core.engine.inspect.View, tick: u64) -> aion.core.engine.json.Canonical fails { aion.core.Error } {
+priv fn pixel(mut panel: aion.studio.debug.inspect.Panel, pass_ns: Option<u64>, move lighting: Lighting, light: aion.core.engine.capture.Light, move at: Vec<u64>, move hit: Option<aion.studio.debug.inspect.Hit>, view: aion.core.engine.inspect.View, tick: u64) -> aion.core.engine.json.Canonical fails { aion.core.Error } {
     let rgb = light.color(at[0], at[1])
     let y = rgb[0].to_f32() * 0.2126 + rgb[1].to_f32() * 0.7152 + rgb[2].to_f32() * 0.0722
-    let reason = if y > 1.0 { "The resolved pixel is brighter than reference white." }
-        else if y <= 0.0 { "No light reaches this pixel in the resolved image." }
-        else if y < 0.18 { "The resolved pixel is darker than middle gray." }
-        else { "The resolved pixel is between middle gray and reference white." }
-    canonical(Pixel { tick, view: view.name(), at, linear: [value.to_f32() for value in rgb], luminance: y, reason, hit })?
+    let cause = lighting.strongest()
+    let level = if y > 1.0 { "brighter than reference white" } else if y < 0.18 { "darker than middle gray" } else { "between middle gray and reference white" }
+    let reason = if y <= 0.0 { "The resolved pixel has no positive luminance." } else { "The pixel is $level, with the largest measured contribution from $cause." }
+    panel.lines.push("Pixel  ${at[0]}, ${at[1]}     Tick $tick     ${view.name()}")
+    if hit is .Some(pick) {
+        panel.lines.push("${pick.object}    #${pick.instance}    Material ${pick.material}")
+        let timing = if pass_ns is .Some(ns) { " ${ns / 1000} us" } else { "" }
+        panel.lines.push("${pick.pass}$timing    Triangle ${aion.studio.debug.inspect.decimal(pick.triangle_px)} px^2")
+    } else { panel.lines.push("No surface identified here") }
+    panel.lines.push(channels("Linear RGB", [c.to_f32() for c in rgb]))
+    panel.lines.push(channels("Sun", lighting.sun))
+    panel.lines.push(channels("Sky", lighting.sky))
+    panel.lines.push(channels("Lamps", lighting.lamps))
+    panel.lines.push(channels("Bounce", lighting.bounce))
+    panel.lines.push(channels("Mirror", lighting.mirror))
+    panel.lines.push(channels("Water", lighting.water))
+    panel.lines.push(channels("Unexplained", lighting.unexplained))
+    let main = if y <= 0.0 { "No positive light" } else { "Mostly $cause" }
+    panel.lines.push("Luminance  ${aion.studio.debug.inspect.decimal(y)}    $main")
+    canonical(Pixel { tick, pass_ns, lighting, view: view.name(), at, linear: [value.to_f32() for value in rgb], luminance: y, reason, hit })?
 }
 
-priv fn compare(a: Surface, mut b: Surface, left: aion.core.engine.inspect.View, right: aion.core.engine.inspect.View, mode: str, tick: u64) -> aion.core.engine.json.Canonical needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.core.Error } {
+priv fn channels(label: str, v: [f32]) -> str {
+    let r = aion.studio.debug.inspect.decimal(v[0])
+    let g = aion.studio.debug.inspect.decimal(v[1])
+    let b = aion.studio.debug.inspect.decimal(v[2])
+    "$label    $r   $g   $b"
+}
+
+priv fn encode(v: f16) -> u32 { (v.to_f32().clamp(0.0, 1.0).sqrt() * 255.0).round().to_u32() }
+
+priv fn compare(mut panel: aion.studio.debug.inspect.Panel, save: bool, a: Surface, mut b: Surface, left: aion.core.engine.inspect.View, right: aion.core.engine.inspect.View, mode: str, tick: u64) -> aion.core.engine.json.Canonical needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.core.Error } {
     let (maximum, where) = (0.0f32, 0u64)
     let width = a.width.to_u64()
     for i in 0..width * a.height.to_u64() {
@@ -86,8 +114,133 @@ priv fn compare(a: Surface, mut b: Surface, left: aion.core.engine.inspect.View,
             b.halves[at + 1] = (value >> 8).to_u8()
         }
     }
-    let path = still(b.light()?, b.width, b.height)?
+    let light = b.light()?
+    let path: Option<str> = if save { .Some(still(light, b.width, b.height)?) } else {
+        for y in 0u64..63 {
+            for x in 0u64..112 {
+                let rgb = light.color(x * light.width / 112, y * light.height / 63)
+                panel.preview.push(0xff000000 | encode(rgb[0]) | (encode(rgb[1]) << 8) | (encode(rgb[2]) << 16))
+            }
+        }
+        panel.lines.push("Peak difference    ${aion.studio.debug.inspect.decimal(maximum)}")
+        panel.lines.push("Pixel   ${where % width}, ${where / width}    Tick $tick")
+        .None
+    }
     canonical(Comparison { tick, a: left.name(), b: right.name(), mode: mode.clone(), maximum, at: [where % width, where / width], still: path })?
+}
+
+struct QuestionAt {
+    view: aion.core.engine.inspect.View
+    tab: aion.studio.debug.inspect.Tab
+    other: aion.core.engine.inspect.View = .Shaded
+    mode: str = "split"
+    at: Vec<u64> = []
+    pass: Option<u64> = .None
+    save: bool = false
+}
+
+fn QuestionAt.read(mut panel: aion.studio.debug.inspect.Panel, sheet: Sheet) -> QuestionAt {
+    panel.lines.clear()
+    panel.preview.clear()
+    panel.pending = false
+    QuestionAt {
+        view: panel.view, other: panel.other, mode: if panel.difference { "difference" } else { "split" },
+        tab: panel.tab, pass: panel.price.take(),
+        at: [(panel.pick[0] * sheet.width.to_f32()).to_u64(), (panel.pick[1] * sheet.height.to_f32()).to_u64()],
+    }
+}
+
+priv fn resolution<X, R, T: aion.core.engine.Roster<X, R>>(
+    scenes: T, scene: u64, stage: X, mut frame: aion.core.Frame, pass: u64, mut panel: aion.studio.debug.inspect.Panel,
+) -> aion.core.engine.json.Canonical needs { Easel } fails { aion.core.Error } {
+    let pairs = replay<X, R, T>(scenes, scene, stage, mut frame, "pass:$pass", 96, 12)?
+    let answer = canonical(pairs.result() catch { problem => fail refuse(problem.reason) })?
+    let full = number(answer.value, "fullNs") ?? 0
+    let reduced = number(answer.value, "reducedNs") ?? 0
+    let verdict = text(answer.value, "verdict") ?? ""
+    panel.lines.push("Pass $pass    With ${full / 1000} us    Without ${reduced / 1000} us")
+    panel.lines.push(verdict)
+    answer
+}
+
+priv fn transformed<X, R, T: aion.core.engine.Roster<X, R>>(scenes: T, scene: u64, stage: X, view: aion.core.engine.inspect.View) -> aion.core.engine.inspect.Draws {
+    let draws = aion.core.engine.inspect.Draws.new()
+    if view.changes_draws() {
+        aion.core.engine.Roster.offer(scenes, scene, stage) { assets => draws = aion.core.engine.inspect.Draws.of(assets, view) }
+    }
+    draws
+}
+
+priv fn resolved(mut s: Surface, mut frame: aion.core.Frame, draws: aion.core.engine.inspect.Draws) needs { aion.desktop.screen.Easels } fails { aion.core.Error } {
+    draws.draw(mut frame)
+    defer { draws.remove(mut frame) }
+    s.resolve(frame, true)?
+    require(s.light()?.finite(), "nonfinite resolved pixel")?
+}
+
+fn question<X, R, T: aion.core.engine.Roster<X, R>>(
+    scenes: T, scene: u64, stage: X, mut frame: aion.core.Frame, mut surface: Surface,
+    sheet: Sheet, q: QuestionAt, mut panel: aion.studio.debug.inspect.Panel,
+) -> aion.core.engine.json.Canonical needs { Easel, aion.desktop.screen.Watch, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { aion.core.Error } {
+    let tick = frame.tick
+    let draws = transformed<X, R, T>(scenes, scene, stage, q.view)
+    let light: Option<Lighting> = .None
+    let w = aion.desktop.screen.Workload {}
+    {
+        defer aion.desktop.screen.Easels.close()
+        if q.tab == .Time {
+            draws.draw(mut frame)
+            defer { draws.remove(mut frame) }
+            if q.pass is .Some(pass) {
+                surface.resolve(frame, true)?
+                return resolution<X, R, T>(scenes, scene, stage, mut frame, pass, mut panel)?
+            }
+            surface.resolve(frame, false)?
+            let times = aion.studio.debug.inspect.Times { gpu_ns: aion.desktop.screen.Easels.measure(frame, mut w)? }
+            let memory = aion.desktop.screen.Watch.process_work().map({ move work => work.footprint_bytes })
+            aion.core.engine.Roster.offer(scenes, scene, stage) { assets =>
+                times.read(frame.engine.trace, w, assets)
+                panel.stats = aion.studio.debug.inspect.Stats.read(frame, aion.studio.debug.inspect.meshes(assets), frame.engine.trace.total().ns / 1000, memory)
+            }
+            if panel.stats.indirect > 0 { panel.stats.include(aion.desktop.screen.Easels.indirect(frame)?) }
+            if times.gpu_ns is .Some(ns) { panel.lines.push("GPU total   ${ns / 1000} us     Tick $tick") }
+            let answer = canonical(FrameStats { tick, view: q.view.name(), stats: panel.stats, times: times.clone(), panel_ns: panel.panel_ns })?
+            panel.times = times
+            return answer
+        }
+        resolved(mut surface, mut frame, draws)?
+        if q.tab == .Pixel {
+            require(q.at.len() == 2 && q.at[0] < sheet.width.to_u64() && q.at[1] < sheet.height.to_u64(), "probe needs at [x,y] inside ${sheet.width}x${sheet.height}")?
+            let bindings = Bindings {}
+            if q.view == .Shaded { aion.core.engine.Roster.offer(scenes, scene, stage) { assets => bindings.read(assets, frame) } }
+            light = .Some(surface.lighting(mut frame, bindings, q.at[0], q.at[1])?)
+            if !frame.engine.draws.is_empty() {
+                draws.draw(mut frame)
+                defer { draws.remove(mut frame) }
+                let _ = aion.desktop.screen.Easels.measure(frame, mut w)?
+            }
+        }
+    }
+    if light is .Some(lighting) {
+        let picked = hit<X, R, T>(scenes, scene, stage, mut frame, q.at[0].to_u32(), q.at[1].to_u32(), sheet.width, sheet.height)?
+        let pass_ns: Option<u64> = .None
+        if picked is .Some(hit) {
+            let paint = frame.engine.draws[hit.draw].paint.to_u64()
+            aion.core.engine.Roster.offer(scenes, scene, stage) { assets =>
+                if assets.render_graph is .Some(graph) {
+                    let pass = graph.pipelines[paint].pass.to_u64()
+                    for interval in w.intervals {
+                        if interval.pass == pass && !interval.compute && interval.samples > 0 { pass_ns = .Some(interval.total_ns / interval.samples) }
+                    }
+                }
+            }
+        }
+        return pixel(mut panel, pass_ns, lighting, surface.light()?, q.at.clone(), move picked, q.view, tick)?
+    }
+    let b = Surface.open<X, R, T>(scenes, scene, stage, sheet, q.other)?
+    defer aion.desktop.screen.Easels.close()
+    resolved(mut b, mut frame, transformed<X, R, T>(scenes, scene, stage, q.other))?
+    compare(mut panel, q.save, surface, mut b, q.view, q.other, q.mode, tick)?
 }
 
 fn Desk.inspect<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + aion.core.engine.Shown<X>, T: aion.core.engine.Roster<X, R>>(
@@ -96,60 +249,55 @@ fn Desk.inspect<X, R: aion.core.engine.Running + aion.core.engine.Kept<X> + aion
     Easel, aion.desktop.screen.Watch, std.sys.Clock, std.sys.Fs, std.sys.Process,
 } fails { aion.core.Error } {
     let view = chosen(request, if op == "compare" { "a" } else { "view" }, d.panel.view)?
-    let other = if op == "compare" { chosen(request, "b", .Shaded)? } else { view }
-    let mode = text(request, "mode") ?? "split"
-    require(mode == "split" || mode == "difference", "compare mode must be split or difference")?
     let tick = aion.core.engine.Running.tick(d.run)
     let picture = Picture.new()
     picture.direct(aion.core.engine.Kept.history(d.run), tick)
-    let surface = Surface.open<X, R, T>(scenes, d.at, stage, STILL, view)?
-    let draws = aion.core.engine.inspect.Draws.new()
-    if view.changes_draws() {
-        aion.core.engine.Roster.offer(scenes, d.at, stage) { assets => draws = aion.core.engine.inspect.Draws.of(assets, view) }
-    }
-    {
-        defer aion.desktop.screen.Easels.close()
-        let start = std.sys.Clock.now()
-        surface.freeze(mut d.run, stage, mut picture)?
-        let panel = op == "still" && (truth(request, "panel") ?? d.panel.open)
-        if panel || op == "stats" {
-            draws.draw(mut picture.frame)
-            surface.render(picture, false)?
-            draws.remove(mut picture.frame)
-            let us = (std.sys.Clock.now() - start) / 1000
-            let memory = aion.desktop.screen.Watch.process_work().map({ move work => work.footprint_bytes })
-            aion.core.engine.Roster.offer(scenes, d.at, stage) { assets =>
-                d.panel.stats = aion.studio.debug.inspect.Stats.read(picture.frame, aion.studio.debug.inspect.meshes(assets), us, memory)
-            }
-            if d.panel.stats.indirect > 0 { d.panel.stats.include(aion.desktop.screen.Easels.indirect(picture.frame)?) }
-            if op == "stats" { return canonical(FrameStats { tick, view: view.name(), stats: d.panel.stats })? }
-            let shown = std.mem.replace(mut d.panel.open, true)
-            let selected = std.mem.replace(mut d.panel.view, view)
-            defer { d.panel.open = shown }
-            defer { d.panel.view = selected }
-            let paused = d.paused(stage)
-            d.panel.draw(mut picture.frame.engine.ink, tick, STILL.width, STILL.height, paused)?
+    let q = if op == "panel" { QuestionAt.read(mut d.panel, STILL) } else {
+        let mode = text(request, "mode") ?? "split"
+        require(mode == "split" || mode == "difference", "compare mode must be split or difference")?
+        QuestionAt {
+            view, mode, save: true, pass: number(request, "pass"),
+            other: if op == "compare" { chosen(request, "b", .Shaded)? } else { view },
+            tab: if op == "stats" { .Time } else if op == "probe" { .Pixel } else { .Compare },
+            at: if op == "probe" { part(request, "at")? } else { [] },
         }
-        if view.changes_draws() { draws.draw(mut picture.frame) }
-        surface.render(picture, true)?
-        if view.changes_draws() { draws.remove(mut picture.frame) }
     }
-    let light = surface.light()?
-    require(light.finite(), "nonfinite resolved pixel")?
-    if op == "probe" {
-        let at: Vec<u64> = part(request, "at")?
-        require(at.len() == 2 && at[0] < light.width && at[1] < light.height, "probe needs at [x,y] inside ${light.width}x${light.height}")?
-        let picked = hit<X, R, T>(scenes, d.at, stage, mut picture.frame, at[0].to_u32(), at[1].to_u32(), STILL.width, STILL.height)?
-        return pixel(light, move at, move picked, view, tick)?
+    let surface = Surface.open<X, R, T>(scenes, d.at, stage, STILL, view)?
+    let start = std.sys.Clock.now()
+    if q.tab == .Time {
+        picture.frame.engine.trace.start_frame()
+        picture.frame.engine.trace.begin(.Look)
     }
-    if op == "still" { return canonical(Shot { ok: true, view: view.name(), tick, still: still(light, STILL.width, STILL.height)? })? }
-    let b = Surface.open<X, R, T>(scenes, d.at, stage, STILL, other)?
+    surface.freeze(mut d.run, stage, mut picture) catch { problem => {
+        aion.desktop.screen.Easels.close()
+        fail problem
+    } }
+    if q.tab == .Time { picture.frame.engine.trace.end(.Look) }
+    if op != "still" {
+        if op == "panel" { return question<X, R, T>(scenes, d.at, stage, mut picture.frame, mut surface, STILL, q, mut d.panel)? }
+        let answer = aion.studio.debug.inspect.Panel.new()
+        answer.panel_ns = d.panel.panel_ns
+        return question<X, R, T>(scenes, d.at, stage, mut picture.frame, mut surface, STILL, q, mut answer)?
+    }
     defer aion.desktop.screen.Easels.close()
-    if other.changes_draws() {
-        aion.core.engine.Roster.offer(scenes, d.at, stage) { assets => draws = aion.core.engine.inspect.Draws.of(assets, other) }
+    let draws = transformed<X, R, T>(scenes, d.at, stage, view)
+    if truth(request, "panel") ?? d.panel.open {
         draws.draw(mut picture.frame)
+        surface.render(picture, false)?
+        draws.remove(mut picture.frame)
+        let us = (std.sys.Clock.now() - start) / 1000
+        let memory = aion.desktop.screen.Watch.process_work().map({ move work => work.footprint_bytes })
+        aion.core.engine.Roster.offer(scenes, d.at, stage) { assets =>
+            d.panel.stats = aion.studio.debug.inspect.Stats.read(picture.frame, aion.studio.debug.inspect.meshes(assets), us, memory)
+        }
+        if d.panel.stats.indirect > 0 { d.panel.stats.include(aion.desktop.screen.Easels.indirect(picture.frame)?) }
+        let shown = std.mem.replace(mut d.panel.open, true)
+        let selected = std.mem.replace(mut d.panel.view, view)
+        defer { d.panel.open = shown }
+        defer { d.panel.view = selected }
+        let paused = d.paused(stage)
+        d.panel.draw(mut picture.frame.engine.ink, tick, STILL.width, STILL.height, paused)?
     }
-    b.render(picture, true)?
-    require(b.light()?.finite(), "nonfinite comparison pixel")?
-    compare(surface, mut b, view, other, mode, tick)?
+    resolved(mut surface, mut picture.frame, draws)?
+    canonical(Shot { ok: true, view: view.name(), tick, still: still(surface.light()?, STILL.width, STILL.height)? })?
 }
