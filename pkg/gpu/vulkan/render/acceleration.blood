@@ -49,6 +49,7 @@ linear struct Acceleration {
     geometry: u64
     indices: Vec<aion.core.engine.IndexRoom>
     scene: aion.core.engine.rays.Instances
+    rig: Vec<Rig>
     fixed: Vec<Option<Structure>>
     moving: Vec<Structure>
     top: Option<Structure>
@@ -71,6 +72,7 @@ fn Gpu.accelerate(gpu: Gpu, store: Store, meshes: [Mesh], limits: RayLimits) -> 
         geometry: gpu.address(store.buffer.raw)
         indices: [mesh.indices for mesh in meshes]
         scene: aion.core.engine.rays.Instances.new()
+        rig: Vec.new_linear()
         fixed: Vec.filled(meshes.len, .None)
         moving: []
         top: .None
@@ -89,13 +91,14 @@ fn Gpu.accelerate(gpu: Gpu, store: Store, meshes: [Mesh], limits: RayLimits) -> 
 }
 
 fn Acceleration.release(move a: Acceleration, gpu: Gpu) needs { Live } {
-    let Acceleration { fixed, moving, top, storage, scratch, instances, .. } = a
+    let Acceleration { rig, fixed, moving, top, storage, scratch, instances, .. } = a
     if aion.core.engine.Kernels.traces() {
         let calls = gpu.calls.view_linear()[0]
         if top is .Some(t) { calls.destroy_acceleration_structure(t.raw) }
         for t in moving { calls.destroy_acceleration_structure(t.raw) }
         for t in fixed { if t is .Some(b) { calls.destroy_acceleration_structure(b.raw) } }
     }
+    rig.drain_with() { move each => each.release(gpu) }
     instances.release(gpu)
     scratch.drain_with() { move b => b.release(gpu) }
     storage.drain_with() { move b => b.release(gpu) }
@@ -241,6 +244,7 @@ priv fn Acceleration.bottom(mut a: Acceleration, mut gpu: Gpu, mesh: Mesh, model
 
 fn Acceleration.arrange(mut a: Acceleration, mut forest: aion.core.engine.rays.Forest, frame: aion.core.Frame) -> bool {
     if frame.rays.rebuild_fixed { a.held = .None }
+    a.scene.rigged = a.rig.len_linear() > 0 && (a.rig.view_linear()[0].posed || frame.bones.is_empty())
     a.dirty = forest.update(mut a.scene, frame, a.indices) || a.dirty
     a.dirty
 }
@@ -252,6 +256,7 @@ fn Acceleration.prepare(mut a: Acceleration, mut gpu: Gpu, meshes: [Mesh], point
     if count > a.limits.instances { fail Error.Capacity }
     if a.instances.widen(gpu, count * INSTANCE_BYTES, RAY_INPUT)? { a.held = .None }
     let first = if a.held.is_some() { a.scene.kept } else { 0 }
+    if a.rig.len_linear() > 0 { a.rig[0].prepare(mut gpu, a.scene.poses, meshes, points, look)? }
     let vertices = gpu.address(points)
     a.bytes = 0
     a.rows.clear()
@@ -289,8 +294,9 @@ fn Acceleration.prepare(mut a: Acceleration, mut gpu: Gpu, meshes: [Mesh], point
 fn Acceleration.record(mut a: Acceleration, mut gpu: Gpu, work: Recording) needs { Live, Gauge } {
     let base = multiple(gpu.address(a.scratch.view_linear()[0].raw), a.limits.alignment)
     let calls = gpu.calls.view_linear()[0]
-    work.raw.pipeline_barrier(FILL.stages.with(COMPUTING).with(BUILDING), BUILDING, aion.gpu.vk.DependencyFlags {}, [
-        aion.gpu.vk.MemoryBarrier { src_access_mask: FILL.access.with(BUILT).with(TRACED), dst_access_mask: aion.gpu.vk.AccessFlags.SHADER_READ.with(BUILT).with(TRACED) },
+    if a.rig.len_linear() > 0 { a.rig.view_linear()[0].record(work, gpu) }
+    work.raw.pipeline_barrier(FILL.stages.with(COMPUTING).with(BUILDING), BUILDING.with(COMPUTING), aion.gpu.vk.DependencyFlags {}, [
+        aion.gpu.vk.MemoryBarrier { src_access_mask: FILL.access.with(BUILT).with(TRACED).with(aion.gpu.vk.AccessFlags.SHADER_WRITE), dst_access_mask: aion.gpu.vk.AccessFlags.SHADER_READ.with(BUILT).with(TRACED) },
     ], [], [])
     let geometry = multiple(std.mem.size_of<aion.gpu.vk.AccelerationStructureGeometry>(), aion.gpu.vk.ALIGN)
     let span = multiple(std.mem.size_of<aion.gpu.vk.AccelerationStructureBuildRangeInfo>(), aion.gpu.vk.ALIGN)
