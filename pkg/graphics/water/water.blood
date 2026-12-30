@@ -1,20 +1,23 @@
 namespace aion.graphics
 
 @derive(Copy, Eq)
-priv struct Spectrum {
+struct Spectrum {
     priv wind: [f32; 2]
     priv fetch: f64
+    priv cell: f32
     priv depth: f32
 }
 
 struct Fields {
     priv active: Vec<Spectrum> = []
     priv sent: Vec<Spectrum> = []
+    priv fine: Vec<[f32; 4]> = []
     priv across: u32 = 1
+    priv foam: Vec<Whitecaps> = []
 }
 
 priv fn Fields.include(mut f: Fields, b: WaterDraw) -> u32 {
-    let key = Spectrum { wind: b.wind, fetch: b.fetch(), depth: b.depth }
+    let key = Spectrum { wind: b.wind, fetch: b.fetch(), depth: b.depth, cell: b.patch[3] }
     if f.active.find_index({ k => k == key }) is .Some(i) { return i.to_u32() }
     f.active.push(key)
     (f.active.len() - 1).to_u32()
@@ -23,22 +26,36 @@ priv fn Fields.include(mut f: Fields, b: WaterDraw) -> u32 {
 priv fn Fields.send(mut f: Fields, full: bool, long: bool, streams: u32, mut out: aion.core.Frame) {
     f.across = 1
     while f.across.to_u64() * f.across.to_u64() < f.active.len() { f.across *= 2 }
-    let grew = f.active.len() > f.sent.len()
+    let resized = f.active.len() != f.sent.len()
     for i in 0..f.active.len() {
         let k = f.active[i]
-        if !full && !grew && f.sent[i] == k { continue }
+        if !full && !resized && f.sent[i] == k { continue }
         let r = aion.graphics.engine.WindSeed {}
         let (x, z) = (k.wind[0].to_f64(), k.wind[1].to_f64())
         let speed = (x * x + z * z).sqrt()
+        let law = aion.core.engine.water.Wind.new(speed, k.fetch, k.depth.to_f64())
+        let fine = law.detail()
         for j in 0u32..(if long { 2 } else { 1 }) {
             let band = start_band(long) + j
-            let modes = r.band(if j == 1 { 8.0 } else if long { 128.0 } else { 12.0 }, j == 1, speed, aion.core.libm.atan2(x, z), k.fetch, k.depth.to_f64())
+            let joined = if k.cell > 0.5 { k.cell.to_f64() } else { 0.0 }
+            let modes = r.band(law, long, j == 1, joined)
+            if long && j == 0 {
+                let length: f64 = if joined > 0.0 { 6.0 * joined } else { 16.0 }
+                fine[3] = law.train(aion.graphics.engine.OCEAN, length, joined, mut modes)
+            }
+            if j == 0 {
+                let foam = whitecaps(speed, k.fetch, r.compression)
+                if i == f.foam.len() { f.foam.push(foam) } else { f.foam[i] = foam }
+            }
             for v in modes { for value in v { out.buffer_words.push(value.to_bits()) } }
             out.update_buffer(streams + band * SPAN, (i * aion.graphics.engine.WAVE_ROWS).to_u32())
         }
+        if i == f.fine.len() { f.fine.push(fine) } else { f.fine[i] = fine }
         if i == f.sent.len() { f.sent.push(k) } else { f.sent[i] = k }
     }
     f.sent.truncate(f.active.len())
+    f.fine.truncate(f.active.len())
+    f.foam.truncate(f.active.len())
 }
 
 fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, mut out: aion.core.Frame) {
@@ -48,7 +65,17 @@ fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, mut out: aio
         t.colors.include(b)
         if b.wind != [0.0; 2] { b.field = t.fields[start_band(b.long_waves()).to_u64()].include(b) }
     }
-    t.colors.send(t.streams + BANDS * SPAN, sun, full, mut out)
+    let stream = t.streams + BANDS * SPAN
+    let extra = 0u64
+    for site in mut t.sites { extra += 2 * site.rings.count(tick, hz) }
+    let at = t.colors.send(stream, sun, full, extra, mut out)
+    for i in 0..t.waves.len() {
+        let count = t.sites[i].rings.count(tick, hz)
+        let rain = (t.sites[i].motion.rain * (0.23 * 0.23 * 0.8 / 0.00000003351)).clamp(0.0, 1.0)
+        t.waves[i].drops = [rain, at.to_f32(), count.to_f32(), 0.0]
+        t.sites[i].rings.send(at, stream, mut out)
+        at += 2 * count
+    }
     for long in [false, true] {
         let band = start_band(long)
         let i = band.to_u64()
@@ -56,7 +83,7 @@ fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, mut out: aio
         let count = t.fields[i].active.len()
         if count == 0 { continue }
         for j in 0u32..(if long { 2 } else { 1 }) {
-            t.run(band + j, count, t.fields[i].across, tick, hz, mut out)
+            t.fields[i].run(t.streams, t.first, band + j, j == 0, tick, hz, mut out)
         }
     }
 }
@@ -80,19 +107,31 @@ fn Tide.draw(mut t: Tide, air: u32, veil: Option<u32>, joins: bool, tick: u64, h
         let b: view WaterDraw = t.waves[i]
         let speed = b.speed()
         let long = b.long_waves()
-        let rough = 0.0018 * speed
+        let fine = if speed > 0.0 { t.fields[start_band(long).to_u64()].fine[b.field] } else { [0.0f32; 4] }
+        let rough = fine[0] + fine[1] + fine[2]
         let block = out.uniform_rows.len().to_u32()
         let rows = out.reserve_uniforms(stride)
         rows[at.grid] = t.surfaces[i].layout()
         rows[at.live] = t.surfaces[i].live()
         rows[at.middle] = row(b.center, if b.bed.is_some() { 0.0 } else { b.depth })
+        rows[at.half] = [b.half[0], b.half[1], if long { 96.0 } else { 8.0 }, rough]
         rows[at.tracing] = [if t.tracing { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
-        rows[at.half] = [b.half[0], b.half[1], if long { 128.0 } else { 12.0 }, rough.to_f32()]
         rows[at.right] = row(gaze.right, gaze.wide)
         rows[at.time] = [meter, tick.to_f32() / hz.to_f32(), gaze.high, if long { 1.0 } else { 0.0 }]
         let across = t.fields[start_band(long).to_u64()].across
         rows[at.field] = [b.field.to_f32(), across.to_f32(), (b.field % across).to_f32(), (b.field / across).to_f32()]
         rows[at.swell] = b.swell_wave()
+        let unit = if speed > 0.0 { [b.wind[0] / speed.to_f32(), b.wind[1] / speed.to_f32()] } else { [0.0f32, 1.0] }
+        let train = b.field.to_u64() * aion.graphics.engine.WAVE_ROWS + aion.graphics.engine.PERIODIC
+        rows[at.drops] = b.drops
+        rows[at.wind] = [unit[0], unit[1], fine[3], train.to_f32()]
+        rows[at.patch] = b.patch
+        rows[at.fine] = [fine[0], fine[1], fine[2], 0.5 / hz.to_f32()]
+        let active = speed > 0.0 && t.fields[start_band(long).to_u64()].foam[b.field].scale > 0.0
+        rows[at.drift] = [0.03 * b.wind[0], 0.03 * b.wind[1], if active { 1.0 } else { 0.0 }, 0.0]
+        rows[at.plunge] = [0.0; 4]
+        rows[at.roller] = [0.0; 4]
+        if !t.surfaces[i].sheets.is_empty() { plunge(t.surfaces[i].sheets[0], mut rows) }
         let color = t.colors.at(b)
         rows[at.column] = color.0
         rows[at.absorption] = color.1
@@ -104,6 +143,9 @@ fn Tide.draw(mut t: Tide, air: u32, veil: Option<u32>, joins: bool, tick: u64, h
         let block = base + i.to_u32() * stride
         let part: aion.core.render.Part = .ProceduralInstances { mesh: t.mesh, count: t.surfaces[i].tiles() }
         if t.veils && veil is .Some(suit) { out.draw(first + WAVE_ROUTES + start_band(long), part, uniforms: [air, block, suit]) } else { out.draw(first + start_band(long), part, uniforms: [air, block]) }
+    }
+    for s in t.surfaces {
+        for f in s.sheets { draw_flight(f, t.falls[route], air, meter, tick.to_f32() / hz.to_f32(), mut out) }
     }
     t.waves.clear()
 }
