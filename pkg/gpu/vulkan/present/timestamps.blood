@@ -8,31 +8,34 @@ priv const STATISTICS: aion.gpu.vk.QueryPipelineStatisticFlags = aion.gpu.vk.Que
 enum Extra { Prime, Judge, Smooth, Caption, Present, Header }
 
 @derive(Copy)
-enum Unit { Draw(u64), Extra(Extra), Kernel(u64), Mipmaps(u64), Repaint(u64), Geometry, Instances, Motion }
+enum Unit { Draw(u64), Extra(Extra), Kernel(u64), Mipmaps(u64), Repaint(u64), Geometry, Instances, Motion, Clearing, Uploading }
 
-fn Unit.is_copy(unit: Unit) -> bool { unit is .Mipmaps(_) || unit is .Repaint(_) }
+fn Unit.is_copy(unit: Unit) -> bool { unit is .Mipmaps(_) || unit is .Repaint(_) || unit is .Clearing || unit is .Uploading }
 
 fn Unit.is_build(unit: Unit) -> bool { unit is .Geometry || unit is .Instances }
 
 @derive(Copy, Eq)
-struct Slots { draws: u64, kernels: u64, repaints: u64 = 0, acceleration: bool = false }
+struct Slots { draws: u64, kernels: u64, repaints: u64 = 0, acceleration: bool = false, staged: bool = false }
 
 fn Slots.graphics(s: Slots) -> u64 { s.draws + Extra.values().len() }
 
-fn Slots.timestamps(s: Slots) -> u32 { (6 * s.graphics() + 2 * (s.kernels + s.draws + s.repaints) + if s.acceleration { 6 } else { 0 }).to_u32() }
+fn Slots.timestamps(s: Slots) -> u32 { (6 * s.graphics() + 2 * (s.kernels + s.draws + s.repaints) + (if s.acceleration { 6 } else { 0 }) + if s.staged { 4 } else { 0 }).to_u32() }
 
 fn Slots.statistics(s: Slots) -> u32 { (s.graphics() + s.kernels + if s.acceleration { 1 } else { 0 }).to_u32() }
 
 fn Slots.index(s: Slots, unit: Unit) -> u64 {
+    let tail = s.graphics() + s.kernels + s.draws + s.repaints
     match unit {
         .Draw(i) => i
         .Extra(extra) => s.draws + extra.index()
         .Kernel(i) => s.graphics() + i
         .Mipmaps(i) => s.graphics() + s.kernels + i
         .Repaint(i) => s.graphics() + s.kernels + s.draws + i
-        .Motion => s.graphics() + s.kernels + s.draws + s.repaints + 2
-        .Geometry => s.graphics() + s.kernels + s.draws + s.repaints
-        .Instances => s.graphics() + s.kernels + s.draws + s.repaints + 1
+        .Geometry => tail
+        .Instances => tail + 1
+        .Motion => tail + 2
+        .Clearing => tail + if s.acceleration { 3 } else { 0 }
+        .Uploading => tail + 4
     }
 }
 
@@ -53,6 +56,8 @@ struct Queries {
     slots: Slots = Slots { draws: 0, kernels: 0 }
     asked: bool = false
     active: bool = false
+    clears: u64 = 0
+    uploads: u64 = 0
     origin: u64 = 0
     ticks: u64 = 0
 }
@@ -98,14 +103,20 @@ fn Queries.offset(q: Queries, tick: u64) -> u64 { (tick - q.origin) & q.mask }
 
 fn Queries.nanoseconds(q: Queries, ticks: u64) -> f64 { (ticks.to_f64() * q.period).round() }
 
-fn Queries.prepare(mut q: Queries, device: aion.gpu.vk.Device, scene: Scene, frame: aion.core.Frame, rays: bool) -> bool needs { Live } fails { aion.gpu.vk.Refused } {
+fn Queries.prepare(mut q: Queries, device: aion.gpu.vk.Device, scene: Scene, frame: aion.core.Frame, rays: bool, staged: bool) -> bool needs { Live } fails { aion.gpu.vk.Refused } {
     let active = std.mem.replace(mut q.asked, false) && q.frame.raw != 0
     if !active && !q.active { return false }
     let slots = q.slots
     if active {
         slots = if scene.look.len_linear() == 0 { Slots { draws: 1, kernels: 0 } } else {
             let look: view Look = scene.look[0]
-            Slots { draws: look.passes.len(), kernels: look.mills.len_linear(), repaints: std.num.max(slots.repaints, frame.engine.repaints.len()), acceleration: rays }
+            if staged {
+                let clears = 0u64
+                for i in look.blanks { clears += (look.growing.view_linear()[i].buffer.bytes + TRAY - 1) / TRAY }
+                q.clears = clears
+                if rays && scene.rays.len_linear() > 0 { q.uploads = scene.rays.view_linear()[0].staging().1 }
+            }
+            Slots { draws: look.passes.len(), kernels: look.mills.len_linear(), repaints: std.num.max(slots.repaints, frame.engine.repaints.len()), acceleration: rays, staged }
         }
     }
     if active == q.active && slots == q.slots { return false }
@@ -143,7 +154,8 @@ layer Gauge.Development: Gauge needs { Live, aion.gpu.vk.Statistics, aion.core.e
     }
     fn prepare(mut stage: Stage, frame: aion.core.Frame) fails { aion.gpu.vk.Refused } {
         let rays = stage.gpu.queries_rays()
-        if !stage.gpu.queries.prepare(stage.gpu.device, stage.scenes[0].scene, frame, rays)? { return }
+        let staged = !reaches(stage.gpu.memory)
+        if !stage.gpu.queries.prepare(stage.gpu.device, stage.scenes[0].scene, frame, rays, staged)? { return }
         stage.scenes[0].scene.reel.forget()
         stage.forget()
     }
