@@ -149,7 +149,8 @@ priv fn Program.cut(p: Program, k: u64) -> str {
 
 struct Ladder {
     steps: Vec<Alternatives>
-    single: Vec<Alternatives>
+    single: Vec<Option<Alternatives>>
+    helpers: u64
 }
 
 fn Program.order(p: Program) -> Vec<u64> {
@@ -180,7 +181,6 @@ priv fn Program.plan(p: Program) -> Vec<aion.system.profile.ShaderPart> {
     let tail = p.part(p.entry)
     tail.work = "entry expressions"
     parts.push(tail)
-    parts.push(aion.system.profile.ShaderPart { name: "flat color", first: 0, last: 0, calls: [], work: "geometry, raster, blend and resolve" })
     parts
 }
 
@@ -206,18 +206,20 @@ fn Forge.variation(mut f: Forge, gpu: aion.gpu.metal.Gpu, build: ShaderBuild, ve
     }
 }
 
-priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, build: ShaderBuild, p: Program) -> Ladder
+priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, build: ShaderBuild, p: Program, mut plan: Vec<aion.system.profile.ShaderPart>, mut tree: Vec<aion.system.profile.ShaderPart>) -> Ladder
     needs { aion.gpu.metal.Live, aion.core.engine.shade.Shaders } fails { aion.gpu.metal.Error }
 {
     let kernel = build is .Compute { .. }
     let vertices: Vec<aion.gpu.metal.Library> = Vec.new_linear()
     defer vertices.drain_with() { move vertex => vertex.release() }
+    let positions: Option<Program> = .None
     if build is .Raster(mold) {
         let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, f.repeats, mold.still)?
+        positions = .Some(program(entry, mold.cut.vertex)?)
         vertices.push_linear(gpu.library_later(entry, mold.still).library()?)
     }
     let steps: Vec<Alternatives> = []
-    let single: Vec<Alternatives> = []
+    let single: Vec<Option<Alternatives>> = []
     let lines = p.lines.clone()
     let normal = std.text.join(lines, "\n")
     let first = f.variation(gpu, build, vertices, normal)?
@@ -238,13 +240,56 @@ priv fn Forge.ladder(mut f: Forge, gpu: aion.gpu.metal.Gpu, seat: u64, build: Sh
                 alone[line].push(cut)
                 f.variation(gpu, build, vertices, std.text.join(alone, "\n"))?
             }
-            single.push(Alternatives { kernel, seat, full: first, without: second, control: repeat })
-        }
+            single.push(.Some(Alternatives { kernel, seat, full: first, without: second, control: repeat }))
+        } else { single.push(.None) }
         full = without
         control = f.variation(gpu, build, vertices, "$version\n")?
     }
+    let helpers = order.len() - 1
+    let parts = p.plan()
+    let graph = p.tree()
+    if positions is .Some(v) && build is .Raster(mold) {
+        graph.append_move(v.tree())
+        let flat = std.text.join(lines, "\n")
+        let corners = v.lines.clone()
+        for k in v.order() {
+            let r = v.routines[k]
+            if r.result == v.routines[v.entry].result { continue }
+            let part = v.part(k)
+            part.name = "vertex ${part.name}"
+            let cut = v.cut(k)
+            part.work = "may change coverage · ${cut.trim()}"
+            parts.push(part)
+            corners[r.open].push(cut)
+            let reduced = std.text.join(corners, "\n")
+            let vertex = gpu.library_later(reduced, mold.still).library()?
+            defer vertex.release()
+            let without = f.version(gpu, mold, vertex, flat)?
+            steps.push(Alternatives { kernel, seat, full, without, control })
+            let isolated = v.lines.clone()
+            isolated[r.open].push(cut)
+            let only = gpu.library_later(std.text.join(isolated, "\n"), mold.still).library()?
+            defer only.release()
+            let changed = f.version(gpu, mold, only, normal)?
+            single.push(.Some(Alternatives { kernel, seat, full: first, without: changed, control: repeat }))
+            full = without
+            let same = gpu.library_later("$reduced\n", mold.still).library()?
+            defer same.release()
+            control = f.version(gpu, mold, same, flat)?
+        }
+        let tail = v.part(v.entry)
+        tail.name = "flat color"
+        tail.work = "remaining vertex work, raster, blend and resolve"
+        parts.push(tail)
+    } else {
+        parts.push(aion.system.profile.ShaderPart { name: "empty kernel", first: 0, last: 0, calls: [], work: "dispatch and dependencies" })
+    }
+    if plan.is_empty() { plan = parts; tree = graph }
+    else if [part.name.clone() for part in parts] != [part.name.clone() for part in plan] {
+        fail aion.gpu.metal.Error { text: "Select one shader library for this entry" }
+    }
     steps.push(Alternatives { kernel, seat, full, without: full, control })
-    Ladder { steps, single }
+    Ladder { steps, single, helpers }
 }
 
 fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64], entry: str) -> (Vec<aion.system.profile.ShaderPart>, Vec<aion.system.profile.ShaderPart>)
@@ -262,15 +307,8 @@ fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64],
                 let (home, still) = (stone.home.clone(), stone.still)
                 let text = source(home, aion.core.render.ALL_SHADER_FEATURES, stage.resources.stock.forge.repeats, still)?
                 let p = program(text, entry)?
-                if plan.is_empty() {
-                    plan = p.plan()
-                    tree = p.tree()
-                    let last = plan.len() - 1
-                    plan[last].name = "empty kernel"
-                    plan[last].work = "dispatch and dependencies"
-                }
                 let build: ShaderBuild = .Compute { home, name: entry.clone(), still }
-                stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, build, p)?)
+                stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, build, p, mut plan, mut tree)?)
             }
         }
         for at in draws {
@@ -280,9 +318,7 @@ fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64],
             let mold = stage.resources.stock.forge.plates.view_linear()[original].mold.clone()
             let text = source(mold.fragments, mold.uses, stage.resources.stock.forge.repeats, mold.still)?
             let p = program(text, entry)?
-            if plan.is_empty() { plan = p.plan(); tree = p.tree() }
-            else if plan.len() != p.plan().len() { fail aion.gpu.metal.Error { text: "Select one shader library for this entry" } }
-            stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, .Raster(mold), p)?)
+            stage.ladders.push(stage.resources.stock.forge.ladder(stage.gpu, seat, .Raster(mold), p, mut plan, mut tree)?)
         }
         (plan, tree)
     } catch { aion.gpu.metal.Error { text } => fail aion.core.Error { reason: text } }
@@ -290,5 +326,8 @@ fn Offscreen.dissect(mut stage: Offscreen, frame: aion.core.Frame, draws: [u64],
 
 fn Offscreen.select(mut stage: Offscreen, step: u64, alone: bool) {
     stage.changes.clear()
-    for ladder in stage.ladders { stage.changes.push(if alone { ladder.single[step] } else { ladder.steps[step] }) }
+    for ladder in stage.ladders {
+        if alone && ladder.single[step] is .Some(cut) { stage.changes.push(cut) }
+        else { stage.changes.push(ladder.steps[step]) }
+    }
 }
