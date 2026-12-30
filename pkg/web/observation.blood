@@ -25,7 +25,7 @@ fn Region.unpack(r: Region, mapped: [u8], offset: u64) -> Vec<u8> {
 }
 
 @derive(Copy, Eq)
-enum Reading { Screen, Hdr, Muted(u64), Object, Other }
+enum Reading { Screen, Hdr, Muted(u64), Object, Other, Price(u64) }
 
 struct Inquiry {
     frame: aion.core.Frame
@@ -41,6 +41,9 @@ struct Inquiry {
     hdr: [f32; 3] = [0.0; 3]
     first: Vec<u8> = []
     passes: Vec<aion.core.engine.inspect.Bar> = []
+    omitted: Vec<u32> = []
+    groups: Vec<Vec<u64>> = []
+    sample: u64 = 0
 }
 
 fn Gauge.ask<P: aion.core.engine.Player>(mut g: Gauge, mut p: Page<P>) {
@@ -52,8 +55,19 @@ fn Gauge.ask<P: aion.core.engine.Player>(mut g: Gauge, mut p: Page<P>) {
     }
     let q = Inquiry { frame: std.mem.replace(mut p.frame, aion.core.Frame.default()), size: p.canvas, area }
     aion.core.engine.Player.assets(p.player) { assets =>
+        if g.panel.price is .Some(pass) && assets.render_graph is .Some(graph) {
+            q.reading = .Price(pass)
+            for call in q.frame.engine.draws {
+                if graph.pipelines[call.paint.to_u64()].pass.to_u64() == pass && !q.omitted.contains(call.paint) { q.omitted.push(call.paint) }
+            }
+        }
         if g.panel.view.changes_draws() { aion.core.engine.inspect.Draws.of(assets, g.panel.view).remove(mut q.frame) }
         if g.panel.tab == .Pixel && g.panel.view == .Shaded { q.bindings.read(assets, q.frame) }
+    }
+    if q.reading is .Price(_) && q.omitted.is_empty() {
+        g.panel.lines = ["This pass has no draws on this tick"]
+        p.frame = q.frame
+        return
     }
     g.panel.lines = ["Reading tick ${q.frame.tick}"]
     g.inquiry = .Some(q)
@@ -71,7 +85,7 @@ fn Page.inquiring<P: aion.core.engine.Player>(mut p: Page<P>) -> bool needs { Dr
         .Other => g.panel.other,
         .Hdr | .Muted(_) => .HdrHeat,
         .Object => .Triangles,
-        .Screen => g.panel.view,
+        .Screen | .Price(_) => g.panel.view,
     }
     if q.change {
         q.change = false
@@ -91,6 +105,12 @@ fn Page.inquiring<P: aion.core.engine.Player>(mut p: Page<P>) -> bool needs { Dr
     defer { q.frame.uniform_rows = rows }
     defer { q.frame.engine.draws = draws }
     defer { q.frame.engine.blocks.truncate(end) }
+    if q.reading is .Price(_) {
+        let (changed, control) = aion.core.engine.inspect.replay(q.sample.saturating_sub(12) / 8, q.sample.saturating_sub(12) % 8)
+        if (if q.sample < 12 { q.sample % 2 == 0 } else { changed && !control }) {
+            q.frame.engine.draws.retain({ d => !q.omitted.contains(d.paint) })
+        }
+    }
     if q.reading is .Muted(i) { q.bindings.mute(aion.core.engine.inspect.SOURCES[i], mut q.frame) }
     if view.changes_draws() {
         aion.core.engine.Player.assets(p.player) { assets =>
@@ -119,10 +139,28 @@ priv fn rgb(bytes: [u8]) -> [f32; 3] {
 }
 
 fn Inquiry.next<P: aion.core.engine.Player>(
-    mut q: Inquiry, mut panel: aion.core.engine.inspect.Panel, player: P, move bytes: Vec<u8>,
+    mut q: Inquiry, mut panel: aion.core.engine.inspect.Panel, player: P, move bytes: Vec<u8>, gpu_ns: Option<u64>,
 ) -> bool needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
     let tick = q.frame.tick
     match q.reading {
+        .Price(pass) => {
+            let .Some(ns) = gpu_ns else {
+                panel.lines = ["GPU timestamps unavailable on this device"]
+                return false
+            }
+            if q.sample >= 12 {
+                if (q.sample - 12) % 8 == 0 { q.groups.push([]) }
+                q.groups[(q.sample - 12) / 8].push(ns)
+            }
+            q.sample += 1
+            if q.sample < 12 + 96 * 8 { return true }
+            let result = aion.core.engine.inspect.price(q.groups) catch { fault => {
+                panel.lines = [fault.reason.clone()]
+                return false
+            } }
+            panel.priced(pass, result)
+            return false
+        }
         .Screen if panel.tab == .Compare => {
             q.first = move bytes
             q.reading = .Other
