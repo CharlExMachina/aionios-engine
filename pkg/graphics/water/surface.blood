@@ -1,0 +1,240 @@
+namespace aion.graphics
+
+struct WaterSurface {
+    priv sheets: Vec<aion.core.water.Flight> = []
+    priv trail: aion.core.engine.water.Trail = aion.core.engine.water.Trail.new()
+    priv words: Vec<u32> = []
+    priv boundary: u64 = 0
+    priv generation: Option<aion.core.replay.Digest> = .None
+    priv cell: f32 = 0.0
+    priv patches: u64 = 0
+    priv size: [f32; 2] = [0.0; 2]
+    priv at: [f32; 2] = [0.0; 2]
+    priv columns: u32 = 1
+    priv rows: u32 = 1
+    priv projected: bool = false
+    priv first: u64 = 0
+    priv bed: u64 = 0
+    priv changed: bool = true
+}
+
+priv fn WaterSurface.corner(mut s: WaterSurface, p: [f32; 3]) {
+    for x in p { s.words.push(x.to_bits()) }
+    s.words.push(0)
+}
+
+priv fn turn_at(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    (b[0].to_f64() - a[0].to_f64()) * (c[1].to_f64() - a[1].to_f64()) - (b[1].to_f64() - a[1].to_f64()) * (c[0].to_f64() - a[0].to_f64())
+}
+
+priv fn WaterSurface.outline(mut s: WaterSurface, points: [[f32; 2]], at: [f32; 3]) -> bool {
+    let order = [i for i in 0..points.len]
+    let area = 0.0f64
+    for i in 2..points.len { area += turn_at(points[0], points[i - 1], points[i]) }
+    let sign = if area < 0.0 { -1.0f64 } else { 1.0f64 }
+    while order.len() > 2 {
+        let count = order.len()
+        for i in 0..count {
+            let a = points[order[(i + count - 1) % count]]
+            let b = points[order[i]]
+            let c = points[order[(i + 1) % count]]
+            let turn = sign * turn_at(a, b, c)
+            if turn < 0.0 { continue }
+            if turn > 0.0 {
+                if order.any({ k =>
+                    let p = points[k]
+                    p != a && p != b && p != c && sign * turn_at(a, b, p) >= 0.0 && sign * turn_at(b, c, p) >= 0.0 && sign * turn_at(c, a, p) >= 0.0
+                }) { continue }
+                for v in [a, b, c, c] { s.corner([at[0] + v[0], at[1], at[2] + v[1]]) }
+            }
+            for j in i + 1..count { order[j - 1] = order[j] }
+            order.truncate(count - 1)
+            break
+        }
+        if order.len() == count { return false }
+    }
+    s.columns = 0
+    s.rows = (s.words.len() / 16).to_u32()
+    s.rows > 0
+}
+
+priv fn path_side(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    unit([a[2] - b[2], 0.0, b[0] - a[0]])
+}
+
+priv fn WaterSurface.channel(mut s: WaterSurface, points: [[f32; 3]], at: [f32; 3], width: f32) {
+    let side = path_side(points[0], points[1])
+    let a = sum(at, points[0], 1.0)
+    let left = sum(a, side, -0.5 * width)
+    let right = sum(a, side, 0.5 * width)
+    for i in 1..points.len {
+        let next = if i + 1 < points.len { path_side(points[i], points[i + 1]) } else { side }
+        let joint = sum(side, next, 1.0)
+        let radius = 0.5 * width / (1.0 + dot(side, next)).max(0.5)
+        let b = sum(at, points[i], 1.0)
+        let end_left = sum(b, joint, -radius)
+        let end_right = sum(b, joint, radius)
+        let delta = sum(b, a, -1.0)
+        let count = (dot(delta, delta).sqrt() / width).ceil().clamp(1.0, 256.0).to_u32()
+        for part in 0u32..count {
+            for t in [part.to_f32() / count.to_f32(), (part + 1).to_f32() / count.to_f32()] {
+                s.corner(sum(left, sum(end_left, left, -1.0), t))
+                s.corner(sum(right, sum(end_right, right, -1.0), t))
+            }
+        }
+        a = b
+        left = end_left
+        right = end_right
+        side = next
+    }
+    s.columns = 0
+    s.rows = (s.words.len() / 16).to_u32()
+}
+
+fn WaterSurface.new(w: aion.core.Water) -> Option<WaterSurface> {
+    let s = WaterSurface {}
+    let o = w.options()
+    let windy = o.wind != [0.0; 2] || o.swell > 0.0
+    match w.shape() {
+        .Horizon => { s.projected = true }
+        .Rect(size) => {
+            s.size = size
+            if windy || w.bed().is_some() {
+                s.projected = size[0].max(size[1]) > 64.0
+                s.columns = (size[0] / 4.0).ceil().to_u32()
+                s.rows = (size[1] / 4.0).ceil().to_u32()
+            }
+        }
+        .Outline(points) => { if !s.outline(points, o.at) { return .None } }
+        .Path { points, width } => s.channel(points, o.at, width)
+    }
+    if s.projected {
+        s.columns = if windy || w.bed().is_some() { 24 } else { 1 }
+        s.rows = if windy || w.bed().is_some() { 24 } else { 1 }
+    }
+    s.boundary = s.words.len()
+    s.at = [o.at[0], o.at[2]]
+    .Some(s)
+}
+
+fn WaterSurface.update(mut s: WaterSurface, w: aion.core.Water) {
+    let (key, cell, patches) = aion.core.engine.water.surface(w, s.generation, s.boundary, mut s.words, mut s.trail)
+    s.changed = s.changed || key != s.generation
+    s.generation = key
+    s.cell = cell
+    s.patches = patches
+}
+
+fn WaterSurface.live(s: WaterSurface) -> [f32; 4] {
+    if s.cell == 0.0 { return [0.0; 4] }
+    [s.at[0], s.at[1], s.patches.to_f32(), std.f32.from_bits((s.first + s.boundary / 4).to_u32())]
+}
+
+fn WaterSurface.level(s: WaterSurface, point: [f32; 2], base: aion.core.Fx, floor: aion.core.Fx) -> aion.core.Fx {
+    for i in 0..s.patches {
+        let h = s.boundary + 8 * i
+        let cell = std.f32.from_bits(s.words[h + 2])
+        let u = (point[0] - s.at[0] - std.f32.from_bits(s.words[h])) / cell
+        let v = (point[1] - s.at[1] - std.f32.from_bits(s.words[h + 1])) / cell
+        let cols = s.words[h + 4].to_u64()
+        let rows = s.words[h + 5].to_u64()
+        if u < 0.0 || v < 0.0 || u >= cols.to_f32() || v >= rows.to_f32() { continue }
+        let x = s.words[h + 6].to_u64()
+        let y = s.words[h + 7].to_u64()
+        let offset = s.boundary + (s.words[h + 3] & 0x7fffffff).to_u64()
+        return live_level(s.words[offset..], cols + 2 * x, rows + 2 * y, u + x.to_f32() - 0.5, v + y.to_f32() - 0.5, floor)
+    }
+    base
+}
+
+priv fn live_level(heights: [u32], width: u64, height: u64, u: f32, v: f32, floor: aion.core.Fx) -> aion.core.Fx {
+    let x = u.clamp(0.0, (width - 2).to_f32()).to_u64()
+    let y = v.clamp(0.0, (height - 2).to_f32()).to_u64()
+    let a = (u - x.to_f32()).clamp(0.0, 1.0)
+    let b = (v - y.to_f32()).clamp(0.0, 1.0)
+    let level = 0.0f32
+    let wet = 0.0f32
+    for i in 0u64..4 {
+        let bits = heights[(y + i / 2) * width + x + i % 2]
+        if bits == 0xff7fffff { continue }
+        let weight = (if i % 2 == 0 { 1.0 - a } else { a }) * (if i < 2 { 1.0 - b } else { b })
+        level += weight * std.f32.from_bits(bits)
+        wet += weight
+    }
+    if wet == 0.0 { floor } else { aion.core.Fx.new((level / wet).to_f64()) }
+}
+
+fn Tide.send_surfaces(mut t: Tide, beds: [aion.core.Bed], full: bool, mut out: aion.core.Frame) {
+    let stream = t.streams + BANDS * SPAN + 1
+    let words = 0u64
+    for bed in beds {
+        let key = bed.identity()
+        if t.sites.any({ w => w.bed() == .Some(key) }) { words += aion.core.engine.heights(bed).len / 4 }
+    }
+    for s in t.surfaces { words += s.words.len() }
+    if words == 0 {
+        t.capacity = 0
+        t.beds.clear()
+        return
+    }
+    out.reserve_buffer(stream, words)
+    let send = full || words > t.capacity
+    t.capacity = words
+    let first = 0u64
+    let used = 0u64
+    for bed in beds {
+        let key = bed.identity()
+        let found = false
+        for i in 0..t.sites.len() {
+            if t.sites[i].bed() == .Some(key) {
+                t.surfaces[i].bed = first + 1
+                found = true
+            }
+        }
+        if !found { continue }
+        if used == t.beds.len() {
+            t.beds.push(key)
+            send = true
+        } else if t.beds[used] != key {
+            t.beds[used] = key
+            send = true
+        }
+        let heights = aion.core.engine.heights(bed)
+        if send {
+            out.buffer_words.reserve(heights.len / 4)
+            for i in 0..heights.len / 4 { out.buffer_words.push(std.bytes.load_u32_le(heights, i * 4)) }
+            out.update_buffer(stream, first.to_u32())
+        }
+        used += 1
+        first += heights.len / 16
+    }
+    t.beds.truncate(used)
+    for s in mut t.surfaces {
+        if s.words.is_empty() { continue }
+        if send || s.changed || s.first != first {
+            out.buffer_words.append_copy(s.words)
+            out.update_buffer(stream, first.to_u32())
+            s.changed = false
+            s.first = first
+        }
+        first += s.words.len() / 4
+    }
+}
+
+fn WaterSurface.layout(s: WaterSurface) -> [f32; 4] {
+    let (cols, rows) = s.dimensions()
+    let columns = cols.to_f32()
+    [if s.projected { -columns } else { columns }, rows.to_f32(), std.f32.from_bits(s.first.to_u32()), std.f32.from_bits(s.bed.to_u32())]
+}
+
+priv fn WaterSurface.dimensions(s: WaterSurface) -> (u32, u32) {
+    if s.cell == 0.0 || s.columns == 0 { return (s.columns, s.rows) }
+    if s.projected { return (24, 24) }
+    let unit = 8.0 * s.cell
+    (std.num.max(s.columns, (s.size[0] / unit).ceil().min(32.0).to_u32()), std.num.max(s.rows, (s.size[1] / unit).ceil().min(32.0).to_u32()))
+}
+
+fn WaterSurface.tiles(s: WaterSurface) -> u64 {
+    let (columns, rows) = s.dimensions()
+    std.num.max(columns, 1).to_u64() * rows.to_u64()
+}

@@ -22,6 +22,8 @@ pub enum Maps {
 
 @repr(C) @derive(Copy, shade.Rows)
 pub struct Basin {
+    pub grid: simd<f32, 4>
+    pub live: simd<f32, 4>
     pub middle: simd<f32, 4>
     pub half: simd<f32, 4>
     pub right: simd<f32, 4>
@@ -34,51 +36,74 @@ pub struct Basin {
     pub drift: simd<f32, 4>
     pub plunge: simd<f32, 4>
     pub roller: simd<f32, 4>
-    pub shore: simd<f32, 4>
 }
 
 @derive(Copy, shade.Varying)
 pub struct Crest {
     pub position: simd<f32, 4>
     pub place: simd<f32, 4>
+    pub ground: simd<f32, 4>
+    pub current: simd<f32, 4>
+}
+
+priv fn horizon(uv: simd<f32, 2>, basin: Basin, eye: simd<f32, 4>) -> simd<f32, 2> {
+    let right = shade.xyz(basin.right)
+    let along = shade.vec3(right.lane(2), 0.0, -right.lane(0))
+    let reach = (eye.lane(1) - basin.middle.lane(1)).abs().max(1.0)
+    let row = uv.lane(1)
+    let z = if row < 0.75 { (row * 6.0).exp() * 0.3 - 0.3 } else { 26.70514 * ((row - 0.75) * 28.0).exp() }
+    let depth = (z - basin.time.lane(2)) * reach
+    let wide = (z + 1.0) * reach * basin.right.lane(3)
+    let world = shade.xyz(eye) + along * depth + right * ((2.0 * uv.lane(0) - 1.0) * wide)
+    let center = shade.xz(basin.middle)
+    let half = shade.xy(basin.half)
+    shade.xz(world).max(center - half).min(center + half)
+}
+
+priv fn position(uv: simd<f32, 2>, tile: u32, heights: [simd<u32, 4>], basin: Basin, eye: simd<f32, 4>) -> simd<f32, 4> {
+    let across = basin.grid.lane(0)
+    if across == 0.0 {
+        let first = shade.to_bits(basin.grid).lane(2) + 4 * tile
+        let u = uv.lane(0)
+        let v = uv.lane(1)
+        let a = shade.from_bits(heights[first]) * (1.0 - u) + shade.from_bits(heights[first + 1]) * u
+        let b = shade.from_bits(heights[first + 2]) * (1.0 - u) + shade.from_bits(heights[first + 3]) * u
+        return a * (1.0 - v) + b * v
+    }
+    let columns = across.abs().to_u32()
+    let offset = shade.vec2((tile % columns).to_f32(), (tile / columns).to_f32())
+    let grid = (uv + offset) / shade.vec2(across.abs(), basin.grid.lane(1))
+    let p = if across < 0.0 { horizon(grid, basin, eye) } else { shade.xz(basin.middle) + shade.xy(basin.half) * (grid * 2.0 - 1.0) }
+    shade.vec4(p.lane(0), basin.middle.lane(1), p.lane(1), 1.0)
 }
 
 pub fn waves_vertex(
     vertex_index: u32,
+    instance_index: u32,
     points: [aion.graphics.light.Vertex],
-    runup: [simd<f32, 4>],
+    heights: [simd<u32, 4>],
     weights: [simd<f32, 4>],
     changed: [simd<f32, 4>],
     frame: aion.graphics.light.FrameUniforms,
     basin: Basin,
 ) -> Crest {
-    let uv = shade.unpack2(points[vertex_index].uv)
     let meter = basin.time.lane(0)
-    let right = shade.xyz(basin.right)
-    let along = shade.vec3(right.lane(2), 0.0, -right.lane(0))
-    let middle = shade.xyz(basin.middle) * meter
-    let y = (frame.camera_position.lane(1) - middle.lane(1)) / meter
-    let reach = y.abs().max(1.0)
-    let row = uv.lane(1)
-    let z = if row < 0.75 { (row * 6.0).exp() * 0.3 - 0.3 } else { 26.70514 * ((row - 0.75) * (if basin.time.lane(3) > 0.0 { 20.0 } else { 80.0 })).exp() }
-    let depth = (z - basin.time.lane(2)) * reach
-    let wide = (z + 1.0) * reach * basin.right.lane(3)
-    let world = shade.xyz(frame.camera_position) + (along * depth + right * ((2.0 * uv.lane(0) - 1.0) * wide)) * meter
-    let center = shade.xz(basin.middle)
-    let half = shade.xy(basin.half)
-    let p = (shade.xz(world) / meter).max(center - half).min(center + half)
-    let h = sea_height(p, basin, weights, changed)
-    if basin.shore.lane(2) > 0.0 {
-        let cell = swash(p, basin.shore, runup)
-        let water_depth = cell.lane(1)
-        let wet = shade.smoothstep(0.0, 0.01, water_depth)
-        let strand = shade.smoothstep(0.0, 0.03, cell.lane(3))
-        let film = shade.mix1(-0.16, 0.003, strand)
-        let level = cell.lane(0) - basin.middle.lane(1)
-        h = level + (1.0 - wet) * film + h * shade.smoothstep(0.04, 0.65, water_depth)
+    let rest = position(shade.unpack2(points[vertex_index].uv), instance_index, heights, basin, frame.camera_position / meter)
+    let p = shade.xz(rest)
+    let first = shade.to_bits(basin.grid).lane(3)
+    let ground = shade.vec4(basin.middle.lane(3), 0.0, 0.0, rest.lane(1))
+    if first > 0 {
+        let floor = aion.core.shaders.relief.ground(heights, first - 1, p.lane(0), p.lane(1))
+        ground = shade.vec4(rest.lane(1) - floor.lane(0), floor.lane(1), floor.lane(2), rest.lane(1))
     }
-    let place = shade.vec4(p.lane(0) * meter, middle.lane(1) + h * meter, p.lane(1) * meter, 1.0)
-    Crest { position: frame.view_projection.apply(place), place }
+    let flow = current(p, basin, heights)
+    let level = rest.lane(1) + flow.water.lane(2)
+    let depth = if flow.water.lane(3) == 0.0 { 0.0 } else { ground.lane(0) + flow.water.lane(2) }
+    ground = shade.vec4(depth, ground.lane(1), ground.lane(2), level)
+    let limit = 0.39 * depth.max(0.0)
+    let h = sea_height(p, basin, weights, changed).clamp(-limit, limit)
+    let place = shade.vec4(p.lane(0) * meter, (level + h) * meter, p.lane(1) * meter, 1.0)
+    Crest { position: frame.view_projection.apply(place), place, ground, current: shade.vec4(flow.water.lane(0), flow.water.lane(1), flow.front.lane(0), flow.front.lane(1)) }
 }
 
 priv const PI: f32 = 3.14159265
@@ -163,7 +188,7 @@ pub fn waves_fragment(
     let distance = shade.dot(ray, ray).sqrt()
     let view = -ray / distance
     let sun = shade.xyz(room.frame.sun_direction)
-    let waves = wave(p, distance, view, room, basin, variance, ripples, creases, detail)
+    let waves = wave(p, shade.xy(v.current), distance, view, room, basin, variance, ripples, creases, detail)
     let share = reaches(v, view, distance, room)
     let over = over(shade.xyz(v.place), room)
     let light = shade.xyz(room.frame.sun_color) * (share * over.lane(0))
@@ -171,14 +196,6 @@ pub fn waves_fragment(
     let shown = normal(waves.seen)
     let down = refract(view, shown, shade.dot(shown, view).max(0.0001))
     let floor = through(shade.xyz(v.place), down, basin, bottom, room.frame)
-    let front = shade.vec2(0.0, 0.0)
-    if basin.shore.lane(2) > 0.0 {
-        let cell = swash(p, basin.shore, column)
-        let depth = cell.lane(1).max(0.0)
-        front = shade.zw(cell)
-        let wet = shade.smoothstep(0.0, 0.05, depth)
-        floor = Floor { depth, color: floor.color * (0.55 + 0.45 * wet), distance: depth / (-down.lane(1)).max(0.32) }
-    }
     let beam = refract(sun, shade.vec3(0.0, 1.0, 0.0), sun.lane(1))
     let focus = 1.0
     if floor.depth < 10.0 && share > 0.0 && waves.radius < 0.25 {
@@ -188,10 +205,11 @@ pub fn waves_fragment(
     let diffuse = skylight(over, room)
     let radiance = matte(floor.color, floor_light(column, basin.column, floor.depth), light, diffuse, focus)
     let body = body_light(floor.depth, radiance, down, sun, light, diffuse, column, basin.column)
-    let cap = foam(p, waves, floor.depth, front, basin, detail, room.sharp)
+    let cap = foam(p, waves, v.ground.lane(0), shade.zw(v.current), basin, detail, room.sharp)
     let incident = diffuse + light * sun.lane(1).max(0.0)
     body = aerated(body, incident, cap.bubbles, floor.distance, basin.absorption)
     let surface = mirrored(room, view, shown, shade.xyz(waves.covariance), waves.kept, body) + light * (PI * glitter)
     let color = covered_by_foam(surface, incident, cap)
+    if v.ground.lane(0) <= 0.0 { shade.discard() }
     shade.with_w(shade.xyz(haze(color, v, view, distance, over, room)) * room.frame.camera_position.lane(3), 1.0)
 }
