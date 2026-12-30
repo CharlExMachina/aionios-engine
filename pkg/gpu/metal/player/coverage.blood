@@ -265,10 +265,26 @@ priv fn counted(bytes: [u8], count: u64, n: u64, labels: Vec<str>) -> aion.syste
     c
 }
 
+priv fn Program.rate(p: Program, slot: u64, start: u64, early: bool) -> str {
+    let entry = p.routines[p.entry]
+    let lines = p.lines.clone()
+    let position = p.at_pixel()
+    let xy = position ?? "replay_position"
+    if early { lines[entry.head] = "[[early_fragment_tests]] ${lines[entry.head]}" }
+    if position.is_none() { lines[entry.head].push(", float4 replay_position [[position]]") }
+    lines[entry.head].push(", device atomic_uint* replay_pixels [[buffer($slot)]]")
+    lines[entry.open].push(" atomic_fetch_add_explicit(replay_pixels + ${start}u + uint($xy.x) % ${STRIPES}u, 1u, memory_order_relaxed);")
+    std.text.join(lines, "\n")
+}
+
+priv fn counter_words(count: u64, n: u64, labels: u64, primitives: u64) -> u64 {
+    (count + 1) * (1 + 2 * ((n + 31) / 32) + (labels + 31) / 32) + (primitives + 31) / 32
+}
+
 priv fn Forge.observer(mut f: Forge, gpu: aion.gpu.metal.Gpu, mold: Mold, text: str, binding: u64) -> u64
     needs { aion.gpu.metal.Live, aion.core.engine.shade.Shaders } fails { aion.gpu.metal.Error }
 {
-    let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, f.repeats, mold.still)?
+    let entry = source(mold.home, if mold.shades { mold.uses } else { aion.core.render.ALL_SHADER_FEATURES }, false, mold.still)?
     let vertex = gpu.library_later(entry, mold.still).library()?
     defer vertex.release()
     f.version(gpu, mold, vertex, text, .Some(slot(binding)?))?
@@ -281,9 +297,18 @@ priv fn Look.coverage(look: Look, mut gpu: aion.gpu.metal.Gpu, stream: u64, size
     look.streams[stream].read(mut gpu, 0, mut bytes[0..])?
     if kernel { return dispatched(bytes, count, n, labels) }
     let result = counted(bytes, count, n, labels)
+    let first = counter_words(count, n, labels.len(), primitives)
+    if size > first {
+        for i in 0u64..2 {
+            let site = if i == 0 { "one atomic, default depth tests" } else { "one atomic, early depth tests" }
+            let total = 0u64
+            for j in 0..STRIPES { total += std.bytes.load_u32_le(bytes, (first + i * STRIPES + j) * 4).to_u64() }
+            result.rates.push(aion.system.profile.Activity { site, count: total })
+        }
+    }
     if primitives > 0 {
         let visible = 0u64
-        for i in size - (primitives + 31) / 32..size { visible += std.bytes.load_u32_le(bytes, i * 4).popcount().to_u64() }
+        for i in first - (primitives + 31) / 32..first { visible += std.bytes.load_u32_le(bytes, i * 4).popcount().to_u64() }
         result.triangles = .Some(primitives)
         result.without_pixels = .Some(primitives - visible)
     }
@@ -342,6 +367,7 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
         let labels: Vec<str> = []
         let stream = stage.resources.look[0].streams.len_linear()
         let paints: Vec<u64> = []
+        let rates: Vec<(u64, u64, u64)> = []
         for ladder in stage.ladders {
             let base = ladder.steps[0]
             let build: ShaderBuild = if kernel {
@@ -350,7 +376,7 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
             } else { .Raster(stage.resources.stock.forge.plates.view_linear()[base.full].mold.clone()) }
             let repeats = stage.resources.stock.forge.repeats
             let text = match build {
-                .Raster(mold) => source(mold.fragments, mold.uses, repeats, mold.still)?,
+                .Raster(mold) => source(mold.fragments, mold.uses, false, mold.still)?,
                 .Compute { home, still, .. } => source(home, aion.core.render.ALL_SHADER_FEATURES, repeats, still)?,
             }
             let p = program(text, entry)?
@@ -375,16 +401,28 @@ fn Offscreen.coverage(mut stage: Offscreen, frame: aion.core.Frame, entry: str) 
             let paint = stage.resources.look[0].fits.owner(base.seat)
             let variant = stage.resources.stock.forge.observer(stage.gpu, mold, code, binding)?
             stage.resources.look[0].plates[base.seat] = variant
+            if mold.cut.samples > 1 {
+                let at = counter_words(count, n, labels.len(), primitives)
+                let late = stage.resources.stock.forge.observer(stage.gpu, mold, p.rate(binding, at, false), binding)?
+                let early = stage.resources.stock.forge.observer(stage.gpu, mold, p.rate(binding, at + STRIPES, true), binding)?
+                rates.push((base.seat, late, early))
+            }
             if !paints.contains(paint) {
                 paints.push(paint)
                 stage.resources.look[0].brushes[paint].lanes.push(Lane { table: true, slot: slot(binding)?, stream })
             }
         }
         let size = if kernel { count + 1 + STRIPES * (1 + n * 2 + labels.len()) }
-        else { (count + 1) * (1 + 2 * ((n + 31) / 32) + (labels.len() + 31) / 32) + (primitives + 31) / 32 }
+        else { counter_words(count, n, labels.len(), primitives) + (if rates.is_empty() { 0 } else { STRIPES * 2 }) }
         stage.resources.look[0].streams.push_linear(stage.gpu.zeroed<u32>(size)?)
         stage.resources.look[0].strides.push(0)
         stage.render(frame, .Timing)?
+        if !rates.is_empty() {
+            for rate in rates { stage.resources.look[0].plates[rate.0] = rate.1 }
+            stage.render(frame, .Timing)?
+            for rate in rates { stage.resources.look[0].plates[rate.0] = rate.2 }
+            stage.render(frame, .Timing)?
+        }
         let look: view Look = stage.resources.look[0]
         let pixels = look.coverage(mut stage.gpu, stream, size, count, n, primitives, labels, kernel)?
         .Some(pixels)
