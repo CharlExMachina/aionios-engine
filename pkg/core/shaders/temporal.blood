@@ -1,0 +1,217 @@
+namespace aion.core.shaders.temporal
+
+pub const PICTURE: u64 = 0
+pub const MOVES: u64 = 1
+pub const BEFORE: u64 = 2
+pub const SOFT: u64 = 0
+pub const PAST: u64 = 0
+
+@repr(C) @derive(Copy, shade.Rows)
+pub struct Past {
+    pub right: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub ahead: simd<f32, 4>
+    pub from: simd<f32, 4>
+    pub wide: simd<f32, 4>
+    pub high: simd<f32, 4>
+    pub deep: simd<f32, 4>
+    pub shift: simd<f32, 4>
+    pub rule: simd<f32, 4>
+}
+
+priv const AROUND: [simd<f32, 2>; 4] = [shade.vec2(0.0, -1.0), shade.vec2(-1.0, 0.0), shade.vec2(1.0, 0.0), shade.vec2(0.0, 1.0)]
+priv const CORNERS: [simd<f32, 2>; 4] = [shade.vec2(-1.0, -1.0), shade.vec2(1.0, -1.0), shade.vec2(-1.0, 1.0), shade.vec2(1.0, 1.0)]
+priv const WIDE_HOLD: f32 = 1.25
+priv const SHARP: f32 = 0.65
+priv const EVEN: f32 = 0.02
+priv const ROUGH: f32 = 0.08
+priv const FRESH: f32 = 0.6
+priv const RIPE: f32 = 2.0
+priv const LOCK: f32 = 1.5
+priv const APART: f32 = 0.003
+pub const LEAST: f32 = 0.00006103515625
+pub const HALO_DEPTH: f32 = 32768.0
+
+pub fn seen_then(then: simd<f32, 4>, past: Past) -> simd<f32, 4> { shade.vec4(aion.core.shaders.present.along(past.right, then), aion.core.shaders.present.along(past.up, then), 0.0, aion.core.shaders.present.along(past.ahead, then)) }
+
+pub fn framed(x: f32, y: f32, z: f32, size: simd<f32, 2>) -> simd<f32, 2> { shade.vec2(0.5 + 0.5 * x / z, 0.5 - 0.5 * y / z) * size }
+
+pub fn back(spot: simd<f32, 2>, near: f32, past: Past) -> simd<f32, 2> {
+    let then = shade.xyz(past.from) + shade.xyz(past.wide) * spot.lane(0) + shade.xyz(past.high) * spot.lane(1) + shade.xyz(past.deep) * near
+    shade.xy(then) / then.lane(2)
+}
+
+pub fn motion(now: simd<f32, 4>, then: simd<f32, 4>, past: Past) -> simd<f32, 2> {
+    let size = shade.vec2(past.shift.lane(2), past.shift.lane(3))
+    let was = seen_then(then, past)
+    framed(was.lane(0), was.lane(1), was.lane(3).max(LEAST), size) - framed(now.lane(0), now.lane(1), now.lane(3).max(LEAST), size) - shade.xy(past.shift)
+}
+
+priv fn rounded(c: simd<f32, 4>) -> simd<f32, 4> { shade.from_bits((shade.to_bits(c) + 0x1000) & 0xffffe000) }
+
+priv fn coded(c: simd<f32, 4>) -> simd<f32, 4> {
+    let sides = 0.25 * (c.lane(0) + c.lane(2))
+    shade.vec3(sides + 0.5 * c.lane(1), 0.5 * (c.lane(0) - c.lane(2)), 0.5 * c.lane(1) - sides)
+}
+
+priv fn plain(c: simd<f32, 4>) -> simd<f32, 4> {
+    let sides = c.lane(0) - c.lane(2)
+    shade.vec3(sides + c.lane(1), c.lane(0) + c.lane(2), sides - c.lane(1))
+}
+
+priv fn rooted(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(v.lane(0).max(0.0).sqrt(), v.lane(1).max(0.0).sqrt(), v.lane(2).max(0.0).sqrt()) }
+
+priv fn strays(off: simd<f32, 4>, reach: simd<f32, 4>) -> f32 {
+    aion.core.shaders.present.highest(shade.vec3(off.lane(0).abs(), off.lane(1).abs(), off.lane(2).abs()) / (reach + 0.0002))
+}
+
+priv fn pick(o: f32, low: f32, middle: f32, high: f32) -> f32 { if o < 0.0 { low } else if o > 0.0 { high } else { middle } }
+
+@derive(Copy)
+priv struct Kept { priv all: simd<f32, 4>, priv thin: simd<f32, 4> }
+
+priv fn apart(own: simd<f32, 4>, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    let c = coded(shade.xyz(own))
+    let d = coded(shade.xyz(a))
+    let e = coded(shade.xyz(b))
+    (c - d.max(e)).max(d.min(e) - c)
+}
+
+priv fn kept(before: shade.Texture, soft: shade.Sampler, at: simd<f32, 2>, size: simd<f32, 2>) -> Kept {
+    let middle = shade.vec2((at.lane(0) - 0.5).floor(), (at.lane(1) - 0.5).floor()) + 0.5
+    let f = at - middle
+    let first = f * (f * (2.0 * SHARP - SHARP * f) - SHARP)
+    let last = f * f * (SHARP * f - SHARP)
+    let third = f * (f * (3.0 - 2.0 * SHARP - (2.0 - SHARP) * f) + SHARP)
+    let both = 1.0 - first - last
+    let texel = 1.0 / size
+    let low = (middle - 1.0) * texel
+    let own = (middle + third / both) * texel
+    let high = (middle + 2.0) * texel
+    let a = shade.soft1(both.lane(0) * first.lane(1))
+    let b = shade.soft1(first.lane(0) * both.lane(1))
+    let c = shade.soft1(both.lane(0) * both.lane(1))
+    let d = shade.soft1(last.lane(0) * both.lane(1))
+    let e = shade.soft1(both.lane(0) * last.lane(1))
+    let above = shade.soft(before.sample_level(soft, shade.vec2(own.lane(0), low.lane(1)), 0.0))
+    let left = shade.soft(before.sample_level(soft, shade.vec2(low.lane(0), own.lane(1)), 0.0))
+    let here = shade.soft(before.sample_level(soft, own, 0.0))
+    let right = shade.soft(before.sample_level(soft, shade.vec2(high.lane(0), own.lane(1)), 0.0))
+    let below = shade.soft(before.sample_level(soft, shade.vec2(own.lane(0), high.lane(1)), 0.0))
+    let all = (above * a + left * b + here * c + right * d + below * e) / (a + b + c + d + e)
+    Kept {
+        all
+        thin: shade.with_w(apart(here, left, right).max(apart(here, above, below)).max(shade.splat3(0.0)), 0.0)
+    }
+}
+
+priv fn depth_of(mark: f32) -> f32 { if mark < -1.0 { mark.abs() / HALO_DEPTH } else { mark.abs() } }
+
+pub fn join_fragment(position: simd<f32, 4>, picture: shade.Texture, moves: shade.Texture, before: shade.Texture, soft: shade.Sampler, past: Past) -> simd<f32, 4> {
+    joined(position, picture, moves, before, soft, past, before, shade.vec4(0.0, 0.0, 0.0, 0.0))
+}
+
+pub fn joined(
+    position: simd<f32, 4>,
+    picture: shade.Texture,
+    moves: shade.Texture,
+    before: shade.Texture,
+    soft: shade.Sampler,
+    past: Past,
+    halo: shade.Texture,
+    seen: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let size = picture.size()
+    let at = shade.vec2(position.lane(0).floor(), position.lane(1).floor())
+    let most = past.rule.lane(0)
+    let own = shade.soft(picture.read(shade.to_uvec2(at)))
+    if past.rule.lane(2) > 0.0 {
+        let was = shade.soft(before.read(shade.to_uvec2(at)))
+        if was.lane(3) + 1.0 > most { return was }
+        let count = (was.lane(3) + 1.0).min(most)
+        return shade.soft(shade.with_w(rounded(shade.mix(shade.xyz(was), shade.xyz(own), 1.0 / count)), count))
+    }
+    let back_to = 0.0 - shade.xy(past.shift)
+    let low = shade.soft2(back_to * (back_to - 1.0) * 0.5)
+    let high = shade.soft2(back_to * (back_to + 1.0) * 0.5)
+    let mark = own.lane(3)
+    let lock = LOCK
+    let near = depth_of(mark)
+    let toward = shade.vec2(0.0, 0.0)
+    let here = coded(shade.xyz(own))
+    let none = shade.soft1(0.0)
+    let centered = shade.soft(shade.splat3(0.0))
+    let sum = shade.soft(shade.splat3(0.0))
+    let square = shade.soft(shade.splat3(0.0))
+    for k in 0u32..4 {
+        let o = AROUND[k]
+        let c = shade.soft(picture.read(aion.core.shaders.present.texel(at + o, size)))
+        if depth_of(c.lane(3)) > near {
+            mark = c.lane(3)
+            near = depth_of(mark)
+            toward = o
+        }
+        let off = coded(shade.xyz(c)) - here
+        centered = centered + off * (pick(o.lane(0), low.lane(0), none, high.lane(0)) + pick(o.lane(1), low.lane(1), none, high.lane(1)))
+        sum = sum + off
+        square = square + off * off
+    }
+    if own.lane(3) < -1.0 && seen.lane(0) > 0.0 {
+        sum = shade.soft(shade.splat3(0.0))
+        square = shade.soft(shade.splat3(0.0))
+        let ring = shade.soft(halo.sample_level(soft, (at + 0.5) / size, 0.0))
+        let part = shade.soft1(past.wide.lane(3) * seen.lane(0))
+        for k in 0u32..4 {
+            let beside = at + AROUND[k]
+            let c = shade.xyz(shade.soft(picture.read(aion.core.shaders.present.texel(beside, size))))
+            let open = aion.core.shaders.present.untoned(c, shade.soft1(seen.lane(1)), shade.soft1(past.high.lane(3)))
+            let more = (ring - shade.soft(halo.sample_level(soft, (beside + 0.5) / size, 0.0))) * (open * open * part)
+            let apart = coded(c + shade.xyz(more)) - here
+            sum = sum + apart
+            square = square + apart * apart
+        }
+    }
+    if mark < 0.0 && near == LEAST { near = 0.0 }
+    let mean = sum / 5.0
+    let spread = rooted(square / 5.0 - mean * mean)
+    let middle = here + mean
+    let spot = at + toward
+    let back = back(spot, near, past) - toward
+    if mark < 0.0 && past.rule.lane(1) > 0.0 {
+        let m = shade.soft(moves.read(aion.core.shaders.present.texel(spot, size)))
+        if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < APART * near {
+            back = at + 0.5 + shade.xy(m)
+            lock = 0.0
+        }
+    }
+    if most == 0.0 || back.lane(0) < 0.0 || back.lane(1) < 0.0 || back.lane(0) > size.lane(0) || back.lane(1) > size.lane(1) { return shade.with_w(shade.xyz(own), 1.0) }
+    let held = kept(before, soft, back, size)
+    let was = shade.soft(held.all)
+    let line = shade.xyz(shade.soft(held.thin)) * shade.soft1(lock * ((was.lane(3) - RIPE) / RIPE).clamp(0.0, 1.0))
+    let off = coded(shade.xyz(was)) - middle
+    let count = was.lane(3) + 1.0
+    let far = strays(off, spread * shade.soft1(past.from.lane(3)) + line)
+    if far > 1.0 && past.rule.lane(3) > 0.0 {
+        for k in 0u32..4 {
+            let corner = coded(shade.xyz(shade.soft(picture.read(aion.core.shaders.present.texel(at + CORNERS[k], size))))) - here
+            sum = sum + corner
+            square = square + corner * corner
+        }
+        mean = sum / 9.0
+        spread = rooted(square / 9.0 - mean * mean)
+        middle = here + mean
+        off = coded(shade.xyz(was)) - middle
+        far = strays(off, spread * shade.soft1(WIDE_HOLD) + line)
+    }
+    let pull = shade.soft1(0.0)
+    if far > 1.0 {
+        pull = 1.0 / far - 1.0
+        count = 1.0 + (count - 1.0) / (far * far)
+    }
+    let pictures = count.min(most).max(1.0)
+    let edge = (aion.core.shaders.present.highest(spread) / (middle.lane(0).max(0.0) + 0.0005).sqrt() - EVEN) / (ROUGH - EVEN)
+    let even = 1.0 - edge.clamp(0.0, 1.0)
+    let share = (1.0 / pictures).max(FRESH * even)
+    let shift = plain(shade.mix(off * pull, centered * even, shade.soft1(share)))
+    shade.soft(shade.with_w(rounded((shade.mix(shade.xyz(was), shade.xyz(own), share) + shift).max(shade.splat3(0.0))), pictures))
+}
