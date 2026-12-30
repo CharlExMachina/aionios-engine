@@ -17,7 +17,8 @@ pub enum Maps {
     Creases
     Mist
     Detail
-    Bottom
+    Below
+    Hidden
 }
 
 @repr(C) @derive(Copy, shade.Rows)
@@ -30,7 +31,7 @@ pub struct Basin {
     pub time: simd<f32, 4>
     pub field: simd<f32, 4>
     pub swell: simd<f32, 4>
-    pub sand: simd<f32, 4>
+    pub tracing: simd<f32, 4>
     pub column: simd<f32, 4>
     pub absorption: simd<f32, 4>
 }
@@ -169,6 +170,45 @@ priv fn reaches(v: Crest, view: simd<f32, 4>, distance: f32, room: Daylight) -> 
     aion.graphics.light.paired(v.position, aion.graphics.light.cast_share(aion.graphics.light.spot(p, room.frame), aion.graphics.light.is_right(v.position), 0.0, true, room.frame, room.exact, room.standing_near, room.standing_mid, room.standing_far, room.standing_farthest, room.moving_past_closest, room.moving_past_near, room.closest))
 }
 
+pub fn entry_fragment(
+    v: Crest,
+    frame: aion.graphics.light.FrameUniforms,
+    basin: Basin,
+    sharp: shade.Sampler,
+    soft: shade.Sampler,
+    base_color_map: shade.Texture,
+    variance: shade.Texture,
+    ripples: shade.Texture,
+    creases: shade.Texture,
+    detail: shade.Texture,
+    depths: shade.Texture,
+    background: shade.Texture,
+) -> simd<f32, 4> {
+    let meter = basin.time.lane(0)
+    let p = shade.xz(v.place) / meter
+    let ray = shade.xyz(v.place) - shade.xyz(frame.camera_position)
+    let distance = shade.dot(ray, ray).sqrt()
+    let view = -ray / distance
+    let waves = wave(p, v.current, distance, view, frame, sharp, base_color_map, basin, variance, ripples, creases, detail)
+    let shown = normal(waves.seen)
+    let direction = refract(view, shown, shade.dot(shown, view).max(0.0001))
+    if v.ground.lane(0) <= 0.0 { shade.discard() }
+    let start = depths.read(shade.to_uvec2(shade.xy(v.position))).lane(0)
+    if start >= v.position.lane(2) { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let hit = crossing(shade.xy(v.position), v.position.lane(2), start, ray.lane(1) * v.position.lane(3), direction, frame, depths, soft)
+    if hit.lane(2) > 0.0 {
+        let color = background.sample_level(soft, shade.xy(hit) / background.size(), 0.0)
+        return shade.with_w(shade.xyz(color) / frame.camera_position.lane(3), hit.lane(2) / meter)
+    }
+    if basin.tracing.lane(0) == 0.0 {
+        if start <= 0.0 { return shade.vec4(0.0, 0.0, 0.0, 2000.0) }
+        let original = background.read(shade.to_uvec2(shade.xy(v.position)))
+        let path = distance * (v.position.lane(2) / start - 1.0)
+        return shade.with_w(shade.xyz(original) / frame.camera_position.lane(3), path / meter)
+    }
+    shade.with_w(direction, -v.position.lane(3) * meter)
+}
+
 pub fn waves_fragment(
     v: Crest,
     room: Daylight,
@@ -176,7 +216,8 @@ pub fn waves_fragment(
     variance: shade.Texture,
     ripples: shade.Texture,
     creases: shade.Texture,
-    bottom: shade.Texture,
+    below: shade.Texture,
+    hidden: shade.Texture,
     column: [simd<f32, 4>],
     detail: shade.Texture,
 ) -> simd<f32, 4> {
@@ -185,22 +226,18 @@ pub fn waves_fragment(
     let distance = shade.dot(ray, ray).sqrt()
     let view = -ray / distance
     let sun = shade.xyz(room.frame.sun_direction)
-    let waves = wave(p, v.current, distance, view, room, basin, variance, ripples, creases, detail)
+    let waves = wave(p, v.current, distance, view, room.frame, room.sharp, room.base_color_map, basin, variance, ripples, creases, detail)
     let share = reaches(v, view, distance, room)
     let over = over(shade.xyz(v.place), room)
     let light = shade.xyz(room.frame.sun_color) * (share * over.lane(0))
     let glitter = glint(view, sun, waves, room.frame.ground_color.lane(3))
     let shown = normal(waves.seen)
-    let down = refract(view, shown, shade.dot(shown, view).max(0.0001))
-    let floor = through(shade.xyz(v.place), down, basin, bottom, room.frame)
-    let beam = refract(sun, shade.vec3(0.0, 1.0, 0.0), sun.lane(1))
-    let focus = 1.0
-    if floor.depth < 10.0 && share > 0.0 && waves.radius < 0.25 {
-        let at = p + shade.xz(down) * floor.distance
-        focus = patterns(room, sun, at, beam, floor.depth, waves.radius)
-    }
+    let face = shade.dot(shown, view).max(0.0001)
+    let down = refract(view, shown, face)
+    let floor = through(shade.xy(v.position), down, face, waves, distance * room.frame.ground_color.lane(3) / basin.time.lane(0), below, hidden)
+    if floor.distance == 0.0 { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
     let diffuse = skylight(over, room)
-    let radiance = matte(floor.color, floor_light(column, basin.column, floor.depth), light, diffuse, focus)
+    let radiance = aion.core.shaders.water.bands(shade.xyz(floor.radiance))
     let body = body_light(floor.depth, radiance, down, sun, light, diffuse, column, basin.column)
     let surface = mirrored(room, view, shown, shade.xyz(waves.covariance), waves.kept, body) + light * (PI * glitter)
     let color = foam(p, waves.radius, surface)
