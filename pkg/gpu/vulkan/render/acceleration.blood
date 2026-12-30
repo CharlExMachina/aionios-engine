@@ -11,11 +11,18 @@ priv const MASKED: u32 = 8
 priv const ALIGNMENT: u64 = 256
 
 @derive(Copy)
+priv struct Space {
+    buffer: aion.gpu.vk.Buffer
+    offset: u64
+    bytes: u64
+}
+
+@derive(Copy)
 priv struct Structure {
     raw: aion.gpu.vk.AccelerationStructure
     address: u64
-    capacity: u64
-    mesh: u64
+    space: Space
+    mesh: u32
     count: u32
     build: u64
     update: u64
@@ -30,7 +37,9 @@ priv struct Build {
 
 priv struct Job {
     build: Build
-    target: aion.gpu.vk.AccelerationStructure
+    target: Structure
+    prior: Option<Structure>
+    slot: Option<u64>
     update: bool
     at: u64
 }
@@ -44,7 +53,8 @@ linear struct Acceleration {
     moving: Vec<Structure>
     top: Option<Structure>
     storage: Vec<Buffer>
-    used: u64
+    free: Vec<Space>
+    dirty: bool
     scratch: Vec<Buffer>
     instances: Mapped
     jobs: Vec<Job>
@@ -62,7 +72,8 @@ fn Gpu.accelerate(gpu: Gpu, store: Store, meshes: [Mesh], limits: RayLimits) -> 
         moving: []
         top: .None
         storage: Vec.new_linear()
-        used: 0
+        free: []
+        dirty: false
         scratch: Vec.new_linear()
         instances: gpu.place(PAGE, RAY_INPUT)?
         jobs: []
@@ -132,39 +143,82 @@ priv fn instances(at: u64, count: u32) -> Build needs { Live } {
     }
 }
 
-priv fn Acceleration.make(mut a: Acceleration, mut gpu: Gpu, move build: Build, mesh: u64, old: Option<Structure>) -> Structure needs { Live } fails { aion.gpu.vk.Refused, Error } {
-    let same = old is .Some(was) && was.mesh == mesh && was.count == build.count
+priv fn Acceleration.take(mut a: Acceleration, gpu: Gpu, bytes: u64) -> Space needs { Live } fails { aion.gpu.vk.Refused, Error } {
+    let at = a.free.len()
+    for i in 0..a.free.len() {
+        if a.free[i].bytes >= bytes && (at == a.free.len() || a.free[i].bytes < a.free[at].bytes) { at = i }
+    }
+    if at == a.free.len() {
+        let size = std.num.max(bytes, 1 << 20)
+        let page = gpu.reserve(size, STORAGE, aion.gpu.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.gpu.vk.MemoryPropertyFlags {})?
+        a.free.push(Space { buffer: page.raw, offset: 0, bytes: size })
+        a.storage.push_linear(page)
+    }
+    let room = Space { bytes, ..a.free[at] }
+    a.free[at].offset += bytes
+    a.free[at].bytes -= bytes
+    if a.free[at].bytes == 0 { a.remove_space(at) }
+    room
+}
+
+priv fn Acceleration.remove_space(mut a: Acceleration, i: u64) requires i < a.free.len() {
+    let last = a.free.len() - 1
+    a.free[i] = a.free[last]
+    a.free.truncate(last)
+}
+
+priv fn Acceleration.give(mut a: Acceleration, gpu: Gpu, space: Space) needs { Live } {
+    let room = space
+    let i = 0u64
+    while i < a.free.len() {
+        let other = a.free[i]
+        if other.buffer == room.buffer && (other.offset + other.bytes == room.offset || room.offset + room.bytes == other.offset) {
+            room.offset = std.num.min(room.offset, other.offset)
+            room.bytes += other.bytes
+            a.remove_space(i)
+        } else { i += 1 }
+    }
+    if room.offset == 0 {
+        for page in 0..a.storage.len_linear() {
+            if a.storage.view_linear()[page].raw == room.buffer && a.storage.view_linear()[page].bytes == room.bytes {
+                let freed = a.storage.swap_remove(page) ?? { return }
+                freed.release(gpu)
+                return
+            }
+        }
+    }
+    a.free.push(room)
+}
+
+priv fn Acceleration.make(mut a: Acceleration, mut gpu: Gpu, move build: Build, mesh: u64, old: Option<Structure>, slot: Option<u64>) -> Structure needs { Live } fails { aion.gpu.vk.Refused, Error } {
+    let same = old is .Some(was) && was.mesh == mesh.to_u32() && was.count == build.count
     let update = same && !build.top
-    let t = if same && old is .Some(was) { was } else { a.size(mut gpu, build, mesh, old)? }
+    let t = if same && old is .Some(was) { was } else { a.size(mut gpu, build, mesh, old, slot.is_some())? }
     let at = if build.top { 0u64 } else { a.bytes }
-    a.jobs.push(Job { build, target: t.raw, update, at })
+    a.jobs.push(Job { build, target: t, prior: old, slot, update, at })
     a.bytes = std.num.max(a.bytes, at + multiple(if update { t.update } else { t.build }, a.limits.alignment))
     t
 }
 
-priv fn Acceleration.size(mut a: Acceleration, mut gpu: Gpu, build: Build, mesh: u64, old: Option<Structure>) -> Structure needs { Live } fails { aion.gpu.vk.Refused, Error } {
+priv fn Acceleration.size(mut a: Acceleration, mut gpu: Gpu, build: Build, mesh: u64, old: Option<Structure>, moving: bool) -> Structure needs { Live } fails { aion.gpu.vk.Refused, Error } {
     let size = aion.gpu.vk.AccelerationStructureBuildSizesInfo {}
     let info = build.info(mut gpu.stack)
     let calls = gpu.calls.view_linear()[0]
     calls.get_acceleration_structure_build_sizes(aion.gpu.vk.AccelerationStructureBuildType.DEVICE, info, [build.count], mut size)
-    if old is .Some(was) && was.capacity >= size.acceleration_structure_size {
-        return Structure { mesh, count: build.count, build: size.build_scratch_size, update: size.update_scratch_size, ..was }
+    if old is .Some(was) && was.space.bytes >= size.acceleration_structure_size {
+        return Structure { mesh: mesh.to_u32(), count: build.count, build: size.build_scratch_size, update: size.update_scratch_size, ..was }
     }
-    let capacity = multiple(size.acceleration_structure_size, ALIGNMENT)
-    if a.storage.len_linear() == 0 || a.used + capacity > a.storage.view_linear()[a.storage.len_linear() - 1].bytes {
-        a.storage.push_linear(gpu.reserve(std.num.max(capacity, 1 << 20), STORAGE, aion.gpu.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.gpu.vk.MemoryPropertyFlags {})?)
-        a.used = 0
-    }
+    let bytes = std.num.max(ALIGNMENT, multiple(size.acceleration_structure_size, ALIGNMENT))
+    let space = a.take(gpu, if moving || build.top { power_of_two(bytes) } else { bytes })?
+    errdefer a.give(gpu, space)
     let raw = calls.create_acceleration_structure(aion.gpu.vk.AccelerationStructureCreateInfo {
-        buffer: a.storage.view_linear()[a.storage.len_linear() - 1].raw
-        offset: a.used
-        size: capacity
+        buffer: space.buffer
+        offset: space.offset
+        size: space.bytes
         r#type: build.kind()
     })?
-    a.used += capacity
-    if old is .Some(was) { calls.destroy_acceleration_structure(was.raw) }
     let address = if build.top { 0u64 } else { calls.get_acceleration_structure_device_address(aion.gpu.vk.AccelerationStructureDeviceAddressInfo { acceleration_structure: raw }) }
-    Structure { raw, address, capacity, mesh, count: build.count, build: size.build_scratch_size, update: size.update_scratch_size }
+    Structure { raw, address, space, mesh: mesh.to_u32(), count: build.count, build: size.build_scratch_size, update: size.update_scratch_size }
 }
 
 priv fn Acceleration.bottom(mut a: Acceleration, mut gpu: Gpu, mesh: Mesh, model: aion.core.engine.rays.Instance, points: u64, slot: u64) -> u64 needs { Live } fails { aion.gpu.vk.Refused, Error } {
@@ -174,23 +228,23 @@ priv fn Acceleration.bottom(mut a: Acceleration, mut gpu: Gpu, mesh: Mesh, model
     let build = triangles(mesh, a.geometry, base + model.points.to_u64() * 4, moving)
     if build.count.to_u64() > a.limits.triangles { fail Error.Capacity }
     let old: Option<Structure> = if moving && slot < a.moving.len() { .Some(a.moving[slot]) } else { .None }
-    let made = a.make(mut gpu, build, model.mesh, old)?
-    if !moving { a.fixed[model.mesh] = .Some(made) } else if slot == a.moving.len() { a.moving.push(made) } else { a.moving[slot] = made }
+    let made = a.make(mut gpu, build, model.mesh, old, if moving { .Some(slot) } else { .None })?
+    if !moving { a.fixed[model.mesh] = .Some(made) }
     made.address
 }
 
 fn Acceleration.arrange(mut a: Acceleration, mut forest: aion.core.engine.rays.Forest, frame: aion.core.Frame) -> bool {
-    forest.update(mut a.scene, frame, a.indices)
+    a.dirty = forest.update(mut a.scene, frame, a.indices) || a.dirty
+    a.dirty
 }
 
-fn Acceleration.pending(a: Acceleration) -> bool { !a.jobs.is_empty() }
+fn Acceleration.pending(a: Acceleration) -> bool { a.dirty }
 
 fn Acceleration.prepare(mut a: Acceleration, mut gpu: Gpu, meshes: [Mesh], points: aion.gpu.vk.Buffer, look: Look) needs { Live } fails { aion.gpu.vk.Refused, Error } {
     let count = a.scene.models.len()
     if count > a.limits.instances { fail Error.Capacity }
     let _ = a.instances.widen(gpu, count * INSTANCE_BYTES, RAY_INPUT)?
     let vertices = gpu.address(points)
-    a.jobs.clear()
     a.bytes = 0
     a.rows.clear()
     let slot = 0u64
@@ -212,19 +266,17 @@ fn Acceleration.prepare(mut a: Acceleration, mut gpu: Gpu, meshes: [Mesh], point
     if count > 0 { let _ = Upload.bands(a.instances.room(0, count * INSTANCE_BYTES), a.rows, size(count * INSTANCE_BYTES)) }
     let build = instances(gpu.address(a.instances.raw), count.to_u32())
     let old = a.top
-    let top = a.make(mut gpu, build, 0, old)?
-    a.top = .Some(top)
-    if !(old is .Some(was) && was.raw == top.raw) { look.bind_models(mut gpu, top.raw) }
+    let top = a.make(mut gpu, build, 0, old, .None)?
     let room = a.bytes + a.limits.alignment
     if a.scratch.len_linear() == 0 || room > a.scratch.view_linear()[0].bytes {
         let buffer = gpu.reserve(power_of_two(room), WORKSPACE, aion.gpu.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.gpu.vk.MemoryPropertyFlags {})?
         std.mem.replace(mut a.scratch, Vec.new_linear()).drain_with() { move b => b.release(gpu) }
         a.scratch.push_linear(buffer)
     }
+    if !(old is .Some(was) && was.raw == top.raw) { look.bind_models(mut gpu, top.raw) }
 }
 
-fn Acceleration.record(mut a: Acceleration, mut gpu: Gpu, work: Recording) needs { Live } {
-    if a.jobs.is_empty() { return }
+fn Acceleration.record(a: Acceleration, mut gpu: Gpu, work: Recording) needs { Live } {
     let base = multiple(gpu.address(a.scratch.view_linear()[0].raw), a.limits.alignment)
     let calls = gpu.calls.view_linear()[0]
     work.raw.pipeline_barrier(FILL.stages.with(COMPUTING).with(BUILDING), BUILDING, aion.gpu.vk.DependencyFlags {}, [
@@ -237,10 +289,10 @@ fn Acceleration.record(mut a: Acceleration, mut gpu: Gpu, work: Recording) needs
             ], [], [])
         }
         let info = job.build.info(mut gpu.stack)
-        info.dst_acceleration_structure = job.target
+        info.dst_acceleration_structure = job.target.raw
         if job.update {
             info.mode = aion.gpu.vk.BuildAccelerationStructureMode.UPDATE
-            info.src_acceleration_structure = job.target
+            info.src_acceleration_structure = job.target.raw
         }
         info.scratch_data = aion.gpu.vk.DeviceOrHostAddress { words: [base + job.at] }
         let range = aion.gpu.vk.AccelerationStructureBuildRangeInfo.place([aion.gpu.vk.AccelerationStructureBuildRangeInfo { primitive_count: job.build.count }], mut gpu.stack)
@@ -249,7 +301,28 @@ fn Acceleration.record(mut a: Acceleration, mut gpu: Gpu, work: Recording) needs
     work.raw.pipeline_barrier(BUILDING, COMPUTING, aion.gpu.vk.DependencyFlags {}, [
         aion.gpu.vk.MemoryBarrier { src_access_mask: BUILT, dst_access_mask: TRACED },
     ], [], [])
+}
+
+fn Acceleration.complete(mut a: Acceleration, mut gpu: Gpu, look: Look, recorded: bool) needs { Live } {
+    for i in 0..a.jobs.len() {
+        let t = a.jobs[i].target
+        let prior = a.jobs[i].prior
+        let changed = !(prior is .Some(old) && old.raw == t.raw)
+        if recorded {
+            if a.jobs[i].build.top { a.top = .Some(t) } else if a.jobs[i].slot is .Some(slot) {
+                if slot == a.moving.len() { a.moving.push(t) } else { a.moving[slot] = t }
+            }
+        } else if a.jobs[i].build.top {
+            if changed && prior is .Some(old) { look.bind_models(mut gpu, old.raw) }
+        } else if a.jobs[i].slot.is_none() { a.fixed[t.mesh.to_u64()] = .None }
+        let gone: Option<Structure> = if recorded { prior } else { .Some(t) }
+        if changed && gone is .Some(unused) {
+            gpu.calls.view_linear()[0].destroy_acceleration_structure(unused.raw)
+            a.give(gpu, unused.space)
+        }
+    }
     a.jobs.clear()
+    a.dirty = !recorded
 }
 
 priv fn Look.bind_models(look: Look, mut gpu: Gpu, raw: aion.gpu.vk.AccelerationStructure) needs { Live } {

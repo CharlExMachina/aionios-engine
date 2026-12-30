@@ -1,0 +1,246 @@
+namespace aion.core.engine.water
+
+@inline(always)
+priv fn quartet(v: [f32], k: u64, t: u64) -> f32 {
+    ((v[k] + v[k + 1]) + (v[t] + v[t + 1])) * 0.25
+}
+
+fn Patch.restrict_to(p: Patch, mut outer: Patch, full: bool, leaving: bool = false) {
+    let c = p.cells
+    let h = p.footprint
+    for j in 0..h.height {
+        let i = outer.ring.grid.row(j + h.y) + h.x
+        let a = p.ring.grid.row(c.y + 2 * j) + c.x
+        let b = a + p.ring.grid.width + 8
+        for lane in 0..h.width / 4 {
+            let k = a + lane * 8
+            let t = b + lane * 8
+            let (l, r) = gather(p.ring.now.surface, k)
+            let (u, v) = gather(p.ring.now.surface, t)
+            put(mut outer.ring.now.surface, i + lane * 4, ((l + r) + (u + v)) * 0.25)
+        }
+        if !full { continue }
+        let edge = if leaving || j == 0 || j + 1 == h.height { h.width } else { 1u64 }
+        for n in 0..std.num.min(2 * edge, h.width) {
+            let x = if n < edge { n } else { h.width + n - 2 * edge }
+            let k = a + 2 * x
+            let t = b + 2 * x
+            outer.ring.now.u[i + x] = (p.ring.now.u[k + 1] + p.ring.now.u[t + 1]) * 0.5
+            outer.ring.now.v[i + x] = (p.ring.now.v[t] + p.ring.now.v[t + 1]) * 0.5
+            outer.ring.now.qx[i + x] = (p.ring.now.qx[k + 1] + p.ring.now.qx[t + 1]) * 0.5
+            outer.ring.now.qy[i + x] = (p.ring.now.qy[t] + p.ring.now.qy[t + 1]) * 0.5
+            outer.ring.now.age[i + x] = quartet(p.ring.now.age, k, t)
+            outer.ring.now.viscosity[i + x] = quartet(p.ring.now.viscosity, k, t)
+        }
+    }
+}
+
+@inline(always)
+priv fn crossing(a: f32, b: f32, fine: f32, coarse: f32) -> (f32, i64) {
+    let mean = (a + b) * 0.5
+    (mean, (a * fine).to_i64() + (b * fine).to_i64() - (mean * coarse).to_i64())
+}
+
+priv enum Exchange { Request, Limited, Send }
+
+fn Rings.exchange(mut s: Rings, pass: Exchange) {
+    let level = s.levels.len() - 1
+    while level > 0 {
+        let children = std.mem.take(mut s.levels[level])
+        for child in mut children {
+            let parent = child.parent
+            child.replace_faces(mut s.levels[level - 1][parent], pass)
+        }
+        s.levels[level] = move children
+        level -= 1
+    }
+}
+
+@inline(always)
+priv fn shared(mut velocity: [f32], mut flow: [f32], k: u64, t: u64, sign: f32, fine: f32,
+        mut outer: Patch, owner: u64, pass: Exchange) -> (f32, f32) {
+    if pass is .Request {
+        let out = (sign * flow[k]).max(0.0) + (sign * flow[t]).max(0.0)
+        return (0.0, sign * out * 0.5)
+    }
+    if pass is .Limited {
+        let share = outer.ring.east.slope[owner]
+        spend(mut velocity, mut flow, k, sign, share)
+        spend(mut velocity, mut flow, t, sign, share)
+    }
+    let a = flow[k]
+    let b = flow[t]
+    let (mean, diff) = crossing(a, b, fine, outer.discharge)
+    outer.volume[owner] += if sign > 0.0 { -diff } else { diff }
+    if (a < 0.0) != (b < 0.0) { outer.ring.north.slope[owner] += 0.5 * a.abs().min(b.abs()) }
+    ((velocity[k] + velocity[t]) * 0.5, mean)
+}
+
+priv fn Patch.replace_faces(mut p: Patch, mut outer: Patch, pass: Exchange) {
+    let c = p.cells
+    let h = p.footprint
+    for side in 0u64..2 {
+        let sign = if side == 0 { 1.0f32 } else { -1.0f32 }
+        for j in 0..h.height {
+            let i = outer.ring.grid.row(h.y + j) + h.x + side * h.width - 1
+            let k = p.ring.grid.row(c.y + j * 2) + c.x + side * c.width - 1
+            let t = k + p.ring.grid.width + 8
+            let (speed, flow) = shared(mut p.ring.now.u, mut p.ring.now.qx, k, t, sign, p.discharge, mut outer, i + side, pass)
+            outer.ring.now.u[i] = speed
+            outer.ring.now.qx[i] = flow
+        }
+        if c.y == 0 { continue }
+        let row = outer.ring.grid.row(h.y + side * h.height - 1) + h.x
+        let fine = p.ring.grid.row(c.y + side * c.height - 1) + c.x
+        for j in 0..h.width {
+            let i = row + j
+            let k = fine + 2 * j
+            let owner = i + side * (outer.ring.grid.width + 8)
+            let (speed, flow) = shared(mut p.ring.now.v, mut p.ring.now.qy, k, k + 1, sign, p.discharge, mut outer, owner, pass)
+            outer.ring.now.v[i] = speed
+            outer.ring.now.qy[i] = flow
+        }
+    }
+}
+
+fn Patch.budget(mut p: Patch) {
+    let g = p.ring.grid
+    let c = p.cells
+    for y in c.y..c.y + c.height {
+        let row = g.row(y)
+        let below = g.row(y + g.height - 1)
+        let at = c.x
+        while at < c.x + c.width {
+            let (first, end) = c.span(p.holes, y, at)
+            at = end
+            for x in first..end {
+                let k = row + x
+                let left = if x == 0 { row + g.width - 1 } else { k - 1 }
+                let dx = p.ring.now.qx[k].max(0.0) - p.ring.now.qx[left].min(0.0)
+                let dy = p.ring.now.qy[k].max(0.0) - p.ring.now.qy[below + x].min(0.0)
+                let loss = (dx + dy) * p.discharge
+                let stock = (p.volume[k] - (p.ring.bed[k] * p.area).to_i64()).to_f32() * 0.999999
+                let share = if loss > stock { stock / loss } else { 1.0f32 }
+                p.ring.east.slope[k] = share
+                if share == 1.0 { continue }
+                spend(mut p.ring.now.u, mut p.ring.now.qx, k, 1.0, share)
+                spend(mut p.ring.now.u, mut p.ring.now.qx, left, -1.0, share)
+                spend(mut p.ring.now.v, mut p.ring.now.qy, k, 1.0, share)
+                spend(mut p.ring.now.v, mut p.ring.now.qy, below + x, -1.0, share)
+            }
+        }
+        p.ring.now.wrap_motion(g, row)
+    }
+}
+
+@overflow(wrap)
+priv fn transport(mut volume: [i64], mut surface: [f32], qx: [f32], qy: [f32], below: [f32], scale: f32, inverse: f32) {
+    let west = (qx[0] * scale).to_i64()
+    for k in 0..volume.len {
+        let east = (qx[k + 1] * scale).to_i64()
+        let z = volume[k] + west - east + (below[k] * scale).to_i64() - (qy[k] * scale).to_i64()
+        volume[k] = z
+        surface[k] = z.to_f32() * inverse
+        west = east
+    }
+}
+
+@overflow(wrap)
+fn Patch.drift(mut p: Patch, due: bool) {
+    let c = p.cells
+    let g = p.ring.grid
+    let update = Step.new(p.period.to_f32() / 30.0, p.ring.cell, 0.012)
+    let oldest = wide(0.0)
+    for y in c.y..c.y + c.height {
+        let i = g.row(y)
+        let b = g.row(y + g.height - 1)
+        let t = g.row(y + 1)
+        let at = c.x
+        while at < c.x + c.width {
+            let (first, end) = c.span(p.holes, y, at)
+            at = end
+            transport(mut p.volume[i + first..i + end], mut p.ring.now.surface[i + first..i + end],
+                p.ring.now.qx[i + first - 1..i + end], p.ring.now.qy[i + first..i + end],
+                p.ring.now.qy[b + first..b + end], p.discharge, 1.0 / p.area)
+            for lane in first / 4..(end + 3) / 4 {
+                let x = lane * 4
+                let k = i + x
+                let qx = four(p.ring.now.qx, k)
+                let qy = four(p.ring.now.qy, k)
+                let left = four(p.ring.now.qx, k - 1)
+                let bottom = four(p.ring.now.qy, b + x)
+                let arrivals = if p.period > 1 { four(p.ring.north.slope, k) } else { wide(0.0) }
+                if !due {
+                    let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
+                    put(mut p.ring.north.slope, k, arrivals + incoming)
+                    continue
+                }
+                let depth = four(p.ring.now.surface, k) - four(p.ring.bed, k)
+                let h = depth.max(wide(update.dry))
+                let rate = (left - qx + bottom - qy) / p.ring.cell
+                let speed = std.simd.f32x4.sqrt(h * aion.core.shaders.water.GRAVITY)
+                if (rate <= speed * (wide(0.65) - wide(0.5))).all() {
+                    put(mut p.ring.previous.age, k, wide(0.0))
+                    put(mut p.ring.previous.viscosity, k, wide(0.0))
+                    continue
+                }
+                let age = carried(p.ring.now.age, k, b + x, t + x, qx, qy)
+                let (next, mixing) = update.breaker(rate, age, h, speed)
+                let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
+                let retained = (depth - (arrivals + incoming) * (update.ratio / p.period.to_f32())).max(wide(0.0))
+                let viscosity = mixing * retained
+                oldest = oldest.max(next)
+                put(mut p.ring.previous.age, k, next)
+                put(mut p.ring.previous.viscosity, k, viscosity)
+            }
+        }
+        if due {
+            g.wrap(mut p.ring.previous.age, i)
+            g.wrap(mut p.ring.previous.viscosity, i)
+        }
+    }
+    if due {
+        std.mem.swap(mut p.ring.previous.age, mut p.ring.now.age)
+        std.mem.swap(mut p.ring.previous.viscosity, mut p.ring.now.viscosity)
+        p.ring.now.breaking = (oldest > wide(0.0)).any()
+    }
+    p.seal()
+}
+
+@inline
+@overflow(wrap)
+priv fn stamp_volume(h: simd<u32, 4>, volume: [i64], k: u64) -> simd<u32, 4> {
+    let a = volume[k].to_u64()
+    let b = volume[k + 1].to_u64()
+    let c = volume[k + 2].to_u64()
+    let d = volume[k + 3].to_u64()
+    let low = std.simd.u32x4.from_array([a.to_u32(), b.to_u32(), c.to_u32(), d.to_u32()])
+    let high = std.simd.u32x4.from_array([(a >> 32).to_u32(), (b >> 32).to_u32(), (c >> 32).to_u32(), (d >> 32).to_u32()])
+    let prime = std.simd.u32x4.splat(16777619)
+    (((h ^ low) * prime) ^ high) * prime
+}
+
+@overflow(wrap)
+fn Patch.seal(mut p: Patch) {
+    let c = p.cells
+    let g = p.ring.grid
+    for y in c.y..c.y + c.height {
+        let i = g.row(y)
+        let a = std.simd.u32x4.splat(2166136261)
+        let b = a
+        let at = c.x
+        while at < c.x + c.width {
+            let (first, end) = c.span(p.holes, y, at)
+            at = end
+            for lane in first / 4..(end + 3) / 4 {
+                let k = i + lane * 4
+                a = velocities(a, four(p.ring.now.u, k), four(p.ring.now.v, k), four(p.ring.now.qx, k), four(p.ring.now.qy, k))
+                b = heights(b, four(p.ring.now.surface, k), four(p.ring.now.age, k), four(p.ring.now.viscosity, k))
+                b = stamp_volume(b, p.volume, k)
+            }
+        }
+        std.simd.u32x4.store(a, mut p.ring.marks, (y - c.y) * 32)
+        std.simd.u32x4.store(b, mut p.ring.marks, (y - c.y) * 32 + 16)
+    }
+    p.ring.summary.digest = aion.core.replay.Digest.of(p.ring.marks[..c.height * 32])
+}
