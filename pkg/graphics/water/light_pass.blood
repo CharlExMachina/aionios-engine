@@ -14,6 +14,8 @@ struct LightRoute {
     priv landing: KernelId = KernelId {}
     priv settling: KernelId = KernelId {}
     priv lending: KernelId = KernelId {}
+    priv bed: KernelId = KernelId {}
+    priv returning: KernelId = KernelId {}
 }
 
 @derive(Copy)
@@ -57,7 +59,9 @@ fn LightRoute.gather(mut r: LightRoute, streams: u32, mut kernels: Vec<aion.core
     r.lending = register_kernel(mut kernels, light_step("lending_kernel", [], [list_of("loans", aion.graphics.water.LOANS, streams + BANDS * SPAN)], light.clone()))
     r.blank = register_kernel(mut kernels, light_step("blank_kernel", [], [], landed.clone()))
     r.landing = register_kernel(mut kernels, light_step("landing_kernel", [soft("entering", aion.graphics.water.ENTERING, r.picture.index), sunk.clone()], [], landed.clone()))
-    r.settling = register_kernel(mut kernels, light_step("settling_kernel", [entering, sunk], [landed], light))
+    r.settling = register_kernel(mut kernels, light_step("settling_kernel", [entering, sunk], [landed], light.clone()))
+    r.bed = register_kernel(mut kernels, aion.core.render.Kernel { ray_queries: .ReducedTextures, ..light_step("bed_kernel", [], [], light.clone()) })
+    r.returning = register_kernel(mut kernels, light_step("returning_kernel", [], [], light))
 }
 
 fn LightRoute.enter(r: LightRoute, paint: aion.core.render.Pipeline) -> aion.core.render.Pipeline {
@@ -89,11 +93,11 @@ priv fn refracted(toward: [f32; 3]) -> [f32; 2] {
     [-toward[0] / (n * down), -toward[2] / (n * down)]
 }
 
-priv fn window(center: f32, half: f32, eye: f32, ahead: f32, reach: f32, side: f32) -> (f32, f32) {
+priv fn window(center: f32, half: f32, eye: f32, ahead: f32, reach: f32) -> (f32, f32) {
     if half <= reach { return (center, half) }
-    let texel = 2.0 * reach / side
-    let wanted = (eye + ahead * reach * 0.6).clamp(center - half + reach, center + half - reach)
-    ((wanted / texel).round() * texel, reach)
+    let step = 2.0 * reach / aion.graphics.water.BED_SIDE.to_f32()
+    let wanted = ((eye + ahead * reach * 0.6) / step).round() * step
+    (wanted.clamp(center - half + reach, center + half - reach), reach)
 }
 
 fn Tide.focus(mut t: Tide, toward: [f32; 3], eye: [f32; 3], meter: f32, sight: Sight, mut out: aion.core.Frame) {
@@ -115,8 +119,10 @@ fn Tide.focus(mut t: Tide, toward: [f32; 3], eye: [f32; 3], meter: f32, sight: S
     let across = 1u32
     while (across * across).to_u64() < t.patches.len() { across *= 2 }
     let side = std.num.min(aion.graphics.water.LIGHT_SIDE, aion.graphics.water.LIGHT_ATLAS / across)
-    for word in [t.patches.len().to_f32(), 0.0, 0.0, 0.0] { out.buffer_words.push(word.to_bits()) }
     let lent = t.volumes + 1 + aion.graphics.water.VOLUME_ROWS * t.patches.len().to_u32()
+    let words = t.patches.len().to_u32() * side * side
+    t.floors = if t.tracing { lent + words / 2 } else { 0 }
+    for word in [t.patches.len().to_f32(), t.floors.to_f32(), 0.0, 0.0] { out.buffer_words.push(word.to_bits()) }
     for i in 0..t.patches.len() {
         let p = t.patches[i]
         let b: view WaterDraw = t.waves[p.water]
@@ -127,8 +133,8 @@ fn Tide.focus(mut t: Tide, toward: [f32; 3], eye: [f32; 3], meter: f32, sight: S
         let k = i.to_u32()
         p.first = k * side * side
         p.tile = aion.core.render.Tile { x: side * (k % across), y: side * (k / across), width: side, height: side }
-        let (x, wide) = window(p.middle[0], whole[0], eye[0], sight.ahead[0], reach, side.to_f32())
-        let (z, long) = window(p.middle[2], whole[1], eye[2], sight.ahead[2], reach, side.to_f32())
+        let (x, wide) = window(p.middle[0], whole[0], eye[0], sight.ahead[0], reach)
+        let (z, long) = window(p.middle[2], whole[1], eye[2], sight.ahead[2], reach)
         let crest = b.bounds(meter).half[1] - b.height * meter
         let (column, absorption) = (t.colors.at(b.medium).0, t.colors.at(b.medium).1)
         for values in [
@@ -144,11 +150,10 @@ fn Tide.focus(mut t: Tide, toward: [f32; 3], eye: [f32; 3], meter: f32, sight: S
         t.patches[i] = p
     }
     out.update_buffer(t.streams + BANDS * SPAN, t.volumes)
-    let words = t.patches.len() * side.to_u64() * side.to_u64()
     t.lent = lent
     if words > 0 {
-        out.reserve_buffer(t.streams + LANDED_WORDS, words)
-        out.reserve_buffer(t.streams + LIGHT_WORDS, 4 * t.lent.to_u64() + 2 * words)
+        out.reserve_buffer(t.streams + LANDED_WORDS, words.to_u64())
+        out.reserve_buffer(t.streams + LIGHT_WORDS, 4 * t.lent.to_u64() + 2 * words.to_u64() + 8 * aion.graphics.water.BED_CELLS.to_u64() * t.patches.len())
     }
 }
 
@@ -165,13 +170,15 @@ fn Tide.illuminate(mut t: Tide, joins: bool, air: u32, mut out: aion.core.Frame)
         let rows = out.reserve_uniforms(each)
         rows[at.middle] = row(p.middle, p.depth)
         rows[at.half] = [p.half[0], p.half[1], side, t.lent.to_f32()]
+        rows[at.bed] = [(t.floors + 2 * aion.graphics.water.BED_CELLS * (p.first / (p.tile.width * p.tile.width))).to_f32(), 0.0, 0.0, 0.0]
         rows[at.tile] = [p.tile.x.to_f32(), p.tile.y.to_f32(), p.first.to_f32(), p.across.to_f32()]
         let tiles = if p.across > 0 { (p.across * p.across).to_u64() } else { t.surfaces[p.water].tiles() }
         out.draw(r.entering.index + start_band(t.waves[p.water].long_waves()), .ProceduralInstances { mesh: t.mesh, count: tiles }, uniforms: [air, t.basins + p.water.to_u32() * stride, block], tile: .Some(p.tile))
     }
 }
 
-fn Tide.settle(t: Tide, joins: bool, mut out: aion.core.Frame) {
+fn World.settle_water(w: World, joins: bool, mut out: aion.core.Frame) {
+    let t = w.playing.water.items[0]
     if t.patches.is_empty() { return }
     let r = t.light[if joins { 1u64 } else { 0 }]
     let each = shade.row_count<aion.graphics.water.Patch>().to_u32()
@@ -182,6 +189,11 @@ fn Tide.settle(t: Tide, joins: bool, mut out: aion.core.Frame) {
             out.run(kernel.index, .Threads { x: side * wide / 2, y: side * high / 2 }, uniforms: [t.settings + i.to_u32() * each])
         }
     }
+    if t.floors == 0 { return }
+    let hills = w.hills(mut out)
+    let grid: aion.core.render.Grid = .Threads { x: aion.graphics.water.BED_SIDE, y: aion.graphics.water.BED_SIDE }
+    for i in 0..t.patches.len() { out.run(r.bed.index, grid, uniforms: [t.settings + i.to_u32() * each, hills.block][..1 + hills.count]) }
+    for i in 0..t.patches.len() { out.run(r.returning.index, grid, uniforms: [t.settings + i.to_u32() * each]) }
 }
 
 priv fn LightPatch.sheet(p: LightPatch, turn: u32, mut out: aion.core.Frame) -> Sheet {
