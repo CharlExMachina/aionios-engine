@@ -32,34 +32,31 @@ fn Patch.unit(p: Patch) -> f32 { p.ring.cell / nominal(p.period) }
 
 fn Patch.column(p: Patch) -> f32 { p.waves.column }
 
-priv fn shell(depth: f32, level: u64) -> f32 {
-    let h = depth.max(SHELLS[0][0]).min(SHELLS[9][0])
-    let j = 1u64
-    while SHELLS[j][0] < h { j += 1 }
-    let a = SHELLS[j - 1]
-    let b = SHELLS[j]
-    let t = (h - a[0]) / (b[0] - a[0])
-    (1.0 - t) * a[level + 1] + t * b[level + 1]
-}
-
 fn Patch.sink(mut p: Patch) {
     let g = p.ring.grid
     let level = p.ring.summary.level - p.column()
-    let found = false
+    if p.ring.relief().0 >= level { return }
+    let surface = wide(p.ring.summary.level)
+    let zero = wide(0.0)
+    let most = zero
     for y in 0..g.height {
-        let i = g.row(y)
-        let j = g.row(y + 1)
-        for x in 0..g.width {
-            let floor = p.ring.bed[i + x]
-            for bottom in [p.ring.bed[i + x + 1], p.ring.bed[j + x]] { if bottom < p.ring.summary.level { floor = floor.max(bottom) } }
-            let below = level - floor
-            if below <= 0.0 { continue }
-            found = true
-            p.ring.filter.rest[i + x] += below
-            p.ring.filter.gain[i + x] = 1.0
+        let here = p.ring.bed[g.row(y)..][..g.width + 1]
+        let above = p.ring.bed[g.row(y + 1)..][..g.width]
+        let still = p.ring.filter.rest.slice_mut(g.row(y), g.row(y) + g.width)
+        let more = p.ring.filter.gain.slice_mut(g.row(y), g.row(y) + g.width)
+        for lane in 0..g.width / 4 {
+            let x = lane * 4
+            let floor = four(here, x)
+            for bottom in [four(here, x + 1), four(above, x)] { floor = std.simd.f32x4.select(bottom < surface, floor.max(bottom), floor) }
+            let below = wide(level) - floor
+            most = most.max(below)
+            let rest = four(still, x) + below.max(zero)
+            let gain = std.simd.f32x4.select(below > zero, wide(1.0), four(more, x))
+            put(mut still, x, rest)
+            put(mut more, x, gain)
         }
     }
-    if !found { return }
+    if !(most > zero).any() { return }
     p.waves.deep = 5 - p.period
     p.waves.count = std.num.max(p.waves.count, p.waves.deep)
     let grid = p.ring.filter.levels[p.waves.deep - 1].grid
@@ -68,8 +65,14 @@ fn Patch.sink(mut p: Patch) {
 }
 
 priv fn deeper(depth: f32, level: u64) -> f32 {
+    let h = depth.max(SHELLS[0][0]).min(SHELLS[9][0])
+    let j = 1u64
+    while SHELLS[j][0] < h { j += 1 }
+    let a = SHELLS[j - 1]
+    let b = SHELLS[j]
+    let t = (h - a[0]) / (b[0] - a[0])
     let sum = 0.0f32
-    for l in level..5 { sum += shell(depth, l) }
+    for l in level + 1..6 { sum += (1.0 - t) * a[l] + t * b[l] }
     sum
 }
 
@@ -269,29 +272,36 @@ priv fn Patch.share(mut p: Patch, count: u64) {
     let g = p.ring.grid
     let unit = p.unit()
     let level = p.ring.summary.level
-    let even = Axis.new(g)
-    even.deep = std.mem.take(mut p.ring.east.deep)
-    let all = Rectangle { x: 0, y: 0, width: g.width, height: g.height }
-    p.waves.filter(g, mut p.ring.filter, mut even, all, [], 1, whole)
+    let column = p.column()
+    let force = std.mem.take(mut p.ring.east.force)
+    p.ring.filter.quiet()
+    p.waves.lift(g, mut p.ring.filter, p.ring.east.deep, mut force, Rectangle { x: 0, y: 0, width: g.width, height: g.height }, [], 1, whole)
     let spare = 0.5 * p.ring.cell * p.ring.cell * p.rate * p.rate / (2.0 * G * p.period.to_f32() * p.period.to_f32())
     for y in 0..g.height {
         let i = g.row(y)
-        let j = g.row(y + 1)
+        let bed = p.ring.bed[i..][..g.width + 1]
+        let above = p.ring.bed[g.row(y + 1)..][..g.width]
+        let even = force[i..][..g.width]
+        let rest = p.ring.filter.rest.slice_mut(i, i + g.width)
+        let last = std.f32.MAX
+        let below = 0.0f32
+        let absent = 0.0f32
+        let growth = 1.0f32
         for x in 0..g.width {
-            let floor = p.ring.bed[i + x]
-            for bottom in [p.ring.bed[i + x + 1], p.ring.bed[j + x]] { if bottom < level { floor = floor.max(bottom) } }
-            let below = (level - p.column() - floor).max(0.0)
-            let known = deeper((level - floor) / unit, 0) * unit
-            let absent = deeper((level - floor) / unit, count) * unit
-            let given = even.force[i + x].max(0.0)
-            if known > 0.0 {
-                given *= (below / known).max(1.0)
-                absent *= (below / known).max(1.0)
+            let floor = bed[x]
+            for bottom in [bed[x + 1], above[x]] { if bottom < level { floor = floor.max(bottom) } }
+            if floor != last {
+                last = floor
+                below = (level - column - floor).max(0.0)
+                let known = deeper((level - floor) / unit, 0) * unit
+                growth = if known > 0.0 { (below / known).max(1.0) } else { 1.0 }
+                absent = deeper((level - floor) / unit, count) * unit * growth
             }
-            p.ring.filter.rest[i + x] += (given + absent).max(below - spare).min(below) - below
+            let given = even[x].max(0.0) * growth
+            rest[x] += (given + absent).max(below - spare).min(below) - below
         }
     }
-    p.ring.east.deep = move even.deep
+    p.ring.east.force = move force
 }
 
 fn Rings.deepen(mut s: Rings) {
