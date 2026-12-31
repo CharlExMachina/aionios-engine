@@ -66,33 +66,32 @@ priv fn stage_of_band(name: str, from_row: u32, target: u32) -> aion.core.render
     }
 }
 
-priv fn wave_passes(stream: u32, maps: u32, mut kernels: Vec<aion.core.render.Kernel>) {
+priv fn wave_pass(stage: u32, stream: u32, maps: u32) -> aion.core.render.Kernel {
     let scratch = stream + 1
     let result = stream + 2
-    kernels.push(stage_of_band("phases_kernel", stream, result))
-    kernels.push(stage_of_band("rows_kernel", result, scratch))
-    kernels.push(stage_of_band("rows_kernel", scratch, result))
-    for level in 0u32..LAYERS {
-        let side = std.num.min(8u32, aion.graphics.engine.SIDE >> level)
-        let step = aion.core.render.Kernel {
-            before_pass: 0
-            shader_namespace: SPECTRUM
-            name: if level == 0 { "slopes_kernel" } else { "lower_kernel" }
-            workgroup_size: [side, side]
-            storage_textures: [
-                aion.core.render.StorageTexture { name: "slopes", slot: aion.graphics.spectrum.Images.Slopes.slot(), render_target: maps, level }
-                aion.core.render.StorageTexture { name: "spread", slot: aion.graphics.spectrum.Images.Spread.slot(), render_target: maps + 1, level }
-            ]
-        }
-        if level == 0 { step.read_buffers.push(input_list(result)) }
-        else {
-            step.textures = [
-                aion.core.render.TextureBinding { name: "prior", slot: aion.graphics.spectrum.Images.Prior.slot(), from: .MipLevel { render_target: maps, level: level - 1 } }
-                aion.core.render.TextureBinding { name: "squares", slot: aion.graphics.spectrum.Images.Squares.slot(), from: .MipLevel { render_target: maps + 1, level: level - 1 } }
-            ]
-        }
-        kernels.push(move step)
+    if stage == 0 { return stage_of_band("phases_kernel", stream, result) }
+    if stage == 1 { return stage_of_band("rows_kernel", result, scratch) }
+    if stage == 2 { return stage_of_band("rows_kernel", scratch, result) }
+    let level = stage - TRANSFORM
+    let side = std.num.min(8u32, aion.graphics.engine.SIDE >> level)
+    let step = aion.core.render.Kernel {
+        before_pass: 0
+        shader_namespace: SPECTRUM
+        name: if level == 0 { "slopes_kernel" } else { "lower_kernel" }
+        workgroup_size: [side, side]
+        storage_textures: [
+            aion.core.render.StorageTexture { name: "slopes", slot: aion.graphics.spectrum.Images.Slopes.slot(), render_target: maps, level }
+            aion.core.render.StorageTexture { name: "spread", slot: aion.graphics.spectrum.Images.Spread.slot(), render_target: maps + 1, level }
+        ]
     }
+    if level == 0 { step.read_buffers.push(input_list(result)) }
+    else {
+        step.textures = [
+            aion.core.render.TextureBinding { name: "prior", slot: aion.graphics.spectrum.Images.Prior.slot(), from: .MipLevel { render_target: maps, level: level - 1 } }
+            aion.core.render.TextureBinding { name: "squares", slot: aion.graphics.spectrum.Images.Squares.slot(), from: .MipLevel { render_target: maps + 1, level: level - 1 } }
+        ]
+    }
+    step
 }
 
 fn Tide.of(s: Assets, look: aion.core.render.Graph) -> Tide {
@@ -128,10 +127,8 @@ fn Tide.prepare(t: Tide, sheet: u32, mut pictures: Vec<aion.core.render.Target>,
         pictures.push(aion.core.render.Target { format: .Rgba16Float, size: .Fixed { width: 16, height: 64 } })
     }
     let base = pictures.len().to_u32()
-    for band in 0u32..BANDS {
-        for _ in 0..2 { pictures.push(aion.core.render.Target { format: .Rgba16Float, size: .Fixed { width: aion.graphics.engine.SIDE, height: aion.graphics.engine.SIDE }, extra_mip_levels: LAYERS - 1 }) }
-        wave_passes(t.streams + band * SPAN, base + band * 2, mut early)
-    }
+    for _ in 0..2 * BANDS { pictures.push(aion.core.render.Target { format: .Rgba16Float, size: .Fixed { width: aion.graphics.engine.SIDE, height: aion.graphics.engine.SIDE }, extra_mip_levels: LAYERS - 1 }) }
+    for stage in 0u32..BAND_KERNELS { for band in 0u32..BANDS { early.push(wave_pass(stage, t.streams + band * SPAN, base + band * 2)) } }
     let pass = paints[SKY.to_u64()].pass
     let misty: Vec<aion.core.render.Pipeline> = []
     for sea in [false, true] {
@@ -194,16 +191,21 @@ priv fn waves_art(name: str, slot: u64, picture: u32) -> aion.core.render.Textur
     aion.core.render.TextureBinding { name: name.clone(), slot, from: .RenderTarget(picture), sampler: .Some(sharp()) }
 }
 
-fn Tide.run(t: Tide, band: u32, tick: u64, hz: u32, mut out: aion.core.Frame) {
-    let slot = t.streams + band * SPAN
-    out.reserve_buffer(slot, aion.graphics.engine.WAVE_ROWS * 4)
-    out.reserve_buffer(slot + 1, FIELD_WORDS)
-    out.reserve_buffer(slot + 2, FIELD_WORDS)
-    let kernel = t.first + KINDS + band * BAND_KERNELS
+fn Tide.run(t: Tide, first_band: u32, end_band: u32, tick: u64, hz: u32, mut out: aion.core.Frame) {
+    for band in first_band..end_band {
+        let slot = t.streams + band * SPAN
+        out.reserve_buffer(slot, aion.graphics.engine.WAVE_ROWS * 4)
+        out.reserve_buffer(slot + 1, FIELD_WORDS)
+        out.reserve_buffer(slot + 2, FIELD_WORDS)
+    }
+    let first = t.first + KINDS
     for i in 0u32..TRANSFORM {
         let phase = if i == 0 { tick.to_f32() * (60.0 / hz.to_f32()) } else if i == 1 { 8.0 } else { 64.0 }
         let data = out.write_uniforms([[phase, 0.0, 0.0, 0.0]])
-        out.run(kernel + i, .Threads { x: aion.graphics.engine.SIDE, y: 64 }, uniforms: [data])
+        for band in first_band..end_band { out.run(first + i * BANDS + band, .Threads { x: aion.graphics.engine.SIDE, y: 64 }, uniforms: [data]) }
     }
-    for i in 0u32..LAYERS { out.run(kernel + TRANSFORM + i, .Threads { x: aion.graphics.engine.SIDE >> i, y: aion.graphics.engine.SIDE >> i }) }
+    for i in 0u32..LAYERS {
+        let side = aion.graphics.engine.SIDE >> i
+        for band in first_band..end_band { out.run(first + (TRANSFORM + i) * BANDS + band, .Threads { x: side, y: side }) }
+    }
 }
