@@ -1,0 +1,663 @@
+namespace aion.system.profile
+
+pub const FROZEN: str = "gpu-frame.json"
+
+priv fn ms(ns: i64) -> str {
+    let value = (ns.abs() + 500) / 1000
+    let tail = value % 1000
+    let zero = if tail < 10 { "00" } else if tail < 100 { "0" } else { "" }
+    let sign = if ns < 0 && value != 0 { "-" } else { "" }
+    "$sign${value / 1000}.$zero$tail"
+}
+
+@derive(Copy, std.Json)
+pub struct StageSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(std.Json)
+pub struct GpuInterval {
+    pub pass: u64
+    pub compute: bool
+    pub kernel: Option<str>
+    pub index: Option<u32>
+    pub shaders: Vec<str>
+    pub start: u64
+    pub end: u64
+    pub calls: u64
+    pub threads: u64
+    pub vertex: Option<StageSpan> = .None
+    pub fragment: Option<StageSpan> = .None
+}
+
+@derive(std.Json)
+pub struct TimedFrame {
+    pub elapsed: u64
+    pub intervals: Vec<GpuInterval>
+}
+
+@derive(std.Json)
+pub struct FrameImage { pub file: str, pub linear_digest: str }
+
+@derive(std.Json)
+pub struct FrozenGpu {
+    pub image: Option<FrameImage> = .None
+    pub device: str
+    pub driver: str
+    pub scene: str
+    pub tick: u64
+    pub frames: Vec<TimedFrame>
+    pub plain: Vec<u64>
+    pub hardware: Option<GpuProfile> = .None
+}
+
+priv fn FrozenGpu.median_index(r: FrozenGpu) -> u64 {
+    let order = [i for i in 0..r.frames.len()]
+    order.sort_by_key({ i => r.frames[i].elapsed })
+    order[order.len() / 2]
+}
+
+
+@derive(Copy, std.Json)
+priv struct TimingBand {
+    samples: u64
+    p05_ns: u64
+    p10_ns: u64
+    p25_ns: u64
+    median_ns: u64
+    p75_ns: u64
+    p90_ns: u64
+    p95_ns: u64
+}
+
+priv fn band(sorted: [u64]) -> TimingBand requires sorted.len > 0 {
+    let n = sorted.len
+    TimingBand {
+        samples: n, median_ns: sorted[n / 2],
+        p05_ns: sorted[n / 20], p95_ns: sorted[n - 1 - n / 20],
+        p10_ns: sorted[n / 10], p90_ns: sorted[n - 1 - n / 10],
+        p25_ns: sorted[n / 4], p75_ns: sorted[n - 1 - n / 4],
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct StageWork {
+    calls: u64 = 0
+    threads: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Slice {
+    work: StageWork = StageWork {}
+    repeats: Option<TimingBand> = .None
+    start_offset_ns: Option<i64> = .None
+    site: str
+    name: str
+    start_ns: u64
+    end_ns: u64
+    elapsed_ns: u64
+    alone_ns: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Overlap {
+    sites: Vec<str>
+    elapsed_ns: u64
+}
+
+@derive(std.Json)
+priv struct StampGap {
+    start_ns: u64
+    end_ns: u64
+    passes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Account {
+    drift: Option<FrameDrift> = .None
+    short_stamps: Vec<ShortStamp> = []
+    image: Option<FrameImage>
+    hardware: Option<GpuProfile>
+    path: str
+    device: str
+    driver: str
+    scene: str
+    tick: u64
+    samples: u64
+    plain_ns: u64
+    plain: TimingBand
+    low_ns: u64
+    high_ns: u64
+    median_index: u64
+    stamped_index: u64
+    stamped_ns: u64
+    alone_ns: u64 = 0
+    overlap_ns: u64 = 0
+    between_stages_ns: u64 = 0
+    outside_ns: u64 = 0
+    rows: Vec<Slice> = []
+    shared: Vec<Overlap> = []
+    gaps: Vec<StampGap> = []
+}
+
+priv fn GpuInterval.names(span: GpuInterval, vertex: bool) -> str {
+    let shaders: Vec<str> = []
+    for job in span.shaders {
+        let words = job.split(" ")
+        if !vertex && words.len() == 1 { continue }
+        let name = if vertex { words[0] } else { words[words.len() - 1] }
+        if !shaders.contains(name) { shaders.push(name.clone()) }
+    }
+    if shaders.is_empty() { return if vertex { "geometry" } else { "depth and raster" } }
+    std.text.join(shaders, " + ")
+}
+
+priv fn stage(mut rows: Vec<Slice>, move site: str, move name: str, span: StageSpan) fails { aion.system.project.Refused } {
+    if span.end < span.start { fail refuse("reversed timestamps for $site") }
+    rows.push(Slice { site, name, start_ns: span.start, end_ns: span.end, elapsed_ns: span.end - span.start })
+}
+
+priv fn TimedFrame.slices(f: TimedFrame) -> Vec<Slice> fails { aion.system.project.Refused } {
+    let rows: Vec<Slice> = []
+    for span in f.intervals {
+        if span.end < span.start { fail refuse("reversed GPU pass timestamps") }
+        let first = rows.len()
+        let pass = "P${span.pass}"
+        let bounds = StageSpan { start: span.start, end: span.end }
+        if span.kernel is .Some(k) {
+            let site = if span.index is .Some(index) { "$pass/K$index" } else { "$pass/$k" }
+            stage(mut rows, site, k.clone(), bounds)?
+            rows[rows.len() - 1].start_offset_ns = f.kernel_offset(span)
+        } else if span.compute {
+            if !f.intervals.any({ part => part.pass == span.pass && part.index.is_some() }) {
+                stage(mut rows, "$pass.C", std.text.join(span.shaders, " + "), bounds)?
+            }
+        } else if span.vertex.is_none() && span.fragment.is_none() {
+            stage(mut rows, "$pass.draw", std.text.join(span.shaders, " + "), bounds)?
+        } else {
+            if span.vertex is .Some(v) {
+                stage(mut rows, "$pass.V", span.names(true), v)?
+                rows[rows.len() - 1].start_offset_ns = .Some(v.start.to_i64() - span.start.to_i64())
+            }
+            if span.fragment is .Some(p) {
+                stage(mut rows, "$pass.F", span.names(false), p)?
+                rows[rows.len() - 1].start_offset_ns = .Some(p.start.to_i64() - span.start.to_i64())
+            }
+        }
+        for i in first..rows.len() { rows[i].work = StageWork { calls: span.calls, threads: span.threads } }
+    }
+    rows
+}
+
+priv fn Account.stages(mut a: Account, f: TimedFrame) fails { aion.system.project.Refused } {
+    let edges: Vec<u64> = []
+    for span in f.intervals {
+        edges.push(span.start)
+        edges.push(span.end)
+    }
+    for row in a.rows { edges.push(row.start_ns); edges.push(row.end_ns) }
+    edges.sort()
+    let active: Vec<u64> = []
+    for i in 1..edges.len() {
+        let (left, right) = (edges[i - 1], edges[i])
+        if left == right { continue }
+        let ns = right - left
+        active.clear()
+        for j in 0..a.rows.len() {
+            if a.rows[j].start_ns <= left && a.rows[j].end_ns >= right { active.push(j) }
+        }
+        if active.is_empty() {
+            let passes: Vec<str> = []
+            for span in f.intervals {
+                if span.start > left || span.end < right { continue }
+                let tag = if span.compute { "P${span.pass}.C" } else { "P${span.pass}" }
+                if !passes.contains(tag) { passes.push(tag) }
+            }
+            if !passes.is_empty() { a.between_stages_ns += ns }
+            let n = a.gaps.len()
+            if n > 0 && a.gaps[n - 1].end_ns == left && a.gaps[n - 1].passes == passes {
+                a.gaps[n - 1].end_ns = right
+            } else { a.gaps.push(StampGap { start_ns: left, end_ns: right, passes }) }
+        } else if active.len() == 1 {
+            a.rows[active[0]].alone_ns += ns
+            a.alone_ns += ns
+        } else {
+            let sites = [a.rows[j].site.clone() for j in active]
+            if a.shared.find_index({ part => part.sites == sites }) is .Some(at) {
+                a.shared[at].elapsed_ns += ns
+            } else { a.shared.push(Overlap { sites, elapsed_ns: ns }) }
+            a.overlap_ns += ns
+        }
+    }
+    let covered = a.alone_ns + a.overlap_ns + a.between_stages_ns
+    if covered > f.elapsed { fail refuse("GPU timestamp union exceeds the measured frame") }
+    a.outside_ns = f.elapsed - covered
+    a.shared.sort_by_key({ part => -part.elapsed_ns.to_i64() })
+    a.gaps.sort_by_key({ part => -(part.end_ns - part.start_ns).to_i64() })
+}
+
+priv fn Account.stamp_notes(a: Account) -> str {
+    if a.short_stamps.is_empty() { return "" }
+    let text = "${a.short_stamps.len()} unusually short GPU timestamps · below Q1 by more than three interquartile ranges and one nanosecond. Raw samples retained.\n"
+    let partial = a.short_stamps.count({ s => s.suspected_partial })
+    if partial > 0 { text.push("$partial unusually late stage starts could indicate interrupted work. Those stage samples were excluded from repeat statistics. Whole-frame times are unchanged.\n") }
+    for i in 0..std.num.min(4u64, a.short_stamps.len()) {
+        let s = a.short_stamps[i]
+        text.push("  ${s.site} · stamped frame index ${s.index} · ${s.elapsed_ns} ns vs median ${s.median_ns} ns")
+        if s.suspected_partial && s.start_offset_ns is .Some(offset) { text.push(" · possibly partial, start offset $offset ns from pass") }
+        text.push("\n")
+    }
+    if a.short_stamps.len() > 4 { text.push("  See short_stamps in the JSON report for every flagged interval.\n") }
+    text
+}
+
+priv fn Account.distribution(mut a: Account, frames: [TimedFrame]) fails { aion.system.project.Refused } {
+    let samples: Vec<Vec<StageStamp>> = Vec.filled(a.rows.len(), [])
+    for frame in frames {
+        if frame.elapsed == 0 || frame.intervals.is_empty() { fail refuse("empty GPU frame") }
+        let rows = frame.slices()?
+        if rows.len() != a.rows.len() { fail refuse("the timed stages changed between frozen repeats") }
+        for i in 0..a.rows.len() {
+            let row = a.rows[i]
+            let matches = [StageStamp { duration: s.elapsed_ns, start_offset_ns: s.start_offset_ns } for s in rows if s.site == row.site && s.name == row.name && s.work == row.work]
+            if matches.len() == 1 { samples[i].push(matches[0]) }
+        }
+    }
+    for i in 0..a.rows.len() {
+        if samples[i].len() != frames.len || samples[i].is_empty() { continue }
+        let sorted = sorted_stamps(a.rows[i].site, samples[i], mut a.short_stamps)
+        if !sorted.is_empty() { a.rows[i].repeats = .Some(band(sorted)) }
+    }
+    let partial = [stamp.index for stamp in a.short_stamps if stamp.suspected_partial]
+    if partial.contains(a.median_index) {
+        let clean = [i for i in 0..frames.len if !partial.contains(i)]
+        if clean.is_empty() { fail refuse("Every frame has a suspected partial timestamp") }
+        clean.sort_by_key({ i => (frames[i].elapsed.to_i64() - a.stamped_ns.to_i64()).abs() })
+        a.stamped_index = clean[0]
+        a.stamped_ns = frames[a.stamped_index].elapsed
+        let replacement = frames[a.stamped_index].slices()?
+        for row in mut replacement {
+            if a.rows.find_index({ r => r.site == row.site && r.name == row.name }) is .Some(i) { row.repeats = a.rows[i].repeats }
+        }
+        a.rows = replacement
+    }
+    a.short_stamps.sort_by_key({ short => short.elapsed_ns.to_i64() - short.median_ns.to_i64() })
+}
+
+@derive(std.Json)
+priv struct FrameDrift {
+    medians_ns: Vec<u64>
+    first_to_last_ns: i64
+}
+
+priv fn frame_drift(plain: [u64]) -> Option<FrameDrift> {
+    if plain.len < 30 { return .None }
+    let blocks: Vec<TimingBand> = []
+    for i in 0..6 {
+        let v = [ns for ns in plain[i * plain.len / 6..(i + 1) * plain.len / 6]]
+        v.sort()
+        blocks.push(band(v))
+    }
+    let medians_ns = [b.median_ns for b in blocks]
+    let up = medians_ns[5] > medians_ns[0]
+    for i in 1..6 {
+        if up && medians_ns[i] <= medians_ns[i - 1] || !up && medians_ns[i] >= medians_ns[i - 1] { return .None }
+    }
+    let (first, last) = if up { (blocks[0], blocks[5]) } else { (blocks[5], blocks[0]) }
+    if first.p90_ns >= last.p10_ns || last.median_ns - first.median_ns <= last.median_ns / 50 { return .None }
+    let first_to_last_ns = medians_ns[5].to_i64() - medians_ns[0].to_i64()
+    .Some(FrameDrift { medians_ns, first_to_last_ns })
+}
+
+priv fn Account.drift_note(a: Account, label: str) -> str {
+    let .Some(d) = a.drift else { return "" }
+    let values = std.text.join([ms(n.to_i64()) for n in d.medians_ns], " → ")
+    "$label · sustained drift across six consecutive blocks · $values ms. Repeat before attributing a change to code.\n"
+}
+
+priv fn account(path: str) -> Account needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let bytes = read(path)?
+    let r: FrozenGpu = aion.core.engine.json.decode(bytes) catch { bad => fail refuse("invalid GPU frame ${aion.core.engine.json.flaw(bad, bytes)}") }
+    let n = r.frames.len()
+    if n == 0 || n != r.plain.len() || r.plain.contains(0) { fail refuse("missing plain or stamped GPU frame") }
+    if r.device.is_empty() || r.driver.is_empty() || r.scene.is_empty() { fail refuse("missing GPU frame identity in $path") }
+    if r.image is .Some(img) {
+        if img.linear_digest.len() != 64 || !std.bytes.of_str(img.linear_digest).all({ c => std.enc.hex_nibble(c).is_some() }) { fail refuse("invalid linear frame digest in $path") }
+    }
+    if r.hardware is .Some(h) {
+        if h.comparison is .Some(run) && !run.pixels_restored { fail refuse("the linear frame was not restored in $path") }
+        let .Some(image) = r.image else { fail refuse("missing original frame digest in $path") }
+        let expected: Option<str> = .Some(image.linear_digest.clone())
+        if h.native.linear_digest != expected || h.native.after_diagnostics != expected {
+            fail refuse("the linear frame changed during diagnostics in $path")
+        }
+    }
+    let trend = frame_drift(r.plain)
+    r.plain.sort()
+    let median_index = r.median_index()
+    let f = r.frames[median_index]
+    if f.elapsed == 0 || f.intervals.is_empty() { fail refuse("empty GPU frame") }
+    let a = Account {
+        drift: trend, path: path.clone(), device: r.device, driver: r.driver, scene: r.scene, tick: r.tick, samples: n,
+        plain: band(r.plain), plain_ns: r.plain[n / 2], low_ns: r.plain[n / 10], high_ns: r.plain[n - 1 - n / 10], stamped_ns: f.elapsed,
+        median_index, stamped_index: median_index, rows: f.slices()?,
+        image: r.image.clone(), hardware: r.hardware.clone(),
+    }
+    a.distribution(r.frames)?
+    a.stages(r.frames[a.stamped_index])?
+    a
+}
+
+priv fn Account.head(a: Account) -> str {
+    let selected = if a.stamped_index == a.median_index { "" } else { "Timeline uses frame index ${a.stamped_index}, nearest in duration to median index ${a.median_index} with no suspected partial timestamp.\n" }
+    "$selected${a.scene} tick ${a.tick} · ${a.device} ${a.driver} · ${a.samples} frozen frames, 2560×1440\nPlain ${ms(a.plain_ns.to_i64())} ms median, p10–p90 ${ms(a.low_ns.to_i64())}–${ms(a.high_ns.to_i64())}.\nStamped ${ms(a.stamped_ns.to_i64())} ms = ${ms(a.alone_ns.to_i64())} alone + ${ms(a.overlap_ns.to_i64())} simultaneous + ${ms(a.between_stages_ns.to_i64())} between stage stamps + ${ms(a.outside_ns.to_i64())} outside pass stamps.\n"
+}
+
+priv fn Account.focus(a: Account) -> str {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..a.rows.len() {
+        if a.rows[i].repeats is .Some(b) && b.median_ns > 0 { order.push((b.median_ns, i)) }
+    }
+    if order.is_empty() { return "" }
+    order.sort_by_key({ pair => std.u64.MAX - pair.0 })
+    let text = "\nLongest stages by median GPU time · alone on the selected stamped frame\n"
+    for k in 0..std.num.min(5u64, order.len()) {
+        let row = a.rows[order[k].1]
+        let .Some(b) = row.repeats else { continue }
+        text.push("  ${row.site}  ${row.name} · ${ms(b.median_ns.to_i64())} ms median (n=${b.samples}), ${ms(row.alone_ns.to_i64())} ms alone\n")
+    }
+    text.push("The plain frame measures total cost. Stage times can overlap.\n")
+    text
+}
+
+priv fn Slice.figures(s: Slice) -> str {
+    "${s.site}  ${ms(s.elapsed_ns.to_i64())}  ${ms(s.alone_ns.to_i64())}"
+}
+
+priv const TIMELINE_KEY: str = "V vertex · F fragment · K kernel · draw and C are unsplit pass stamps. Times in ms on one stamped frame, the median unless a suspected partial timestamp was flagged. Alone excludes other timed stages. Use the plain frame to check savings.\n"
+
+fn frame_answer(path: str, explain: bool) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let a = account(path)?
+    a.rows.sort_by_key({ row => -row.elapsed_ns.to_i64() })
+    if !explain { return aion.system.project.Answer.of(true, a)? }
+    let text = a.head()
+    text.push(a.drift_note("Plain frame"))
+    text.push(a.focus())
+    text.push(a.stamp_notes())
+    text.push("$TIMELINE_KEY\nStage  elapsed  alone  start–end  shader\n")
+    for row in a.rows {
+        let note = if row.elapsed_ns == 0 { " · zero-width timestamp. Stage cost unknown." } else { "" }
+        text.push("${row.figures()}  ${ms(row.start_ns.to_i64())}–${ms(row.end_ns.to_i64())}  ${row.name}$note\n")
+    }
+    if !a.shared.is_empty() {
+        text.push("\nSimultaneous stages, counted once\n")
+        for part in a.shared { text.push("${ms(part.elapsed_ns.to_i64())}  ${std.text.join(part.sites, " + ")}\n") }
+    }
+    if !a.gaps.is_empty() {
+        text.push("\nGaps between stage stamps · start–end in ms, length in ns, enclosing pass stamps. These may include work or waits.\n")
+        for gap in a.gaps {
+            let sites = if gap.passes.is_empty() { "outside pass stamps" } else { std.text.join(gap.passes, " + ") }
+            text.push("${ms(gap.start_ns.to_i64())}–${ms(gap.end_ns.to_i64())}  ${gap.end_ns - gap.start_ns}  $sites\n")
+        }
+    }
+    if a.hardware is .Some(report) { text.push(report.explain()) } else { text.push("\nCompiled shaders unavailable in this capture.\n") }
+    if a.image is .Some(saved) { text.push("\nFrozen frame · ${saved.file}\n") }
+    text.push(path)
+    aion.system.project.Answer { ok: true, text }
+}
+
+@derive(std.Json)
+priv struct PairedPass {
+    before: Option<Slice>
+    after: Option<Slice>
+    elapsed_change_ns: i64
+    median_change_ns: Option<i64> = .None
+    program_changed: bool = false
+    timing: str = "unmatched"
+    work_changes: Vec<str> = []
+    timing_only_floor_ns: u64 = 0
+    slowdown_floor_ns: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct CodeShift {
+    site: str
+    shader: str
+    commands: Vec<u64>
+    binary_changed: Option<bool>
+    before: Registers
+    after: Registers
+    prior_constants: Option<ConstantProgram>
+    new_constants: Option<ConstantProgram>
+    prior_code: Option<ShaderCode>
+    new_code: Option<ShaderCode>
+}
+
+priv fn Account.compiled(a: Account, b: Account) -> Vec<CodeShift> {
+    let result: Vec<CodeShift> = []
+    let .Some(first) = a.hardware else { return result }
+    let .Some(last) = b.hardware else { return result }
+    for row in last.native.pipelines {
+        let matches = [i for i in 0..first.native.pipelines.len() if first.native.pipelines[i].site == row.site && first.native.pipelines[i].name == row.name]
+        let same = [i for i in matches if first.native.pipelines[i].commands == row.commands]
+        let index = if same.len() == 1 { same[0] }
+            else if matches.len() == 1 && last.native.pipelines.filter({ p => p.site == row.site && p.name == row.name }).len() == 1 { matches[0] }
+            else { continue }
+        let old = first.native.pipelines[index]
+        for now in row.stages {
+            for prior in old.stages {
+                if prior.name != now.name || prior.stage != now.stage { continue }
+                let binary: Option<bool> = if prior.main_digest is .Some(x) && now.main_digest is .Some(y) { .Some(x != y) } else { .None }
+                let constants_changed = prior.constants.is_some() && now.constants.is_some() && prior.constants != now.constants
+                if binary != .Some(true) && prior.registers == now.registers && prior.program == now.program && !constants_changed { continue }
+                let suffix = if now.stage == "vertex" { ".V" } else if now.stage == "fragment" { ".F" } else { "" }
+                result.push(CodeShift {
+                    site: "${row.site}$suffix", shader: now.name.clone(), commands: row.commands.clone(), binary_changed: binary,
+                    before: prior.registers, after: now.registers, prior_constants: prior.constants, new_constants: now.constants,
+                    prior_code: prior.program.clone(), new_code: now.program.clone(),
+                })
+            }
+        }
+    }
+    result
+}
+
+priv fn CodeShift.explain(row: CodeShift) -> str {
+    let metrics: Vec<str> = []
+    let (x, y) = (row.before, row.after)
+    if x.temp != y.temp { metrics.push("temp registers ${x.temp} → ${y.temp}") }
+    if x.uniform != y.uniform { metrics.push("uniform registers ${x.uniform} → ${y.uniform}") }
+    if x.spilled_bytes != y.spilled_bytes { metrics.push("spilled bytes ${x.spilled_bytes} → ${y.spilled_bytes}") }
+    if row.prior_constants is .Some(a) && row.new_constants is .Some(b) {
+        if a.temp != b.temp { metrics.push("constant program temp registers ${a.temp} → ${b.temp}") }
+        if a.invariant_spilled_bytes != b.invariant_spilled_bytes {
+            metrics.push("thread-invariant spilled bytes ${a.invariant_spilled_bytes} → ${b.invariant_spilled_bytes}")
+        }
+    }
+    if row.prior_code is .Some(a) && row.new_code is .Some(b) {
+        for (key, left, right) in [
+            ("instructions", a.instructions, b.instructions), ("FP32 FMA", a.float32_fma, b.float32_fma), ("ALU", a.alu, b.alu),
+            ("texture reads", a.texture, b.texture), ("loads", a.device_loads, b.device_loads), ("stores", a.device_stores, b.device_stores),
+            ("stack loads", a.stack_loads, b.stack_loads), ("stack stores", a.stack_stores, b.stack_stores), ("branches", a.branches, b.branches)
+        ] {
+            if left != right { metrics.push("$key $left → $right") }
+        }
+    } else { metrics.push("instruction counts unavailable") }
+    if metrics.is_empty() { metrics.push("program changed without a change to the listed counts") }
+    "  ${row.site} ${row.shader} · ${std.text.join(metrics, ", ")}\n"
+}
+
+@derive(std.Json)
+priv struct Passes {
+    compiled: Vec<CodeShift>
+    before: Account
+    after: Account
+    same_pixels: Option<bool>
+    compiled_complete: bool
+    timing: str
+    change_ns: i64
+    slowdown_floor_ns: Option<u64>
+    slower_stages: Vec<str>
+    inconclusive_stages: Vec<str>
+    comparison: Vec<PairedPass>
+}
+
+priv fn StageWork.changes(a: StageWork, b: StageWork) -> Vec<str> {
+    let changes: Vec<str> = []
+    if a.calls != b.calls { changes.push("requests ${a.calls} → ${b.calls}") }
+    if a.threads != b.threads { changes.push("threads ${a.threads} → ${b.threads}") }
+    changes
+}
+
+priv fn TimingBand.slowdown_floor(a: TimingBand, b: TimingBand) -> u64 {
+    let separation = (a.p90_ns - a.median_ns).saturating_add(b.median_ns - b.p10_ns)
+    let spread = std.num.max(a.median_ns - a.p10_ns, b.median_ns - b.p10_ns).saturating_mul(2)
+    std.num.max(a.median_ns / 49, std.num.max(spread, separation)).saturating_add(1)
+}
+
+priv fn TimingBand.shift(a: TimingBand, b: TimingBand) -> str {
+    if a.samples < 30 || b.samples < 30 { return "too few repeats" }
+    if b.median_ns.saturating_sub(a.median_ns) >= a.slowdown_floor(b) { "slower" }
+    else if a.median_ns.saturating_sub(b.median_ns) >= b.slowdown_floor(a) { "faster" }
+    else { "unresolved" }
+}
+
+priv fn TimingBand.label(t: TimingBand) -> str {
+    "${ms(t.median_ns.to_i64())} [${ms(t.p10_ns.to_i64())}, ${ms(t.p90_ns.to_i64())}]"
+}
+
+@derive(Copy, Eq)
+enum FrameCheck { Report, FailOnSlowdown }
+
+fn frames(before: str, after: str, explain: bool, check: FrameCheck) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let a = account(before)?
+    let b = account(after)?
+    if a.scene != b.scene || a.tick != b.tick { fail refuse("compare the same scene and tick") }
+    let matched: Vec<u64> = []
+    let rows: Vec<PairedPass> = []
+    for row in b.rows {
+        let index: Option<u64> = .None
+        for i in 0..a.rows.len() {
+            if !matched.contains(i) && a.rows[i].site == row.site && a.rows[i].name == row.name { index = .Some(i); break }
+        }
+        let old: Option<Slice> = .None
+        let delta = row.elapsed_ns.to_i64()
+        if index is .Some(i) {
+            matched.push(i)
+            old = .Some(a.rows[i].clone())
+            delta -= a.rows[i].elapsed_ns.to_i64()
+        }
+        rows.push(PairedPass { before: old, after: .Some(row.clone()), elapsed_change_ns: delta })
+    }
+    for i in 0..a.rows.len() {
+        if !matched.contains(i) {
+            rows.push(PairedPass { before: .Some(a.rows[i].clone()), after: .None, elapsed_change_ns: -a.rows[i].elapsed_ns.to_i64() })
+        }
+    }
+    rows.sort_by_key({ pair => if pair.after is .Some(row) { -row.elapsed_ns.to_i64() } else { 0i64 } })
+    let same_pixels: Option<bool> = if a.image is .Some(left) && b.image is .Some(right) {
+        .Some(left.linear_digest == right.linear_digest)
+    } else { .None }
+    let timing = if a.device != b.device || a.driver != b.driver { "different device or driver" }
+        else if same_pixels != .Some(true) { "unverified picture" }
+        else if a.drift.is_some() || b.drift.is_some() { "capture drift" }
+        else { a.plain.shift(b.plain) }
+    let comparable = timing == "unresolved" || timing == "slower" || timing == "faster"
+    let slowdown_floor_ns: Option<u64> = if comparable { .Some(a.plain.slowdown_floor(b.plain)) } else { .None }
+    let change_ns = b.plain_ns.to_i64() - a.plain_ns.to_i64()
+    let compiled = a.compiled(b)
+    let compiled_complete = a.hardware is .Some(left) && left.native.complete() && b.hardware is .Some(right) && right.native.complete()
+    let slower_stages: Vec<str> = []
+    let inconclusive_stages: Vec<str> = []
+    for pair in mut rows {
+        if pair.before.is_none() && pair.after is .Some(new) {
+            pair.timing = "added stage"
+            inconclusive_stages.push(new.site.clone())
+            continue
+        }
+        if pair.before.clone() is .Some(old) && pair.after.clone() is .Some(new) {
+            let site = new.site.clone()
+            let (.Some(u), .Some(v)) = (old.repeats, new.repeats) else {
+                pair.timing = "unmatched repeats"
+                inconclusive_stages.push(site)
+                continue
+            }
+            let work = old.work.changes(new.work)
+            let changed = compiled.any({ shift => shift.site == site && new.name.split(" + ").contains(shift.shader) && (shift.binary_changed == .Some(true) || shift.before != shift.after || shift.prior_code.is_some() && shift.new_code.is_some()) })
+            pair.program_changed = changed
+            pair.median_change_ns = .Some(v.median_ns.to_i64() - u.median_ns.to_i64())
+            pair.timing = if comparable { u.shift(v) } else { timing.clone() }
+            pair.work_changes = work
+            if !changed && pair.work_changes.is_empty() {
+                pair.timing_only_floor_ns = std.num.max(a.plain_ns, b.plain_ns) / 200
+            }
+            if comparable && u.samples >= 30 && v.samples >= 30 {
+                pair.slowdown_floor_ns = .Some(std.num.max(u.slowdown_floor(v), pair.timing_only_floor_ns + 1))
+            }
+            if pair.timing == "slower" && v.median_ns - u.median_ns > pair.timing_only_floor_ns {
+                slower_stages.push(site)
+            } else if pair.timing == "too few repeats" {
+                inconclusive_stages.push(site)
+            } else if pair.timing == "unresolved" && (changed || !pair.work_changes.is_empty()) && v.p25_ns > u.p75_ns && v.p10_ns.saturating_sub(u.p10_ns) > v.p10_ns / 50 {
+                pair.timing = "noisy increase"
+                inconclusive_stages.push(site)
+            }
+        }
+    }
+    let ok = check == .Report || compiled_complete && (timing == "unresolved" || timing == "faster") && slower_stages.is_empty() && inconclusive_stages.is_empty()
+    if !explain { return aion.system.project.Answer.of(ok, Passes { before: a, after: b, same_pixels, compiled_complete, comparison: rows, timing, change_ns, slowdown_floor_ns, compiled, slower_stages, inconclusive_stages })? }
+    let text = "Plain frame · $timing · ${ms(change_ns)} ms change · median [p10, p90] in ms · ${a.plain.label()} → ${b.plain.label()}\n"
+    if !compiled_complete { text.push("Compiled shader coverage is incomplete. The slowdown check cannot pass.\n") }
+    text.push(a.drift_note("Before"))
+    text.push(b.drift_note("After"))
+    if slowdown_floor_ns is .Some(floor) {
+        text.push("Smallest median slowdown the frame check can separate at this spread · $floor ns. This is a property of these samples.\n")
+    }
+    text.push("Slower and faster require separated p10–p90 ranges over 30 or more repeats. The median change must exceed 2% and twice the gap from p10 to median in both runs. Unresolved comparisons can hide a change. Stage times can overlap. A timing-only shift must exceed 0.5% of the plain frame to fail the check. An added stage needs a baseline. Changed work or code with separated middle halves and a p10 increase over 2% needs a repeat if the slowdown is unresolved.\n")
+    if !inconclusive_stages.is_empty() {
+        text.push("Inconclusive stages · ${std.text.join(inconclusive_stages, ", ")}. Repeat the capture before accepting this comparison.\n")
+    }
+    if !slower_stages.is_empty() {
+        text.push("Slower stages · ${std.text.join(slower_stages, ", ")}. A stage can slow down without increasing whole-frame time.\n")
+    }
+    for pair in rows {
+        if pair.before.is_none() && pair.after is .Some(row) { text.push("  Added ${row.site} ${row.name}\n") }
+        if pair.after.is_none() && pair.before is .Some(row) { text.push("  Removed ${row.site} ${row.name}\n") }
+        if !pair.work_changes.is_empty() && pair.after is .Some(row) { text.push("  ${row.site} · ${std.text.join(pair.work_changes, ", ")}\n") }
+        if pair.timing == "too few repeats" || pair.timing == "unmatched repeats" {
+            if pair.after is .Some(new) { text.push("  ${new.site} · ${pair.timing} · need at least 30 usable samples on each side\n") }
+        }
+        if pair.timing != "slower" && pair.timing != "faster" && pair.timing != "noisy increase" { continue }
+        if pair.before is .Some(old) && pair.after is .Some(new) && old.repeats is .Some(u) && new.repeats is .Some(v) && pair.median_change_ns is .Some(d) {
+            let source = if pair.program_changed { "shader changed" }
+                else if !pair.work_changes.is_empty() { "work changed" }
+                else if d.abs().to_u64() <= pair.timing_only_floor_ns { "timing only · below gate threshold" }
+                else { "timing only" }
+            text.push("  ${new.site} ${new.name} · ${pair.timing} · ${ms(d)} ms · ${u.label()} → ${v.label()} · $source\n")
+            if pair.slowdown_floor_ns is .Some(ns) { text.push("    Slowdown threshold at this spread $ns ns\n") }
+            if pair.timing == "noisy increase" {
+                text.push("    New p25 ${v.p25_ns} ns exceeds prior p75 ${u.p75_ns} ns. New p10 ${v.p10_ns} ns, prior p10 ${u.p10_ns} ns.\n")
+            }
+        }
+    }
+    if !compiled.is_empty() {
+        text.push("Changes to matching compiled shaders · static counts\n")
+        for item in compiled { text.push(item.explain()) }
+    }
+    text.push("Before ${a.head()}${a.stamp_notes()}After ${b.head()}${b.stamp_notes()}$TIMELINE_KEY")
+    match same_pixels {
+        .Some(true) => { text.push("The linear frame pixels match exactly.\n") }
+        .Some(false) => { text.push("The linear frame pixels changed. Check both images before claiming an equal-picture saving.\n") }
+        .None => { text.push("No pixel comparison available for these recordings.\n") }
+    }
+    text.push("Matched by stage and shader. Different shader sets are separate rows.\nBefore stage  elapsed  alone  |  After stage  elapsed  alone  |  elapsed change in ms  shader\n")
+    for pair in rows {
+        let old = if pair.before is .Some(row) { row.figures() } else { "—" }
+        let new = if pair.after is .Some(row) { row.figures() } else { "—" }
+        let name = if pair.after is .Some(row) { row.name.clone() } else if pair.before is .Some(row) { row.name.clone() } else { "" }
+        text.push("$old  |  $new  |  ${ms(pair.elapsed_change_ns)}  $name\n")
+    }
+    text.push("Plain frame change ${ms(b.plain_ns.to_i64() - a.plain_ns.to_i64())} ms. Stamped frame change ${ms(b.stamped_ns.to_i64() - a.stamped_ns.to_i64())} ms.")
+    aion.system.project.Answer { ok, text }
+}

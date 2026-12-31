@@ -1,0 +1,91 @@
+namespace aion.gpu.metal.player
+
+priv fn Look.active(look: Look, forge: Forge, frame: aion.core.Frame, target: aion.gpu.metal.Format) -> Vec<aion.system.profile.Pipeline> needs { aion.gpu.metal.Live } {
+    let rows: Vec<aion.system.profile.Pipeline> = []
+    for i in 0..frame.engine.draws.len() {
+        let draw = frame.engine.draws[i]
+        let index = if look.facing(look.fits.paint(draw)) is .Some(front) { look.display(front, target) } else { look.plates[look.fits.seat(draw)] }
+        let site = "P${look.brush(draw).pass}"
+        if rows.find_index({ p => p.samples > 0 && p.site == site && p.index == index }) is .Some(n) {
+            rows[n].commands.push(i)
+            continue
+        }
+        let mold = forge.plates.view_linear()[index].mold
+        let name = if mold.cut.fragment.is_empty() { mold.cut.vertex.clone() } else { "${mold.cut.vertex} / ${mold.cut.fragment}" }
+        rows.push(aion.system.profile.Pipeline { site, index, name, code: mold.fragments.clone(), samples: mold.cut.samples, commands: [i] })
+    }
+    for i in 0..frame.engine.launches.len() {
+        let launch = frame.engine.launches[i]
+        let index = look.mills[launch.kernel.to_u64()].stone
+        let kernel = launch.kernel.to_u64()
+        let site = "P${look.mills[kernel].kernel.before_pass}/K$kernel"
+        if rows.find_index({ p => p.samples == 0 && p.site == site && p.index == index }) is .Some(n) {
+            rows[n].commands.push(i)
+            continue
+        }
+        let stone = forge.stones.view_linear()[index]
+        let made = forge.kernel(index)
+        rows.push(aion.system.profile.Pipeline {
+            site, index, name: stone.name.clone(), code: stone.home.clone(), commands: [i],
+            thread_limit: made.group_limit(), simd_width: made.width(), shared_bytes: made.shared_bytes(),
+        })
+    }
+    rows
+}
+
+priv fn Forge.rebuild(mut f: Forge, gpu: aion.gpu.metal.Gpu, row: aion.system.profile.Pipeline)
+    needs { aion.gpu.metal.Live, aion.core.engine.shade.Shaders } fails { aion.gpu.metal.Error }
+{
+    if row.samples == 0 {
+        let stone = f.stones.view_linear()[row.index]
+        let still = stone.still
+        let text = f.text(gpu, row.code, aion.core.render.ALL_SHADER_FEATURES, still)?
+        f.texts[text].settle()?
+        let later = gpu.compute_pipeline_later(f.texts[text].made[0], row.name)?
+        later.compute_pipeline(gpu)?.release()
+    } else {
+        let mold = f.plates.view_linear()[row.index].mold.clone()
+        let (home, fragments) = f.both(gpu, mold)?
+        f.texts[home].settle()?
+        f.texts[fragments].settle()?
+        let later = mold.cut.ask(gpu, f.texts[home].made[0], f.texts[fragments].made[0])?
+        later.pipeline(gpu)?.release()
+    }
+}
+
+fn Offscreen.profile_native(mut stage: Offscreen, frame: aion.core.Frame, home: str) -> aion.system.profile.NativeProfile needs {
+    aion.gpu.metal.Live, aion.core.engine.shade.Shaders, std.sys.Fs
+} {
+    let profile = aion.system.profile.NativeProfile {}
+    if stage.resources.look.is_empty() { return profile }
+    try {
+        profile.pipelines = stage.resources.look[0].active(stage.resources.stock.forge, frame, stage.canvas.light().shape().format)
+        std.sys.Fs.make_dir_all(home)?
+        let archive = stage.gpu.collect()?
+        defer stage.gpu.end_archive(move archive)
+        for i in 0..profile.pipelines.len() {
+            let row = profile.pipelines[i]
+            if profile.pipelines[..i].find_index({ p => (p.samples == 0) == (row.samples == 0) && p.index == row.index }) is .Some(previous) {
+                profile.pipelines[i].stages = profile.pipelines[previous].stages.clone()
+                continue
+            }
+            try {
+                stage.resources.stock.forge.rebuild(stage.gpu, row)?
+                let path = std.path.join(home, "code-$i.mtlarc")
+                archive.write(path)?
+                defer {
+                    if (try std.sys.Fs.remove(path)) is .Err(_) { profile.messages.push("Could not remove $path") }
+                }
+                profile.pipelines[i].stages = read_stages(path, row)?
+            } catch {
+                aion.gpu.metal.Error { text } => fail aion.gpu.metal.Error { text },
+                std.Malformed { at } => { profile.messages.push("${row.site} ${row.name} · unrecognized Metal archive at byte $at. Shader resources unavailable.") }
+                std.sys.IoError { path, kind } => { profile.messages.push("Cannot read $path ($kind)") }
+            }
+        }
+    } catch {
+        aion.gpu.metal.Error { text } => { profile.messages.push(text) }
+        std.sys.IoError { path, kind } => { profile.messages.push("Cannot create $path ($kind)") }
+    }
+    profile
+}

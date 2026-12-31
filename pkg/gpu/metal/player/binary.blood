@@ -1,0 +1,272 @@
+namespace aion.gpu.metal.player
+
+@derive(Copy)
+priv struct ObjectRange { start: u64, end: u64 }
+
+priv fn object_range(start: u64, size: u64, total: u64) -> ObjectRange fails { std.Malformed } {
+    if start > total || size > total - start { fail std.Malformed { at: start } }
+    ObjectRange { start, end: start + size }
+}
+
+priv const GPU_ARCH: u32 = 0x01000013
+
+priv fn gpu_object(data: [u8]) -> ObjectRange fails { std.Malformed } {
+    if data.len < 8 || std.bytes.load_u32_be(data, 0) != 0xcbfebabe { fail std.Malformed { at: 0 } }
+    let count = std.bytes.load_u32_be(data, 4).to_u64()
+    if count > (data.len - 8) / 20 { fail std.Malformed { at: 4 } }
+    let found: Option<ObjectRange> = .None
+    for i in 0..count {
+        let at = 8 + i * 20
+        if std.bytes.load_u32_be(data, at) != GPU_ARCH { continue }
+        let start = std.bytes.load_u32_be(data, at + 8).to_u64()
+        if found.is_some() || start < 8 + count * 20 { fail std.Malformed { at } }
+        found = .Some(object_range(start, std.bytes.load_u32_be(data, at + 12).to_u64(), data.len)?)
+    }
+    let .Some(file) = found else { fail std.Malformed { at: 8 } }
+    file
+}
+
+priv fn named(bytes: [u8], name: [u8]) -> bool {
+    std.bytes.starts_with(bytes, name) && (name.len == 16 || bytes[name.len] == 0)
+}
+
+priv fn section_headers(file: [u8], segment: [u8], name: [u8]) -> Vec<u64> fails { std.Malformed } {
+    if file.len < 32 || std.bytes.load_u32_le(file, 0) != 0xfeedfacf || std.bytes.load_u32_le(file, 4) != GPU_ARCH { fail std.Malformed { at: 0 } }
+    let count = std.bytes.load_u32_le(file, 16).to_u64()
+    let end = object_range(32, std.bytes.load_u32_le(file, 20).to_u64(), file.len)?.end
+    let at = 32u64
+    let found: Vec<u64> = []
+    for _ in 0..count {
+        if at + 8 > end { fail std.Malformed { at } }
+        let size = std.bytes.load_u32_le(file, at + 4).to_u64()
+        if size < 8 || at + size > end { fail std.Malformed { at } }
+        if std.bytes.load_u32_le(file, at) == 25 {
+            if size < 72 { fail std.Malformed { at } }
+            let n = std.bytes.load_u32_le(file, at + 64).to_u64()
+            if 72 + n * 80 != size { fail std.Malformed { at } }
+            for j in 0..n {
+                let part = at + 72 + j * 80
+                if !named(file[part..part + 16], name) || !named(file[part + 16..part + 32], segment) { continue }
+                if std.bytes.load_u32_le(file, part + 48).to_u64() < end || std.bytes.load_u64_le(file, part + 40) == 0 { fail std.Malformed { at: part } }
+                found.push(part)
+            }
+        }
+        at += size
+    }
+    if at != end { fail std.Malformed { at } }
+    found
+}
+
+fn sections(file: [u8], segment: [u8], name: [u8]) -> Vec<ObjectRange> fails { std.Malformed } {
+    let found: Vec<ObjectRange> = []
+    for part in section_headers(file, segment, name)? {
+        found.push(object_range(std.bytes.load_u32_le(file, part + 48).to_u64(), std.bytes.load_u64_le(file, part + 40), file.len)?)
+    }
+    found
+}
+
+@derive(Copy)
+priv struct SymbolTable { start: u64, count: u64, strings: ObjectRange }
+
+priv fn symbol_table(file: [u8]) -> SymbolTable fails { std.Malformed } {
+    let next = 32u64
+    for _ in 0..std.bytes.load_u32_le(file, 16).to_u64() {
+        let at = next
+        let size = std.bytes.load_u32_le(file, at + 4).to_u64()
+        next += size
+        if std.bytes.load_u32_le(file, at) != 2 { continue }
+        if size < 24 { fail std.Malformed { at } }
+        let start = std.bytes.load_u32_le(file, at + 8).to_u64()
+        let count = std.bytes.load_u32_le(file, at + 12).to_u64()
+        let _ = object_range(start, count * 16, file.len)?
+        return SymbolTable { start, count, strings: object_range(std.bytes.load_u32_le(file, at + 16).to_u64(), std.bytes.load_u32_le(file, at + 20).to_u64(), file.len)? }
+    }
+    fail std.Malformed { at: 32 }
+}
+
+priv fn field(data: [u8], table: u64, index: u64) -> u64 fails { std.Malformed } {
+    if table + 4 > data.len { fail std.Malformed { at: table } }
+    let back = std.bytes.load_u32_le(data, table).to_u64()
+    if back > table || back < 4 { fail std.Malformed { at: table } }
+    let at = table - back
+    let size = std.bytes.load_u16_le(data, at).to_u64()
+    let width = std.bytes.load_u16_le(data, at + 2).to_u64()
+    if size < 4 || size % 2 != 0 || size > back || width < 4 || table + width > data.len { fail std.Malformed { at } }
+    if 4 + 2 * index >= size { return 0 }
+    let offset = std.bytes.load_u16_le(data, at + 4 + 2 * index).to_u64()
+    if offset == 0 { return 0 }
+    if offset < 4 || offset + 4 > width { fail std.Malformed { at } }
+    table + offset
+}
+
+priv fn resource(data: [u8], table: u64, index: u64) -> u64 fails { std.Malformed } {
+    let at = field(data, table, index)?
+    if at == 0 { 0 } else { std.bytes.load_u32_le(data, at).to_u64() }
+}
+
+priv fn fragment_bytes(data: [u8], root: u64) -> u64 fails { std.Malformed } {
+    let link = field(data, root, 2)?
+    if link == 0 { fail std.Malformed { at: root } }
+    let table = link + std.bytes.load_u32_le(data, link).to_u64()
+    let units = resource(data, table, 0)?
+    if units > 255 { fail std.Malformed { at: table } }
+    units * 16
+}
+
+priv fn constant_program(data: [u8], table: u64) -> Option<aion.system.profile.ConstantProgram> fails { std.Malformed } {
+    let vector = field(data, table, 26)?
+    if vector == 0 { return .None }
+    let start = vector + std.bytes.load_u32_le(data, vector).to_u64()
+    let _ = object_range(start, 4, data.len)?
+    let count = std.bytes.load_u32_le(data, start).to_u64()
+    let _ = object_range(start + 4, count * 4, data.len)?
+    let result: Option<aion.system.profile.ConstantProgram> = .None
+    for i in 0..count {
+        let at = start + 4 + i * 4
+        let entry = at + std.bytes.load_u32_le(data, at).to_u64()
+        let key = field(data, entry, 0)?
+        if key == 0 { continue }
+        let symbol = key + std.bytes.load_u32_le(data, key).to_u64()
+        let _ = object_range(symbol, 4, data.len)?
+        let name = object_range(symbol + 4, std.bytes.load_u32_le(data, symbol).to_u64(), data.len)?
+        let label = data[name.start..name.end]
+        if label != b"agc.main.constant_program" && label != b"agc.main.constant_program.cfg" { continue }
+        let temp = resource(data, entry, 2)?
+        if result.is_some() || temp == 0 || temp > 128 { return .None }
+        result = .Some(aion.system.profile.ConstantProgram { temp, invariant_spilled_bytes: resource(data, table, 31)? })
+    }
+    result
+}
+
+priv fn registers(data: [u8], row: aion.system.profile.Pipeline, kind: u64, binary_bytes: u64) -> aion.system.profile.ShaderResources fails { std.Malformed } {
+    if data.len < 4 { fail std.Malformed { at: 0 } }
+    let root = std.bytes.load_u32_le(data, 0).to_u64()
+    let link = field(data, root, 0)?
+    if link == 0 || field(data, root, kind)? == 0 { fail std.Malformed { at: root } }
+    let table = link + std.bytes.load_u32_le(data, link).to_u64()
+    let temp = resource(data, table, 0)?
+    let uniform = resource(data, table, 1)?
+    let spilled_bytes = resource(data, table, 14)?
+    if temp == 0 || temp > 128 || uniform > 256 || spilled_bytes != resource(data, table, 41)? { fail std.Malformed { at: table } }
+    if kind == 3 && resource(data, table, 28)? != row.shared_bytes { fail std.Malformed { at: table } }
+    let name = row.name.split(" / ")[if kind == 2 { 1 } else { 0 }].clone()
+    let stage = if kind == 1 { "vertex" } else if kind == 2 { "fragment" } else { "compute" }
+    let estimate: Option<u64> = if kind == 2 { try fragment_bytes(data, root) } else { .None }
+    let constants = constant_program(data, table) catch { std.Malformed { .. } => .None }
+    aion.system.profile.ShaderResources {
+        stage, name, binary_bytes, fragment_bytes: estimate, constants,
+        registers: aion.system.profile.Registers { temp, uniform, spilled_bytes },
+    }
+}
+
+@derive(Copy)
+struct Executable {
+    code: [u8]
+    text: ObjectRange
+    metadata: ObjectRange
+}
+
+priv fn shader_member(file: [u8], kind: u64) -> Executable from { file } fails { std.Malformed } {
+    let section = if kind == 1 { "__vertex" } else if kind == 2 { "__fragment" } else { "__compute" }
+    let entries = sections(file, b"__TEXT", std.bytes.of_str(section))?
+    if entries.len() != 1 { fail std.Malformed { at: 32 } }
+    let stage = file[entries[0].start..entries[0].end]
+    let objects = sections(stage, b"__DATA", b"__data")?
+    if objects.is_empty() { objects.push(ObjectRange { start: 0, end: stage.len }) }
+    let result: Option<Executable> = .None
+    for member in objects {
+        let code = stage[member.start..member.end]
+        let metadata = sections(code, b"__GPU_METADATA", std.bytes.of_str(section))?
+        if metadata.is_empty() { continue }
+        let text = sections(code, b"__TEXT", b"__text")?
+        let linked = sections(code, b"__GPU_ARCH_LD_MD", std.bytes.of_str(section))?
+        if result.is_some() || metadata.len() != 1 || text.len() != 1 || linked.len() != 1 { fail std.Malformed { at: member.start } }
+        result = .Some(Executable { code, text: text[0], metadata: metadata[0] })
+    }
+    let .Some(stats) = result else { fail std.Malformed { at: entries[0].start } }
+    stats
+}
+
+priv fn shader_stage(file: [u8], row: aion.system.profile.Pipeline, kind: u64) -> aion.system.profile.ShaderResources fails { std.Malformed } {
+    let member = shader_member(file, kind)?
+    let stats = registers(member.code[member.metadata.start..member.metadata.end], row, kind, member.text.end - member.text.start)?
+    if (try member.entry()) is .Ok(start) {
+        let main = member.code[start..member.text.end]
+        stats.main_digest = .Some("${aion.core.replay.Digest.of(main)}")
+        stats.unlinked_digest = member.unlinked_digest()?
+        stats.program = try shader_code(main)
+    }
+    stats
+}
+
+fn Executable.entry(member: Executable) -> u64 fails { std.Malformed } {
+    let file = member.code
+    let text = member.text
+    if std.bytes.load_u32_le(file, 8) != 0x1d3 { fail std.Malformed { at: 8 } }
+    let table = symbol_table(file)?
+    let entry: Option<u64> = .None
+    for j in 0..table.count {
+        let symbol = table.start + j * 16
+        if file[symbol + 4] != 15 || file[symbol + 5] != 1 { continue }
+        let pos = table.strings.start + std.bytes.load_u32_le(file, symbol).to_u64()
+        if pos + 10 > table.strings.end || !named(file[pos..table.strings.end], b"_agc.main") { continue }
+        let offset = std.bytes.load_u64_le(file, symbol + 8)
+        if offset >= text.end - text.start || entry.is_some() { fail std.Malformed { at: symbol } }
+        entry = .Some(text.start + offset)
+    }
+    let .Some(first) = entry else { fail std.Malformed { at: 32 } }
+    first
+}
+
+priv const SAMPLER_LINK: u32 = 0xcc00_0000
+priv const SAMPLER_INDEX: u32 = 0x7f00
+
+fn Executable.unlinked_digest(member: Executable) -> Option<str> fails { std.Malformed } {
+    let file = member.code
+    let start = member.entry()?
+    let header = section_headers(file, b"__TEXT", b"__text")?[0]
+    let count = std.bytes.load_u32_le(file, header + 60).to_u64()
+    if count == 0 { return .None }
+    let links = object_range(std.bytes.load_u32_le(file, header + 56).to_u64(), count * 8, file.len)?
+    let table = symbol_table(file)?
+    let data = std.bytes.Bytes.new()
+    let next = start
+    let sites: Vec<(u64, u64)> = []
+    for i in 0..count {
+        let at = links.start + i * 8
+        let kind = std.bytes.load_u32_le(file, at + 4)
+        let site = member.text.start + std.bytes.load_u32_le(file, at).to_u64()
+        let range = object_range(site, 4, member.text.end)?
+        if range.end <= start { continue }
+        if kind & 0xff00_0000 != SAMPLER_LINK { return .None }
+        sites.push((site, (kind & 0xff_ffff).to_u64()))
+    }
+    if sites.is_empty() { return .None }
+    sites.sort_by_key({ s => s.0 })
+    for (site, symbol) in sites {
+        if site < next || symbol >= table.count { fail std.Malformed { at: site } }
+        let name = table.strings.start + std.bytes.load_u32_le(file, table.start + symbol * 16).to_u64()
+        let end = name
+        while end < table.strings.end && file[end] != 0 { end += 1 }
+        if end >= table.strings.end { fail std.Malformed { at: name } }
+        if !std.bytes.starts_with(file[name..end], b"_agc.const_sampler_heap_index_") { return .None }
+        data.push_bytes(file[next..site])
+        data.push_u32_le(std.bytes.load_u32_le(file, site) & ~SAMPLER_INDEX)
+        data.push_u64_le(site - start)
+        data.push_u32_le(SAMPLER_LINK)
+        data.push_bytes(file[name..end + 1])
+        next = site + 4
+    }
+    data.push_bytes(file[next..member.text.end])
+    .Some("${aion.core.replay.Digest.of(data)}")
+}
+
+fn read_stages(path: str, row: aion.system.profile.Pipeline) -> Vec<aion.system.profile.ShaderResources> needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1 << 28)?
+    let part = gpu_object(bytes.view_of())?
+    let file = bytes.view_of()[part.start..part.end]
+    if row.samples == 0 { return [shader_stage(file, row, 3)?] }
+    let stages = [shader_stage(file, row, 1)?]
+    if row.name.contains(" / ") { stages.push(shader_stage(file, row, 2)?) }
+    stages
+}
