@@ -12,26 +12,27 @@ priv fn height(field: [simd<f32, 4>], p: simd<f32, 2>) -> f32 {
     shade.mix1(shade.mix1(field[i + 512 * j].lane(0), field[u + 512 * j].lane(0), a), shade.mix1(field[i + 512 * v].lane(0), field[u + 512 * v].lane(0), a), b)
 }
 
-priv fn axes(v: simd<f32, 2>) -> simd<f32, 2> {
-    shade.vec2(0.434965534 * v.lane(0) + 0.900447102 * v.lane(1), 0.900447102 * v.lane(0) - 0.434965534 * v.lane(1))
+priv fn turn(v: simd<f32, 2>, c: f32, s: f32) -> simd<f32, 2> {
+    shade.vec2(c * v.lane(0) - s * v.lane(1), s * v.lane(0) + c * v.lane(1))
 }
 
-priv fn moments(slope: simd<f32, 2>) -> simd<f32, 4> {
-    let p = axes(slope)
+priv fn moments(p: simd<f32, 2>) -> simd<f32, 4> {
     shade.vec3(square(p.lane(0)), p.lane(0) * p.lane(1), square(p.lane(1)))
 }
 
-priv fn covariance(lost: simd<f32, 4>, rough: f32) -> simd<f32, 4> {
+priv fn covariance(lost: simd<f32, 4>, fine: simd<f32, 4>) -> simd<f32, 4> {
     let x = lost.lane(0).max(0.0)
     let y = lost.lane(2).max(0.0)
     let limit = (x * y).sqrt()
-    shade.vec3(2.0 * x + rough, 2.0 * lost.lane(1).clamp(-limit, limit), 2.0 * y + rough)
+    shade.vec3(2.0 * x, 2.0 * lost.lane(1).clamp(-limit, limit), 2.0 * y) + fine
+}
+
+priv fn weighted(m: simd<f32, 4>, heading: simd<f32, 2>) -> simd<f32, 2> {
+    shade.vec2(m.lane(0) * heading.lane(0) + m.lane(1) * heading.lane(1), m.lane(1) * heading.lane(0) + m.lane(2) * heading.lane(1))
 }
 
 priv fn projected(m: simd<f32, 4>, v: simd<f32, 2>) -> f32 {
-    let x = v.lane(0)
-    let y = v.lane(1)
-    shade.dot(m, shade.vec3(x * x, 2.0 * x * y, y * y))
+    shade.dot2(weighted(m, v), v)
 }
 
 priv fn determinant(m: simd<f32, 4>) -> f32 { m.lane(0) * m.lane(2) - square(m.lane(1)) }
@@ -50,10 +51,9 @@ priv fn remaining(level: f32, sea: bool) -> f32 {
 @derive(Copy)
 priv struct Wave {
     priv covariance: simd<f32, 4>
+    priv undrawn: simd<f32, 4>
     priv slope: simd<f32, 2>
-    priv tilt: simd<f32, 2>
     priv seen: simd<f32, 2>
-    priv kept: f32
     priv radius: f32
 }
 
@@ -83,29 +83,28 @@ priv fn wave(
         s += r
     }
     let rough = basin.half.lane(3)
-    let m = covariance(lost, rough)
+    let fine = shade.xyz(basin.fine)
+    let m = covariance(lost, fine)
     let meter = basin.time.lane(0)
     let level_view = shade.xz(view)
-    let level_part = shade.dot2(level_view, level_view)
-    let open = facing_seen(view.lane(1) - shade.dot2(s, level_view), 0.5 * projected(m, axes(level_view)))
+    let spread = 0.5 * projected(m, level_view)
+    let open = facing_seen(view.lane(1) - shade.dot2(s, level_view), spread)
     let radius = distance * room.frame.ground_color.lane(3) / (meter * open.max(0.001))
     let covered = 1.0 - shade.smoothstep(5.0, 16.0, distance / meter)
-    let tilt = s
+    let undrawn = m
     let seen = s
-    let kept: f32 = 0.0
     if covered > 0.0 && rough > 0.0 {
         let time = basin.time.lane(1)
-        let level = (radius.max(0.004) * 666.66667).log2().max(0.0)
-        let a = shade.xy(detail.sample_level(room.sharp, (p - shade.vec2(0.022, 0.255) * time) / 0.768, level))
-        let b = shade.xy(detail.sample_level(room.sharp, (p - shade.vec2(0.224, 0.156) * time) / 0.768, level))
-        let texel_variance: f32 = if sea { 0.94092 } else { 0.96875 }
-        tilt = s + ((a + b) * 255.0 - 256.0) * ((0.5 * texel_variance * rough).sqrt() * covered / 32.0)
-        kept = rough * covered * covered * remaining(level, sea)
-        seen = tilt
-        if sea {
-            let facing = view.lane(1) - shade.dot2(tilt, level_view)
-            seen -= level_view * ((facing_seen(facing, 0.5 * kept * level_part) - facing) / level_part.max(0.000001))
-        }
+        let level = (radius.max(0.004) * 666.66667).log2()
+        let along = turn(p, basin.ripple.lane(0), basin.ripple.lane(1))
+        let a = shade.xy(detail.sample_level(room.sharp, (along - shade.vec2(0.022, 0.255) * time) / 0.768, level))
+        let b = shade.xy(detail.sample_level(room.sharp, (along - shade.vec2(0.224, 0.156) * time) / 0.768, level))
+        let detail_slope = turn((a + b) * 255.0 - 256.0, basin.ripple.lane(2), basin.ripple.lane(3))
+        let tilt = s + detail_slope * covered
+        let drawn = fine * (covered * covered * remaining(level, sea))
+        let facing = view.lane(1) - shade.dot2(tilt, level_view)
+        undrawn = m - drawn
+        seen = tilt - weighted(drawn, level_view) * (0.5 / facing_seen(facing, if sea { 2.0 / PI * spread } else { spread }).max(0.00001))
     }
-    Wave { covariance: shade.with_w(m, 0.0), slope: s, tilt, seen, kept, radius }
+    Wave { covariance: shade.with_w(m, 0.0), undrawn: shade.with_w(undrawn, 0.0), slope: s, seen, radius }
 }
