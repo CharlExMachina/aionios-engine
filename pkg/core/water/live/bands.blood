@@ -129,13 +129,13 @@ fn Bands.new(period: u64, depth: f32, cell: f32, mut filter: Filter) -> Bands {
 
 @inline(always)
 priv fn low(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4>) -> simd<f32, 4> {
-    a * 0.2559522569 + b * 0.1748496504 + c * 0.0700465943 + d * 0.0040884725 -
+    a * CELLS[0].to_f32() + b * CELLS[1].to_f32() + c * CELLS[2].to_f32() + d * CELLS[3].to_f32() -
         e * 0.0080293706 + f * 0.0019094466 + g * 0.0031943087 - h * 0.0020113588
 }
 
 @inline(always)
 priv fn centred(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4>) -> simd<f32, 4> {
-    a * 0.2654780961 + b * 0.2219494381 + c * 0.1223593942 + d * 0.0316495531 -
+    a * FACES[0].to_f32() + b * FACES[1].to_f32() + c * FACES[2].to_f32() + d * FACES[3].to_f32() -
         e * 0.0077390481 - f * 0.0059528632 + g * 0.0026406058 + h * 0.0023538719
 }
 
@@ -176,14 +176,14 @@ fn Grid.room(g: Grid, next: Grid) -> Grid {
     } else { Grid { width: 2 * next.width, height: 2 * next.height } }
 }
 
-priv fn Grid.reached(g: Grid, next: Grid, wet: Rectangle) -> Rectangle {
+fn Grid.reached(g: Grid, next: Grid, wet: Rectangle) -> Rectangle {
     let end = wet.y + wet.height
     if wet.y < 12 || end + 12 > g.height { return next.whole() }
     let y = wet.y / 2 - 5
     Rectangle { x: 0, y, width: next.width, height: (end + 1) / 2 + 5 - y }
 }
 
-priv fn Grid.down(g: Grid, next: Grid, field: [f32], mut out: Vec<f32>, mut row: [f32], rim: [f32], wet: Rectangle, points: Points, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+fn Grid.down(g: Grid, next: Grid, field: [f32], mut out: Vec<f32>, mut row: [f32], rim: [f32], wet: Rectangle, points: Points, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
     if g.height <= 128 || g.width > 1024 || width == 1 {
         let rows = g.reached(next, wet)
         let line = rows.width + 8
@@ -422,19 +422,60 @@ fn Bands.filter(w: Bands, g: Grid, mut f: Filter, mut axis: Axis, extent: Rectan
 fn Patch.reflect(mut p: Patch, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
     let g = p.ring.grid
     let w = p.waves
-    w.sift(g, mut p.ring.filter, p.ring.north.slope, .North, p.wet, width, pressure)
-    p.ring.filter.turn(w.count)
-    w.sift(g, mut p.ring.filter, p.ring.east.slope, .East, p.wet, width, pressure)
+    p.lay()
+    w.part(g, mut p.ring.filter, p.ring.east.slope, p.ring.north.slope, p.brink(), width, pressure)
+    p.lift()
     for l in 0..w.count { p.ring.filter.walls[l].gather(mut p.ring.filter.levels[l].value, mut p.ring.filter.beside[l]) }
     w.weigh(mut p.ring.filter)
     for l in 0..w.count {
         p.ring.filter.walls[l].soak(mut p.ring.filter.levels[l].value, mut p.ring.filter.beside[l])
         p.ring.filter.walls[l].scatter(mut p.ring.filter.levels[l].value, mut p.ring.filter.beside[l])
     }
-    w.lift(g, mut p.ring.filter, p.ring.east.deep, p.push, .East, mut p.ring.east.force, p.wet, [], width, pressure)
+    w.merge(g, mut p.ring.filter, mut p.ring.east, mut p.ring.north, p.push, p.awash(), p.holes, width, pressure)
 }
 
-fn Filter.turn(mut f: Filter, count: u64) { for l in 0..count { std.mem.swap(mut f.levels[l].value, mut f.beside[l]) } }
+priv fn Bands.part(w: Bands, g: Grid, mut f: Filter, east: [f32], north: [f32], wet: Rectangle, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    let grid = g
+    for l in 0..w.count {
+        let next = f.levels[l].grid
+        let (value, beside) = (std.mem.take(mut f.levels[l].value), std.mem.take(mut f.beside[l]))
+        let (rows, a, b) = if l == 0 { (wet, east, north) } else { (grid.whole(), f.levels[l - 1].value.view_of(), f.beside[l - 1].view_of()) }
+        grid.down(next, a, mut value, mut f.row, f.rim, rows, if l == 0 { .East } else { .Cells }, width, pressure)
+        grid.down(next, b, mut beside, mut f.row, f.rim, rows, if l == 0 { .North } else { .Cells }, width, pressure)
+        f.walls[l].cut.down(a, b, mut value, mut beside)
+        f.levels[l].value = move value
+        f.beside[l] = move beside
+        grid = next
+    }
+}
+
+priv fn Bands.merge(w: Bands, g: Grid, mut f: Filter, mut east: Axis, mut north: Axis, push: Thrust, extent: Rectangle, holes: [Rectangle], width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    let l = w.count
+    while l > 0 {
+        l -= 1
+        if l > 0 && l + 1 == w.deep {
+            for i in 0..east.deep.len() { f.levels[l].value[i] += east.deep[i] }
+            for i in 0..north.deep.len() { f.beside[l][i] += north.deep[i] }
+        }
+        if l + 1 == push.level {
+            push.join(false, mut f.levels[l].value)
+            push.join(true, mut f.beside[l])
+        }
+        if l == 0 { break }
+        let (fine, next) = (f.levels[l - 1].grid, f.levels[l].grid)
+        let rows = if l == 1 { g.reached(fine, extent) } else { fine.whole() }
+        let (value, beside) = (std.mem.take(mut f.levels[l - 1].value), std.mem.take(mut f.beside[l - 1]))
+        fine.up(next, f.levels[l].value, mut value, mut f.row, 1.0, rows, [], .Cells, width, pressure)
+        fine.up(next, f.beside[l], mut beside, mut f.row, 1.0, rows, [], .Cells, width, pressure)
+        f.walls[l].cut.up(f.levels[l].value, f.beside[l], mut value, mut beside)
+        f.levels[l - 1].value = move value
+        f.beside[l - 1] = move beside
+    }
+    let next = f.levels[0].grid
+    g.up(next, f.levels[0].value, mut east.force, mut f.row, 0.0, extent, holes, .East, width, pressure)
+    g.up(next, f.beside[0], mut north.force, mut f.row, 0.0, extent, holes, .North, width, pressure)
+    f.walls[0].cut.up(f.levels[0].value, f.beside[0], mut east.force, mut north.force)
+}
 
 priv fn Bands.sift(w: Bands, g: Grid, mut f: Filter, slope: [f32], points: Points, wet: Rectangle, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
     let grid = g
@@ -657,27 +698,33 @@ priv fn Patch.pulls(p: Patch, depth: [f32], way: u64) -> Vec<f32> {
     let shares = Vec.filled(plane, [0.0f32; 7])
     let share = [0.0f32; 7]
     let last = -1.0f32
-    for y in 0..g.height { for x in 0..g.width {
-        let i = g.row(y) + x
-        let next = if way == 0 { i + 1 } else { g.row((y + 1) % g.height) + x }
-        let h = ((depth[i] + depth[next]) * 0.5).min(p.column())
-        if h != last {
-            last = h
-            share = matched(p.period, h, p.ring.cell).pulls()
+    for y in 0..g.height {
+        let (row, next) = (g.row(y), if way == 0 { g.row(y) + 1 } else { g.row((y + 1) % g.height) })
+        for x in 0..g.width {
+            let h = ((depth[row + x] + depth[next + x]) * 0.5).min(p.column())
+            if h != last {
+                last = h
+                share = matched(p.period, h, p.ring.cell).pulls()
+            }
+            deep[row + x] = h
+            shares[row + x] = share
         }
-        deep[i] = h
-        shares[i] = share
-    } }
+        g.wrap(mut deep, row)
+        for x in 0u64..4 {
+            shares[row + x - 4] = shares[row + g.width + x - 4]
+            shares[row + g.width + x] = shares[row + x]
+        }
+    }
     let out = Vec.filled(9 * plane, 0.0f32)
     for m in 0u64..9 {
         let (part, along, across) = TAPS[m]
         let (right, up) = if way == 0 { (along, across) } else { (across, along) }
         for y in 0..g.height {
-            let above = g.row((y + up + g.height - 4) % g.height)
-            for x in 0..g.width {
-                let (i, k) = (g.row(y) + x, above + (x + right + g.width - 4) % g.width)
-                out[m * plane + i] = shares[if deep[k] < deep[i] { k } else { i }][part]
-            }
+            let (row, near) = (g.row(y), g.row((y + up + g.height - 4) % g.height) + right - 4)
+            let (own, other) = (deep[row..][..g.width], deep[near..][..g.width])
+            let (mine, theirs) = (shares[row..][..g.width], shares[near..][..g.width])
+            let line = out.slice_mut(m * plane + row, m * plane + row + g.width)
+            for x in 0..g.width { line[x] = if other[x] < own[x] { theirs[x][part] } else { mine[x][part] } }
             g.wrap(mut out, m * plane + g.row(y))
         }
     }
@@ -759,8 +806,10 @@ fn Patch.fit(mut p: Patch) {
         p.ring.filter.rest[way] = move rest
     }
     p.sink()
-    if p.closed() {
-        p.ring.filter.walls = p.walls([x.grid for x in p.ring.filter.levels], 0)
+    if !p.banked() { return }
+    if p.ring.filter.walls.is_empty() {
+        p.stairs()
         p.ring.filter.beside = [x.grid.field() for x in p.ring.filter.levels]
     }
+    p.walls([p.ring.filter.levels[l].grid for l in 0..p.waves.count])
 }

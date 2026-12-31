@@ -22,6 +22,13 @@ fn Grid.apart(g: Grid, next: Grid, mut depth: Vec<f32>) -> Grid {
 
 fn Patch.closed(p: Patch) -> bool { !p.inside.is_empty() && p.cells.width == p.ring.grid.width }
 
+fn Patch.banked(p: Patch) -> bool {
+    if p.closed() || p.inside.is_empty() { return p.closed() }
+    let g = p.ring.grid
+    for y in 0..g.height { if p.inside[g.row(y)..][..g.width].any({ here => !here }) { return true } }
+    false
+}
+
 fn Patch.pad(mut p: Patch, end: [u64; 2], banks: [bool; 2]) {
     let grid = p.ring.grid
     for l in 0..p.ring.filter.levels.len() {
@@ -37,18 +44,20 @@ fn Patch.pad(mut p: Patch, end: [u64; 2], banks: [bool; 2]) {
 
 fn Patch.part(mut p: Patch) {
     let g = p.ring.grid
-    if !p.closed() { return }
+    if p.inside.is_empty() { return }
     let laid = p.wet.width > 0
     let low = [g.width, g.height]
     let high = [0u64; 2]
+    p.reach = Vec.filled(g.height, [g.width, 0u64])
     for y in 0..g.height { for x in 0..g.width {
         if !p.inside[g.row(y) + x] { continue }
         low = [std.num.min(low[0], x), std.num.min(low[1], y)]
         high = [std.num.max(high[0], x + 1), std.num.max(high[1], y + 1)]
+        for j in [y, (y + g.height - 1) % g.height] { p.reach[j] = [std.num.min(p.reach[j][0], x / 4 * 4), std.num.max(p.reach[j][1], x / 4 * 4 + 4)] }
     } }
     if high[0] == 0 { return }
     p.wet = Rectangle { x: low[0], y: low[1], width: high[0] - low[0], height: high[1] - low[1] }
-    if laid { return }
+    if laid || !p.closed() { return }
     let most = std.num.max(p.wet.width, p.wet.height)
     let full = 8 * most > 7 * g.width
     if full { p.ring.filter.row = Vec.filled(g.width / 4 * 9 + 32, 0.0) }
@@ -66,32 +75,14 @@ fn Patch.part(mut p: Patch) {
     }
 }
 
-@derive(Copy)
-priv struct Bounce {
-    priv place: f64
-    priv share: f64
-    priv turn: [f64; 4]
-    priv way: f64
-}
-
-@derive(Copy)
-priv struct Run {
-    priv low: f64
-    priv high: f64
-    priv lean: [f64; 2]
-    priv room: [f64; 2] = [0.0; 2]
-}
-
-@derive(Copy)
-priv struct Tap {
-    priv from: u32
-    priv turn: [f32; 4]
+struct Tap {
+    priv from: u64
+    priv turn: [[f32; 4]; 4]
 }
 
 priv struct Stroke {
     priv to: u64
     priv from: u64
-    priv turned: bool
     priv fresh: bool = true
     priv share: [[f32; 4]; 4]
 }
@@ -104,17 +95,16 @@ priv struct Rung {
     priv share: [f32; 4]
 }
 
-priv fn draw(mut list: Vec<Stroke>, long: u64, to: u64, from: u64, turned: bool, share: f32) {
+priv fn draw(mut list: Vec<Stroke>, long: u64, to: u64, from: u64, share: f32) {
     let lane = to % 4
-    let (block, start) = (to - lane + 4, if turned { from + lane + 1 } else { from + 4 - lane })
-    if turned { lane = 3 - lane }
+    let (block, start) = (to - lane + 4, from + lane + 1)
     for s in mut list {
-        if s.to != block || s.turned != turned || start < s.from || start > s.from + 3 { continue }
-        s.share[start - s.from][lane] += share
+        if s.to != block || start < s.from || start > s.from + 3 { continue }
+        s.share[start - s.from][3 - lane] += share
         return
     }
-    let s = Stroke { to: block, from: std.num.min(start, long + 1), turned, share: [[0.0; 4]; 4] }
-    s.share[start - s.from][lane] = share
+    let s = Stroke { to: block, from: std.num.min(start, long + 1), share: [[0.0; 4]; 4] }
+    s.share[start - s.from][3 - lane] = share
     list.push(s)
 }
 
@@ -136,12 +126,9 @@ priv fn across(strokes: [Stroke], mut row: [f32], mut sum: [f32]) {
     let n = 0u64
     for s in strokes {
         let near = row[s.from..][..7]
-        let v = four(near, 0) * std.simd.f32x4.from_array(s.share[0]) + four(near, 1) * std.simd.f32x4.from_array(s.share[1]) +
-            four(near, 2) * std.simd.f32x4.from_array(s.share[2]) + four(near, 3) * std.simd.f32x4.from_array(s.share[3])
-        if s.turned {
-            let a = std.simd.f32x4.to_array(v)
-            v = std.simd.f32x4.from_array([a[3], a[2], a[1], a[0]])
-        }
+        let a = std.simd.f32x4.to_array(four(near, 0) * std.simd.f32x4.from_array(s.share[0]) + four(near, 1) * std.simd.f32x4.from_array(s.share[1]) +
+            four(near, 2) * std.simd.f32x4.from_array(s.share[2]) + four(near, 3) * std.simd.f32x4.from_array(s.share[3]))
+        let v = std.simd.f32x4.from_array([a[3], a[2], a[1], a[0]])
         if s.fresh { n += 4 } else { v += four(sum, n) }
         put(mut sum, n, v)
     }
@@ -180,6 +167,8 @@ priv fn Grid.upward(g: Grid, rungs: [Rung], mut field: [f32], mut sum: [f32]) {
 }
 
 struct Fold {
+    priv cut: Cut = Cut {}
+    priv straight: bool = false
     priv grid: Grid = Grid { width: 0, height: 0 }
     priv strokes: Vec<Vec<Stroke>> = []
     priv rungs: Vec<Vec<Rung>> = []
@@ -226,20 +215,52 @@ priv fn Fold.upward(mut f: Fold, n: u64, mut east: [f32], mut north: [f32]) {
     f.grid.upward(f.rungs[n + 1], mut north, mut f.room)
 }
 
+@inline(always)
+priv fn glean(taps: [Tap], straight: bool, east: [f32], north: [f32]) -> [f32; 2] {
+    let (still, rise) = (wide(0.0), wide(0.0))
+    if straight {
+        for t in taps {
+            still += four(east, t.from) * std.simd.f32x4.from_array(t.turn[0])
+            rise += four(north, t.from) * std.simd.f32x4.from_array(t.turn[3])
+        }
+        return [std.simd.f32x4.reduce_add(still), std.simd.f32x4.reduce_add(rise)]
+    }
+    for t in taps {
+        let (a, b) = (four(east, t.from), four(north, t.from))
+        still += a * std.simd.f32x4.from_array(t.turn[0]) + b * std.simd.f32x4.from_array(t.turn[1])
+        rise += a * std.simd.f32x4.from_array(t.turn[2]) + b * std.simd.f32x4.from_array(t.turn[3])
+    }
+    [std.simd.f32x4.reduce_add(still), std.simd.f32x4.reduce_add(rise)]
+}
+
+@inline(always)
+priv fn strew(taps: [Tap], straight: bool, v: [f32; 2], mut east: [f32], mut north: [f32]) {
+    let (a, b) = (wide(v[0]), wide(v[1]))
+    if straight {
+        for t in taps {
+            put(mut east, t.from, four(east, t.from) + a * std.simd.f32x4.from_array(t.turn[0]))
+            put(mut north, t.from, four(north, t.from) + b * std.simd.f32x4.from_array(t.turn[3]))
+        }
+        return
+    }
+    for t in taps {
+        put(mut east, t.from, four(east, t.from) + a * std.simd.f32x4.from_array(t.turn[0]) + b * std.simd.f32x4.from_array(t.turn[2]))
+        put(mut north, t.from, four(north, t.from) + a * std.simd.f32x4.from_array(t.turn[1]) + b * std.simd.f32x4.from_array(t.turn[3]))
+    }
+}
+
+priv fn straight(taps: [Tap]) -> bool { !taps.any({ t => t.turn[1].any({ v => v != 0.0 }) || t.turn[2].any({ v => v != 0.0 }) }) }
+
 fn Fold.gather(mut f: Fold, mut east: [f32], mut north: [f32]) {
     if !f.strokes.is_empty() {
         f.upward(0, mut east, mut north)
         f.across(0, mut east, mut north)
         return
     }
+    let n = east.len()
     for k in 0..f.to.len() {
-        let sum = wide(0.0)
-        for t in f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()] {
-            let (a, b) = (east[t.from.to_u64()], north[t.from.to_u64()])
-            sum += std.simd.f32x4.from_array(t.turn) * std.simd.f32x4.from_array([a, b, a, b])
-        }
-        let v = std.simd.f32x4.to_array(sum)
-        f.sum[k] = [v[0] + v[1], v[2] + v[3]]
+        let (still, rise) = (east[..n], north[..n])
+        f.sum[k] = glean(f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()], f.straight, still, rise)
     }
     for k in 0..f.to.len() {
         let i = f.to[k].to_u64()
@@ -254,68 +275,160 @@ fn Fold.scatter(mut f: Fold, mut east: [f32], mut north: [f32]) {
         f.upward(2, mut east, mut north)
         return
     }
+    let n = east.len()
     for k in 0..f.to.len() {
         let i = f.to[k].to_u64()
         f.sum[k] = [east[i], north[i]]
     }
     for k in 0..f.to.len() {
-        let (a, b) = (f.sum[k][0], f.sum[k][1])
-        for t in f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()] {
-            east[t.from.to_u64()] += t.turn[0] * a + t.turn[2] * b
-            north[t.from.to_u64()] += t.turn[1] * a + t.turn[3] * b
-        }
+        strew(f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()], f.straight, f.sum[k], mut east[..n], mut north[..n])
     }
 }
 
-priv fn Patch.bounds(p: Patch, line: u64, face: u64, axis: u64) -> bool {
-    let g = p.ring.grid
-    let (start, step, long) = if axis == 0 { (g.row(line), 1u64, g.width) } else { (g.row(0) + line, g.width + 8, g.height) }
-    let before = face > 0 && p.inside[start + (face - 1) * step]
-    let after = face < long && p.inside[start + face * step]
-    before != after
+@derive(Copy)
+struct Bank {
+    priv from: [f64; 2]
+    priv along: [f64; 2]
+    priv out: [f64; 2]
+    priv scale: f64
 }
 
-priv fn Patch.offset(p: Patch, cut: f64, lean: f64, at: f64, reach: f64, axis: u64) -> f64 {
-    let g = p.ring.grid
-    let (long, lines) = if axis == 0 { (g.width, g.height) } else { (g.height, g.width) }
-    let (sum, count) = (0.0f64, 0.0f64)
-    for line in (at - reach).max(0.0).to_u64()..std.num.min((at + reach).max(0.0).to_u64(), lines) {
-        let x = cut + (line.to_f64() + 0.5 - at) * lean
-        if x < 0.0 || x > long.to_f64() { continue }
-        for face in [x.floor().to_u64(), x.floor().to_u64() + 1] {
-            if face > long || (face.to_f64() - x).abs() > 0.5 || !p.bounds(line, face, axis) { continue }
-            sum += face.to_f64() - x
-            count += 1.0
-        }
-    }
-    sum / count.max(1.0)
+@derive(Copy)
+priv struct Image {
+    priv at: [f64; 2]
+    priv turn: [f64; 4]
+    priv share: f64
+    priv bounces: u32
+    priv by: u32 = 0
 }
 
-priv fn Patch.runs(p: Patch, at: f64, reach: f64, axis: u64) -> Vec<Run> {
-    let cuts: Vec<[f64; 2]> = []
+priv fn dot(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[0] + a[1] * b[1] }
+
+priv fn turned(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[1] - a[1] * b[0] }
+
+priv fn minus(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] - b[0], a[1] - b[1]] }
+
+fn Bank.beyond(s: Bank, at: [f64; 2]) -> f64 { dot(minus(at, s.from), s.out) }
+
+fn Bank.apart(s: Bank, at: [f64; 2]) -> f64 {
+    let d = minus(at, s.from)
+    let t = (dot(d, s.along) * s.scale).clamp(0.0, 1.0)
+    let e = [d[0] - t * s.along[0], d[1] - t * s.along[1]]
+    dot(e, e)
+}
+
+fn Bank.mirror(s: Bank, at: [f64; 2]) -> [f64; 2] {
+    let d = 2.0 * s.beyond(at)
+    [at[0] - d * s.out[0], at[1] - d * s.out[1]]
+}
+
+fn Bank.turn(s: Bank) -> [f64; 4] {
+    let n = s.out
+    [1.0 - 2.0 * n[0] * n[0], -2.0 * n[0] * n[1], -2.0 * n[0] * n[1], 1.0 - 2.0 * n[1] * n[1]]
+}
+
+priv const CLOSE: f64 = 1.0e-7
+
+fn Patch.struck(p: Patch, corner: (f64, f64), from: [f32; 3], way: [f32; 2]) -> f32 {
+    let size = p.ring.cell.to_f64()
+    let at = [(from[0].to_f64() - corner.0) / size + p.cells.x.to_f64(), (from[2].to_f64() - corner.1) / size + p.cells.y.to_f64()]
+    let path = [way[0].to_f64() / size, way[1].to_f64() / size]
+    let first = 1.0f64
     for i in 0..p.bank.len() {
-        let (a, b) = (p.bank[i], p.bank[(i + 1) % p.bank.len()])
-        if (a[1 - axis] > at) == (b[1 - axis] > at) { continue }
-        let lean = (b[axis] - a[axis]) / (b[1 - axis] - a[1 - axis])
-        let cut = a[axis] + (at - a[1 - axis]) * lean
-        cuts.push([cut + p.offset(cut, lean, at, reach, axis), lean])
+        let (near, along) = (minus(p.bank[i], at), minus(p.bank[(i + 1) % p.bank.len()], p.bank[i]))
+        let lean = turned(path, along)
+        if lean == 0.0 { continue }
+        let (t, u) = (turned(near, along) / lean, turned(near, path) / lean)
+        if t >= 0.0 && t < first && u >= 0.0 && u <= 1.0 { first = t }
     }
-    cuts.sort_by({ a, b => a[0].cmp(b[0]) })
-    [Run { low: cuts[2 * n][0], high: cuts[2 * n + 1][0], lean: [cuts[2 * n][1], cuts[2 * n + 1][1]] } for n in 0..cuts.len() / 2 if cuts[2 * n + 1][0] - cuts[2 * n][0] >= 0.5]
+    first.to_f32()
 }
 
-priv fn Patch.across(p: Patch, size: f64, count: u64, long: u64, axis: u64) -> Vec<Vec<Run>> {
-    let out = [[Run { low: r.low / size, high: r.high / size, lean: r.lean } for r in p.runs((m.to_f64() + 0.5) * size, (0.5 * size).max(4.0), axis)] for m in 0..count]
-    for m in 0..count { spaced(mut out[m], long.to_f64()) }
-    let some = [m for m in 0..count if !out[m].is_empty()]
-    for m in 0..count {
-        if !out[m].is_empty() { continue }
-        let near = 8u64
-        for k in some {
-            let d = std.num.max(k, m) - std.num.min(k, m)
-            let around = std.num.min(d, count - d)
-            if around < near { near = around; out[m] = out[k].clone() }
+priv fn crossed(bank: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0..bank.len {
+        let (a, way) = (bank[i], minus(bank[(i + 1) % bank.len], bank[i]))
+        let cuts: Vec<f64> = [0.0]
+        for j in 0..bank.len {
+            let (from, other) = (minus(bank[j], a), minus(bank[(j + 1) % bank.len], bank[j]))
+            let lean = turned(way, other)
+            if lean == 0.0 { continue }
+            let (t, u) = (turned(from, other) / lean, turned(from, way) / lean)
+            if t > 0.0 && t < 1.0 && u >= 0.0 && u <= 1.0 { cuts.push(t) }
         }
+        cuts.sort_by({ s, t => if s < t { .Less } else if s > t { .Greater } else { .Equal } })
+        for t in cuts { out.push([a[0] + t * way[0], a[1] + t * way[1]]) }
+    }
+    out
+}
+
+priv fn left(bank: [[f64; 2]], n: u64) -> f64 {
+    let (a, b) = (bank[n], bank[(n + 1) % bank.len])
+    let way = minus(b, a)
+    let long = dot(way, way).sqrt()
+    if long < CLOSE { return 0.0 }
+    let middle = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+    let (beside, right) = (0u64, 0u64)
+    for i in 0..bank.len {
+        let (from, to) = (minus(bank[i], middle), minus(bank[(i + 1) % bank.len], middle))
+        let (s, t) = (dot(from, way), dot(to, way))
+        if (s > 0.0) == (t > 0.0) { continue }
+        let off = (turned(from, way) + (turned(to, way) - turned(from, way)) * s / (s - t)) / long
+        if off.abs() <= CLOSE { beside += 1 } else if off > 0.0 { right += 1 }
+    }
+    if beside % 2 == 0 { 0.0 } else if right % 2 == 0 { 1.0 } else { -1.0 }
+}
+
+fn Patch.sides(p: Patch, size: f64) -> Vec<Bank> {
+    let bank = p.bank.clone()
+    while bank.len() > 4 {
+        let (least, which, spot) = (0.03 * size, 0u64, [0.0f64; 2])
+        let n = bank.len()
+        for i in 0..n {
+            let (a, b, c, d) = (bank[i], bank[(i + 1) % n], bank[(i + 2) % n], bank[(i + 3) % n])
+            for (from, by, other, end) in [(a, b, c, d), (d, c, b, a)] {
+                let twice = turned(minus(by, from), minus(other, from)) + turned(minus(other, from), minus(end, from))
+                let way = minus(by, from)
+                let lift = turned(way, minus(end, from))
+                if lift.abs() < CLOSE || dot(way, minus(end, other)) <= 0.0 { continue }
+                let t = twice / lift
+                let e = [from[0] + t * way[0], from[1] + t * way[1]]
+                let rest = minus(end, e)
+                let off = turned(rest, minus(other, e)).abs() / dot(rest, rest).sqrt().max(CLOSE)
+                if t >= 1.0 && off < least { least = off; which = i + 1; spot = e }
+            }
+        }
+        if which == 0 { break }
+        let rest: Vec<[f64; 2]> = []
+        for i in 0..n {
+            if i == which % n { rest.push(spot) }
+            if i != which % n && i != (which + 1) % n { rest.push(bank[i]) }
+        }
+        bank = rest
+    }
+    bank = crossed(bank)
+    let n = bank.len()
+    let drawn = bank.clone()
+    let lefts = [left(drawn, i) for i in 0..n]
+    for i in 0..n {
+        let (a, b) = (drawn[i], drawn[(i + 1) % n])
+        for axis in 0u64..2 {
+            if a[axis] != b[axis] || lefts[i] == 0.0 { continue }
+            let out = (b[1 - axis] - a[1 - axis]) * lefts[i] * (if axis == 0 { 1.0 } else { -1.0 }) > 0.0
+            let face = if out { (a[axis] + 0.5).floor() } else { (a[axis] - 0.5).ceil() }
+            bank[i][axis] = face
+            bank[(i + 1) % n][axis] = face
+        }
+    }
+    let out: Vec<Bank> = []
+    for i in 0..n {
+        let (a, b) = (bank[i], bank[(i + 1) % n])
+        let along = minus(b, a)
+        let long = dot(along, along).sqrt()
+        if long < CLOSE || lefts[i] == 0.0 { continue }
+        let way = lefts[i] / long
+        let normal = [along[1] * way, -along[0] * way]
+        out.push(Bank { from: [a[0] / size, a[1] / size], along: [along[0] / size, along[1] / size], out: normal, scale: size * size / (long * long) })
     }
     out
 }
@@ -324,68 +437,143 @@ priv fn times(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3]]
 }
 
-priv fn Run.images(r: Run, at: f64, axis: u64) -> Vec<Bounce> {
-    let out: Vec<Bounce> = []
-    for side in 0u64..2 {
-        let place = at
-        let share = 1.0f64
-        let turn = [1.0f64, 0.0, 0.0, 1.0]
-        let end = side
-        let way = 1.0f64
-        while true {
-            way = -way
-            place = 2.0 * [r.low, r.high][end] - place
-            if place < r.low - r.room[0] - 1.0 || place > r.high + r.room[1] + 1.0 { break }
-            let t = r.lean[end]
-            let c = 1.0 / (1.0 + t * t)
-            let h = -t * c
-            share *= c
-            turn = times(turn, if axis == 0 { [-c, -h, -h, c] } else { [c, -h, -h, -c] })
-            out.push(Bounce { place, share, turn, way })
-            end = 1 - end
-        }
-    }
-    out
+struct Coast {
+    priv sides: Vec<Bank>
+    priv first: Vec<u32>
+    priv near: Vec<u32> = []
+    priv low: [f64; 2]
+    priv high: [f64; 2]
+    priv start: [f64; 2]
+    priv grid: Grid
+    priv most: u64
 }
 
-priv fn spaced(mut list: Vec<Run>, long: f64) {
-    for n in 0..list.len() {
-        let before = if n == 0 { list[list.len() - 1].high - long } else { list[n - 1].high }
-        let after = if n + 1 == list.len() { list[0].low + long } else { list[n + 1].low }
-        list[n].room = [((list[n].low - before) * 0.5).min(3.0), ((after - list[n].high) * 0.5).min(3.0)]
-    }
-}
+priv const AROUND: f64 = 4.0
 
-priv fn beside(list: [Run], at: f64, long: f64) -> Option<(Run, f64)> {
-    let best: Option<(Run, f64)> = .None
-    let near = 2.0f64
-    for r in list { for place in [at, at - long, at + long] {
-        let d = (r.low - place).max(place - r.high).max(0.0)
-        if d < near { near = d; best = .Some((r, place)) }
+priv fn Coast.new(move sides: Vec<Bank>, g: Grid, size: f64, open: bool = false) -> Coast {
+    let long = [g.width.to_f64(), g.height.to_f64()]
+    let (low, high) = ([std.f64.MAX; 2], [-std.f64.MAX; 2])
+    for s in sides { for e in 0u64..2 {
+        low[e] = low[e].min(s.from[e].min(s.from[e] + s.along[e]))
+        high[e] = high[e].max(s.from[e].max(s.from[e] + s.along[e]))
     } }
-    best
+    let start = [0.0f64; 2]
+    for e in 0u64..2 {
+        if open { low[e] = 0.0; high[e] = long[e]; continue }
+        let room = ((long[e] - high[e] + low[e]) * 0.5).min(3.0)
+        start[e] = (low[e] + high[e] - long[e]) * 0.5
+        low[e] -= room
+        high[e] += room
+    }
+    let c = Coast { sides: move sides, first: Vec.filled(g.width * g.height + 1, 0u32), low, high, start, grid: g, most: (2.0 * size).to_u64() }
+    let found: Vec<[u32; 2]> = []
+    for i in 0..c.sides.len() {
+        let s = c.sides[i]
+        let (from, to) = ([0u64; 2], [0u64; 2])
+        for e in 0u64..2 {
+            let (a, b) = (s.from[e] - start[e], s.from[e] + s.along[e] - start[e])
+            from[e] = (a.min(b) - AROUND).clamp(0.0, long[e]).to_u64()
+            to[e] = (a.max(b) + AROUND).clamp(0.0, long[e]).ceil().to_u64()
+        }
+        for y in from[1]..to[1] { for x in from[0]..to[0] {
+            if s.apart([start[0] + x.to_f64() + 0.5, start[1] + y.to_f64() + 0.5]) > AROUND * AROUND { continue }
+            found.push([(y * g.width + x).to_u32(), i.to_u32()])
+            c.first[y * g.width + x + 1] += 1
+        } }
+    }
+    for k in 1..c.first.len() { c.first[k] += c.first[k - 1] }
+    let at = c.first.clone()
+    c.near = Vec.filled(found.len(), 0u32)
+    for f in found {
+        c.near[at[f[0].to_u64()].to_u64()] = f[1]
+        at[f[0].to_u64()] += 1
+    }
+    c
 }
 
-priv fn Run.taps(r: Run, place: f64, long: u64) -> [(u64, f64); 4] {
-    let base = (place - 0.5).floor()
-    let t = place - 0.5 - base
-    let taps = [-t * (t - 1.0) * (t - 2.0) / 6.0, (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0, -(t + 1.0) * t * (t - 2.0) / 2.0, (t + 1.0) * t * (t - 1.0) / 6.0]
-    let out = [(0u64, 0.0f64); 4]
-    for j in 0u64..4 {
-        let spot = base + j.to_f64() - 0.5
-        let kept = spot > r.low - r.room[0] && spot < r.high + r.room[1]
-        out[j] = (((spot - 0.5).to_i64() + 4 * long.to_i64()).to_u64() % long, if kept { taps[j] } else { 0.0 })
+fn Grid.cell(g: Grid, x: i64, y: i64) -> u64 { (y + 4 * g.height.to_i64()).to_u64() % g.height * g.width + (x + 4 * g.width.to_i64()).to_u64() % g.width }
+
+fn Coast.around(c: Coast, at: [f64; 2]) -> [u32] {
+    let g = c.grid
+    let (x, y) = ((at[0] - c.start[0]).clamp(0.0, g.width.to_f64() - 0.5).to_u64(), (at[1] - c.start[1]).clamp(0.0, g.height.to_f64() - 0.5).to_u64())
+    let k = y * g.width + x
+    c.near[c.first[k].to_u64()..c.first[k + 1].to_u64()]
+}
+
+priv fn Coast.nearest(c: Coast, at: [f64; 2]) -> (u64, bool, f64) {
+    let near = c.around(at)
+    let least = std.f64.MAX
+    for n in near { least = least.min(c.sides[n.to_u64()].apart(at)) }
+    least = least.sqrt() + CLOSE
+    let (best, most, sum, count) = (0u64, -std.f64.MAX, 0.0f64, 0.0f64)
+    for n in near {
+        let i = n.to_u64()
+        if c.sides[i].apart(at) > least * least { continue }
+        let beyond = c.sides[i].beyond(at)
+        sum += beyond
+        if beyond > most + CLOSE { best = i; most = beyond; count = 0.0 }
+        if beyond > most - CLOSE { count += 1.0 }
+    }
+    (best, sum > 0.0, count)
+}
+
+priv fn Coast.holds(c: Coast, at: [f64; 2]) -> bool { at[0] > c.low[0] && at[0] < c.high[0] && at[1] > c.low[1] && at[1] < c.high[1] }
+
+fn Coast.unwrap(c: Coast, at: [f64; 2], g: Grid) -> [f64; 2] {
+    let out = at
+    for e in 0u64..2 {
+        let long = [g.width, g.height][e].to_f64()
+        if out[e] < c.start[e] { out[e] += long }
+        if out[e] > c.start[e] + long { out[e] -= long }
     }
     out
 }
 
-priv struct Mix {
+priv fn Coast.wet(c: Coast, at: [f64; 2]) -> Vec<Image> {
+    let (place, turn) = (at, [1.0f64, 0.0, 0.0, 1.0])
+    for _ in 0..c.most + 1 {
+        let (i, beyond, _) = c.nearest(place)
+        if !beyond { return [Image { at: place, turn: [turn[0], turn[2], turn[1], turn[3]], share: 1.0, bounces: 0 }] }
+        turn = times(c.sides[i].turn(), turn)
+        place = c.sides[i].mirror(place)
+    }
+    []
+}
+
+priv fn Coast.mirrored(c: Coast, from: Image, mut out: Vec<Image>) {
+    if from.bounces.to_u64() == c.most { return }
+    let first = out.len()
+    for n in c.around(from.at) {
+        let i = n.to_u64()
+        let s = c.sides[i]
+        let inside = -s.beyond(from.at)
+        if inside <= 0.0 || inside > 2.0 { continue }
+        let spot = s.mirror(from.at)
+        if !c.holds(spot) { continue }
+        let own = (s.apart(spot).sqrt() - CLOSE).max(0.0)
+        if c.around(spot).any({ o => c.sides[o.to_u64()].apart(spot) < own * own }) { continue }
+        let (j, beyond, count) = c.nearest(spot)
+        let same = j == i || inside > c.sides[j].beyond(spot) - CLOSE
+        if !beyond || !same { continue }
+        let twin = first
+        while twin < out.len() && (out[twin].at[0] - spot[0]).abs() + (out[twin].at[1] - spot[1]).abs() > CLOSE { twin += 1 }
+        if twin < out.len() { out[twin].share += from.share / count }
+        else { out.push(Image { at: spot, turn: times(from.turn, s.turn()), share: from.share / count, bounces: from.bounces + 1, by: n }) }
+    }
+}
+
+priv fn cubic(t: f64) -> [f64; 4] {
+    [-t * (t - 1.0) * (t - 2.0) / 6.0, (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0, -(t + 1.0) * t * (t - 2.0) / 2.0, (t + 1.0) * t * (t - 1.0) / 6.0]
+}
+
+struct Mix {
     priv turn: Vec<[f64; 4]>
     priv known: Vec<bool>
     priv used: Vec<u64> = []
+    priv dry: Vec<Option<bool>>
 }
 
-priv fn Mix.add(mut m: Mix, n: u64, share: f64, turn: [f64; 4]) {
+fn Mix.add(mut m: Mix, n: u64, share: f64, turn: [f64; 4]) {
     if share == 0.0 { return }
     if !m.known[n] {
         m.known[n] = true
@@ -394,52 +582,86 @@ priv fn Mix.add(mut m: Mix, n: u64, share: f64, turn: [f64; 4]) {
     for e in 0u64..4 { m.turn[n][e] += share * turn[e] }
 }
 
-priv fn only(turn: [f64; 4], e: u64) -> [f64; 4] {
-    let out = [0.0f64; 4]
-    out[e] = turn[e]
-    out
+priv fn split(v: f64) -> (f64, f64) {
+    let whole = (v + 1.0e-4).floor()
+    (whole, if v - whole < 1.0e-4 { 0.0 } else { v - whole })
 }
 
-priv struct Banks {
-    priv rows: Vec<Vec<Run>>
-    priv columns: Vec<Vec<Run>>
-}
-
-priv fn Banks.images(banks: Banks, g: Grid, x: u64, y: u64, mut mix: Mix) {
-    let row = beside(banks.rows[y], x.to_f64() + 0.5, g.width.to_f64())
-    let column = beside(banks.columns[x], y.to_f64() + 0.5, g.height.to_f64())
-    let sideways: Vec<Bounce> = if row is .Some((r, i)) { r.images(i, 0) } else { [] }
-    let upright: Vec<Bounce> = if column is .Some((r, j)) { r.images(j, 1) } else { [] }
-    for e in 0u64..4 {
-        if row is .Some((r, _)) { for b in sideways { if b.turn[e] == 0.0 { continue }; for (k, t) in r.taps(b.place, g.width) { mix.add(y * g.width + k, t, only(b.turn, e)) } } }
-        if column is .Some((r, _)) { for b in upright { if b.turn[e] == 0.0 { continue }; for (k, t) in r.taps(b.place, g.height) { mix.add(k * g.width + x, t, only(b.turn, e)) } } }
-        if row is .Some((r, _)) { if column is .Some((c, _)) { for a in sideways { for b in upright {
-            let part = a.share + b.share - 1.0
-            let turn = times(a.turn, b.turn)
-            if part <= 0.0 || turn[e] == 0.0 { continue }
-            for (k, t) in r.taps(a.place, g.width) { for (l, s) in c.taps(b.place, g.height) { mix.add(l * g.width + k, t * s * part, only(turn, e)) } }
-        } } } }
+priv fn Coast.gather(c: Coast, g: Grid, x: u64, y: u64, area: [f32], mut mix: Mix) {
+    let at = c.unwrap([x.to_f64() + 0.5, y.to_f64() + 0.5], g)
+    for i in c.around(at) {
+        let s = c.sides[i.to_u64()]
+        if s.beyond(at).abs() < 1.0e-5 { at = [at[0] - 1.0e-5 * s.out[0], at[1] - 1.0e-5 * s.out[1]] }
     }
+    let cover = 0.0f64
+    let images = c.wet(at)
+    let k = 0u64
+    while k < images.len() && (cover < 1.0 || images[k].bounces == images[k - 1].bounces) {
+        let b = images[k]
+        k += 1
+        let before = cover
+        let own = (b.at[0] - at[0]).abs() + (b.at[1] - at[1]).abs() <= 1.0e-6
+        if !own {
+            let ((i, u), (j, v)) = (split(b.at[0] - 0.5), split(b.at[1] - 0.5))
+            let (across, along) = (cubic(u), cubic(v))
+            for l in 0u64..4 { for k in 0u64..4 {
+                let share = across[k] * along[l] * b.share
+                if share.abs() < 1.0e-8 { continue }
+                let tap = [i + k.to_f64() - 0.5, j + l.to_f64() - 0.5]
+                if !c.holds(tap) { continue }
+                let n = g.cell((tap[0] - 0.5).to_i64(), (tap[1] - 0.5).to_i64())
+                if b.bounces > 0 && c.sides[b.by.to_u64()].beyond(tap) > CLOSE {
+                    let dry = mix.dry[n] ?? c.nearest(tap).1
+                    mix.dry[n] = .Some(dry)
+                    if !dry { continue }
+                }
+                mix.add(n, share, b.turn)
+                cover += share * area[g.row(n / g.width) + n % g.width].to_f64()
+            } }
+        }
+        if own || b.bounces == 0 || cover != before { c.mirrored(b, mut images) }
+    }
+    if cover <= 1.0 { return }
+    for n in mix.used { for e in 0u64..4 { mix.turn[n][e] /= cover } }
 }
 
-priv fn Grid.fold(g: Grid, banks: Banks, move area: Vec<f32>) -> Fold {
+fn Mix.taps(mut m: Mix, g: Grid, mut out: Vec<Tap>) {
+    m.used.sort()
+    let end = 0u64
+    for n in m.used {
+        if n >= end {
+            end = std.num.min(n + 4, n - n % g.width + g.width)
+            out.push(Tap { from: g.row(n / g.width) + n % g.width, turn: [[0.0; 4]; 4] })
+        }
+        let i = out.len() - 1
+        for e in 0u64..4 { out[i].turn[e][g.row(n / g.width) + n % g.width - out[i].from] = m.turn[n][e].to_f32() }
+    }
+    m.clear()
+}
+
+priv fn Mix.clear(mut m: Mix) {
+    for n in m.used {
+        m.turn[n] = [0.0; 4]
+        m.known[n] = false
+    }
+    m.used.clear()
+}
+
+fn Grid.mix(g: Grid) -> Mix { Mix { turn: Vec.filled(g.width * g.height, [0.0f64; 4]), known: Vec.filled(g.width * g.height, false), dry: Vec.filled(g.width * g.height, .None) } }
+
+priv fn Grid.fold(g: Grid, coast: Coast, move area: Vec<f32>) -> Fold {
     let (low, high) = g.span(area)
     let f = Fold { grid: g, first: [0], area: move area, low, high }
-    let mix = Mix { turn: Vec.filled(g.width * g.height, [0.0f64; 4]), known: Vec.filled(g.width * g.height, false) }
+    let mix = g.mix()
     for y in 0..g.height { for x in 0..g.width {
-        if f.area[g.row(y) + x] > 0.0 { banks.images(g, x, y, mut mix) }
+        if f.area[g.row(y) + x] > 0.0 { coast.gather(g, x, y, f.area, mut mix) }
         if mix.used.is_empty() { continue }
         f.to.push((g.row(y) + x).to_u32())
         f.sum.push([0.0; 2])
-        for n in mix.used {
-            let m = mix.turn[n]
-            f.taps.push(Tap { from: (g.row(n / g.width) + n % g.width).to_u32(), turn: [m[0].to_f32(), m[1].to_f32(), m[2].to_f32(), m[3].to_f32()] })
-            mix.turn[n] = [0.0; 4]
-            mix.known[n] = false
-        }
-        mix.used.clear()
+        mix.taps(g, mut f.taps)
         f.first.push(f.taps.len().to_u32())
     } }
+    f.straight = straight(f.taps)
     f
 }
 
@@ -458,30 +680,38 @@ priv fn Patch.boxed(p: Patch) -> bool {
 priv fn Grid.box(g: Grid, wet: Rectangle, move area: Vec<f32>, size: f64) -> Fold {
     let (low, high) = g.span(area)
     let f = Fold { grid: g, area: move area, low, high, room: Vec.filled(g.width * g.height + 8, 0.0), strokes: [[], [], [], []], rungs: [[], [], [], []] }
-    let (middle, center) = ((2 * wet.x + wet.width).to_f64() * 0.5 / size, (2 * wet.y + wet.height).to_f64() * 0.5 / size)
-    for way in 0u64..2 { for axis in 0u64..2 {
-        let (start, extent, long) = if axis == 0 { (wet.x, wet.width, g.width) } else { (wet.y, wet.height, g.height) }
-        let run = Run { low: start.to_f64() / size, high: (start + extent).to_f64() / size, lean: [0.0; 2] }
-        let list: Vec<Run> = [run]
-        spaced(mut list, long.to_f64())
-        for x in 0..long {
-            if f.area[if axis == 0 { g.row(center.to_u64()) + x } else { g.row(x) + middle.to_u64() }] == 0.0 { continue }
-            let Some((r, at)) = beside(list, x.to_f64() + 0.5, long.to_f64()) else { continue }
-            for bounce in r.images(at, axis) {
-                for (k, t) in r.taps(bounce.place, long) {
-                    let share = (t * bounce.turn[3 * way]).to_f32()
-                    if share == 0.0 { continue }
-                    if axis == 0 {
-                        draw(mut f.strokes[way], long, x, k, bounce.way < 0.0, share)
-                        draw(mut f.strokes[way + 2], long, k, x, bounce.way < 0.0, share)
-                    } else {
-                        climb(mut f.rungs[way], x, k, share)
-                        climb(mut f.rungs[way + 2], k, x, share)
-                    }
-                }
-            }
+    let start = [wet.x.to_f64() / size, wet.y.to_f64() / size]
+    let extent = [wet.width.to_f64() / size, wet.height.to_f64() / size]
+    let middle = [(start[0] + extent[0] * 0.5).to_u64(), (start[1] + extent[1] * 0.5).to_u64()]
+    let mix = g.mix()
+    for axis in 0u64..2 {
+        let sides: Vec<Bank> = []
+        for far in [0.0f64, 1.0] {
+            let bank = Bank { from: start, along: [0.0; 2], out: [0.0; 2], scale: 1.0 / (extent[1 - axis] * extent[1 - axis]) }
+            bank.from[axis] += far * extent[axis]
+            bank.along[1 - axis] = extent[1 - axis]
+            bank.out[axis] = 2.0 * far - 1.0
+            sides.push(bank)
         }
-    } }
+        let coast = Coast.new(move sides, g, size)
+        for k in 0..[g.width, g.height][axis] {
+            let at = middle
+            at[axis] = k
+            if f.area[g.row(at[1]) + at[0]] == 0.0 { continue }
+            coast.gather(g, at[0], at[1], f.area, mut mix)
+            for n in mix.used { for way in 0u64..2 {
+                let share = mix.turn[n][3 * way].to_f32()
+                if axis == 0 {
+                    draw(mut f.strokes[way], g.width, k, n % g.width, share)
+                    draw(mut f.strokes[way + 2], g.width, n % g.width, k, share)
+                } else {
+                    climb(mut f.rungs[way], k, n / g.width, share)
+                    climb(mut f.rungs[way + 2], n / g.width, k, share)
+                }
+            } }
+            mix.clear()
+        }
+    }
     for n in 0u64..4 {
         f.strokes[n].sort_by({ a, b => a.to.cmp(b.to) })
         f.rungs[n].sort_by({ a, b => a.to.cmp(b.to) })
@@ -491,30 +721,133 @@ priv fn Grid.box(g: Grid, wet: Rectangle, move area: Vec<f32>, size: f64) -> Fol
     f
 }
 
-fn Patch.walls(p: Patch, grids: [Grid], first: u64) -> Vec<Fold> {
+fn Patch.walls(mut p: Patch, grids: [Grid]) {
+    if grids.len <= p.ring.filter.walls.len() { return }
     let g = p.ring.grid
-    let out: Vec<Fold> = []
-    let boxed = p.boxed()
+    let boxed = p.closed() && p.boxed()
     let edge = 2 * std.num.max(g.width, g.height)
     let wet = Vec.filled(edge * edge, 0.0f32)
-    for y in 0..g.height { for x in 0..g.width { if p.inside[g.row(y) + x] { wet[y * edge + x] = 1.0 } } }
+    for y in 0..g.height { for x in 0..g.width { wet[y * edge + x] = p.wetness[g.row(y) + x] } }
     for l in 0..grids.len {
         let size = 1u64 << (l + 1)
         let half = edge / 2
         wet = halved_field(wet, edge)
         edge = half
-        if l < first { out.push(Fold {}); continue }
+        if l < p.ring.filter.walls.len() { continue }
         let g = grids[l]
         let long = size.to_f64()
         let area = g.blurred(wet, half)
-        if boxed { out.push(g.box(p.wet, move area, long)); continue }
-        let banks = Banks {
-            rows: p.across(long, g.height, g.width, 0)
-            columns: p.across(long, g.width, g.height, 1)
-        }
-        out.push(g.fold(banks, move area))
+        let sides = p.sides(long)
+        if boxed && sides.len() == 4 { p.ring.filter.walls.push(g.box(p.wet, move area, long)); continue }
+        let coast = Coast.new(move sides, g, long, !p.closed())
+        let fold = g.fold(coast, move area)
+        fold.cut = coast.cut(if l == 0 { p.ring.grid } else { grids[l - 1] }, g, l)
+        p.ring.filter.walls.push(move fold)
     }
-    out
+}
+
+fn Patch.cut(p: Patch, fine: Grid, next: Grid) -> Cut { Coast.new(p.sides(4.0), next, 4.0).cut(fine, next, 1) }
+
+@derive(Copy)
+struct Stair {
+    priv at: u32
+    priv above: u32
+    priv along: [f32; 2]
+    priv open: [f32; 4]
+    priv held: [f32; 4] = [0.0; 4]
+}
+
+@inline(always)
+priv fn fall(level: f32, next: f32, bed: f32, bed_next: f32) -> f32 { next.max(bed_next).max(bed) - level.max(bed_next) }
+
+fn Patch.stairs(mut p: Patch) {
+    let g = p.ring.grid
+    let coast = Coast.new(p.sides(1.0), g, 1.0, true)
+    p.steps = []
+    for y in 0..g.height - 1 { for x in 0..g.width - 1 {
+        let (a, c) = (g.row(y) + x, g.row(y + 1) + x)
+        let wet = [p.inside[a], p.inside[a + 1], p.inside[c], p.inside[c + 1]]
+        if wet[0] == wet[1] && wet[1] == wet[2] && wet[2] == wet[3] { continue }
+        if ![(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].all({ q => p.cells.holds(q.0, q.1) && !p.holes.any({ h => h.border().holds(q.0, q.1) }) }) { continue }
+        let at = [(x + 1).to_f64(), (y + 1).to_f64()]
+        let s = coast.sides[coast.nearest(at).0]
+        if s.along[0] == 0.0 || s.along[1] == 0.0 { continue }
+        let half = -0.5 * s.beyond(at)
+        let open = [0.0f32; 4]
+        for (n, i, j) in [(0u64, 0u64, 1u64), (1, 2, 3), (2, 0, 2), (3, 1, 3)] { if wet[i] && wet[j] { open[n] = 1.0 } }
+        p.steps.push(Stair { at: a.to_u32(), above: c.to_u32(), along: [(-half * s.out[1]).to_f32(), (half * s.out[0]).to_f32()], open })
+    } }
+}
+
+fn Patch.brink(p: Patch) -> Rectangle {
+    if p.steps.is_empty() { return p.wet }
+    Rectangle { width: std.num.min(p.wet.width + 1, p.ring.grid.width - p.wet.x), height: std.num.min(p.wet.height + 1, p.ring.grid.height - p.wet.y), ..p.wet }
+}
+
+fn Patch.awash(p: Patch) -> Rectangle {
+    if p.inside.is_empty() { return p.cells }
+    let (c, wet) = (p.cells, p.brink())
+    let (x, y) = (std.num.max(c.x, wet.x / 4 * 4), std.num.max(c.y, wet.y))
+    Rectangle { x, y, width: std.num.min(c.x + c.width, (wet.x + wet.width + 3) / 4 * 4).saturating_sub(x), height: std.num.min(c.y + c.height, wet.y + wet.height).saturating_sub(y) }
+}
+
+fn Patch.trim(p: Patch, mut rows: Vec<Span>) {
+    if p.reach.is_empty() { return }
+    let kept = 0u64
+    for n in 0..rows.len() {
+        let r = rows[n]
+        let (first, end) = (std.num.max(r.first, p.reach[r.y][0]), std.num.min(r.end, p.reach[r.y][1]))
+        if first >= end { continue }
+        rows[kept] = Span { first, end, north: std.num.max(r.north, first), ..r }
+        kept += 1
+    }
+    rows.truncate(kept)
+}
+
+fn Patch.lay(mut p: Patch) {
+    let n = p.ring.east.slope.len()
+    let (east, north) = (p.ring.east.slope.slice_mut(0, n), p.ring.north.slope.slice_mut(0, n))
+    for t in mut p.steps {
+        let (a, c) = (t.at.to_u64(), t.above.to_u64())
+        t.held = [east[a], east[c], north[a], north[a + 1]]
+    }
+    for t in p.steps {
+        let (a, c) = (t.at.to_u64(), t.above.to_u64())
+        let turn = t.held[1] - t.held[0] - t.held[3] + t.held[2]
+        let (across, along) = (turn * t.along[0], turn * t.along[1])
+        east[a] += across
+        east[c] += across
+        north[a] += along
+        north[a + 1] += along
+    }
+}
+
+fn Patch.lift(mut p: Patch) {
+    let n = p.ring.east.slope.len()
+    let (east, north) = (p.ring.east.slope.slice_mut(0, n), p.ring.north.slope.slice_mut(0, n))
+    for t in p.steps {
+        let (a, c) = (t.at.to_u64(), t.above.to_u64())
+        east[a] = t.held[0]
+        east[c] = t.held[1]
+        north[a] = t.held[2]
+        north[a + 1] = t.held[3]
+    }
+}
+
+fn Patch.pass(mut p: Patch) {
+    let n = p.ring.east.force.len()
+    let (east, north) = (p.ring.east.force.slice_mut(0, n), p.ring.north.force.slice_mut(0, n))
+    for t in mut p.steps {
+        let (a, c) = (t.at.to_u64(), t.above.to_u64())
+        t.held[0] = (east[a] + east[c]) * t.along[0] + (north[a] + north[a + 1]) * t.along[1]
+    }
+    for t in p.steps {
+        let (a, c, flow) = (t.at.to_u64(), t.above.to_u64(), t.held[0])
+        east[a] -= flow
+        east[c] += flow
+        north[a] += flow
+        north[a + 1] -= flow
+    }
 }
 
 priv fn halved_field(field: [f32], edge: u64) -> Vec<f32> {
