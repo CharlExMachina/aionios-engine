@@ -87,17 +87,17 @@ priv fn diffuse(s: State, k: u64, b: u64, t: u64) -> (simd<f32, 4>, simd<f32, 4>
     (dx, dy)
 }
 
+priv const CLOSED: f32 = -1.0
+
 @inline(always)
-fn Grid.strip(g: Grid, field: [f32], i: u64) -> [f32] from { field } {
-    field[i - 1..][..g.width + 2]
-}
+priv fn around(field: [f32], i: u64, n: u64) -> [f32] from { field } { field[i - 1..][..n + 2] }
 
 @inline
-fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: Axis, north: Axis, rest: [f32], gain: [f32], level: f32, y: u64, first: u64, end: u64) -> bool {
-    let i = g.row(y)
-    let fast = p.kick(g, s, bed, east, north, rest, gain, level, Span { y, first, end },
+fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: Axis, north: Axis, rest: [f32], gain: [f32], level: f32, row: Span, mut draft: Draft) -> bool {
+    let i = g.row(row.y)
+    let fast = p.kick(g, s, bed, east, north, rest, gain, level, row, mut draft,
         mut out.u[i..i + g.width], mut out.v[i..i + g.width], mut out.qx[i..i + g.width], mut out.qy[i..i + g.width])
-    if end == g.width / 4 { out.wrap_motion(g, i) }
+    if row.end == g.width / 4 { out.wrap_motion(g, i) }
     fast
 }
 
@@ -109,150 +109,181 @@ fn State.wrap_motion(mut out: State, g: Grid, i: u64) {
     g.wrap(mut out.qy, i)
 }
 
-@inline(never)
-fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, rest: [f32], gain: [f32], stillness: f32, span: Span,
-    mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> bool requires u_out.len() == g.width && v_out.len() == g.width && qx_out.len() == g.width && qy_out.len() == g.width && span.end <= g.width / 4 {
-    let y = span.y
-    let fastest = wide(0.0)
-    let quarter = wide(0.249999 / p.ratio)
-    let reach = p.ratio * G * 1.00001
-    let breaking = s.breaking
-    let i = g.row(y)
-    let above = g.row(y + 1)
-    let below = g.row(y + g.height - 1)
-    let surface_in = g.strip(s.surface, i)
-    let surface_above = g.strip(s.surface, above)
-    let floor_in = g.strip(bed, i)
-    let floor_above = g.strip(bed, above)
-    let qx_in = g.strip(s.qx, i)
-    let qx_above = g.strip(s.qx, above)
-    let qy_in = g.strip(s.qy, i)
-    let qy_below = g.strip(s.qy, below)
-    let qy_above = g.strip(s.qy, above)
-    let u_in = g.strip(s.u, i)
-    let u_below = g.strip(s.u, below)
-    let u_above = g.strip(s.u, above)
-    let v_in = g.strip(s.v, i)
-    let v_below = g.strip(s.v, below)
-    let v_above = g.strip(s.v, above)
-    let east_slope = g.strip(east.slope, i)
-    let east_force = g.strip(east.force, i)
-    let north_slope = g.strip(north.slope, i)
-    let north_force = g.strip(north.force, i)
-    let used_rest = g.strip(rest, i)
-    let used_gain = g.strip(gain, i)
-    for lane in span.first..span.end {
-        let k = lane * 4 + 1
-        let surfaces = surface_in[k..k + 5]
-        let floors = floor_in[k..k + 5]
-        let level = four(surfaces, 0)
-        let next = four(surfaces, 1)
-        let bottom = four(floors, 0)
+@inline(always)
+priv fn Step.carry(p: Step, u: [f32], u_below: [f32], u_above: [f32], v: [f32], v_below: [f32], v_above: [f32],
+        qx: [f32], qx_above: [f32], qy: [f32], qy_below: [f32], qy_above: [f32], mut drag_x: [f32], mut drag_y: [f32], mut push_x: [f32], mut push_y: [f32]) {
+    for lane in 0..push_x.len / 4 {
+        let at = lane * 4
+        let k = at + 1
+        let x = four(qx, k)
+        let z = four(qy, k)
+        let (over, under) = (four(u_above, k), four(v_below, k))
+        let ax = advect(u, k, four(u_below, k), over, four(qx, at) + x, x + four(qx, k + 1), four(qy_below, k) + four(qy_below, k + 1), z + four(qy, k + 1))
+        let ay = advect(v, k, under, four(v_above, k), four(qx, at) + four(qx_above, at), x + four(qx_above, k), four(qy_below, k) + z, z + four(qy_above, k))
+        let (own_x, own_y) = (four(u, k), four(v, k))
+        let across = ((own_y + four(v, k + 1)) + (under + four(v_below, k + 1))) * 0.25
+        let along = ((own_x + four(u, at)) + (over + four(u_above, at))) * 0.25
+        put(mut push_x, at, ax)
+        put(mut push_y, at, ay)
+        put(mut drag_x, at, std.simd.f32x4.sqrt(own_x * own_x + across * across) * p.friction)
+        put(mut drag_y, at, std.simd.f32x4.sqrt(own_y * own_y + along * along) * p.friction)
+    }
+}
+
+@inline(always)
+priv fn Step.press(p: Step, stillness: f32, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32], rest: [f32], gain: [f32],
+        east_slope: [f32], east_force: [f32], north_slope: [f32], north_force: [f32], mut drag_x: [f32], mut drag_y: [f32], mut push_x: [f32], mut push_y: [f32]) {
+    for lane in 0..push_x.len / 4 {
+        let at = lane * 4
+        let (level, next, far) = (four(surface, at), four(surface, at + 1), four(surface_above, at))
+        let (bottom, side, roof) = (four(bed, at), four(bed, at + 1), four(bed_above, at))
         let h = level - bottom
-        let right = next - four(floors, 1)
-        let far = four(surface_above, k)
-        let roof = four(floor_above, k)
+        let right = next - side
         let top = far - roof
-        if !(h.max(right).max(top) > wide(p.dry)).any() {
-            let zero = wide(0.0)
-            put(mut u_out, lane * 4, zero)
-            put(mut v_out, lane * 4, zero)
-            put(mut qx_out, lane * 4, zero)
-            put(mut qy_out, lane * 4, zero)
-            continue
-        }
-        let sill_x = bottom.max(four(floors, 1))
+        let sill_x = bottom.max(side)
         let sill_y = bottom.max(roof)
-        let submerged = (level.min(next).min(far) > sill_x.max(roof) + wide(p.dry)).all()
         let hx = (h + right) * 0.5
         let hy = (h + top) * 0.5
-        let speeds_x = u_in[k - 1..k + 5]
-        let speeds_y = v_in[k - 1..k + 5]
-        let over = u_above[k - 1..k + 4]
-        let under = v_below[k..k + 5]
-        let flows_x = qx_in[k - 1..k + 5]
-        let flows_y = qy_in[k..k + 5]
-        let flows_above = qx_above[k - 1..k + 4]
-        let flows_below = qy_below[k..k + 5]
-        let x = four(flows_x, 1)
-        let z = four(flows_y, 0)
-        let ax = advect(speeds_x, 1, four(u_below, k), four(over, 1), four(flows_x, 0) + x, x + four(flows_x, 2),
-            four(flows_below, 0) + four(flows_below, 1), z + four(flows_y, 1))
-        let ay = advect(speeds_y, 1, four(under, 0), four(v_above, k), four(flows_x, 0) + four(flows_above, 0), x + four(flows_above, 1),
-            four(flows_below, 0) + z, z + four(qy_above, k))
-        let u = four(speeds_x, 1)
-        let v = four(speeds_y, 1)
         let local_x = next - level
         let local_y = far - level
+        let submerged = (level.min(next).min(far) > sill_x.max(roof) + wide(p.dry)).all()
         if !submerged {
             local_x = drop(level, next, sill_x, h.min(right), p.dry)
             local_y = drop(level, far, sill_y, h.min(top), p.dry)
         }
-        let still = four(used_rest, k)
-        let more = four(used_gain, k)
+        let still = four(rest, at)
+        let more = four(gain, at)
         let used_x = (still + more * ((level + next) * 0.5 - stillness)).max(wide(0.0)).min(hx)
         let used_y = (still + more * ((level + far) * 0.5 - stillness)).max(wide(0.0)).min(hy)
         let deep_x = hx.max(wide(p.dry))
         let deep_y = hy.max(wide(p.dry))
         let whole_x = wide(1.0) / deep_x
         let whole_y = wide(1.0) / deep_y
-        let a = u + p.acceleration(ax, local_x, four(east_slope, k), four(east_force, k), still, used_x, hx, whole_x)
-        let c = v + p.acceleration(ay, local_y, four(north_slope, k), four(north_force, k), still, used_y, hy, whole_y)
-        if breaking && (four(s.viscosity, i + lane * 4).max(four(s.viscosity, i + lane * 4 + 1)).max(four(s.viscosity, above + lane * 4)) > wide(0.0)).any() {
-            let (dx, dy) = diffuse(s, i + lane * 4, below + lane * 4, above + lane * 4)
-            a += whole_x * p.diffusion * dx
-            c += whole_y * p.diffusion * dy
-        }
-        let squared = u * u + v * v
-        if p.friction != 0.0 {
-            let across = ((v + four(speeds_y, 2)) + (four(under, 0) + four(under, 1))) * 0.25
-            let along = ((u + four(speeds_x, 0)) + (four(over, 1) + four(over, 0))) * 0.25
-            a /= wide(1.0) + std.simd.f32x4.sqrt(u * u + across * across) * p.friction * resistance(deep_x, whole_x)
-            c /= wide(1.0) + std.simd.f32x4.sqrt(v * v + along * along) * p.friction * resistance(deep_y, whole_y)
-        }
+        put(mut push_x, at, p.acceleration(four(push_x, at), local_x, four(east_slope, at), four(east_force, at), still, used_x, hx, whole_x))
+        put(mut push_y, at, p.acceleration(four(push_y, at), local_y, four(north_slope, at), four(north_force, at), still, used_y, hy, whole_y))
+        let slow_x = wide(1.0) + four(drag_x, at) * resistance(deep_x, whole_x)
+        let slow_y = wide(1.0) + four(drag_y, at) * resistance(deep_y, whole_y)
         if !submerged {
-            a = std.simd.f32x4.select(level.max(next) - sill_x > wide(p.dry), a, wide(0.0))
-            c = std.simd.f32x4.select(level.max(far) - sill_y > wide(p.dry), c, wide(0.0))
+            slow_x = std.simd.f32x4.select(level.max(next) - sill_x > wide(p.dry), slow_x, wide(CLOSED))
+            slow_y = std.simd.f32x4.select(level.max(far) - sill_y > wide(p.dry), slow_y, wide(CLOSED))
         }
+        put(mut drag_x, at, slow_x)
+        put(mut drag_y, at, slow_y)
+    }
+}
+
+@inline(always)
+priv fn Step.wets(p: Step, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32]) -> u64 {
+    for lane in 0..surface_above.len / 4 {
+        let k = lane * 4
+        if (four(surface, k) - four(bed, k) > wide(p.dry)).any() { continue }
+        if !((four(surface, k + 1) - four(bed, k + 1)).max(four(surface_above, k) - four(bed_above, k)) > wide(p.dry)).any() { return lane }
+    }
+    surface_above.len / 4
+}
+
+@inline(always)
+priv fn Step.pour(p: Step, g: Grid, s: State, floor: [f32], y: u64, start: u64, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32], u: [f32], v: [f32],
+        drag_x: [f32], drag_y: [f32], push_x: [f32], push_y: [f32], mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> simd<f32, 4> {
+    let fastest = wide(0.0)
+    let quarter = wide(0.249999 / p.ratio)
+    let reach = p.ratio * G * 1.00001
+    let breaking = s.breaking
+    let index = g.row(y) + start
+    let (above, below) = (g.row(y + 1) + start, g.row(y + g.height - 1) + start)
+    for lane in 0..u_out.len / 4 {
+        let at = lane * 4
+        let h = four(surface, at) - four(bed, at)
+        let right = four(surface, at + 1) - four(bed, at + 1)
+        let top = four(surface_above, at) - four(bed_above, at)
+        let hx = (h + right) * 0.5
+        let hy = (h + top) * 0.5
+        let old_x = four(u, at)
+        let old_y = four(v, at)
+        let a = old_x + four(push_x, at)
+        let c = old_y + four(push_y, at)
+        if breaking && (four(s.viscosity, index + at).max(four(s.viscosity, index + at + 1)).max(four(s.viscosity, above + at)) > wide(0.0)).any() {
+            let (dx, dy) = diffuse(s, index + at, below + at, above + at)
+            a += wide(1.0) / hx.max(wide(p.dry)) * p.diffusion * dx
+            c += wide(1.0) / hy.max(wide(p.dry)) * p.diffusion * dy
+        }
+        let slow_x = four(drag_x, at)
+        let slow_y = four(drag_y, at)
+        a = a / slow_x
+        c = c / slow_y
         let qx = a * hx
         let qy = c * hy
-        let room = h.min(right).min(top)
         let swift = a.abs().max(c.abs())
-        if (squared.max(swift * swift.max(hx.max(hy) * reach)).max(wide(p.dry * G * 0.25)) >= room * (G * 0.25)).any() {
+        if ((old_x * old_x + old_y * old_y).max(swift * swift.max(hx.max(hy) * reach)).max(wide(p.dry * G * 0.25)) >= h.min(right).min(top) * (G * 0.25)).any() {
+            a = std.simd.f32x4.select(slow_x == wide(CLOSED), wide(0.0), a)
+            c = std.simd.f32x4.select(slow_y == wide(CLOSED), wide(0.0), c)
             let from_x = std.simd.f32x4.select(a >= wide(0.0), h, right)
             let from_y = std.simd.f32x4.select(c >= wide(0.0), h, top)
             let most_x = from_x * quarter.max(a.abs())
             let most_y = from_y * quarter.max(c.abs())
             qx = (a * p.column(a, from_x, hx)).max(-most_x).min(most_x)
             qy = (c * p.column(c, from_y, hy)).max(-most_y).min(most_y)
-            let index = i + lane * 4
-            let fan_x = (h != right) & ((u * u >= h.min(right) * G) | (h.min(right) <= wide(p.dry)))
-            let fan_y = (h != top) & ((v * v >= h.min(top) * G) | (h.min(top) <= wide(p.dry)))
+            let fan_x = (h != right) & ((old_x * old_x >= h.min(right) * G) | (h.min(right) <= wide(p.dry)))
+            let fan_y = (h != top) & ((old_y * old_y >= h.min(top) * G) | (h.min(top) <= wide(p.dry)))
             if fan_x.any() {
-                let (normal, flux) = p.wet_front(g, s, bed, index, false, std.simd.boolx4.bitmask(fan_x), a, qx)
+                let (normal, flux) = p.wet_front(g, s, floor, index + at, false, std.simd.boolx4.bitmask(fan_x), a, qx)
                 a = normal
                 qx = flux
             }
             if fan_y.any() {
-                let (normal, flux) = p.wet_front(g, s, bed, index, true, std.simd.boolx4.bitmask(fan_y), c, qy)
+                let (normal, flux) = p.wet_front(g, s, floor, index + at, true, std.simd.boolx4.bitmask(fan_y), c, qy)
                 c = normal
                 qy = flux
             }
             swift = a.abs().max(c.abs())
         }
-        if y < g.wall_rows && lane * 4 + 4 == g.wall {
+        if y < g.wall_rows && start + at + 4 == g.wall {
             let speed = std.simd.f32x4.to_array(a)
             let flow = std.simd.f32x4.to_array(qx)
             a = std.simd.f32x4.from_array([speed[0], speed[1], speed[2], 0.0])
             qx = std.simd.f32x4.from_array([flow[0], flow[1], flow[2], 0.0])
         }
         fastest = fastest.max(swift)
-        put(mut u_out, lane * 4, a)
-        put(mut v_out, lane * 4, c)
-        put(mut qx_out, lane * 4, qx)
-        put(mut qy_out, lane * 4, qy)
+        put(mut u_out, at, a)
+        put(mut v_out, at, c)
+        put(mut qx_out, at, qx)
+        put(mut qy_out, at, qy)
     }
-    (fastest > quarter).any()
+    fastest
+}
+
+@inline(never)
+fn Step.kick(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, rest: [f32], gain: [f32], stillness: f32, span: Span,
+    mut draft: Draft, mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> bool requires u_out.len() == g.width && v_out.len() == g.width && qx_out.len() == g.width && qy_out.len() == g.width && span.end <= g.width / 4 {
+    let y = span.y
+    let fastest = wide(0.0)
+    let (i, below, above) = (g.row(y), g.row(y + g.height - 1), g.row(y + 1))
+    let lane = span.first
+    while lane < span.end {
+        let start = lane * 4
+        lane += p.wets(s.surface[i + start..][..4 * (span.end - lane) + 1], s.surface[above + start..][..4 * (span.end - lane)], bed[i + start..][..4 * (span.end - lane) + 1], bed[above + start..][..4 * (span.end - lane)])
+        let end = lane * 4
+        if end == start {
+            put(mut u_out, start, wide(0.0))
+            put(mut v_out, start, wide(0.0))
+            put(mut qx_out, start, wide(0.0))
+            put(mut qy_out, start, wide(0.0))
+            lane += 1
+            continue
+        }
+        let n = end - start
+        let (k, b, t) = (i + start, below + start, above + start)
+        p.carry(around(s.u, k, n), around(s.u, b, n), around(s.u, t, n), around(s.v, k, n), around(s.v, b, n), around(s.v, t, n),
+            around(s.qx, k, n), around(s.qx, t, n), around(s.qy, k, n), around(s.qy, b, n), around(s.qy, t, n),
+            mut draft.drag_x[..n], mut draft.drag_y[..n], mut draft.push_x[..n], mut draft.push_y[..n])
+        p.press(stillness, s.surface[k..][..n + 1], s.surface[t..][..n], bed[k..][..n + 1], bed[t..][..n], rest[k..][..n], gain[k..][..n],
+            east.slope[k..][..n], east.force[k..][..n], north.slope[k..][..n], north.force[k..][..n],
+            mut draft.drag_x[..n], mut draft.drag_y[..n], mut draft.push_x[..n], mut draft.push_y[..n])
+        fastest = fastest.max(p.pour(g, s, bed, y, start, s.surface[k..][..n + 1], s.surface[t..][..n], bed[k..][..n + 1], bed[t..][..n], s.u[k..][..n], s.v[k..][..n],
+            draft.drag_x[..n], draft.drag_y[..n], draft.push_x[..n], draft.push_y[..n],
+            mut u_out[start..end], mut v_out[start..end], mut qx_out[start..end], mut qy_out[start..end]))
+    }
+    (fastest > wide(0.249999 / p.ratio)).any()
 }
 
 @inline(always)

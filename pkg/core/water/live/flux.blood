@@ -133,7 +133,6 @@ fn Patch.budget(mut p: Patch) {
     for y in c.y..c.y + c.height { p.ring.now.wrap_motion(g, g.row(y)) }
 }
 
-@overflow(wrap)
 fn Patch.drift(mut p: Patch, due: bool) {
     let c = p.cells
     let g = p.ring.grid
@@ -151,8 +150,6 @@ fn Patch.drift(mut p: Patch, due: bool) {
         let i = g.row(y)
         let b = g.row(y + g.height - 1)
         let t = g.row(y + 1)
-        let motion = std.simd.u32x4.splat(2166136261)
-        let state = motion
         let next_x = c.x
         while next_x < c.x + c.width {
             let (first, end) = c.span(p.holes, y, next_x)
@@ -164,8 +161,6 @@ fn Patch.drift(mut p: Patch, due: bool) {
             let flow_x = p.ring.now.qx[j - 1..][..n + 1]
             let flow_y = p.ring.now.qy[j..][..n]
             let flow_below = p.ring.now.qy[b + start..][..n]
-            let speed_x = p.ring.now.u[j..][..n]
-            let speed_y = p.ring.now.v[j..][..n]
             let bed = p.ring.bed[j..][..n]
             let volume = p.volume.slice_mut(j, j + n)
             let level = p.ring.now.surface.slice_mut(j, j + n)
@@ -183,7 +178,6 @@ fn Patch.drift(mut p: Patch, due: bool) {
                 let amount = std.simd.i32x4.load_slice(volume, at)
                 let next_amount = transport(mut volume, at, qx, left, qy, bottom, discharge)
                 let surface = rest + next_amount.to_f32() * unit
-                let kept = next_amount
                 if x < first || x + 4 > end {
                     let old = std.simd.i32x4.to_array(amount)
                     let levels = std.simd.f32x4.to_array(surface)
@@ -191,14 +185,11 @@ fn Patch.drift(mut p: Patch, due: bool) {
                         if x + m < first || x + m >= end { volume[at + m] = old[m] }
                         else { level[at + m] = levels[m] }
                     }
-                    kept = std.simd.i32x4.load_slice(volume, at)
                 } else { put(mut level, at, surface) }
-                motion = velocities(motion, four(speed_x, at), four(speed_y, at), qx, qy)
                 let arrivals = if joining { four(inflow, at) } else { wide(0.0) }
                 if !due {
                     let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
                     put(mut inflow, at, arrivals + incoming * share)
-                    state = heights(state, kept, four(p.ring.now.age, k), four(p.ring.now.viscosity, k))
                     continue
                 }
                 let depth = surface - four(bed, at)
@@ -208,7 +199,6 @@ fn Patch.drift(mut p: Patch, due: bool) {
                 if (rise * rise < h * trigger).all() {
                     put(mut age_out, at, wide(0.0))
                     put(mut viscosity_out, at, wide(0.0))
-                    state = heights(state, kept, wide(0.0), wide(0.0))
                     continue
                 }
                 let speed = std.simd.f32x4.sqrt(h * G)
@@ -222,11 +212,8 @@ fn Patch.drift(mut p: Patch, due: bool) {
                 oldest = oldest.max(next)
                 put(mut age_out, at, next)
                 put(mut viscosity_out, at, viscosity)
-                state = heights(state, kept, next, viscosity)
             }
         }
-        std.simd.u32x4.store(motion, mut p.ring.marks, (y - c.y) * 32)
-        std.simd.u32x4.store(state, mut p.ring.marks, (y - c.y) * 32 + 16)
         g.wrap(mut p.ring.now.surface, i)
         if due {
             g.wrap(mut p.ring.previous.age, i)
@@ -239,7 +226,7 @@ fn Patch.drift(mut p: Patch, due: bool) {
         p.ring.now.breaking = (oldest > wide(0.0)).any()
         p.course = if p.period == 1 && p.ring.now.breaking { p.crossing() } else { 0.0f32 }
     }
-    p.ring.summary.digest = aion.core.replay.Digest.of(p.ring.marks[..c.height * 32])
+    p.seal()
 }
 
 @inline(never)
@@ -257,25 +244,72 @@ priv fn Patch.crossing(p: Patch) -> f32 {
 }
 
 @overflow(wrap)
+
+
 fn Patch.seal(mut p: Patch) {
     let c = p.cells
     let g = p.ring.grid
-    for y in c.y..c.y + c.height {
-        let i = g.row(y)
-        let a = std.simd.u32x4.splat(2166136261)
-        let b = a
+    let marks = std.mem.take(mut p.ring.marks)
+    let y = 0u64
+    while y < c.height {
+        let first = c.y + y
+        let together = y + 4 <= c.height && !p.holes.any({ h => h.turns(first) || h.turns(first + 1) || h.turns(first + 2) })
+        let next = if together { g.width + 8 } else { 0 }
+        let (a, b, d, e) = (SEED, SEED, SEED, SEED)
         let at = c.x
         while at < c.x + c.width {
-            let (first, end) = c.span(p.holes, y, at)
+            let (left, end) = c.span(p.holes, first, at)
             at = end
-            for lane in first / 4..(end + 3) / 4 {
-                let k = i + lane * 4
-                a = velocities(a, four(p.ring.now.u, k), four(p.ring.now.v, k), four(p.ring.now.qx, k), four(p.ring.now.qy, k))
-                b = heights(b, std.simd.i32x4.load_slice(p.volume, k), four(p.ring.now.age, k), four(p.ring.now.viscosity, k))
+            let lanes = (end + 3) / 4 - left / 4
+            let k = g.row(first) + left / 4 * 4
+            let (q, r, s, t) = (p.strip(k, lanes * 4), p.strip(k + next, lanes * 4), p.strip(k + 2 * next, lanes * 4), p.strip(k + 3 * next, lanes * 4))
+            for lane in 0..lanes {
+                a = a.follow(q, lane * 4)
+                b = b.follow(r, lane * 4)
+                d = d.follow(s, lane * 4)
+                e = e.follow(t, lane * 4)
             }
         }
-        std.simd.u32x4.store(a, mut p.ring.marks, (y - c.y) * 32)
-        std.simd.u32x4.store(b, mut p.ring.marks, (y - c.y) * 32 + 16)
+        a.store(mut marks, y)
+        y += 1
+        if !together { continue }
+        b.store(mut marks, y)
+        d.store(mut marks, y + 1)
+        e.store(mut marks, y + 2)
+        y += 3
     }
-    p.ring.summary.digest = aion.core.replay.Digest.of(p.ring.marks[..c.height * 32])
+    p.ring.summary.digest = aion.core.replay.Digest.of(marks[..c.height * 32])
+    p.ring.marks = move marks
+}
+
+@inline(always)
+priv fn Rectangle.turns(h: Rectangle, y: u64) -> bool { y + 1 == h.y || y + 1 == h.y + h.height }
+
+@derive(Copy)
+priv struct Trace {
+    priv motion: simd<u32, 4>
+    priv state: simd<u32, 4>
+}
+
+priv const SEED: Trace = Trace { motion: std.simd.u32x4.splat(2166136261), state: std.simd.u32x4.splat(2166136261) }
+
+@inline(always)
+priv fn Trace.store(t: Trace, mut marks: [u8], y: u64) {
+    std.simd.u32x4.store(t.motion, mut marks, y * 32)
+    std.simd.u32x4.store(t.state, mut marks, y * 32 + 16)
+}
+
+@inline(always)
+priv fn Patch.strip(p: Patch, k: u64, n: u64) -> ([f32], [f32], [f32], [f32], [i32], [f32], [f32]) from { p } {
+    let s: view State = p.ring.now
+    (s.u[k..][..n], s.v[k..][..n], s.qx[k..][..n], s.qy[k..][..n], p.volume[k..][..n], s.age[k..][..n], s.viscosity[k..][..n])
+}
+
+@inline(always)
+priv fn Trace.follow(t: Trace, row: ([f32], [f32], [f32], [f32], [i32], [f32], [f32]), k: u64) -> Trace {
+    let (u, v, qx, qy, volume, age, viscosity) = row
+    Trace {
+        motion: velocities(t.motion, four(u, k), four(v, k), four(qx, k), four(qy, k)),
+        state: heights(t.state, std.simd.i32x4.load_slice(volume, k), four(age, k), four(viscosity, k))
+    }
 }
