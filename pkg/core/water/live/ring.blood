@@ -1,5 +1,7 @@
 namespace aion.core.engine.water
 
+priv const DRY: f32 = 1.0e-5
+
 priv const QUANTA: f32 = 274877906944.0
 
 @derive(Copy)
@@ -208,19 +210,23 @@ fn Ring.start(mut r: Ring, area: f32 = 0.0) {
         let north = r.now.v[i..][..n]
         let qx = r.now.qx.slice_mut(i, i + n)
         let qy = r.now.qy.slice_mut(i, i + n)
-        for x in 0..n {
-            let h = surface[x] - bed[x]
-            let u = east[x]
-            let v = north[x]
-            qx[x] = u * (if u >= 0.0 { h } else { surface[x + 1] - bed[x + 1] })
-            qy[x] = v * (if v >= 0.0 { h } else { surface_above[x] - bed_above[x] })
-            if !active {
-                let right = bed[x].max(bed[x + 1])
-                let top = bed[x].max(bed_above[x])
-                active = u != 0.0 || v != 0.0 ||
-                    surface[x].max(right) != surface[x + 1].max(right) && !(y < g.wall_rows && x + 1 == g.wall) ||
-                    surface[x].max(top) != surface_above[x].max(top)
+        let shut = if y < g.wall_rows { g.wall } else { 0u64 }
+        for lane in 0..n / 4 {
+            let x = 4 * lane
+            let (s, b) = (four(surface, x), four(bed, x))
+            let (near, right) = (four(surface, x + 1), four(bed, x + 1))
+            let (over, top) = (four(surface_above, x), four(bed_above, x))
+            let (u, v) = (four(east, x), four(north, x))
+            put(mut qx, x, u * std.simd.f32x4.select(u >= wide(0.0), s - b, near - right))
+            put(mut qy, x, v * std.simd.f32x4.select(v >= wide(0.0), s - b, over - top))
+            if active { continue }
+            if shut > x && shut <= x + 4 {
+                let lanes = std.simd.f32x4.to_array(near)
+                lanes[shut - 1 - x] = surface[shut - 1]
+                near = std.simd.f32x4.from_array(lanes)
             }
+            let (side, end) = (b.max(right), b.max(top))
+            active = (u != wide(0.0)).any() || (v != wide(0.0)).any() || (s.max(side) != near.max(side)).any() || (s.max(end) != over.max(end)).any()
         }
         r.now.wrap_motion(g, i)
         r.now.seal(g, y, mut r.marks, r.amounts)
@@ -254,8 +260,8 @@ fn Ring.refresh(mut r: Ring) {
 }
 
 @inline(always)
-priv fn thinned(depth: simd<f32, 4>, still: simd<f32, 4>, column: f32) -> simd<f32, 4> {
-    std.simd.f32x4.select(still > wide(column), wide(1.0), (depth / still.max(wide(1.0e-9))).min(wide(1.0)))
+priv fn thinned(still: simd<f32, 4>, column: f32) -> simd<f32, 4> {
+    std.simd.f32x4.select(still > wide(column), wide(std.f32.MAX), wide(0.5) / still.max(wide(1.0e-9)))
 }
 
 priv fn slopes(g: Grid, s: State, cell: f32, rest: f32, bed: [f32], still: [f32], column: f32, seconds: f32, mut east: [f32], mut north: [f32]) {
@@ -276,6 +282,7 @@ priv fn tilt(lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface:
         still: [f32], u: [f32], v: [f32], mut east: [f32], mut north: [f32])
         requires east.len() == lanes * 4 && north.len() == lanes * 4 {
     let limit = wide(0.364 * cell)
+    let dry = cell * DRY
     for lane in 0..lanes {
         let k = lane * 4
         let level = four(surface, k)
@@ -286,14 +293,19 @@ priv fn tilt(lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface:
         let bottom_above = four(bed_above, k)
         let right = bottom.max(bottom_right)
         let top = bottom.max(bottom_above)
-        let dx = next.max(right) - level.max(right)
-        let dy = above.max(top) - level.max(top)
         let near = level - bottom
         let right_depth = next - bottom_right
         let top_depth = above - bottom_above
+        let dx = next - level
+        let dy = above - level
+        if !(level.min(next).min(above) >= right.max(bottom_above)).all() {
+            dx = drop(level, next, right, near.min(right_depth), dry)
+            dy = drop(level, above, top, near.min(top_depth), dry)
+        }
         let calm = four(still, k)
-        let sx = dx * thinned((near + right_depth) * 0.5, calm, column)
-        let sy = dy * thinned((near + top_depth) * 0.5, calm, column)
+        let share = thinned(calm, column)
+        let sx = dx * ((near + right_depth) * share).min(wide(1.0))
+        let sy = dy * ((near + top_depth) * share).min(wide(1.0))
         if (dx.abs().max(dy.abs()) > limit).any() {
             let tall_x = next.max(level) - rest > (wide(rest) - right) * 0.28
             let tall_y = above.max(level) - rest > (wide(rest) - top) * 0.28

@@ -1,53 +1,46 @@
 namespace aion.core.engine.water
 
-priv const TAPS: [f64; 8] = [0.2559522569, 0.1748496504, 0.0700465943, 0.0040884725, -0.0080293706, 0.0019094466, 0.0031943087, -0.0020113588]
+struct Pad {
+    priv level: u64
+    priv grid: Grid
+    priv wide: Vec<f32>
+    priv back: Vec<f32>
+}
 
-priv const APART: u64 = 3
+fn Pad.new(level: u64, grid: Grid) -> Pad { Pad { level, grid, wide: grid.field(), back: grid.field() } }
 
-fn Filter.parts(f: Filter, l: u64) -> bool { l == APART && !f.wide.is_empty() }
+priv fn padded(pads: [Pad], level: u64) -> Option<u64> {
+    for n in 0..pads.len { if pads[n].level == level { return .Some(n) } }
+    .None
+}
 
-fn Grid.double(g: Grid) -> Grid { Grid { width: 2 * g.width, height: 2 * g.height } }
-
-fn Grid.embed(g: Grid, field: [f32], mut out: [f32]) {
-    let to = g.double()
+fn Grid.embed(g: Grid, field: [f32], to: Grid, mut out: [f32], level: f32) {
     for y in 0..g.height {
         let i = to.row(y)
         let k = g.row(y)
-        for x in 0..g.width / 4 { put(mut out, i + 4 * x, four(field, k + 4 * x)) }
+        for x in 0..g.width / 4 { put(mut out, i + 4 * x, four(field, k + 4 * x) - level) }
         to.wrap(mut out, i)
     }
 }
 
-fn Grid.apart(g: Grid, mut depth: Vec<f32>) -> Grid {
-    let to = g.double()
+fn Grid.apart(g: Grid, to: Grid, mut depth: Vec<f32>) {
     let out = to.field()
-    g.embed(depth, mut out)
+    g.embed(depth, to, mut out, 0.0)
     let known = Vec.filled(out.len(), false)
     for y in 0..g.height { for x in 0..g.width { known[to.row(y) + x] = true } }
     to.extend(known, mut out)
     depth = move out
-    to
 }
 
-fn Grid.crop(g: Grid, field: [f32], mut out: [f32]) {
-    let from = g.double()
+fn Grid.crop(g: Grid, field: [f32], from: Grid, mut out: [f32], weight: f32) {
     for y in 0..g.height {
         let i = g.row(y)
         let k = from.row(y)
         for x in 0..g.width / 4 {
-            let v = four(out, i + 4 * x) + four(field, k + 4 * x)
+            let v = four(out, i + 4 * x) * weight + four(field, k + 4 * x)
             put(mut out, i + 4 * x, v)
         }
         g.wrap(mut out, i)
-    }
-}
-
-fn Axis.enclose(mut a: Axis, f: Filter, walls: [Vec<f32>]) {
-    a.weight = []
-    a.gain = []
-    for l in 0..walls.len {
-        a.weight.push([f.levels[l].weight[i] * walls[l][i] for i in 0..walls[l].len()])
-        a.gain.push([f.levels[l].gain[i] * walls[l][i] for i in 0..walls[l].len()])
     }
 }
 
@@ -55,7 +48,7 @@ fn Patch.closed(p: Patch) -> bool { !p.inside.is_empty() && p.cells.width == p.r
 
 fn Patch.part(mut p: Patch) {
     let g = p.ring.grid
-    if !p.closed() || !p.ring.filter.wide.is_empty() { return }
+    if !p.closed() || p.wet.width > 0 { return }
     let low = [g.width, g.height]
     let high = [0u64; 2]
     for y in 0..g.height { for x in 0..g.width {
@@ -63,175 +56,271 @@ fn Patch.part(mut p: Patch) {
         low = [std.num.min(low[0], x), std.num.min(low[1], y)]
         high = [std.num.max(high[0], x + 1), std.num.max(high[1], y + 1)]
     } }
-    if 2 * std.num.max(high[0].saturating_sub(low[0]), high[1].saturating_sub(low[1])) <= g.width { return }
-    p.ring.filter.wide = p.ring.filter.levels[APART - 1].grid.double().field()
-    p.ring.filter.back = p.ring.filter.wide.clone()
-    for l in APART..p.ring.filter.levels.len() {
-        let grid = p.ring.filter.levels[l].grid.double()
+    if high[0] == 0 { return }
+    p.wet = Rectangle { x: low[0], y: low[1], width: high[0] - low[0], height: high[1] - low[1] }
+    let most = std.num.max(p.wet.width, p.wet.height)
+    let full = 8 * most > 7 * g.width
+    if full { p.ring.filter.row = Vec.filled(g.width / 8 * 9 + 16, 0.0) }
+    let grid = g
+    for l in 0..p.ring.filter.levels.len() {
+        let side = if l == 0 && full { g.width / 8 * 9 } else if l == 2 && full { g.width / 2 } else if l == 3 && !full && 2 * most > g.width { g.width / 4 } else { 0 }
+        if side > 0 {
+            grid = Grid { width: side, height: side }
+            p.ring.filter.pads.push(Pad.new(l, grid))
+        }
+        grid = grid.coarse()
+        if p.ring.filter.pads.is_empty() { continue }
         p.ring.filter.levels[l] = Layer { grid, weight: grid.field(), gain: grid.field(), swell: grid.field(), value: grid.field() }
     }
 }
 
-priv fn relax(g: Grid, inside: [bool], mut height: Vec<f64>, count: u64) {
-    let next = height.clone()
-    for _ in 0..count {
-        for y in 0..g.height { for x in 0..g.width {
-            let k = y * g.width + x
-            if !inside[k] { continue }
-            let sum = 0.0f64
-            if x > 0 && inside[k - 1] { sum += height[k - 1] - height[k] }
-            if x + 1 < g.width && inside[k + 1] { sum += height[k + 1] - height[k] }
-            if y > 0 && inside[k - g.width] { sum += height[k - g.width] - height[k] }
-            if y + 1 < g.height && inside[k + g.width] { sum += height[k + g.width] - height[k] }
-            next[k] = height[k] + 0.2 * sum
-        } }
-        std.mem.swap(mut height, mut next)
+@derive(Copy)
+priv struct Bounce {
+    priv place: f64
+    priv share: f64
+    priv turn: [f64; 4]
+}
+
+@derive(Copy)
+priv struct Run {
+    priv low: f64
+    priv high: f64
+    priv lean: [f64; 2]
+}
+
+struct Fold {
+    priv grid: Grid
+    priv to: Vec<u32> = []
+    priv first: Vec<u32> = []
+    priv from: Vec<u32> = []
+    priv share: Vec<f32> = []
+    priv sum: Vec<[f32; 2]> = []
+    priv area: Vec<f32> = []
+}
+
+fn Fold.gather(mut f: Fold, mut east: [f32], mut north: [f32]) {
+    for k in 0..f.to.len() {
+        let sum = wide(0.0)
+        for i in f.first[k].to_u64()..f.first[k + 1].to_u64() {
+            let j = f.from[i].to_u64()
+            let (a, b) = (east[j], north[j])
+            sum += four(f.share, 4 * i) * std.simd.f32x4.from_array([a, b, a, b])
+        }
+        let v = std.simd.f32x4.to_array(sum)
+        f.sum[k] = [v[0] + v[1], v[2] + v[3]]
+    }
+    for k in 0..f.to.len() {
+        let i = f.to[k].to_u64()
+        east[i] += f.sum[k][0]
+        north[i] += f.sum[k][1]
     }
 }
 
-priv fn lowest(g: Grid, inside: [bool], axis: u64) -> Vec<f64> {
-    let low = std.u64.MAX
-    let high = 0u64
-    let sum = 0.0f64
-    let count = 0u64
-    for y in 0..g.height { for x in 0..g.width {
-        if !inside[y * g.width + x] { continue }
-        let at = [x, y][axis]
-        low = std.num.min(low, at)
-        high = std.num.max(high, at + 1)
-        sum += at.to_f64()
-        count += 1
-    } }
-    let height = Vec.filled(inside.len, 0.0f64)
-    if count == 0 { return height }
-    let reach = (high - low).to_f64() / std.f64.PI
-    if high - low <= 32 || g.width < 8 {
-        for y in 0..g.height { for x in 0..g.width { if inside[y * g.width + x] { height[y * g.width + x] = [x, y][axis].to_f64() - sum / count.to_f64() } } }
-        relax(g, inside, mut height, (2.5 * reach * reach).ceil().to_u64())
-        return height
+fn Fold.scatter(mut f: Fold, mut east: [f32], mut north: [f32]) {
+    for k in 0..f.to.len() {
+        let i = f.to[k].to_u64()
+        f.sum[k] = [east[i], north[i]]
     }
-    let half = g.coarse()
-    let wet = Vec.filled(half.width * half.height, false)
-    for y in 0..g.height { for x in 0..g.width { if inside[y * g.width + x] { wet[y / 2 * half.width + x / 2] = true } } }
-    let rough = lowest(half, wet, axis)
-    for y in 0..g.height { for x in 0..g.width { if inside[y * g.width + x] { height[y * g.width + x] = rough[y / 2 * half.width + x / 2] } } }
-    relax(g, inside, mut height, 40)
-    height
+    for k in 0..f.to.len() {
+        let (a, b) = (f.sum[k][0], f.sum[k][1])
+        let give = std.simd.f32x4.from_array([a, a, b, b])
+        for i in f.first[k].to_u64()..f.first[k + 1].to_u64() {
+            let j = f.from[i].to_u64()
+            let v = std.simd.f32x4.to_array(four(f.share, 4 * i) * give)
+            east[j] += v[0] + v[2]
+            north[j] += v[1] + v[3]
+        }
+    }
+    let g = f.grid
+    for y in 0..g.height {
+        g.wrap(mut east, g.row(y))
+        g.wrap(mut north, g.row(y))
+    }
 }
 
-priv fn condensed(g: Grid, field: [f64]) -> Vec<f64> {
-    let half = g.coarse()
-    let rows = Vec.filled(half.width * g.height, 0.0f64)
-    for y in 0..g.height { for x in 0..half.width { for j in 0u64..8 {
-        rows[y * half.width + x] += TAPS[j] * (field[y * g.width + (2 * x + 8 * g.width - j) % g.width] + field[y * g.width + (2 * x + 1 + j) % g.width])
-    } } }
-    let out = Vec.filled(half.width * half.height, 0.0f64)
-    for y in 0..half.height { for x in 0..half.width { for j in 0u64..8 {
-        out[y * half.width + x] += TAPS[j] * (rows[(2 * y + 8 * g.height - j) % g.height * half.width + x] + rows[(2 * y + 1 + j) % g.height * half.width + x])
-    } } }
+priv fn runs(inside: [bool], start: u64, step: u64, count: u64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    let from = 0u64
+    for x in 0..count + 1 {
+        if x < count && inside[start + x * step] { continue }
+        if x > from { out.push([from.to_f64(), x.to_f64()]) }
+        from = x + 1
+    }
     out
 }
 
-priv fn roomy(g: Grid, field: [f64]) -> Vec<f64> {
-    let out = Vec.filled(4 * field.len, 0.0f64)
-    for y in 0..g.height { for x in 0..g.width { out[y * 2 * g.width + x] = field[y * g.width + x] } }
+priv fn lean(lines: [Vec<[f64; 2]>], y: u64, run: [f64; 2], end: u64, reach: u64) -> f64 {
+    let rises: Vec<f64> = []
+    for up in [false, true] {
+        if !up && y < reach || up && y + reach >= lines.len { continue }
+        let near = std.f64.MAX
+        for r in lines[if up { y + reach } else { y - reach }] {
+            if r[0] >= run[1] || r[1] <= run[0] { continue }
+            let rise = (r[end] - run[end]) / (if up { reach.to_f64() } else { -reach.to_f64() })
+            if rise.abs() < near.abs() { near = rise }
+        }
+        if near < std.f64.MAX { rises.push(near) }
+    }
+    if rises.is_empty() { return if reach > 1 { lean(lines, y, run, end, reach / 2) } else { 0.0 } }
+    if rises.len() == 1 { return rises[0] }
+    if rises[0] * rises[1] <= 0.0 { return 0.0 }
+    let mean = 0.5 * (rises[0] + rises[1])
+    let most = 2.0 * rises[0].abs().min(rises[1].abs())
+    if mean.abs() > most { if mean > 0.0 { most } else { -most } } else { mean }
+}
+
+priv fn across(lines: [Vec<[f64; 2]>], size: u64, count: u64) -> Vec<Vec<Run>> {
+    let out: Vec<Vec<Run>> = []
+    let some: Vec<u64> = []
+    let reach = std.num.max(size / 2, 4)
+    for m in 0..count {
+        let known = [y for y in std.num.min(m * size, lines.len)..std.num.min((m + 1) * size, lines.len) if !lines[y].is_empty()]
+        if known.is_empty() { out.push([]); continue }
+        some.push(m)
+        let y = known[known.len() / 2]
+        out.push([Run { low: r[0] / size.to_f64(), high: r[1] / size.to_f64(), lean: [lean(lines, y, r, 0, reach), lean(lines, y, r, 1, reach)] } for r in lines[y]])
+    }
+    for m in 0..count {
+        if !out[m].is_empty() { continue }
+        let near = 8u64
+        for k in some {
+            let d = std.num.max(k, m) - std.num.min(k, m)
+            let around = std.num.min(d, count - d)
+            if around < near { near = around; out[m] = out[k].clone() }
+        }
+    }
     out
 }
 
-priv fn beside(g: Grid, wet: [f64], i: u64, axis: u64) -> (u64, f64) {
-    if wet[i] > 0.0 { return (i, 1.0) }
-    let near = 100u64
-    let best = (i, 0.0f64)
-    for dy in 0u64..7 { for dx in 0u64..7 {
-        let k = (i / g.width + g.height * 4 + dy - 3) % g.height * g.width + (i % g.width + g.width * 4 + dx - 3) % g.width
-        if wet[k] == 0.0 { continue }
-        let a = std.num.max(dx, 3) * 2 - dx - 3
-        let b = std.num.max(dy, 3) * 2 - dy - 3
-        if a * a + b * b >= near { continue }
-        near = a * a + b * b
-        let (into, beside) = if axis == 0 { (a, b) } else { (b, a) }
-        best = (k, (beside * beside).saturating_sub(into * into).to_f64() / near.to_f64())
+priv fn times(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3]]
+}
+
+priv fn Run.images(r: Run, at: f64, room: f64, axis: u64) -> Vec<Bounce> {
+    let out: Vec<Bounce> = []
+    for side in 0u64..2 {
+        let place = at
+        let share = 1.0f64
+        let turn = [1.0f64, 0.0, 0.0, 1.0]
+        let end = side
+        while true {
+            place = 2.0 * [r.low, r.high][end] - place
+            if place < r.low - room - 1.0 || place > r.high + room + 1.0 { break }
+            let t = r.lean[end]
+            let c = 1.0 / (1.0 + t * t)
+            let h = -t * c
+            share *= c
+            turn = times(turn, if axis == 0 { [-c, -h, -h, c] } else { [c, -h, -h, -c] })
+            out.push(Bounce { place, share, turn })
+            end = 1 - end
+        }
+    }
+    out
+}
+
+priv fn Run.room(r: Run, long: u64) -> f64 { ((long.to_f64() - r.high + r.low) * 0.5).min(3.0) }
+
+priv fn beside(list: [Run], at: f64, long: f64) -> Option<(Run, f64)> {
+    let best: Option<(Run, f64)> = .None
+    let near = 2.0f64
+    for r in list { for place in [at, at - long, at + long] {
+        let d = (r.low - place).max(place - r.high).max(0.0)
+        if d < near { near = d; best = .Some((r, place)) }
     } }
     best
 }
 
-priv fn alongside(g: Grid, mut field: Vec<f64>, wet: [f64], axis: u64) {
-    let from = field.clone()
-    for i in 0..from.len() {
-        let (k, even) = beside(g, wet, i, axis)
-        if even > 0.0 { field[i] = even * from[k] + (1.0 - even) * from[i] }
+priv fn Run.taps(r: Run, place: f64, long: u64) -> [(u64, f64); 4] {
+    let base = (place - 0.5).floor()
+    let t = place - 0.5 - base
+    let taps = [-t * (t - 1.0) * (t - 2.0) / 6.0, (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0, -(t + 1.0) * t * (t - 2.0) / 2.0, (t + 1.0) * t * (t - 1.0) / 6.0]
+    let room = r.room(long)
+    let out = [(0u64, 0.0f64); 4]
+    for j in 0u64..4 {
+        let spot = base + j.to_f64() - 0.5
+        let kept = spot > r.low - room && spot < r.high + room
+        out[j] = (((spot - 0.5).to_i64() + 4 * long.to_i64()).to_u64() % long, if kept { taps[j] } else { 0.0 })
     }
+    out
 }
 
-fn Patch.walls(p: Patch, count: u64) -> [Vec<Vec<f32>>; 2] {
+priv struct Mix {
+    priv turn: Vec<[f64; 4]>
+    priv known: Vec<bool>
+    priv used: Vec<u64> = []
+}
+
+priv fn Mix.add(mut m: Mix, n: u64, share: f64, turn: [f64; 4]) {
+    if share == 0.0 { return }
+    if !m.known[n] {
+        m.known[n] = true
+        m.used.push(n)
+    }
+    for e in 0u64..4 { m.turn[n][e] += share * turn[e] }
+}
+
+priv fn Grid.fold(g: Grid, rows: [Vec<Run>], columns: [Vec<Run>], move area: Vec<f32>) -> Fold {
+    let f = Fold { grid: g, first: [0], area: move area }
+    let mix = Mix { turn: Vec.filled(g.width * g.height, [0.0f64; 4]), known: Vec.filled(g.width * g.height, false) }
+    for y in 0..g.height { for x in 0..g.width {
+        if f.area[g.row(y) + x] == 0.0 { continue }
+        let row = beside(rows[y], x.to_f64() + 0.5, g.width.to_f64())
+        let column = beside(columns[x], y.to_f64() + 0.5, g.height.to_f64())
+        let sideways: Vec<Bounce> = if row is .Some((r, i)) { r.images(i, r.room(g.width), 0) } else { [] }
+        let upright: Vec<Bounce> = if column is .Some((r, j)) { r.images(j, r.room(g.height), 1) } else { [] }
+        if row is .Some((r, _)) { for b in sideways { for (k, t) in r.taps(b.place, g.width) { mix.add(y * g.width + k, t, b.turn) } } }
+        if column is .Some((r, _)) { for b in upright { for (k, t) in r.taps(b.place, g.height) { mix.add(k * g.width + x, t, b.turn) } } }
+        if row is .Some((r, _)) { if column is .Some((c, _)) { for a in sideways { for b in upright {
+            let part = a.share + b.share - 1.0
+            if part <= 0.0 { continue }
+            let turn = times(a.turn, b.turn)
+            for (k, t) in r.taps(a.place, g.width) { for (l, s) in c.taps(b.place, g.height) { mix.add(l * g.width + k, t * s * part, turn) } }
+        } } } }
+        if mix.used.is_empty() { continue }
+        f.to.push((g.row(y) + x).to_u32())
+        f.sum.push([0.0; 2])
+        for n in mix.used {
+            f.from.push((g.row(n / g.width) + n % g.width).to_u32())
+            for v in mix.turn[n] { f.share.push(v.to_f32()) }
+            mix.turn[n] = [0.0; 4]
+            mix.known[n] = false
+        }
+        mix.used.clear()
+        f.first.push(f.from.len().to_u32())
+    } }
+    f
+}
+
+fn Patch.walls(p: Patch, grids: [Grid], first: u64) -> Vec<Fold> {
     let g = p.ring.grid
-    let inside = [p.inside[g.row(i / g.width) + i % g.width] for i in 0..g.width * g.height]
-    let out: [Vec<Vec<f32>>; 2] = [[], []]
-    for axis in 0u64..2 {
-        let step = if axis == 0 { 1u64 } else { g.width }
-        let height = lowest(g, inside, axis)
-        let slope = Vec.filled(height.len(), 0.0f64)
-        let bend = 0.0f64
-        let size = 0.0f64
-        for i in 0..height.len() {
-            if !inside[i] { continue }
-            size += height[i] * height[i]
-            if i % g.width + 1 < g.width && inside[i + 1] { bend += (height[i + 1] - height[i]) * (height[i + 1] - height[i]) }
-            if i + g.width < inside.len() && inside[i + g.width] { bend += (height[i + g.width] - height[i]) * (height[i + g.width] - height[i]) }
-            if [i % g.width + 1 < g.width, i + g.width < inside.len()][axis] && inside[i + step] { slope[i] = height[i + step] - height[i] }
-        }
-        let k = (bend / size.max(1.0e-30)).sqrt()
-        let grid = g
-        let seen = slope.clone()
-        let real = move slope
-        let water = [if v { 1.0f64 } else { 0.0 } for v in inside]
-        let open = real.clone()
-        let bare = water.clone()
-        alongside(g, mut open, water, axis)
-        alongside(g, mut bare, water, axis)
-        for l in 0..count {
-            if p.ring.filter.parts(l) {
-                seen = roomy(grid, seen)
-                open = roomy(grid, open)
-                real = roomy(grid, real)
-                water = roomy(grid, water)
-                bare = roomy(grid, bare)
-                grid = grid.double()
-            }
-            seen = condensed(grid, seen)
-            open = condensed(grid, open)
-            let half = grid.coarse()
-            let pass = 0.0f64
-            for t in 0u64..8 { pass += 2.0 * TAPS[t] * aion.core.libm.cos(k * (1u64 << l).to_f64() * (t.to_f64() + 0.5)) }
-            let next = Vec.filled(half.width * half.height, 0.0f64)
-            let wet = next.clone()
-            let thin = next.clone()
-            let field = half.field()
-            for y in 0..half.height {
-                for x in 0..half.width {
-                    let i = y * half.width + x
-                    let a = 2 * y * grid.width + 2 * x
-                    let b = a + grid.width
-                    next[i] = pass * (real[a] + real[a + 1] + real[b] + real[b + 1]) * 0.25
-                    wet[i] = (water[a] + water[a + 1] + water[b] + water[b + 1]) * 0.25
-                    thin[i] = (bare[a] + bare[a + 1] + bare[b] + bare[b + 1]) * 0.25
-                }
-            }
-            alongside(half, mut open, wet, axis)
-            alongside(half, mut thin, wet, axis)
-            for i in 0..next.len() {
-                let (k, even) = beside(half, wet, i, axis)
-                let edge = if wet[k] > 0.0 { even * next[k] / wet[k] } else { 0.0 }
-                let share = if edge * seen[i] > 0.0 && open[i] * seen[i] > 0.0 { thin[i] * (edge * edge / (open[i] * seen[i])).min(50.0) } else { 0.0 }
-                field[half.row(i / half.width) + i % half.width] = share.to_f32()
-            }
-            for y in 0..half.height { half.wrap(mut field, half.row(y)) }
-            out[axis].push(move field)
-            real = move next
-            water = move wet
-            bare = move thin
-            grid = half
-        }
+    let out: Vec<Fold> = []
+    let rows = [runs(p.inside, g.row(y), 1, g.width) for y in 0..g.height]
+    let columns = [runs(p.inside, g.row(0) + x, g.width + 8, g.height) for x in 0..g.width]
+    let edge = 2 * g.width
+    let wet = Vec.filled(edge * edge, 0.0f32)
+    for y in 0..g.height { for x in 0..g.width { if p.inside[g.row(y) + x] { wet[y * edge + x] = 1.0 } } }
+    for l in 0..grids.len {
+        let size = 1u64 << (l + 1)
+        let half = edge / 2
+        let next = Vec.filled(half * half, 0.0f32)
+        for y in 0..half { for x in 0..half {
+            let a = 2 * y * edge + 2 * x
+            next[y * half + x] = (wet[a] + wet[a + 1] + wet[a + edge] + wet[a + edge + 1]) * 0.25
+        } }
+        wet = move next
+        edge = half
+        if l < first { out.push(Fold { grid: grids[l] }); continue }
+        let (n, m) = (grids[l].width, grids[l].height)
+        let area = grids[l].field()
+        for y in 0..std.num.min(half, m) { for x in 0..std.num.min(half, n) {
+            let v = wet[y * half + x]
+            if v == 0.0 { continue }
+            for b in 0u64..3 { for a in 0u64..3 {
+                area[grids[l].row(y + m - 1 + b) + (x + n - 1 + a) % n] += v * [0.25f32, 0.5, 0.25][a] * [0.25f32, 0.5, 0.25][b]
+            } }
+        } }
+        for y in 0..m { grids[l].wrap(mut area, grids[l].row(y)) }
+        out.push(grids[l].fold(across(rows, size, m), across(columns, size, n), move area))
     }
     out
 }
