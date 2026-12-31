@@ -1,0 +1,117 @@
+namespace aion.core.engine.water
+
+priv fn response(period: u64, depth: f32, fine: bool, side: u64) -> Vec<f32> {
+    let g = Grid { width: 512, height: 1 }
+    let mid = g.width / 2
+    let r = Ring.new(g, 1.0, 0.0, Vec.filled<f32>(g.width, -depth))
+    let w = Bands.new(period, depth, nominal(period), mut r.filter)
+    let i = g.row(0)
+    for x in 0..g.width {
+        r.east.slope[i + x] = if (side == 0 && x + 1 >= mid) || (side == 1 && x + 1 <= mid) { 1.0 } else { 0.0 }
+    }
+    if fine { r.east.slope[i + mid - 1] += 0.5 }
+    g.wrap(mut r.east.slope, i)
+    let extent = Rectangle { x: 0, y: 0, width: g.width, height: 1 }
+    w.filter(g, mut r.filter, mut r.east, extent, [], 1, whole)
+    w.correct(mut r, extent, [])
+    for x in 0..g.width {
+        let k = i + x
+        r.east.force[k] += (depth - r.filter.rest[k]) * r.east.slope[k]
+    }
+    for x in i + 1..i + g.width { r.east.slope[x - i] = r.east.force[x] - r.east.force[x - 1] }
+    move r.east.slope
+}
+
+fn Patch.tractions(mut p: Patch, depth: f32) {
+    let span = p.cells.x
+    if span == 0 || depth <= 0.0 { return }
+    p.line = Vec.filled(std.num.max(p.cells.width, p.cells.height) + span, 0.0)
+    for side in 0u64..2 {
+        let fine = response(p.period, depth, true, side)
+        let coarse = response(p.period + 1, depth, false, side)
+        let mid = (fine.len() - 8) / 2
+        for j in 0..2 * span {
+            let k = mid + j - span
+            p.traction.push((fine[k] - 0.5 * coarse[mid / 2 + k / 2]) / depth)
+        }
+    }
+}
+
+@inline(always)
+priv fn column(r: Ring, k: u64, reference: simd<f32, 4>, floor: f32) -> simd<f32, 4> {
+    let water = (wide(r.summary.level) - four(r.bed, k)).max(wide(0.0)).min(wide(floor))
+    (four(r.now.surface, k) - reference) * water
+}
+
+@inline(always)
+priv fn wet_surface(r: Ring, k: u64) -> simd<f32, 4> {
+    let water = four(r.now.surface, k)
+    std.simd.f32x4.select(water > four(r.bed, k), water, wide(r.summary.level))
+}
+
+priv fn Patch.spread(mut p: Patch, side: u64, north: bool) {
+    let c = p.cells
+    let g = p.ring.grid
+    let span = c.x
+    let floor = deepest(p.period, p.ring.cell)
+    let count = if north { c.width } else { c.height }
+    let length = if north { c.height } else { c.width }
+    let stride = if north { g.width + 8 } else { 1u64 }
+    let along = if north { 1u64 } else { g.width + 8 }
+    let edge = g.row(c.y) + c.x + stride * side * length
+    let n = std.num.min(span / 2, length / 2)
+    let radius = std.num.min(n, count)
+    let offset = 2 * span * side
+    if north {
+        for lane in 0..count / 4 {
+            let i = edge + lane * 4
+            let a = wet_surface(p.ring, i)
+            let sum = wide(0.0)
+            for k in 0..2 * span {
+                let j = i - span * stride + k * stride
+                sum += column(p.ring, j, a, floor) * p.traction[offset + k]
+            }
+            put(mut p.line, radius + lane * 4, sum)
+        }
+    } else {
+        for y in 0..count {
+            let i = edge + y * along
+            let a = wide(if p.ring.now.surface[i] > p.ring.bed[i] { p.ring.now.surface[i] } else { p.ring.summary.level })
+            let sum = wide(0.0)
+            for lane in 0..span / 2 {
+                let k = lane * 4
+                sum += four(p.traction, offset + k) * column(p.ring, i - span + k, a, floor)
+            }
+            let v = std.simd.f32x4.to_array(sum)
+            p.line[radius + y] = (v[0] + v[1]) + (v[2] + v[3])
+        }
+    }
+    for k in 0..radius {
+        p.line[radius - 1 - k] = p.line[radius + (if c.y == 0 { count - 1 - k } else { k })]
+        p.line[radius + count + k] = p.line[radius + (if c.y == 0 { k } else { count - 1 - k })]
+    }
+    let scale = 1.0 / (radius * radius * n * n).to_f32()
+    for y in 0..count {
+        let mid = radius + y
+        let sum = p.line[mid] * radius.to_f32()
+        for k in 1..radius {
+            sum += (radius - k).to_f32() * (p.line[mid - k] + p.line[mid + k])
+        }
+        let i = edge + y * along - stride
+        let delta = sum * scale
+        for k in 1..2 * n {
+            let j = if side == 0 { i + k * stride } else { i - k * stride }
+            let force = std.num.min(k, 2 * n - k).to_f32() * delta
+            if north { p.ring.north.force[j] += force }
+            else { p.ring.east.force[j] += force }
+        }
+    }
+}
+
+fn Patch.match_pressure(mut p: Patch) {
+    if p.traction.is_empty() { return }
+    for side in 0u64..2 {
+        p.spread(side, false)
+        if p.cells.y > 0 { p.spread(side, true) }
+    }
+}

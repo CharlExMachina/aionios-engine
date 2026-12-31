@@ -1,0 +1,146 @@
+namespace aion.core
+
+pub enum WaterShape {
+    Horizon
+    Rect([f32; 2])
+    Outline(Vec<[f32; 2]>)
+    Path { points: Vec<[f32; 3]>, width: f32 }
+}
+
+@derive(Copy, bind.Pack)
+pub struct WaterLayer {
+    pub depth: f32
+    pub clarity: f32
+    pub silt: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct WaterOptions {
+    pub at: [f32; 3] = [0.0; 3]
+    pub wind: [f32; 2] = [0.0; 2]
+    pub depth: f32 = 0.0
+    pub clarity: f32 = 5.0
+    pub below: Option<WaterLayer> = .None
+    pub silt: f32 = 0.0
+    pub swell: f32 = 0.0
+}
+
+pub struct Water {
+    priv bed: Option<aion.core.replay.Digest>
+    priv shape: WaterShape
+    priv options: WaterOptions
+    priv identity: aion.core.replay.Digest
+    priv live: Vec<aion.core.engine.water.Rings> = []
+    priv bound: bool = false
+    priv span: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct WaterPoint {
+    pub level: Fx
+    pub normal: Vec3
+    pub flow: Vec3
+    pub edge: Fx
+}
+
+pub fn Water.new(move shape: WaterShape, move options: WaterOptions = WaterOptions {}) -> Water fails { Error } {
+    if options.depth == 0.0 { options.depth = if shape is .Horizon { 80.0 } else { 1.5 } }
+    Water.from_options(move shape, move options, .None)?
+}
+
+pub fn Bed.water(bed: Bed, move shape: WaterShape, move options: WaterOptions = WaterOptions {}) -> Water fails { Error } {
+    if options.depth != 0.0 { fail Error { reason: "The bed already sets water depth" } }
+    let top = 0.0f32
+    if shape is .Path { points, .. } {
+        for p in points { top = top.max(p[1]) }
+    }
+    options.depth = (options.at[1] + top - bed.low()).max(1.0 / 4096.0)
+    let w = Water.from_options(move shape, move options, .Some(bed.identity()))?
+    w.span = bed.meters
+    w
+}
+
+pub fn Water.bed(w: Water) -> Option<aion.core.replay.Digest> { w.bed }
+
+priv fn canonical(x: f32) -> f32 { if x == 0.0 { 0.0 } else { x } }
+
+priv fn inside_world(x: f64) -> bool { x >= -2147483648.0 && x < 2147483648.0 }
+
+priv fn distance(x: f32) -> bool { x.to_f64() >= Fx.EPSILON.to_f64() && x.to_f64() < 2147483648.0 }
+
+fn Water.from_options(move form: WaterShape, move options: WaterOptions, bed: Option<aion.core.replay.Digest>) -> Water fails { Error } {
+    if options.at.any({ v => !inside_world(v.to_f64()) }) || options.wind.any({ v => !inside_world(v.to_f64()) }) {
+        fail Error { reason: "Water needs a position and wind speed within the world" }
+    }
+    if !distance(options.depth) || !distance(options.clarity) {
+        fail Error { reason: "Water depth and clarity must be positive distances in meters" }
+    }
+    if options.below is .Some(layer) {
+        if !distance(layer.depth) || !distance(layer.clarity) {
+            fail Error { reason: "Give the lower water layer a positive depth and clarity in meters" }
+        }
+        options.below = .Some(WaterLayer { silt: canonical(layer.silt), ..layer })
+        if !layer.silt.is_finite() || layer.silt.abs() > 1.0 { fail Error { reason: "Give the lower water layer silt between -1 and 1" } }
+    }
+    if !options.silt.is_finite() || options.silt.abs() > 1.0 || !inside_world(options.swell.to_f64()) || options.swell < 0.0 {
+        fail Error { reason: "Give water silt between -1 and 1 and a nonnegative swell in meters" }
+    }
+    for k in 0..3 { options.at[k] = canonical(options.at[k]) }
+    for k in 0..2 { options.wind[k] = canonical(options.wind[k]) }
+    options.silt = canonical(options.silt)
+    options.swell = canonical(options.swell)
+    let at = options.at
+    if bed.is_none() && !inside_world(at[1].to_f64() - options.depth.to_f64()) {
+        fail Error { reason: "The water floor lies outside the world" }
+    }
+    let shape: WaterShape = match move form {
+        .Horizon => .Horizon
+        .Rect(size) => {
+            if size.any({ v => !distance(v) }) { fail Error { reason: "A water rectangle needs a positive width and length in meters" } }
+            .Rect(size)
+        }
+        .Outline(points) => {
+            if points.len() < 3 { fail Error { reason: "A water outline needs at least three points in the horizontal plane" } }
+            for i in 0..points.len() {
+                for k in 0..2 {
+                    if !inside_world(at[k * 2].to_f64() + points[i][k].to_f64()) { fail Error { reason: "A water outline must lie inside the world" } }
+                    points[i][k] = canonical(points[i][k])
+                }
+            }
+            let a = points[points.len() - 1]
+            let area = 0.0f64
+            for b in points {
+                if a == b { fail Error { reason: "A water outline joins the last point to the first and needs distinct neighboring points" } }
+                area += a[0].to_f64() * b[1].to_f64() - a[1].to_f64() * b[0].to_f64()
+                a = b
+            }
+            if area == 0.0 { fail Error { reason: "A water outline must enclose an area" } }
+            .Outline(points)
+        }
+        .Path { points, width } => {
+            if points.len() < 2 || !distance(width) {
+                fail Error { reason: "A water path needs at least two points and a positive width in meters" }
+            }
+            for i in 0..points.len() {
+                for k in 0..3 {
+                    if !inside_world(at[k].to_f64() + points[i][k].to_f64()) { fail Error { reason: "A water path must lie inside the world" } }
+                    points[i][k] = canonical(points[i][k])
+                }
+            }
+            for i in 1..points.len() {
+                if points[i - 1][0] == points[i][0] && points[i - 1][2] == points[i][2] {
+                    fail Error { reason: "Each reach of a water path needs a horizontal run" }
+                }
+            }
+            .Path { points, width }
+        }
+    }
+    let identity = aion.core.engine.sim.fingerprint(source(shape, options, bed))
+    Water { shape, options, identity, bed }
+}
+
+pub fn Water.identity(w: Water) -> aion.core.replay.Digest { w.identity }
+
+pub fn Water.shape(w: Water) -> view WaterShape { w.shape }
+
+pub fn Water.options(w: Water) -> view WaterOptions { w.options }

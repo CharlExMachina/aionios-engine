@@ -1,0 +1,140 @@
+namespace aion.core
+
+@derive(Copy, bind.Pack)
+priv struct Keeper {}
+
+@derive(bind.Pack, std.Json, aion.core.SavedGame, aion.core.WaterState)
+priv struct Ponds {
+    priv waters: Vec<Water>
+    priv bodies: Vec<Body>
+}
+
+impl Game<Ponds, u8, u8> for Keeper {
+    fn rules_version(_g: Self) -> str { "ponds/1" }
+    fn waters() -> Option<Waters<Ponds>> { .Some(WaterState.waters<Ponds>()) }
+    fn step(_g: Self, mut p: Ponds, commands: [u8], mut _events: Vec<u8>) fails { Halt } {
+        for c in commands {
+            if c == 0 { let _ = p.waters.pop() catch { _ => fail Halt { reason: "no pond" } } } else { p.waters.push(pond(16.0 * c.to_f32()) catch { e => fail Halt { reason: e.reason } }) }
+        }
+    }
+}
+
+priv fn pond(x: f32) -> Water fails { Error } { Water.new(.Rect([12.0, 12.0]), at: [x, 0.0, 0.0], depth: 2.0)? }
+
+priv fn ball(x: f64, y: f64, speed: f64 = 0.0) -> Body {
+    Body {
+        shape: .Ball(Fx.HALF), mass: Fx.from_int(200)
+        place: Vec3 { x: Fx.new(x), y: Fx.new(y), z: Fx.ZERO }
+        speed: Vec3 { x: Fx.new(speed), y: Fx.ZERO, z: Fx.ZERO }
+    }
+}
+
+priv fn sail(move waters: Vec<Water>, move bodies: Vec<Body>, commands: Vec<(u64, u8)> = []) -> Ponds needs { std.test.Asserts, std.tasks.Tasks } fails { Error, aion.core.replay.Error, Halt } {
+    let ticks = 90u64
+    let scene = Scene.new<Keeper, Ponds, u8, u8>("water", "ponds", Keeper {})?
+    let initial = Ponds { waters, bodies }
+    let tape = aion.core.replay.Tape.of<u8>(ticks, commands)?
+    let live = aion.core.replay.Runtime.new<Keeper, Ponds, u8>(scene.clone(), initial.clone())
+    let spare: Vec<u8> = []
+    for tick in 1..=ticks {
+        let speed = live.state().bodies[0].speed.y.to_f64()
+        live.step_copy(tape.at(tick), mut spare) { mut w, hz => w.propagate(hz, aion.core.engine.water.pooled) }?
+        if live.state().waters.is_empty() {
+            assert (live.state().bodies[0].speed.y.to_f64() - speed + GRAVITY / 60.0).abs() < 0.00001
+        }
+    }
+    let recording = aion.core.replay.record<Keeper, Ponds, u8, u8>(scene.clone(), move initial, move tape, 40)?
+    let resumed = recording.seek(scene, 50)?
+    while recording.advance(mut resumed)? {}
+    let end = live.state().to_owned()
+    assert aion.core.engine.sim.fingerprint(end) == aion.core.engine.sim.fingerprint(resumed.runtime().state())
+    end
+}
+
+priv fn same(a: Water, b: Water) -> bool { a.identity == b.identity && a.live[0].digest() == b.live[0].digest() }
+
+priv fn trade_across() needs { std.test.Asserts } fails { Halt, Error } {
+    let waters = [pond(0.0)?, pond(12.0)?]
+    for w in mut waters { w.prepare([], true)? }
+    let barge = [Body {
+        shape: .Box([Fx.from_int(4), Fx.ONE, Fx.from_int(2)]), mass: Fx.from_int(3000)
+        place: Vec3 { x: Fx.new(4.9), y: Fx.ZERO, z: Fx.ZERO }, speed: Vec3 { x: Fx.from_int(2), y: Fx.ZERO, z: Fx.ONE }
+    }]
+    for tick in 0..20 {
+        let before = horizontal(barge).add(carried(waters[0])).add(carried(waters[1]))
+        float_among(mut waters[..], [0u64, 1], 30, mut barge)?
+        let after = horizontal(barge).add(carried(waters[0])).add(carried(waters[1]))
+        assert after.sub(before).length() < 0.001
+        if tick == 0 { assert (carried(waters[0]).x / carried(waters[1]).x - 3.0).abs() < 0.5 }
+        for w in mut waters { aion.core.engine.serial_water(mut w, 30) }
+    }
+    for w in waters { assert carried(w).length() > 1.0 }
+}
+
+test "bodies fall once, float in the water under them and stir only that water in any order" {
+    provide { std.tasks.PoolTasks } {
+        let falling: Vec<Body> = [ball(-40.0, 3.0), ball(-60.0, 5.0)]
+        let free = sail([pond(0.0)?], falling.clone())?
+        assert (free.bodies[0].speed.y.to_f64() + GRAVITY * 1.5).abs() < 0.001
+        assert sail([], falling.clone())?.bodies == free.bodies
+        assert sail([pond(0.0)?, pond(16.0)?], falling.clone())?.bodies == free.bodies
+
+        let fleet: Vec<Body> = [
+            ball(1.0, 1.0, -1.0)
+            Body { mass: Fx.from_int(1200), ..ball(-2.0, 0.5) }
+            Body { shape: .Box([Fx.from_int(2), Fx.HALF, Fx.ONE]), mass: Fx.from_int(400), turn: Rotation { z: Fx.new(0.2), w: Fx.new(0.98) }, ..ball(3.0, 0.4) }
+            Body { shape: .Box([Fx.from_int(3), Fx.ONE, Fx.ONE]), mass: Fx.from_int(900), ..ball(-5.75, 0.0) }
+        ]
+        let visitor = ball(15.0, 0.5, 2.0)
+        let west = sail([pond(0.0)?], fleet.clone())?
+        let east = sail([pond(16.0)?], [visitor.clone()])?
+        let crowd = fleet.clone()
+        crowd.push(visitor.clone())
+        let queue: Vec<Body> = [visitor.clone()]
+        for body in fleet { queue.push(body.clone()) }
+        let both = sail([pond(0.0)?, pond(16.0)?], crowd.clone())?
+        let turned = sail([pond(16.0)?, pond(0.0)?], move queue)?
+        assert west.waters[0].live[0].active && east.waters[0].live[0].active
+        assert west.bodies[1].place.y < Fx.new(-1.0) && west.bodies[0].place.y > Fx.new(-0.5)
+        assert both.bodies[..4] == west.bodies[..] && both.bodies[4] == east.bodies[0]
+        assert same(both.waters[0], west.waters[0]) && same(both.waters[1], east.waters[0])
+        assert turned.bodies[1..] == west.bodies[..] && turned.bodies[0] == east.bodies[0]
+        assert same(turned.waters[1], west.waters[0]) && same(turned.waters[0], east.waters[0])
+
+        let drained = sail([pond(0.0)?, pond(16.0)?], move crowd, [(45, 0)])?
+        assert drained.waters.len() == 1 && same(drained.waters[0], west.waters[0]) && drained.bodies[..4] == west.bodies[..]
+        assert drained.bodies[4].speed.y.to_f64() < -0.7 * GRAVITY
+
+        let raft = Body {
+            shape: .Box([Fx.from_int(4), Fx.HALF, Fx.from_int(2)]), mass: Fx.from_int(2000)
+            place: Vec3 { x: Fx.from_int(6), y: Fx.new(0.2), z: Fx.ZERO }
+        }
+        let joined = sail([pond(0.0)?, pond(12.0)?], [raft.clone()])?
+        let across = sail([pond(12.0)?, pond(0.0)?], [raft.clone()])?
+        let whole = sail([Water.new(.Rect([24.0, 12.0]), at: [6.0, 0.0, 0.0], depth: 2.0)?], [raft])?
+        assert joined.bodies == across.bodies && same(joined.waters[0], across.waters[1]) && same(joined.waters[1], across.waters[0])
+        assert joined.waters.all({ w => w.live[0].active })
+        assert (joined.bodies[0].place.y.to_f64() - whole.bodies[0].place.y.to_f64()).abs() < 0.02
+        assert joined.bodies[0].turn.z.to_f64().abs() < 0.001
+
+        let shared = sail([pond(0.0)?, pond(10.0)?], [ball(5.0, 0.5, 1.0)])?
+        let traded = sail([pond(10.0)?, pond(0.0)?], [ball(5.0, 0.5, 1.0)])?
+        assert shared.bodies == traded.bodies && same(shared.waters[0], traded.waters[1]) && same(shared.waters[1], traded.waters[0])
+
+        let moved = sail([pond(0.0)?, pond(12.0)?], [ball(4.0, 0.0, 6.0)])?
+        assert moved.bodies[0].place.x > Fx.from_int(6)
+        assert moved.waters.all({ w => w.live[0].active })
+
+        let tarn = Water.new(.Rect([12.0, 12.0]), at: [0.0, 10.0, 0.0], depth: 2.0)?
+        let sea = Water.new(.Horizon, depth: 20.0)?
+        let pair: Vec<Body> = [ball(0.0, 10.0), ball(1.0, 0.0)]
+        let above = sail([sea.clone(), tarn.clone()], pair.clone())?
+        let below = sail([tarn, sea], pair.clone())?
+        assert above.bodies == below.bodies && same(above.waters[0], below.waters[1]) && same(above.waters[1], below.waters[0])
+        assert (above.bodies[0].place.y.to_f64() - 10.0).abs() < 0.5 && above.bodies[1].place.y.to_f64().abs() < 0.5
+
+        let filled = sail([], [ball(16.0, 1.0)], [(20, 1), (60, 2), (80, 0), (80, 0)])?
+        assert filled.waters.is_empty()
+        trade_across()?
+    }
+}

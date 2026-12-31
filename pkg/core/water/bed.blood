@@ -1,0 +1,124 @@
+namespace aion.core
+
+@derive(Copy)
+pub struct BedExtent { pub width: u32, pub height: u32 }
+
+pub struct Bed {
+    priv samples: Vec<u8>
+    priv across: u32
+    priv meters: u32
+    priv digest: aion.core.replay.Digest = aion.core.replay.Digest.from_bytes([0; 32])
+}
+
+priv const LIMIT: u32 = 8192
+priv const SCALE: i64 = 4096
+priv const ONE: i64 = 4294967296
+
+priv fn blank(width: u32, side: u32) -> Bed fails { Error } {
+    if width == 0 || width > LIMIT || side < 2 || side > LIMIT + 1 {
+        fail Error { reason: "A bed spans 1 to $LIMIT meters and needs 2 to ${LIMIT + 1} samples per side" }
+    }
+    let n = side.to_u64()
+    let samples = Vec.zeroed_u8(16 + ((n * n + 3) / 4) * 16)
+    std.bytes.store_u32_le(mut samples.items, 0, side)
+    std.bytes.store_u32_le(mut samples.items, 4, width)
+    Bed { samples, meters: width, across: side }
+}
+
+@inline
+priv fn Bed.put(mut bed: Bed, at: u64, y: i64) fails { Error } {
+    if y < -aion.core.engine.BIAS || y >= aion.core.engine.BIAS { fail Error { reason: "Bed elevations must be at least -2048 and below 2048 meters" } }
+    std.bytes.store_u32_le(mut bed.samples.items, 16 + at * 4, (y + aion.core.engine.BIAS).to_u32())
+}
+
+@inline
+priv fn level(sample: u16, scale: i64) -> i64 { (sample.to_i64() * scale + 32767) / 65535 }
+
+priv fn Bed.span(mut bed: Bed, low: i64, high: i64) {
+    std.bytes.store_u32_le(mut bed.samples.items, 8, (low + aion.core.engine.BIAS).to_u32())
+    std.bytes.store_u32_le(mut bed.samples.items, 12, (high + aion.core.engine.BIAS).to_u32())
+    bed.digest = aion.core.replay.Digest.of(bed.samples)
+}
+
+pub fn Bed.load(mut files: Files, name: str, extent: BedExtent) -> Bed fails { Error } {
+    let file = files.take(name)?
+    let limits = aion.core.engine.raster.Limits { side: LIMIT + 1, pixels: 8193 * 8193, bytes: 2 * 8193 * 8193 }
+    let (wide, high, samples) = aion.core.engine.raster.png.gray16(file, limits) catch {
+        _ => fail Error { reason: "A bed needs a 16-bit grayscale PNG with up to 8193 samples per side in $name" }
+    }
+    if wide != high || extent.height == 0 { fail Error { reason: "A bed needs a square texture and a positive height for $name" } }
+    let bed = blank(extent.width, wide)?
+    let scale = extent.height.to_i64() * SCALE
+    let (low, high) = (samples[0], samples[0])
+    for i in 0..samples.len() {
+        low = std.num.min(low, samples[i])
+        high = std.num.max(high, samples[i])
+        bed.put(i, level(samples[i], scale))?
+    }
+    bed.span(level(low, scale), level(high, scale))
+    bed
+}
+
+pub fn Bed.new(width: u32, rise: (Fx, Fx) -> Fx fails E) -> Bed fails { E, Error } {
+    let bed = blank(width, width.saturating_add(1))?
+    let half = width.to_i64() * (ONE / 2)
+    let (low, high) = (aion.core.engine.BIAS, -aion.core.engine.BIAS)
+    for z in 0u64..bed.across.to_u64() {
+        let north = Fx.from_raw(z.to_i64() * ONE - half)
+        for x in 0u64..bed.across.to_u64() {
+            let y = rise(Fx.from_raw(x.to_i64() * ONE - half), north)?
+            let y = (y.raw() >> 20) + ((y.raw() >> 19) & 1)
+            low = std.num.min(low, y)
+            high = std.num.max(high, y)
+            bed.put(z * bed.across.to_u64() + x, y)?
+        }
+    }
+    bed.span(low, high)
+    bed
+}
+
+priv fn Bed.axis(bed: Bed, coordinate: Fx) -> (u64, i64) {
+    let half = bed.meters.to_i64() * (ONE / 2)
+    let last = bed.across.to_i64() - 1
+    let t = (std.num.max(-half, std.num.min(half, coordinate.raw())) + half) * last / bed.meters.to_i64()
+    let cell = std.num.min(last - 1, t >> 32)
+    (cell.to_u64(), t - cell * ONE)
+}
+
+priv fn Bed.sample(bed: Bed, at: u64) -> i64 { std.bytes.load_u32_le(bed.samples, 16 + 4 * at).to_i64() - aion.core.engine.BIAS }
+
+@derive(Copy)
+priv struct Face { priv y: i64, priv dx: i64, priv dz: i64 }
+
+priv fn Bed.face(bed: Bed, x: Fx, z: Fx) -> Face {
+    let (i, u) = bed.axis(x)
+    let (j, v) = bed.axis(z)
+    let step = bed.across.to_u64()
+    let at = j * step + i
+    let a = bed.sample(at)
+    let b = bed.sample(at + step + 1)
+    let dx = if u > v { bed.sample(at + 1) - a } else { b - bed.sample(at + step) }
+    let dz = b - a - dx
+    Face { y: (a * ONE + dx * u + dz * v) >> 12, dx, dz }
+}
+
+pub fn Bed.height(bed: Bed, x: Fx, z: Fx) -> Fx {
+    Fx.from_raw(bed.face(x, z).y)
+}
+
+pub fn Bed.slope(bed: Bed, x: Fx, z: Fx) -> [Fx; 2] {
+    let face = bed.face(x, z)
+    let scale = (bed.across.to_i64() - 1) * (ONE / SCALE)
+    [Fx.from_raw(face.dx * scale / bed.meters.to_i64()), Fx.from_raw(face.dz * scale / bed.meters.to_i64())]
+}
+
+pub fn Bed.identity(bed: Bed) -> aion.core.replay.Digest { bed.digest }
+
+fn Bed.low(bed: Bed) -> f32 {
+    (std.bytes.load_u32_le(bed.samples, 8).to_i64() - aion.core.engine.BIAS).to_f32() / SCALE.to_f32()
+}
+
+impl bind.Pack for Bed {
+    fn pack(bed: Self, mut out: buf<u8>) { bed.digest.pack(mut out) }
+    fn unpack(_bytes: [u8], mut r: bind.Reader) -> Bed fails { std.Malformed } { fail std.Malformed { at: r.at } }
+}

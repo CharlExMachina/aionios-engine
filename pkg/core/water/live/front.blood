@@ -1,0 +1,299 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+priv struct Shore {
+    priv start: i64
+    priv normal: i64
+    priv tangent: i64
+    priv row: i64
+    priv size: i64
+    priv sign: f32
+}
+
+@inline(always)
+priv fn Shore.wrap(f: Shore, k: i64) -> u64 {
+    if k >= 0 && k < f.size { return k.to_u64() }
+    if k < 0 { ((k + 4 * f.size) % f.size).to_u64() } else { (k % f.size).to_u64() }
+}
+
+@inline(always)
+priv fn Shore.at(f: Shore, along: i64, side: i64) -> u64 {
+    f.wrap(f.start + f.normal * along + f.tangent * side)
+}
+
+@inline(always)
+priv fn Shore.cell(f: Shore, along: i64, side: i64) -> u64 {
+    f.at(if f.sign > 0.0 { along } else { along - 1 }, side)
+}
+
+@inline(always)
+priv fn Shore.depth(f: Shore, s: State, bed: [f32], along: i64, side: i64) -> f32 {
+    let k = f.cell(along, side)
+    (s.surface[k] - bed[k]).max(0.0)
+}
+
+@inline
+priv fn Shore.prior(f: Shore, s: State, bed: [f32], along: i64, side: i64, ratio: f32) -> f32 {
+    let k = f.cell(along, side)
+    let b = f.wrap(k.to_i64() - f.row)
+    let gain = (s.qx[k - 1] - s.qx[k] + s.qy[b] - s.qy[k]) * ratio
+    (s.surface[k] - bed[k] - gain).max(0.0)
+}
+
+@inline(always)
+priv fn inverse_root(h: f32) -> f32 {
+    let y = seed(h)
+    for _ in 0..2 { y = y * (4.0 - h * y * y * y) * (1.0 / 3.0) }
+    y
+}
+
+@inline(always)
+priv fn cube_root(h: f32) -> f32 {
+    let y = inverse_root(h)
+    h * y * y
+}
+
+@inline(always)
+priv fn drag_factor(h: f32) -> f32 {
+    let y = inverse_root(h)
+    y *= y
+    y * y
+}
+
+priv fn edge(a: f32, h: f32, r: f32, dry: f32) -> f32 {
+    if r > dry {
+        let loss = if a > h && h > r { (a - h) * (h - r) / (a - r) } else { 0.5 * (h - r) }
+        return (h - loss).max(0.0)
+    }
+    let root = cube_root(h)
+    let scale = cube_root(a + h) - root
+    let z = (root - scale).max(0.0)
+    3.0 * scale * z * z
+}
+
+priv fn beyond(z: f32, slope: f32) -> f32 {
+    if slope <= 0.01 { return if z > 0.0 { z * z * z } else { 0.0 } }
+    if z >= 0.5 * slope { return z * (z * z + 0.25 * slope * slope) }
+    let p = (z + 0.5 * slope).max(0.0)
+    p * p * p * p / (4.0 * slope)
+}
+
+priv fn section(z: f32, slope: f32) -> f32 {
+    if slope <= 0.01 { return 3.0 * z.max(0.0) * z.max(0.0) }
+    if z >= 0.5 * slope { return 3.0 * z * z + 0.25 * slope * slope }
+    let p = (z + 0.5 * slope).max(0.0)
+    p * p * p / slope
+}
+
+priv fn reach(volume: f32, slope: f32) -> f32 {
+    let a = 0.25 * slope * slope
+    if volume < slope * a { return (4.0 * slope * volume).sqrt().sqrt() - 0.5 * slope }
+    let z = cube_root(volume)
+    for _ in 0..2 { z = (2.0 * z * z * z + volume) / (3.0 * z * z + a) }
+    z
+}
+
+priv fn fit(last: f32, pair: f32, slope: f32) -> (f32, f32) {
+    let scale = cube_root(pair) - cube_root(last)
+    if scale <= 0.0 { return (last, 0.0) }
+    if slope > 0.01 {
+        for _ in 0..2 {
+            let inverse = 1.0 / (scale * scale * scale)
+            scale *= reach(pair * inverse, slope) - reach(last * inverse, slope)
+        }
+    }
+    let volume = scale * scale * scale
+    let z = if slope > 0.01 { reach(last / volume, slope) } else { cube_root(last) / scale }
+    (volume, z - 1.0)
+}
+
+priv fn Shore.direction(f: Shore, s: State, bed: [f32], across: [f32], fast: f32) -> (f32, f32, f32, f32) {
+    let i = f.cell(0, 0)
+    let left = across[f.wrap(i.to_i64() - f.tangent)]
+    let right = across[i]
+    let cross = if left.abs() > right.abs() { left } else { right }
+    let l = f.depth(s, bed, 0, -1)
+    let r = f.depth(s, bed, 0, 1)
+    let side = if l > r { -1i64 } else { 1i64 }
+    let h = f.depth(s, bed, 0, 0).sqrt()
+    let b = f.depth(s, bed, -1, 0).sqrt()
+    let m = l.max(r).sqrt()
+    let a = f.depth(s, bed, -1, side).sqrt()
+    let x = (b - h) + (a - m)
+    let y = (m - h) + (a - b)
+    if side > 0 { y = -y }
+    if x * x + y * y <= 1.0e-6 * h * h {
+        let sw = f.depth(s, bed, -1, -1).sqrt()
+        let nw = f.depth(s, bed, -1, 1).sqrt()
+        let se = f.depth(s, bed, 1, -1).sqrt()
+        let ne = f.depth(s, bed, 1, 1).sqrt()
+        x = (sw + 2.0 * b + nw) - (se + 2.0 * f.depth(s, bed, 1, 0).sqrt() + ne)
+        y = (sw + 2.0 * l.sqrt() + se) - (nw + 2.0 * r.sqrt() + ne)
+    }
+    x = x.max(0.0)
+    let square = x * x + y * y
+    if square == 0.0 { return (1.0, 0.0, 1.0, cross) }
+    let slope = if x > 0.0 { (y.abs() / x).min(2.0) } else { 2.0f32 }
+    let speed = fast.max(0.001)
+    let drift = if y > 0.0 { cross } else { -cross }
+    let share = (speed / (speed + drift.max(0.0) * slope)).max(0.05)
+    ((x * x / square).sqrt(), slope, share, cross)
+}
+
+priv fn Shore.wave(f: Shore, p: Step, s: State, bed: [f32], along: i64, side: i64, normal: f32) -> f32 {
+    let a = f.prior(s, bed, along - 1, side, p.ratio)
+    let h = f.prior(s, bed, along, side, p.ratio)
+    let r = f.prior(s, bed, along + 1, side, p.ratio)
+    normal * (G * edge(a, h, r, p.dry)).sqrt()
+}
+
+priv fn Shore.invariant(f: Shore, p: Step, s: State, bed: [f32], speed: [f32], normal: f32, fast: f32, cross: f32, center: f32) -> f32 {
+    if cross == 0.0 || fast <= 0.0 { return center }
+    let side = if cross > 0.0 { -1i64 } else { 1i64 }
+    let t = cross.abs() / fast.max(1.0e-6)
+    let u = f.sign * speed[f.at(-1, side)]
+    let a = if u > 0.0 && f.prior(s, bed, -1, side, p.ratio) > p.dry {
+        u + 2.0 * f.wave(p, s, bed, -1, side, normal)
+    } else { 0.0 }
+    if t <= 1.0 { return if a > 0.0 { center + t * (a - center) } else { center } }
+    let v = f.sign * speed[f.at(0, side)]
+    if v > 0.0 && f.prior(s, bed, 0, side, p.ratio) > p.dry {
+        let b = v + 2.0 * f.wave(p, s, bed, 0, side, normal)
+        return if a > 0.0 { (1.0 / t) * a + (1.0 - 1.0 / t) * b } else { b }
+    }
+    if a > 0.0 { a } else { center }
+}
+
+priv fn Shore.mixing(f: Shore, p: Step, speed: [f32], flow: [f32], across: [f32], lateral: [f32], u: f32, up: f32, depth: f32) -> f32 {
+    let entering = (0.5 * f.sign * (flow[f.at(-1, 0)] + flow[f.at(0, 0)])).max(0.0)
+    let i = f.at(0, -1)
+    let j = f.at(0, 0)
+    let next = if f.normal > 0 { f.normal } else { -f.normal }
+    let left = (0.5 * (lateral[i] + lateral[f.wrap(i.to_i64() + next)])).max(0.0)
+    let right = (-0.5 * (lateral[j] + lateral[f.wrap(j.to_i64() + next)])).max(0.0)
+    let inverse = 1.0 / depth.max(p.ratio * (entering + left + right))
+    let push = 0.0f32
+    if u > up && up > 0.0 {
+        push = (entering * inverse - 0.5 * (u + up)).max(0.0) * (u - up)
+    }
+    if u > 0.0 {
+        let a = f.sign * speed[f.at(0, -1)]
+        let b = f.sign * speed[f.at(0, 1)]
+        if a >= 0.0 && a < u { push += (left * inverse - (0.5 * (across[i] + across[f.wrap(i.to_i64() + next)])).max(0.0)).max(0.0) * (u - a) }
+        if b >= 0.0 && b < u { push += (right * inverse - (-0.5 * (across[j] + across[f.wrap(j.to_i64() + next)])).max(0.0)).max(0.0) * (u - b) }
+    }
+    push
+}
+
+priv const TIP: f32 = 1.45
+
+priv fn Shore.release(f: Shore, p: Step, s: State, bed: [f32], speed: [f32], flow: [f32], across: [f32], lateral: [f32],
+    current: f32, flux: f32) -> (f32, f32) {
+    let near = 0i64
+    for d in 1i64..5 {
+        if f.depth(s, bed, d, 0) <= p.dry {
+            near = d
+            break
+        }
+    }
+    if near == 0 { return (current, flux) }
+    let h = f.depth(s, bed, 0, 0)
+    let r = f.depth(s, bed, 1, 0)
+    let b = f.depth(s, bed, -1, 0)
+    let i = f.cell(0, 0)
+    let j = f.cell(1, 0)
+    let sill = bed[i].max(bed[j])
+    let up = f.sign * speed[f.at(-1, 0)]
+    let u = f.sign * speed[f.at(0, 0)]
+    let fall = -p.ratio * G * (bed[j] - bed[i])
+    let head = s.surface[i] - sill
+    if near == 1 && head <= p.dry && !(up > 0.0 && head + up * up / (2.0 * G) > 0.0) { return (0.0, 0.0) }
+    let fast = up.max(u)
+    let (normal, slope, share, cross) = f.direction(s, bed, across, fast)
+    let wave = 2.0 * f.wave(p, s, bed, -1, 0, normal)
+    let limit = f.invariant(p, s, bed, speed, normal, fast, cross, up + wave)
+    if p.drag > 0.0 && up > 0.0 {
+        let loss = TIP * G * p.drag * drag_factor((0.5 * (b + h)).max(p.dry))
+        let lost = up * loss / (1.0 + loss)
+        limit -= lost
+        if near == 1 { up -= lost }
+    }
+    let a = 0.0f32
+    let volume = 0.0f32
+    if near == 1 {
+        let fast = up * up > G * h
+        let depth = if fast { h } else { h.min(head.max(0.0)) }
+        if depth <= 0.0 { return (0.0, 0.0) }
+        limit = (if fast { limit + fall } else { up + wave * (depth / h).sqrt() }).max(0.0)
+        let (scale, start) = fit(depth, depth + b, slope)
+        let critical = limit * (1.0 / 3.0)
+        a = (limit - 2.0 * normal * (G * scale * section(start, slope)).sqrt()).max(critical)
+        if p.drag > 0.0 {
+            let mean = 0.5 * (b + h)
+            let inverse = inverse_root(mean)
+            let speed_limit = ((3.0 / 7.0) * mean * mean * mean * inverse * inverse / (p.drag * (h / (0.7 * mean)).min(1.0))).sqrt()
+            a = a.min(speed_limit)
+        }
+        let advance = (a * p.ratio).min(1.0)
+        volume = (share * scale * beyond(start + (advance / share).min(1.0), slope)).min(advance * h)
+        if a == critical { volume = volume.min(advance * a * a / G) }
+    } else {
+        let depth = 0.5 * (h + r)
+        let loss = if p.drag > 0.0 { p.friction * u.abs() * drag_factor(depth) } else { 0.0 }
+        let push = f.mixing(p, speed, flow, across, lateral, u, up, depth)
+        a = f.sign * current + p.ratio * push / (1.0 + loss)
+        if a == 0.0 && sill >= s.surface[i].max(s.surface[j]) - p.dry { return (current, flux) }
+        let old = f.wave(p, s, bed, 0, 0, normal)
+        if u > old {
+            let rise = (s.surface[j] - s.surface[i]) - (s.surface[j].max(sill) - s.surface[i].max(sill))
+            a -= p.ratio * G * rise / (1.0 + loss)
+            let bound = (u + 2.0 * old).max(limit) + fall - 2.0 * normal * (G * edge(b, h, r, p.dry)).sqrt()
+            a = a.min(bound / (1.0 + loss))
+        }
+        if near == 2 { a *= (1.0 + loss) / (1.0 + TIP * loss) }
+        if a <= 0.0 { return (current, flux) }
+        let advance = (a * p.ratio).min(1.0)
+        let travel = (advance / share).min(1.0)
+        if near == 2 {
+            let (scale, start) = fit(h + r, h + r + b, slope)
+            volume = (share * (scale * beyond(start + travel, slope) - r).max(0.0)).min(advance * h)
+        } else {
+            let l = b - h
+            let d = h - r
+            volume = advance * (h - (if l > 0.0 && d > 0.0 { (1.0 - travel) * l * d / (l + d) } else { 0.0 }))
+        }
+    }
+    (f.sign * a, f.sign * volume / p.ratio)
+}
+
+@inline(never)
+fn Step.wet_front(p: Step, g: Grid, s: State, bed: [f32], start: u64, north: bool, mask: u32, velocity: simd<f32, 4>, discharge: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let velocities = std.simd.f32x4.to_array(velocity)
+    let flows = std.simd.f32x4.to_array(discharge)
+    let stride = (g.width + 8).to_i64()
+    let size = s.surface.len().to_i64()
+    let normal = if north { stride } else { 1i64 }
+    let tangent = if north { 1i64 } else { stride }
+    let marked = mask
+    while marked != 0 {
+        let lane = marked.trailing_zeros().to_u64()
+        marked &= marked - 1
+        let i = start + lane
+        let j = ((i.to_i64() + normal) % size).to_u64()
+        let u = if north { s.v[i] } else { s.u[i] }
+        let l = s.surface[i] - bed[i] > p.dry
+        let r = s.surface[j] - bed[j] > p.dry
+        if !l && !r || l && r && u == 0.0 { continue }
+        let positive = l && (!r || u > 0.0)
+        let f = Shore { start: i.to_i64(), normal: if positive { normal } else { -normal }, tangent,
+            row: stride, size, sign: if positive { 1.0 } else { -1.0 } }
+        let (a, q) = if north {
+            f.release(p, s, bed, s.v, s.qy, s.u, s.qx, velocities[lane], flows[lane])
+        } else {
+            f.release(p, s, bed, s.u, s.qx, s.v, s.qy, velocities[lane], flows[lane])
+        }
+        velocities[lane] = a
+        flows[lane] = q
+    }
+    (std.simd.f32x4.from_array(velocities), std.simd.f32x4.from_array(flows))
+}

@@ -1,0 +1,322 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+priv struct Row {
+    priv y: u64
+    priv first: u64
+    priv count: u64
+    priv area: f32
+    priv start: f32
+    priv height: (f32, f32, f32)
+    priv push: (f32, f32)
+    priv blow: (f32, f32)
+}
+
+@derive(Copy)
+priv struct Push {
+    priv cell: f32
+    priv dry: f32
+    priv reach: f32
+    priv entry: f32
+    priv weight: f32
+    priv pressure: f32
+    priv share: f32
+}
+
+@derive(Copy)
+priv struct Stretch {
+    priv first: u64
+    priv end: u64
+    priv area: f32
+}
+
+priv struct Footprint {
+    priv rows: Vec<Row> = []
+    priv weight: f64 = 0.0
+    priv pressure: f64 = 0.0
+    priv force: f64 = 0.0
+    priv joined: bool = false
+}
+
+@inline(always)
+priv fn total(v: simd<f32, 4>) -> f64 {
+    let a = std.simd.f32x4.to_array(v)
+    a[0].to_f64() + a[1].to_f64() + a[2].to_f64() + a[3].to_f64()
+}
+
+priv fn Row.sums(w: Row, cell: f64, slam: f64) -> (f64, f64) {
+    let n = w.count.to_f64()
+    let c = w.start.to_f64() + (n - 1.0) * 0.5 * cell
+    let (h0, h1, h2) = (w.height.0.to_f64(), w.height.1.to_f64(), w.height.2.to_f64())
+    let a = h0 + c * (h1 - c * h2)
+    let b = (h1 - 2.0 * h2 * c) * cell
+    let e = h2 * cell * cell
+    let climb = w.push.1.to_f64() + w.blow.1.to_f64() * slam
+    let d = w.push.0.to_f64() + w.blow.0.to_f64() * slam + climb * c
+    let f = climb * cell
+    let second = n * (n * n - 1.0) / 12.0
+    let fourth = second * (3.0 * n * n - 7.0) / 20.0
+    (a * a * n + (b * b - 2.0 * a * e) * second + e * e * fourth, a * d * n + (b * f - e * d) * second)
+}
+
+priv fn Patch.stretch(p: Patch, east: bool, y: u64, x: u64, end: u64) -> Stretch {
+    let c = p.cells
+    let area = p.ring.cell * p.ring.cell
+    let s = Stretch { first: x, end, area }
+    let across = if east { 1u64 } else { 0u64 }
+    for h in p.holes {
+        if y + 1 - across < h.y || y >= h.y + h.height { continue }
+        if x + across >= h.x && x < h.x + h.width { return Stretch { first: h.x + h.width, end: h.x + h.width, area } }
+        if x < h.x { s.end = std.num.min(s.end, h.x - across) }
+    }
+    if !east {
+        if c.y > 0 && (y + 1 == c.y || y + 1 == c.y + c.height) { s.area *= 1.5 }
+        return s
+    }
+    if y < p.ring.grid.wall_rows {
+        let wall = p.ring.grid.wall
+        if x + 1 == wall { return Stretch { first: wall, end: wall, area } }
+        if x < wall { s.end = std.num.min(s.end, wall - 1) }
+    }
+    if c.x > 0 {
+        for seam in [c.x - 1, c.x + c.width - 1] {
+            if x == seam {
+                s.area *= 1.5
+                s.end = std.num.min(s.end, seam + 1)
+            } else if x < seam { s.end = std.num.min(s.end, seam) }
+        }
+    }
+    s
+}
+
+priv fn Footprint.collect(mut f: Footprint, w: aion.core.Wake, p: Patch, low_x: f64, low_z: f64, east: bool) {
+    let c = p.cells
+    let d = p.ring.cell.to_f64()
+    let xx = w.xx + 2.25 * d * d
+    let zz = w.zz + 2.25 * d * d
+    let inverse = 1.0 / (xx * zz - w.xz * w.xz)
+    let radius_x = xx.sqrt() / d
+    let radius_z = zz.sqrt() / d
+    let origin_x = c.x.to_f64() + (w.x - low_x) / d - (if east { 1.0 } else { 0.5 })
+    let origin_z = c.y.to_f64() + (w.z - low_z) / d - (if east { 0.5 } else { 1.0 })
+    let left = if east && c.x > 0 { c.x - 1 } else { c.x }
+    let bottom = if !east && c.y > 0 { c.y - 1 } else { c.y }
+    let x0 = (origin_x - radius_x).ceil().max(left.to_f64()).to_u64()
+    let y0 = (origin_z - radius_z).ceil().max(bottom.to_f64()).to_u64()
+    let x1 = (origin_x + radius_x + 1.0).clamp(0.0, (c.x + c.width).to_f64()).to_u64()
+    let y1 = (origin_z + radius_z + 1.0).clamp(0.0, (c.y + c.height).to_f64()).to_u64()
+    if x1 <= x0 || y1 <= y0 { return }
+    for h in p.holes {
+        if x0 >= h.x && x1 <= h.x + h.width && y0 >= h.y && y1 <= h.y + h.height { return }
+        if x1 >= h.x && x0 <= h.x + h.width && y1 >= h.y && y0 <= h.y + h.height { f.joined = true }
+    }
+    if c.x > 0 && (x0 < c.x + 2 || x1 + 2 > c.x + c.width) ||
+        c.y > 0 && (y0 < c.y + 2 || y1 + 2 > c.y + c.height) { f.joined = true }
+    let along = zz * inverse
+    let turned = w.xz * inverse
+    let across = xx * inverse
+    let (a, b) = if east { (w.stress_xx, w.stress_xz) } else { (w.stress_xz, w.stress_zz) }
+    let incline = 4.0 * (across * b - turned * a)
+    let push = (4.0 * (along * a - turned * b)).to_f32()
+    let lean = w.xz / (zz * d)
+    let chord = 1.0 / (along * d * d)
+    let narrowing = 1.0 / zz
+    let slam = w.entry * w.reach(d).to_f64()
+    f.force = f.force.max((w.stress_xx + w.stress_zz + slam) / xx.min(zz).sqrt())
+    for y in y0..y1 {
+        let z = (y.to_f64() - origin_z) * d
+        let side = ((1.0 - z * z * narrowing).max(0.0) * chord).sqrt()
+        let middle = origin_x + lean * z
+        let x = (middle - side).ceil().max(x0.to_f64()).to_u64()
+        let end = (middle + side + 1.0).clamp(0.0, x1.to_f64()).to_u64()
+        while x < end {
+            let s = p.stretch(east, y, x, end)
+            x = s.end
+            if s.first == s.end { continue }
+            let row = Row {
+                y, first: s.first, count: s.end - s.first, area: s.area
+                start: ((s.first.to_f64() - origin_x) * d).to_f32()
+                height: ((1.0 - across * z * z).to_f32(), (2.0 * turned * z).to_f32(), along.to_f32())
+                push: ((incline * z).to_f32(), push)
+                blow: if east { ((-4.0 * turned * z).to_f32(), (4.0 * along).to_f32()) } else { ((4.0 * across * z).to_f32(), (-4.0 * turned).to_f32()) }
+            }
+            let (weight, pressure) = row.sums(d, slam)
+            f.weight += weight * s.area.to_f64()
+            f.pressure += pressure * s.area.to_f64()
+            f.rows.push(row)
+        }
+    }
+}
+
+@inline(never)
+priv fn Row.deposit(w: Row, r: Push, i: u64, j: u64, surface: [f32], bed: [f32], mut flow: [f32], mut speed: [f32],
+    mut carry: simd<f32, 4>) -> (f64, f64, f64) {
+    let n = (w.count + 3) / 4 * 4
+    let (high, low) = (surface[i..i + n], bed[i..i + n])
+    let (beside, sill) = (surface[j..j + n], bed[j..j + n])
+    let zero = wide(0.0)
+    let (weight, pressure, spent, missed) = (zero, zero, zero, zero)
+    let left = carry * (1.0 / w.area)
+    let dx = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]) * r.cell + w.start
+    let limit = wide(w.start + (w.count.to_f32() - 0.5) * r.cell)
+    let step = wide(4.0 * r.cell)
+    for lane in 0..n / 4 {
+        let k = lane * 4
+        let h = four(high, k) - four(low, k)
+        let next = four(beside, k) - four(sill, k)
+        let least = h.min(next)
+        let open = (least > wide(r.dry)) & (dx < limit)
+        let s = (wide(w.height.0) + dx * (wide(w.height.1) - dx * w.height.2)).max(zero)
+        let push = wide(w.push.0) + dx * w.push.1
+        if r.entry != 0.0 { push += (wide(w.blow.0) + dx * w.blow.1) * least.min(wide(r.reach)) * r.entry }
+        dx += step
+        let a = std.simd.f32x4.select(open, s * s, zero)
+        let b = std.simd.f32x4.select(open, s * push, zero)
+        weight += a
+        pressure += b
+        let before = four(flow, k)
+        let prior = four(speed, k)
+        let delta = a * r.weight + b * r.pressure + std.simd.f32x4.select(open, left, zero)
+        let after = before + delta
+        let gain = after - before
+        missed += delta - gain + std.simd.f32x4.select(open, zero, left)
+        left = zero
+        let depth = (h + next) * 0.5
+        let rise = std.simd.f32x4.select(open, gain / depth, zero)
+        spent += (before * rise + gain * (prior + rise)).max(zero) * (depth * r.share).max(wide(1.0))
+        put(mut flow, k, after)
+        put(mut speed, k, prior + rise)
+    }
+    carry = missed * w.area
+    (total(weight), total(pressure), total(spent))
+}
+
+priv fn Patch.deposit(mut p: Patch, rows: [Row], r: Push, east: bool, mut carry: simd<f32, 4>, mut changed: [bool]) -> (f64, f64, f64) {
+    let sum = (0.0f64, 0.0f64, 0.0f64)
+    let g = p.ring.grid
+    for row in rows {
+        changed[row.y] = true
+        let i = g.row(row.y) + row.first
+        let j = if east { i + 1 } else { g.row(row.y + 1) + row.first }
+        let n = (row.count + 3) / 4 * 4
+        let (a, b, c) = if east {
+            row.deposit(r, i, j, p.ring.now.surface, p.ring.bed, mut p.ring.now.qx[i..i + n], mut p.ring.now.u[i..i + n], mut carry)
+        } else {
+            row.deposit(r, i, j, p.ring.now.surface, p.ring.bed, mut p.ring.now.qy[i..i + n], mut p.ring.now.v[i..i + n], mut carry)
+        }
+        let area = row.area.to_f64()
+        sum = (sum.0 + a * area, sum.1 + b * area, sum.2 + c * area)
+    }
+    sum
+}
+
+priv struct Receiver {
+    priv left: f64
+    priv bottom: f64
+    priv changed: Vec<bool>
+    priv end: u64 = 0
+}
+
+fn Rings.take_wakes(mut s: Rings) -> Vec<aion.core.Wake> { std.mem.take(mut s.pending) }
+
+fn Rings.submit(mut s: Rings, move wakes: Vec<aion.core.Wake>, hz: aion.core.Hertz, at: [f32; 3], contacts: bool = false) {
+    s.contacts = contacts
+    s.impacts.clear()
+    if !wakes.is_empty() && s.steps(hz) > 0 {
+        s.receive(wakes, at[0].to_f64(), at[2].to_f64())
+        wakes.clear()
+    }
+    s.pending = move wakes
+}
+
+fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
+    let patches: Vec<Receiver> = []
+    let work = 0.0f64
+    for i in 0..s.levels.len() {
+        for j in 0..s.levels[i].len() {
+            let (left, bottom) = s.corner(i, j, x, z)
+            patches.push(Receiver { left, bottom, changed: Vec.filled(s.levels[i][j].ring.grid.height, false) })
+        }
+    }
+    let density = aion.core.shaders.water.DENSITY.to_f64()
+    let f = Footprint {}
+    for wake in wakes {
+        let cell = s.levels[0][0].ring.cell.to_f64()
+        for east in [true, false] {
+            if !wake.pushes() { break }
+            f.rows.clear()
+            f.weight = 0.0
+            f.pressure = 0.0
+            f.force = 0.0
+            let part = 0u64
+            for level in s.levels {
+                for p in level {
+                    f.collect(wake, p, patches[part].left, patches[part].bottom, east)
+                    patches[part].end = f.rows.len()
+                    part += 1
+                }
+            }
+            let impulse = (if east { wake.impulse.0 } else { wake.impulse.2 }) / density
+            let (weight, pressure) = (0.0f64, 0.0f64)
+            let carry = wide(0.0)
+            while f.weight > 0.0 {
+                let strength = 1.0 / (f.weight * density)
+                let share = (impulse - f.pressure * strength) / f.weight
+                let found = (0.0f64, 0.0f64)
+                let first = 0u64
+                part = 0
+                for level in mut s.levels {
+                    for p in mut level {
+                        let end = patches[part].end
+                        if end > first {
+                            if s.tick % p.period != 0 { p.fast = true }
+                            let d = p.ring.cell
+                            let push = Push {
+                                cell: d, dry: d * 1.0e-5, reach: wake.reach(d.to_f64()), entry: wake.entry.to_f32()
+                                weight: (share - weight).to_f32(), pressure: (strength - pressure).to_f32(), share: 1.0 / p.column()
+                            }
+                            let (a, b, c) = p.deposit(f.rows[first..end], push, east, mut carry, mut patches[part].changed)
+                            if a > 0.0 { cell = cell.min(d.to_f64()) }
+                            found = (found.0 + a, found.1 + b)
+                            work += c / G.to_f64()
+                        }
+                        first = end
+                        part += 1
+                    }
+                }
+                if (found.0 - f.weight).abs() <= 1.0e-6 * f.weight && (found.1 - f.pressure).abs() <= 1.0e-6 * f.weight * f.force { break }
+                weight = share
+                pressure = strength
+                f.weight = found.0
+                f.pressure = found.1
+            }
+        }
+        if wake.entry != 0.0 && wake.area > 0.0 && wake.area < std.f64.PI * cell * cell {
+            s.impacts.push(aion.core.Impact {
+                at: [wake.x.to_f32(), wake.z.to_f32()]
+                radius: (wake.area / std.f64.PI).sqrt().to_f32()
+                impulse: wake.entry.to_f32()
+            })
+        }
+    }
+    let changed = false
+    let part = 0u64
+    for level in mut s.levels {
+        for p in mut level {
+            let rows = patches[part].changed.view_of()
+            for y in 0..rows.len {
+                if rows[y] {
+                    p.ring.wake(y)
+                    changed = true
+                }
+            }
+            part += 1
+        }
+    }
+    if changed {
+        s.add_energy(work)
+        s.active = true
+        s.refresh_edges = s.refresh_edges || f.joined
+        s.stage = std.num.min(s.stage, 2)
+    }
+}

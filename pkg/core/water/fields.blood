@@ -1,0 +1,124 @@
+namespace aion.core
+
+@deriver(aion.core.engine.water_plan)
+pub trait WaterState {
+    fn swap(mut state: Self, mut afloat: Afloat);
+    fn brief(state: Self, mut out: buf<u8>);
+    fn waters() -> Waters<Self> {
+        Waters { swap: { mut state, mut afloat => WaterState.swap(mut state, mut afloat) }, brief: { state, mut out => WaterState.brief(state, mut out) } }
+    }
+}
+
+pub struct Waters<S> {
+    priv swap: fn(mut S, mut Afloat) -> ()
+    priv brief: fn(S, mut buf<u8>) -> ()
+}
+
+pub struct Afloat {
+    priv waters: Vec<Water> = []
+    priv bodies: Vec<Body> = []
+    priv next: u64 = 0
+}
+
+fn Afloat.new() -> Afloat { Afloat {} }
+
+fn Afloat.rewind(mut a: Afloat) { a.next = 0 }
+
+fn Afloat.swap_water(mut a: Afloat, mut water: Water) {
+    if a.next == a.waters.len() { a.waters.push(water.hollow()) }
+    std.mem.swap(mut water, mut a.waters[a.next])
+    a.next += 1
+}
+
+fn Afloat.swap_bodies(mut a: Afloat, mut bodies: Vec<Body>) { std.mem.swap(mut bodies, mut a.bodies) }
+
+fn Afloat.prepare(mut a: Afloat, beds: [Bed]) fails { Halt } {
+    for water in mut a.waters { water.prepare(beds, false)? }
+}
+
+fn Afloat.run(mut a: Afloat, hz: Hertz, beds: [Bed], advance: (mut Water, Hertz) -> ()) fails { Halt } {
+    for water in mut a.waters { water.prepare(beds, true)? }
+    if a.waters.len() == 1 { return a.waters[0].turn(hz, mut a.bodies[..], advance)? }
+    let order = a.order()
+    float_among(mut a.waters[..], order, hz, mut a.bodies[..])?
+    for i in order {
+        advance(mut a.waters[i], hz)
+        a.waters[i].strikes(mut a.bodies[..])?
+    }
+}
+
+fn Water.hollow(w: Water) -> Water { Water { bed: .None, shape: .Horizon, options: WaterOptions {}, identity: w.identity } }
+
+fn Water.layout(w: Water) -> aion.core.engine.water.Rings {
+    let centre = [0.0f64; 2]
+    let extent = 0.0f32
+    match w.shape {
+        .Horizon => extent = if w.span == 0 { 512.0 } else { (w.span.to_f32() + 2.0 * w.options.at[0].abs().max(w.options.at[2].abs())).max(512.0) }
+        .Rect(size) => extent = size[0].max(size[1])
+        .Outline(points) => {
+            for k in 0u64..2 {
+                let low = points[0][k]
+                let high = low
+                for p in points {
+                    low = low.min(p[k])
+                    high = high.max(p[k])
+                }
+                centre[k] = (low.to_f64() + high.to_f64()) * 0.5
+                extent = extent.max(high - low)
+            }
+        }
+        .Path { .. } => {}
+    }
+    let count = if extent > 256.0 { 3u64 } else if extent > 128.0 { 2u64 } else { 1u64 }
+    let side = if extent <= 64.0 { 128u64 } else { 256u64 }
+    let spacing = if count == 3 { 2.0f32 } else { count.to_f32() * 0.5 }
+    while spacing * side.to_f32() < extent { spacing *= 2.0 }
+    while spacing > 0.125 && spacing * side.to_f32() * 0.5 >= extent && spacing * 8.0 >= w.options.depth { spacing *= 0.5 }
+    let rings = aion.core.engine.water.Rings.new(side, side, count, w.options.depth, w.options.at[1], centre, spacing)
+    for i in 1..count { rings.refine(i - 1, 0, side / 4, side / 4, side, side, w.options.depth) }
+    rings
+}
+
+fn Water.prepare(mut w: Water, beds: [Bed], start: bool) fails { Halt } {
+    if w.bound { return }
+    let river = w.shape is .Path { .. }
+    let initial = w.live.is_empty()
+    if initial && start && !river { w.live.push(w.layout()) }
+    if w.bed is .Some(expected) {
+        let found = for bed in beds {
+            if bed.identity() != expected || w.span != bed.meters { continue }
+            if !w.live.is_empty() { w.live[0].place(w.options.at, bed, w.shape, initial) }
+            break true
+        } else { false }
+        if !found { fail Halt { reason: "The game has no matching bed for the water in this scene" } }
+    }
+    if river { w.bound = true; return }
+    if w.live.is_empty() { return }
+    let rate = if w.shape is .Horizon { w.live[0].frequency() } else { w.live[0].enclose(w.shape, initial) }
+    if initial { w.live[0].start_at(rate) }
+    else if w.live[0].rate != rate { fail Halt { reason: "The saved water step does not match the bed" } }
+    if !initial && (!w.bed.is_none() || !(w.shape is .Horizon)) { w.live[0].rebind() }
+    if !w.bed.is_none() || !(w.shape is .Horizon) {
+        w.live[0].fit()
+    }
+    w.bound = true
+}
+
+pub fn Water.animate(mut w: Water, hz: Hertz, mut bodies: [Body], beds: [Bed]) fails { Halt } {
+    w.prepare(beds, true)?
+    w.turn(hz, mut bodies, aion.core.engine.serial_water)?
+}
+
+@inline
+priv fn Water.turn(mut w: Water, hz: Hertz, mut bodies: [Body], advance: (mut Water, Hertz) -> ()) fails { Halt } {
+    w.step(hz, mut bodies)?
+    advance(mut w, hz)
+    w.strikes(mut bodies)?
+}
+
+fn Water.propagate(mut w: Water, hz: Hertz, run: (mut [Vec<aion.core.engine.water.Patch>], aion.core.engine.water.Interval) -> ()) {
+    if w.live.is_empty() { return }
+    if w.options.wind != [0.0; 2] { w.live[0].drive(w.options, w.shape, hz) }
+    if !w.live[0].active { return }
+    w.live[0].advance_at(hz, run)
+}

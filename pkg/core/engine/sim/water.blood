@@ -1,0 +1,148 @@
+namespace aion.core.engine
+
+priv const WATER: str = "aion.core.Water"
+priv const BODY: str = "aion.core.Body"
+
+pub fn propagate(mut w: aion.core.Water, hz: aion.core.Hertz, run: (mut [Vec<aion.core.engine.water.Patch>], aion.core.engine.water.Interval) -> ()) {
+    w.propagate(hz, run)
+}
+
+pub fn serial<G: aion.core.Game<S, C, E>, S, C, E>(mut w: aion.core.Water, hz: aion.core.Hertz) {
+    if aion.core.Game.waters<G>().is_some() { serial_water(mut w, hz) }
+}
+
+pub fn serial_water(mut w: aion.core.Water, hz: aion.core.Hertz) {
+    w.propagate(hz, aion.core.engine.water.sequential)
+}
+
+@inline
+priv fn afloat<G: aion.core.Game<S, C, E>, S, C, E>(g: G, mut state: S, go: (mut aion.core.Afloat, [aion.core.Bed]) -> Result<(), aion.core.Halt>) fails { aion.core.Halt } {
+    let .Some(waters) = aion.core.Game.waters<G>() else { return }
+    let swap = waters.swap
+    let a = aion.core.Afloat.new()
+    let empty: [aion.core.Bed; 0] = []
+    let beds: [aion.core.Bed] = match aion.core.Game.beds(g) { .Some(found) => found, .None => empty[..] }
+    swap(mut state, mut a)
+    let done = go(mut a, beds)
+    a.rewind()
+    swap(mut state, mut a)
+    if done is .Err(fault) { fail fault.clone() }
+}
+
+@inline
+pub fn check_water<G: aion.core.Game<S, C, E>, S, C, E>(g: G, mut state: S) fails { aion.core.Halt } {
+    afloat(g, mut state) { mut a, beds => try a.prepare(beds) }?
+}
+
+@inline
+pub fn after_rules<G: aion.core.Game<S, C, E>, S, C, E>(g: G, mut state: S, advance: (mut aion.core.Water, aion.core.Hertz) -> ()) fails { aion.core.Halt } {
+    let hz = aion.core.Game.hz(g)
+    afloat(g, mut state) { mut a, beds => try a.run(hz, beds, advance) }?
+}
+
+@inline
+pub fn measure<G: aion.core.Game<S, C, E>, S, C, E>(state: S, mut brief: buf<u8>) {
+    let .Some(waters) = aion.core.Game.waters<G>() else { return }
+    let write = waters.brief
+    brief.clear()
+    write(state, mut brief)
+}
+
+@derive(Copy, Eq)
+priv enum Held { Other, Water, Waters, Bodies }
+
+priv fn is_named(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> bool {
+    std.meta.ty_node(s, ty) is .Named { def, .. } && std.meta.def_info(s, def).path == path
+}
+
+priv fn held(s: std.meta.Schema, ty: std.meta.Ty) -> Held {
+    if is_named(s, ty, WATER) { return .Water }
+    if std.meta.ty_node(s, ty) is .Named { def, args } && std.meta.def_info(s, def).path == "std.Vec" {
+        if is_named(s, args[0], WATER) { return .Waters }
+        if is_named(s, args[0], BODY) { return .Bodies }
+    }
+    .Other
+}
+
+priv fn reaches(s: std.meta.Schema, ty: std.meta.Ty, wanted: str, mut seen: Set<str>) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Array { elem, .. } | .Buf(elem) => reaches(s, elem, wanted, mut seen)
+        .Tuple(items) => items.any({ item => reaches(s, item, wanted, mut seen) })
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == wanted { return true }
+            if args.any({ arg => reaches(s, arg, wanted, mut seen) }) { return true }
+            if !seen.insert(info.path.clone()) { return false }
+            match info.shape {
+                .Struct { fields, .. } => fields.any({ f => reaches(s, f.ty, wanted, mut seen) })
+                .Enum { variants, .. } => variants.any({ v => v.fields.any({ f => reaches(s, f.ty, wanted, mut seen) }) })
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+@budget(max_steps: 8000000)
+pub fn water_plan(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "derive WaterState on the game state struct" }
+    }
+    let roles = [held(s, field.ty) for field in fields]
+    if !roles.any({ role => role == .Water || role == .Waters }) {
+        return .Refuse { field: "", reason: "WaterState moves the water in a field of type `aion.core.Water` or `Vec<aion.core.Water>`, and this state has neither" }
+    }
+    let floating: Option<u64> = .None
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if roles[i] == .Bodies {
+            if floating.is_some() { return .Refuse { field: field.name.clone(), reason: "Water moves the bodies of one list. Keep them all in one `Vec<aion.core.Body>`" } }
+            floating = .Some(i)
+        }
+        if roles[i] != .Other { continue }
+        let waters: Set<str> = Set.new()
+        if reaches(s, field.ty, WATER, mut waters) { return .Refuse { field: field.name.clone(), reason: "Water moves as a field of the game state itself, a `aion.core.Water` or a `Vec` of them" } }
+        let bodies: Set<str> = Set.new()
+        if reaches(s, field.ty, BODY, mut bodies) { return .Refuse { field: field.name.clone(), reason: "Water moves the bodies in a `Vec<aion.core.Body>` of the game state itself" } }
+    }
+    let b = std.meta.builder(s)
+    let swaps: Vec<std.meta.Expr> = []
+    let briefs: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let state = std.meta.param(mut b, 0)
+        let to = std.meta.param(mut b, 1)
+        let item = std.meta.field_expr(mut b, state, fields[i].name)
+        briefs.push(match roles[i] {
+            .Water => quote { aion.core.engine.brief_water($item, mut $to) }
+            .Waters => quote { aion.core.engine.brief_waters($item, mut $to) }
+            _ => quote { aion.core.engine.brief_field($item, mut $to) }
+        })
+        if roles[i] == .Other { continue }
+        let whole = std.meta.param(mut b, 0)
+        let afloat = std.meta.param(mut b, 1)
+        let moved = std.meta.field_expr(mut b, whole, fields[i].name)
+        swaps.push(match roles[i] {
+            .Water => quote { aion.core.engine.swap_water(mut $moved, mut $afloat) }
+            .Waters => quote { aion.core.engine.swap_waters(mut $moved, mut $afloat) }
+            _ => quote { aion.core.engine.swap_bodies(mut $moved, mut $afloat) }
+        })
+    }
+    let swap = std.meta.block_stmts(mut b, swaps)
+    let brief = std.meta.block_stmts(mut b, briefs)
+    std.meta.emit(b, [std.meta.ImplFn { name: "swap", overflow: .Default, body: swap }, std.meta.ImplFn { name: "brief", overflow: .Default, body: brief }])
+}
+
+priv fn brief_field<T: bind.Pack>(field: T, mut out: buf<u8>) { field.pack(mut out) }
+
+priv fn brief_water(w: aion.core.Water, mut out: buf<u8>) { w.brief(mut out) }
+
+priv fn brief_waters(all: Vec<aion.core.Water>, mut out: buf<u8>) {
+    all.len().pack(mut out)
+    for w in all { w.brief(mut out) }
+}
+
+priv fn swap_water(mut water: aion.core.Water, mut a: aion.core.Afloat) { a.swap_water(mut water) }
+
+priv fn swap_waters(mut all: Vec<aion.core.Water>, mut a: aion.core.Afloat) { for water in mut all { a.swap_water(mut water) } }
+
+priv fn swap_bodies(mut bodies: Vec<aion.core.Body>, mut a: aion.core.Afloat) { a.swap_bodies(mut bodies) }

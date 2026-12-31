@@ -1,0 +1,173 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+priv struct Cell {
+    priv nw: u64
+    priv sw: u64
+    priv u: f64
+    priv v: f64
+}
+
+priv fn Grid.at(g: Grid, x: f64, z: f64) -> Cell {
+    let i = std.num.min(x.to_u64(), g.width - 2)
+    let j = std.num.min(z.to_u64(), std.num.max(g.height, 2u64) - 2)
+    Cell { nw: g.row(j) + i, sw: g.row(j + 1) + i, u: (x - i.to_f64()).clamp(0.0, 1.0), v: (z - j.to_f64()).clamp(0.0, 1.0) }
+}
+
+priv fn Cell.value(c: Cell, field: [f32]) -> f64 {
+    let north = (1.0 - c.u) * field[c.nw].to_f64() + c.u * field[c.nw + 1].to_f64()
+    let south = (1.0 - c.u) * field[c.sw].to_f64() + c.u * field[c.sw + 1].to_f64()
+    (1.0 - c.v) * north + c.v * south
+}
+
+fn Grid.point(
+    g: Grid, spacing: f32, surface: [f32], east: [f32], north: [f32], bed: [f32],
+    x: f64, z: f64, base: aion.core.Surface, prior: History = History {}, blend: f32 = 1.0,
+) -> (aion.core.Surface, bool) {
+    let cell = spacing.to_f64()
+    let u = x / cell + (g.width - 1).to_f64() * 0.5
+    let v = z / cell + (g.height - 1).to_f64() * 0.5
+    if u < -0.5 || v < -0.5 || u > g.width.to_f64() - 0.5 || v > g.height.to_f64() - 0.5 { return (base, base.edge >= 0.0) }
+    let c = g.at(u, v)
+    let h = 0.0f64
+    let slope_x = 0.0f64
+    let slope_z = 0.0f64
+    let total = 0.0f64
+    let weight_x = 0.0f64
+    let weight_z = 0.0f64
+    for i in 0..4 {
+        let j = [c.nw, c.nw + 1, c.sw, c.sw + 1][i]
+        let height = between(prior.surface, surface, j, blend)
+        if height <= bed[j] { continue }
+        let y = height.to_f64()
+        let a = if i % 2 == 0 { 1.0 - c.u } else { c.u }
+        let b = if i < 2 { 1.0 - c.v } else { c.v }
+        let dx = if i % 2 == 0 { -b } else { b }
+        let dz = if i < 2 { -a } else { a }
+        total += a * b
+        h += a * b * y
+        slope_x += dx * y
+        slope_z += dz * y
+        weight_x += dx
+        weight_z += dz
+    }
+    if total == 0.0 { return (base, false) }
+    h /= total
+    let dx = (slope_x - h * weight_x) / (cell * total)
+    let dz = (slope_z - h * weight_z) / (cell * total)
+    let ex = g.at(u - 0.5, v)
+    let ez = g.at(u, v - 0.5)
+    let vx = ex.value(east)
+    let vz = ez.value(north)
+    if blend != 1.0 {
+        vx = (1.0 - blend.to_f64()) * ex.value(prior.east) + blend.to_f64() * vx
+        vz = (1.0 - blend.to_f64()) * ez.value(prior.north) + blend.to_f64() * vz
+    }
+    let floor = c.value(bed)
+    (aion.core.Surface { edge: base.edge, y: h, dx, dz, vx, vz, floor }, base.edge >= 0.0 && h > floor)
+}
+
+@derive(Copy)
+priv struct Spot {
+    priv level: u64
+    priv patch: u64
+    priv x: f64
+    priv z: f64
+}
+
+priv fn Rings.spot(s: Rings, x: f64, z: f64) -> Option<Spot> {
+    let level = s.levels.len()
+    while level > 0 {
+        level -= 1
+        for i in 0..s.levels[level].len() {
+            let (left, bottom) = s.corner(level, i, 0.0, 0.0)
+            let p: view Patch = s.levels[level][i]
+            let width = p.cells.width.to_f64() * p.ring.cell.to_f64()
+            let height = p.cells.height.to_f64() * p.ring.cell.to_f64()
+            if x < left || z < bottom || x >= left + width || z >= bottom + height { continue }
+            return .Some(Spot { level, patch: i, x: x - left - width * 0.5, z: z - bottom - height * 0.5 })
+        }
+    }
+    .None
+}
+
+fn Rings.point(s: Rings, x: f64, z: f64, base: aion.core.Surface) -> (aion.core.Surface, bool) {
+    if s.spot(x, z) is .Some(at) {
+        let p: view Patch = s.levels[at.level][at.patch]
+        let r: view Ring = p.ring
+        return r.grid.point(r.cell, r.now.surface, r.now.u, r.now.v, r.bed, at.x, at.z, base, p.prior, s.blend())
+    }
+    (base, base.edge >= 0.0)
+}
+
+fn Rings.slope(s: Rings, x: f64, z: f64, span: aion.core.Extent) -> (f64, f64) {
+    if s.spot(x, z) is .Some(at) {
+        let level = at.level
+        let patch = at.patch
+        while true {
+            let p: view Patch = s.levels[level][patch]
+            let (left, bottom) = s.corner(level, patch, 0.0, 0.0)
+            if level == 0 || p.covers(x - left, z - bottom, span) { return p.slope(x - left, z - bottom, span, s.blend()) }
+            patch = p.parent
+            level -= 1
+        }
+    }
+    (0.0, 0.0)
+}
+
+priv fn Patch.covers(p: Patch, x: f64, z: f64, span: aion.core.Extent) -> bool {
+    let d = p.ring.cell.to_f64()
+    let (reach, rise) = (span.xx.sqrt() + 1.5 * d, span.zz.sqrt() + 1.5 * d)
+    x >= reach && z >= rise && x + reach <= p.cells.width.to_f64() * d && z + rise <= p.cells.height.to_f64() * d
+}
+
+priv fn Patch.slope(p: Patch, x: f64, z: f64, span: aion.core.Extent, blend: f32) -> (f64, f64) {
+    let r: view Ring = p.ring
+    let c = p.cells
+    let d = r.cell.to_f64()
+    let wide = span.widen(2.25 * d * d)
+    let inverse = 1.0 / (wide.xx * wide.zz - wide.xz * wide.xz)
+    let u = x / d + c.x.to_f64() - 0.5
+    let v = z / d + c.y.to_f64() - 0.5
+    let across = wide.xx.sqrt() / d
+    let along = wide.zz.sqrt() / d
+    let skip = (across * 0.25).ceil().to_u64()
+    let leap = (along * 0.25).ceil().to_u64()
+    let west = (u - across).ceil().max(c.x.to_f64()).to_u64()
+    let east = (u + across + 1.0).min((c.x + c.width).to_f64()).to_u64()
+    let j = (v - along).ceil().max(c.y.to_f64()).to_u64()
+    let north = (v + along + 1.0).min((c.y + c.height).to_f64()).to_u64()
+    let (n, sx, sz, sxx, sxz, szz, sy, sxy, szy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    while j < north {
+        let row = r.grid.row(j)
+        let dz = (j.to_f64() - v) * d
+        let i = west
+        while i < east {
+            let k = row + i
+            let dx = (i.to_f64() - u) * d
+            i += skip
+            let w = 1.0 - (wide.zz * dx * dx - 2.0 * wide.xz * dx * dz + wide.xx * dz * dz) * inverse
+            if w <= 0.0 { continue }
+            let height = between(p.prior.surface, r.now.surface, k, blend)
+            if height <= r.bed[k] { continue }
+            let y = height.to_f64() - r.summary.level.to_f64()
+            n += w
+            sx += w * dx
+            sz += w * dz
+            sxx += w * dx * dx
+            sxz += w * dx * dz
+            szz += w * dz * dz
+            sy += w * y
+            sxy += w * dx * y
+            szy += w * dz * y
+        }
+        j += leap
+    }
+    if n == 0.0 { return (0.0, 0.0) }
+    let (mx, mz, my) = (sx / n, sz / n, sy / n)
+    let (xx, xz, zz) = (sxx - sx * mx, sxz - sx * mz, szz - sz * mz)
+    let (a, b) = (sxy - sx * my, szy - sz * my)
+    let det = xx * zz - xz * xz
+    if det <= 1.0e-6 * (xx + zz) * (xx + zz) { return (0.0, 0.0) }
+    ((zz * a - xz * b) / det, (xx * b - xz * a) / det)
+}
