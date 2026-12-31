@@ -1,64 +1,44 @@
 namespace aion.core.engine.water
 
-priv fn distance_upwind(shape: aion.core.WaterShape, x: f64, z: f64) -> f64 {
-    match shape {
-        .Horizon => 25000.0
-        .Rect(size) => 0.5 / (x.abs() / size[0].to_f64()).max(z.abs() / size[1].to_f64())
-        .Path { width, .. } => width.to_f64() * 0.5
-        .Outline(points) => {
-            let least = std.f64.MAX
-            let most = -std.f64.MAX
-            for p in points {
-                let reach = x * p[0].to_f64() + z * p[1].to_f64()
-                least = least.min(reach)
-                most = most.max(reach)
-            }
-            (most - least) * 0.5
-        }
-    }
+fn Rings.incident(mut s: Rings, wind: [f32; 2], depth: f32) {
+    if wind == [0.0; 2] { return }
+    s.levels[0][0].ring.incident(wind, depth)
+    s.active = !s.levels[0][0].ring.incoming.is_empty()
 }
 
-fn Rings.incident(mut s: Rings, o: aion.core.WaterOptions, shape: aion.core.WaterShape) {
-    if o.wind != [0.0; 2] { s.levels[0][0].ring.incident(o, shape) }
-}
-
-priv fn Ring.incident(mut r: Ring, o: aion.core.WaterOptions, shape: aion.core.WaterShape) {
-    let x = o.wind[0].to_f64()
-    let z = o.wind[1].to_f64()
-    let east = x.abs() > z.abs()
+priv fn Ring.incident(mut r: Ring, wind: [f32; 2], depth: f32) {
+    let x = wind[0].to_f64()
+    let z = wind[1].to_f64()
     let speed = (x * x + z * z).sqrt()
     let (s, c) = (x / speed, z / speed)
-    let wind = Wind.new(speed, distance_upwind(shape, s, c), o.depth.to_f64())
+    let east = x.abs() > z.abs()
+    let forward = if (if east { x } else { z }) > 0.0 { 1.0 } else { -1.0 }
     let cell = r.cell.to_f64()
+    let width = r.grid.width.to_f64() * cell
+    let turn = TAU / width
     let modes: Vec<[f32; 4]> = []
-    let height = wind.train(256, cell * (if cell > 0.5 { 6.0 } else { 3.0 }), cell, mut modes)
-    let edge = -0.5 * r.grid.width.to_f64() * cell
-    let side = if (if east { x } else { z }) >= 0.0 { edge + cell } else { -edge - cell }
-    let span = edge + cell * 0.5
-    let start_x = o.at[0].to_f64() + (if east { side } else { span })
-    let start_z = o.at[2].to_f64() + (if east { span } else { side })
+    let height = Wind.new(speed, 25000.0, depth.to_f64()).train(256, cell, mut modes)
     for m in modes {
         let kx = m[0].to_f64() * c + m[1].to_f64() * s
         let kz = m[1].to_f64() * c - m[0].to_f64() * s
-        let k2 = kx * kx + kz * kz
-        let discharge = height.to_f64() * m[3].to_f64() * (if east { kx } else { kz }) / k2
-        let phase = m[2].to_f64() + kx * start_x + kz * start_z
-        r.incoming.push([phase.to_f32(), m[3], ((if east { kz } else { kx }) * cell).to_f32(), discharge.to_f32()])
+        let along = if east { kx } else { kz }
+        let across = ((if east { kz } else { kx }) / turn).round() * turn
+        let discharge = height.to_f64() * m[3].to_f64() * along / (kx * kx + kz * kz)
+        let phase = m[2].to_f64() + along * forward * (cell - 0.5 * width) + across * 0.5 * (cell - width)
+        r.incoming.push([phase.to_f32(), m[3], (across * cell).to_f32(), (along * forward * cell).to_f32(), discharge.to_f32()])
     }
+    r.incoming.sort_by({ a, b => a[2].cmp(b[2]) })
+    r.wind = wind
 }
 
-priv fn Ring.force(mut r: Ring, y: u64, x: u64, east: bool, aimed: f32, dt: f32, column: f32, mut work: f64) -> bool {
-    let i = r.grid.row(y) + x
-    let j = if east { i + 1 } else { r.grid.row(y + 1) + x }
+priv fn Ring.force(mut r: Ring, i: u64, j: u64, east: bool, aimed: f32, share: f32, column: f32, mut work: f64) {
     let a = r.now.surface[i] - r.bed[i]
     let b = r.now.surface[j] - r.bed[j]
-    if a <= 0.0 || b <= 0.0 { return false }
+    if a <= 0.0 || b <= 0.0 { return }
     let h = a.min(b)
-    let speed = (G * h).sqrt()
-    let limit = 0.39 * h * speed
+    let limit = 0.39 * h * (G * h).sqrt()
     let before = if east { r.now.qx[i] } else { r.now.qy[i] }
-    let q = before + (aimed.clamp(-limit, limit) - before) * (speed * dt / r.cell).min(1.0)
-    if q == before { return false }
+    let q = before + (aimed.clamp(-limit, limit) - before) * share
     let v = q / (if q > 0.0 { a } else { b })
     let prior = if east { r.now.u[i] } else { r.now.v[i] }
     work += (q.to_f64() * v.to_f64() - before.to_f64() * prior.to_f64()) * (h / column).max(1.0).to_f64()
@@ -69,45 +49,69 @@ priv fn Ring.force(mut r: Ring, y: u64, x: u64, east: bool, aimed: f32, dt: f32,
         r.now.qy[i] = q
         r.now.v[i] = v
     }
-    true
 }
 
-fn Rings.drive(mut s: Rings, wind: [f32; 2], hz: aion.core.Hertz) {
-    if s.levels[0][0].ring.incoming.is_empty() { return }
-    let steps = s.steps(hz)
-    if steps == 0 { return }
-    let rate = s.rate.to_f64()
-    let time = s.tick.to_f64() / rate
+fn Rings.drive(mut s: Rings) {
+    let period = s.levels[0][0].period
+    if s.levels[0][0].ring.incoming.is_empty() || s.tick % period != 0 { return }
+    let time = (s.tick.to_f64() - 0.5 * period.to_f64()) / s.rate.to_f64()
     let column = s.levels[0][0].column()
-    let work = s.levels[0][0].ring.drive(wind, column, time, (steps.to_f64() / rate).to_f32())
+    let work = s.levels[0][0].ring.drive(time, column)
     s.add_energy(work)
-    if s.levels[0][0].ring.active { s.active = true }
 }
 
-priv fn Ring.drive(mut r: Ring, wind: [f32; 2], column: f32, time: f64, dt: f32) -> f64 {
-    let east = wind[0].abs() > wind[1].abs()
+@inline(always)
+priv fn add_wave(real: [f32], imag: [f32], sum: [f32; 2], mut out: [f32]) requires real.len == out.len && imag.len == out.len {
+    for lane in 0..out.len / 4 {
+        let v = four(out, lane * 4) + four(real, lane * 4) * sum[0] - four(imag, lane * 4) * sum[1]
+        put(mut out, lane * 4, v)
+    }
+}
+
+priv fn Ring.drive(mut r: Ring, time: f64, column: f32) -> f64 {
+    let east = r.wind[0].abs() > r.wind[1].abs()
+    let ahead = (if east { r.wind[0] } else { r.wind[1] }) > 0.0
     let n = r.grid.width
-    let at = if (if east { wind[0] } else { wind[1] }) > 0.0 { 0u64 } else { n - 2 }
-    let aimed = [0.0f32; 256]
-    for wave in r.incoming {
+    let aimed = [0.0f32; 8192]
+    let line = [[0.0f32; 256]; 2]
+    let sums = [[0.0f32; 2]; 32]
+    for m in 0..r.incoming.len() {
+        let wave = r.incoming[m]
         let (s, c) = aion.core.libm.sin_cos(wave[0].to_f64() - wave[1].to_f64() * time)
-        let (ds, dc) = aion.core.libm.sin_cosf(wave[2])
-        let real = wave[3] * c.to_f32()
-        let imag = wave[3] * s.to_f32()
+        let (a, b) = (wave[4] * c.to_f32(), wave[4] * s.to_f32())
+        let (along_s, along_c) = aion.core.libm.sin_cosf(wave[3])
+        for j in 0..n / 8 {
+            sums[j][0] += a
+            sums[j][1] += b
+            let next = along_c * a - along_s * b
+            b = along_s * a + along_c * b
+            a = next
+        }
+        if m + 1 < r.incoming.len() && r.incoming[m + 1][2] == wave[2] { continue }
+        let (across_s, across_c) = aion.core.libm.sin_cosf(wave[2])
+        let (real, imag) = (1.0f32, 0.0f32)
         for k in 0..n {
-            aimed[k] += real
-            let next = dc * real - ds * imag
-            imag = ds * real + dc * imag
+            line[0][k] = real
+            line[1][k] = imag
+            let next = across_c * real - across_s * imag
+            imag = across_s * real + across_c * imag
             real = next
         }
+        for j in 0..n / 8 {
+            add_wave(line[0][..n], line[1][..n], sums[j], mut aimed[j * n..j * n + n])
+            sums[j] = [0.0; 2]
+        }
     }
-    let changed = false
     let work = 0.0f64
-    for k in 0..n {
-        if east {
-            if r.force(k, at, true, aimed[k], dt, column, mut work) { r.wake(k) }
-        } else if r.force(at, k, false, aimed[k], dt, column, mut work) { changed = true }
+    for j in 0..n / 8 {
+        let rise = aion.core.libm.sinf(std.f32.PI * (j.to_f32() + 0.5) * 8.0 / n.to_f32())
+        let share = 0.125 * rise * rise
+        let at = if ahead { j } else { n - 2 - j }
+        for k in 0..n {
+            let (i, next) = if east { (r.grid.row(k) + at, r.grid.row(k) + at + 1) } else { (r.grid.row(at) + k, r.grid.row(at + 1) + k) }
+            r.force(i, next, east, aimed[j * n + k], share, column, mut work)
+        }
     }
-    if changed { r.wake(at) }
-    work.max(0.0) * r.cell.to_f64() * r.cell.to_f64() / G.to_f64()
+    for y in 0..n { r.now.wrap_motion(r.grid, r.grid.row(y)) }
+    work * r.cell.to_f64() * r.cell.to_f64() / G.to_f64()
 }
