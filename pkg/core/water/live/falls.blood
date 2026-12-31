@@ -13,6 +13,12 @@ struct DropCell {
     priv k: u64
 }
 
+@derive(Copy)
+struct Cast {
+    priv born: i64
+    priv cell: DropCell
+}
+
 struct Landing {
     priv point: [f32; 3]
     priv cell: DropCell
@@ -32,9 +38,11 @@ struct Ledge {
 
 priv fn Rings.at_point(s: Rings, x: f32, z: f32) -> DropCell {
     let n = s.levels.len()
+    let basin = s.basin(x.to_f64(), z.to_f64())
     loop {
         n -= 1
         for i in 0..s.levels[n].len() {
+            if basin is .Some(b) && s.root(n, i) != b { continue }
             let p: view Patch = s.levels[n][i]
             let (left, bottom) = s.corner(n, i, 0.0, 0.0)
             let c = p.cells
@@ -67,10 +75,10 @@ priv fn Rings.inspect_drop(s: Rings, face: DropCell, x: f32, z: f32, north: bool
 }
 
 fn Rings.find_ledges(mut s: Rings) {
-    let edges = std.mem.take(mut s.ledges)
-    edges.clear()
     for n in 0..s.levels.len() {
         for i in 0..s.levels[n].len() {
+            let edges = std.mem.take(mut s.levels[n][i].ledges)
+            edges.clear()
             let p: view Patch = s.levels[n][i]
             let (left, bottom) = s.corner(n, i, 0.0, 0.0)
             let c = p.cells
@@ -87,39 +95,321 @@ fn Rings.find_ledges(mut s: Rings) {
                     if y == 0 && c.y > 0 { s.inspect_drop(DropCell { k: face.k - p.ring.grid.width - 8, ..face }, u, v - 0.5 * d, true, mut edges) }
                 }
             }
+            edges.sort_by({ a, b => a.face.k.cmp(b.face.k) })
+            s.levels[n][i].lips = [s.levels[n][i].lip(edge) for edge in edges]
+            s.levels[n][i].ledges = move edges
+            s.levels[n][i].feet()
         }
     }
-    s.ledges = move edges
+    s.resight()
 }
 
-fn Rings.divert(mut s: Rings) {
-    if s.ledges.is_empty() { return }
+@derive(Copy)
+struct Lip {
+    priv face: u32
+    priv from: u32
+    priv to: u32
+    priv behind: u32
+    priv ahead: u32
+    priv rim: bool
+    priv north: bool
+    priv sign: f32
+}
+
+@derive(Copy)
+struct Pour {
+    priv face: u64
+    priv north: bool
+    priv speed: f32
+    priv flow: f32
+}
+
+@derive(Copy)
+struct Foot {
+    priv x: u64
+    priv north: bool
+}
+
+priv const EASTWARD: u8 = 1
+priv const WESTWARD: u8 = 2
+priv const NORTHWARD: u8 = 4
+priv const SOUTHWARD: u8 = 8
+
+struct Pours {
+    priv list: Vec<Pour> = []
+    priv feet: Vec<Foot> = []
+    priv rows: Vec<u64> = []
+    priv falls: Vec<u8> = []
+}
+
+priv fn Patch.feet(mut p: Patch) {
+    let g = p.ring.grid
+    let wide = g.width + 8
+    let keys: Vec<u64> = []
+    for lip in p.lips {
+        let (x, y) = ((lip.to.to_u64() % wide + g.width - 4) % g.width, lip.to.to_u64() / wide)
+        let (left, under) = ((x + g.width - 1) % g.width, g.line(y + g.height - 1))
+        for key in [2 * (y * wide + x), 2 * (y * wide + left), 2 * (y * wide + x) + 1, 2 * (under * wide + x) + 1] { keys.push(key) }
+    }
+    keys.sort()
+    keys.dedup()
+    let pours = Pours { falls: Vec.filled(if keys.is_empty() { 0 } else { p.ring.bed.len() }, 0u8) }
+    for key in keys {
+        while pours.rows.len() * 2 * wide <= key { pours.rows.push(pours.feet.len()) }
+        pours.feet.push(Foot { x: key / 2 % wide, north: key % 2 == 1 })
+    }
+    while pours.rows.len() <= g.height { pours.rows.push(pours.feet.len()) }
+    p.ring.pours = move pours
+}
+
+priv fn Patch.lip(p: Patch, edge: Ledge) -> Lip {
+    let size = p.ring.bed.len()
+    let stride = if edge.north { p.ring.grid.width + 8 } else { 1u64 }
+    let k = edge.face.k
+    let (next, last) = ((k + stride) % size, (k + size - stride) % size)
+    let (from, to, behind, ahead) = if edge.forward { (k, next, last, next) } else { (next, k, next, last) }
+    Lip { face: k.to_u32(), from: from.to_u32(), to: to.to_u32(), behind: behind.to_u32(), ahead: ahead.to_u32(), rim: p.ring.grid.rims(k), north: edge.north, sign: if edge.forward { 1.0 } else { -1.0 } }
+}
+
+@inline(always)
+fn Patch.free(p: Patch, lip: Lip) -> Option<(f32, f32)> {
+    let from = lip.from.to_u64()
+    let floor = p.ring.bed[from]
+    let depth = p.ring.now.surface[from] - floor
+    let below = p.ring.now.surface[lip.to.to_u64()] - floor
+    if depth <= 0.0 || below >= depth { return .None }
+    let near = lip.sign * (if lip.north { p.ring.now.v[lip.behind.to_u64()] } else { p.ring.now.u[lip.behind.to_u64()] })
+    let wave = (G * depth).sqrt()
+    let speed = if near >= wave { near } else { ((near + 2.0 * wave) * (1.0 / 3.0)).max(0.0) }
+    let height = depth.min(speed * speed / G)
+    if below > height { return .None }
+    .Some((lip.sign * speed, lip.sign * speed * height))
+}
+
+fn Patch.broken(p: Patch, lip: Lip) -> bool { p.ring.now.surface[lip.to.to_u64()] <= p.ring.bed[lip.from.to_u64()] || p.free(lip) is .Some(_) }
+
+priv fn Patch.exchange(p: Patch, lip: Lip) -> Option<(f32, f32)> {
+    let floor = p.ring.bed[lip.from.to_u64()]
+    if floor < p.ring.still { return p.free(lip) }
+    let depth = (p.ring.now.surface[lip.from.to_u64()] - floor).max(0.0)
+    let below = (p.ring.now.surface[lip.to.to_u64()] - floor).max(0.0)
+    if depth == 0.0 && below == 0.0 { return .None }
+    let speed: [f32] = if lip.north { p.ring.now.v } else { p.ring.now.u }
+    let g = p.ring.grid
+    let stride = if lip.north { g.width + 8 } else { 1u64 }
+    let k = lip.face.to_u64()
+    let low = if lip.sign > 0.0 { (k + stride) % speed.len } else { (k + speed.len - stride) % speed.len }
+    let a = if depth == 0.0 { 0.0f32 } else { lip.sign * speed[lip.behind.to_u64()] }
+    let b = if below == 0.0 { 0.0f32 } else { lip.sign * speed[low] }
+    let left = a + 2.0 * (G * depth).sqrt()
+    let right = b - 2.0 * (G * below).sqrt()
+    let star = 0.5 * (left + right)
+    let (u, h) = if a > 0.0 && a * a >= G * depth {
+        (a, depth)
+    } else if b < 0.0 && b * b >= G * below {
+        (b, below)
+    } else {
+        let v = star.clamp((right / 3.0).min(0.0), (left / 3.0).max(0.0))
+        let c = if v > 0.0 { (left - v) * 0.5 } else { (v - right) * 0.5 }
+        (v, (c * c / G).min(if v > 0.0 { depth } else { below }))
+    }
+    .Some((lip.sign * u, lip.sign * u * h))
+}
+
+fn Patch.part_lips(mut p: Patch) {
+    let pours = std.mem.replace(mut p.ring.pours, Pours {})
+    for q in pours.list { p.ring.grid.mark(mut pours.falls, q.face, 0) }
+    pours.list.clear()
+    for lip in p.lips {
+        let k = lip.face.to_u64()
+        if lip.north { p.ring.north.slope[k] = 0.0 } else { p.ring.east.slope[k] = 0.0 }
+        let g = p.ring.grid
+        if lip.rim {
+            if lip.north { g.wrap(mut p.ring.north.slope, g.start(k)) } else { g.wrap(mut p.ring.east.slope, g.start(k)) }
+        }
+        let .Some((speed, flow)) = p.exchange(lip) else { continue }
+        pours.list.push(Pour { face: k, north: lip.north, speed, flow })
+        if flow != 0.0 && p.ring.now.surface[lip.to.to_u64()] < p.ring.bed[lip.from.to_u64()] {
+            let way = if lip.north { if speed > 0.0 { NORTHWARD } else { SOUTHWARD } } else if speed > 0.0 { EASTWARD } else { WESTWARD }
+            let ways = pours.falls[k] | way
+            g.mark(mut pours.falls, k, ways)
+        }
+    }
+    p.ring.pours = move pours
+}
+
+priv fn Grid.mark(g: Grid, mut falls: [u8], k: u64, way: u8) {
+    falls[k] = way
+    let x = k % (g.width + 8)
+    if x < 8 { falls[k + g.width] = way }
+    if x >= g.width { falls[k - g.width] = way }
+}
+
+@inline(always)
+priv fn Grid.start(g: Grid, k: u64) -> u64 { k / (g.width + 8) * (g.width + 8) + 4 }
+
+@inline(always)
+priv fn Grid.rims(g: Grid, k: u64) -> bool { k % (g.width + 8) < 8 || k % (g.width + 8) >= g.width }
+
+@inline(always)
+priv fn Patch.sill(p: Patch, lip: Lip, ratio: f32) -> Pour {
+    let (k, from, to) = (lip.face.to_u64(), lip.from.to_u64(), lip.to.to_u64())
+    let (speeds, flows): ([f32], [f32]) = if lip.north { (p.ring.now.v, p.ring.now.qy) } else { (p.ring.now.u, p.ring.now.qx) }
+    let u = speeds[k]
+    let out = u * lip.sign >= 0.0
+    let before = speeds[if out { lip.behind.to_u64() } else { lip.ahead.to_u64() }]
+    let sill = p.ring.bed[from]
+    let head = larger(p.ring.now.surface[if out { from } else { to }] - sill, 0.0)
+    let mean = 0.5 * (p.ring.now.surface[from] - sill + p.ring.now.surface[to] - p.ring.bed[to])
+    let pull = 0.5 * larger(if u < 0.0 { -u - before } else { u + before }, 0.0) * ratio * (1.0 - head / larger(mean, head))
+    let speed = if head > 0.0 { (u + pull * before) / (1.0 + pull) } else { u }
+    let most = speed.abs() * head
+    Pour { face: k, north: lip.north, speed, flow: larger(smaller(flows[k], most), -most) }
+}
+
+fn Patch.pour(mut p: Patch) {
+    let g = p.ring.grid
+    let next = 0u64
+    let ratio = p.seconds() / p.ring.cell
+    for lip in p.lips {
+        let parted = next < p.ring.pours.list.len() && p.ring.pours.list[next].face == lip.face.to_u64() && p.ring.pours.list[next].north == lip.north
+        let q = if parted { p.ring.pours.list[next] } else { p.sill(lip, ratio) }
+        if q.north {
+            p.ring.now.v[q.face] = q.speed
+            p.ring.now.qy[q.face] = q.flow
+        } else {
+            p.ring.now.u[q.face] = q.speed
+            p.ring.now.qx[q.face] = q.flow
+        }
+        if lip.rim { p.ring.now.wrap_motion(g, g.start(q.face)) }
+        if parted {
+            next += 1
+            p.fast = p.fast || q.speed.abs() * ratio > 0.249999
+        }
+    }
+}
+
+@inline(always)
+priv fn seen(field: [f32], k: u64) -> [f32; 6] { [field[k - 1], field[k], field[k + 1], 0.0, 0.0, 0.0] }
+
+@inline(always)
+priv fn close(mut speeds: [f32; 6], mut flows: [f32; 6], n: u64, falls: u8) {
+    if falls == 0 { return }
+    speeds[n] = 0.0
+    flows[n] = 0.0
+}
+
+@inline(always)
+priv fn put_one(v: simd<f32, 4>, n: u64, from: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    a[n] = std.simd.f32x4.to_array(from)[0]
+    std.simd.f32x4.from_array(a)
+}
+
+@inline(never)
+fn Step.enclose(p: Step, g: Grid, s: State, pours: Pours, y: u64, start: u64, mut lanes: [Drive]) {
+    let (here, low, high) = (g.row(y), g.row(y + g.height - 1), g.row(y + 1))
+    let falls = pours.falls.view_of()
+    let row = g.line(y)
+    for n in pours.rows[row]..pours.rows[row + 1] {
+        let foot = pours.feet[n]
+        if foot.x < start || foot.x >= start + 4 * lanes.len { continue }
+        let (k, b, t) = (here + foot.x, low + foot.x, high + foot.x)
+        if falls[k] & (if foot.north { NORTHWARD | SOUTHWARD } else { EASTWARD | WESTWARD }) != 0 { continue }
+        let shut = if foot.north {
+            [falls[k - 1] & EASTWARD, falls[t - 1] & EASTWARD, falls[k] & WESTWARD, falls[t] & WESTWARD, falls[b] & NORTHWARD, falls[t] & SOUTHWARD]
+        } else {
+            [falls[b] & NORTHWARD, falls[b + 1] & NORTHWARD, falls[k] & SOUTHWARD, falls[k + 1] & SOUTHWARD, falls[k - 1] & EASTWARD, falls[k + 1] & WESTWARD]
+        }
+        if shut[0] | shut[1] | shut[2] | shut[3] | shut[4] | shut[5] == 0 { continue }
+        let (u, u_low, u_high, v, v_low, v_high) = (seen(s.u, k), seen(s.u, b), seen(s.u, t), seen(s.v, k), seen(s.v, b), seen(s.v, t))
+        let (qx, qx_high, qy, qy_low, qy_high) = (seen(s.qx, k), seen(s.qx, t), seen(s.qy, k), seen(s.qy, b), seen(s.qy, t))
+        if foot.north {
+            close(mut u, mut qx, 0, shut[0])
+            close(mut u_high, mut qx_high, 0, shut[1])
+            close(mut u, mut qx, 1, shut[2])
+            close(mut u_high, mut qx_high, 1, shut[3])
+            close(mut v_low, mut qy_low, 1, shut[4])
+            close(mut v_high, mut qy_high, 1, shut[5])
+        } else {
+            close(mut v_low, mut qy_low, 1, shut[0])
+            close(mut v_low, mut qy_low, 2, shut[1])
+            close(mut v, mut qy, 1, shut[2])
+            close(mut v, mut qy, 2, shut[3])
+            close(mut u, mut qx, 0, shut[4])
+            close(mut u, mut qx, 2, shut[5])
+        }
+        let own = [lanes[0]]
+        p.carry(u, u_low, u_high, v, v_low, v_high, qx, qx_high, qy, qy_low, qy_high, mut own)
+        let (lane, at) = ((foot.x - start) / 4, foot.x % 4)
+        if foot.north {
+            lanes[lane].push_y = put_one(lanes[lane].push_y, at, own[0].push_y)
+            lanes[lane].shear_y = put_one(lanes[lane].shear_y, at, own[0].shear_y)
+            lanes[lane].drag_y = put_one(lanes[lane].drag_y, at, own[0].drag_y)
+        } else {
+            lanes[lane].push_x = put_one(lanes[lane].push_x, at, own[0].push_x)
+            lanes[lane].shear_x = put_one(lanes[lane].shear_x, at, own[0].shear_x)
+            lanes[lane].drag_x = put_one(lanes[lane].drag_x, at, own[0].drag_x)
+        }
+    }
+}
+
+priv fn Ring.per_cube(r: Ring) -> f32 { r.area / (r.cell * r.cell) }
+
+priv const CLOCK: i64 = 12
+
+fn Rings.moment(s: Rings, seconds: f32) -> i64 { (seconds.to_f64() * (CLOCK * s.rate.to_i64()).to_f64()).min(1.0e15).round().to_i64() }
+
+fn Rings.elapsed(s: Rings, from: i64, now: i64) -> f32 { ((now - from).to_f64() / (CLOCK * s.rate.to_i64()).to_f64()).to_f32() }
+
+fn Rings.touches(s: Rings, born: i64, flight: aion.core.water.Flight) -> i64 {
+    born + (flight.landing().to_f64() * (CLOCK * s.rate.to_i64()).to_f64()).min(1.0e15).floor().to_i64() + 1
+}
+
+fn Rings.aloft(s: Rings) -> Vec<Cargo> {
+    let now = CLOCK * s.tick.to_i64()
+    [Cargo { flight: aion.core.water.Flight { age: s.elapsed(s.casts[i].born, now), ..s.flying[i].flight }, units: s.flying[i].units } for i in 0..s.flying.len()]
+}
+
+fn Rings.launch(mut s: Rings, move aloft: Vec<Cargo>) {
+    let now = CLOCK * s.tick.to_i64()
+    s.casts = [Cast { born: now - s.moment(c.flight.age), cell: s.under(c.flight) } for c in aloft]
+    s.due = [s.touches(s.casts[i].born, aloft[i].flight) for i in 0..aloft.len()]
+    s.flying = move aloft
+}
+
+fn Rings.under(s: Rings, flight: aion.core.water.Flight) -> DropCell { s.at_point(flight.impact.position[0], flight.impact.position[2]) }
+
+fn Rings.resight(mut s: Rings) { for i in 0..s.casts.len() { s.casts[i].cell = s.under(s.flying[i].flight) } }
+
+fn Rings.divert(mut s: Rings, begin: i64) {
     let seconds = 1.0 / (s.rate * s.parts).to_f32()
-    for edge in s.ledges {
-        let face = edge.face
-        let p: view Patch = s.levels[face.level][face.index]
-        let flow = if edge.north { p.ring.now.qy[face.k] } else { p.ring.now.qx[face.k] }
-        if flow == 0.0 || (flow > 0.0) != edge.forward { continue }
-        let from = edge.source
+    for n in 0..s.levels.len() { for i in 0..s.levels[n].len() { for m in 0..s.levels[n][i].lips.len() {
+        let p: view Patch = s.levels[n][i]
+        let k = p.lips[m].face.to_u64()
+        let flow = if p.lips[m].north { p.ring.now.qy[k] } else { p.ring.now.qx[k] }
+        if flow * p.lips[m].sign <= 0.0 { continue }
+        let edge: view Ledge = p.ledges[m]
         let to = edge.below
-        let high: view Ring = s.levels[from.level][from.index].ring
         let level = s.levels[to.level][to.index].ring.now.surface[to.k]
-        let lip = high.now.surface[from.k]
-        let depth = lip - high.bed[from.k]
-        if high.bed[from.k] <= level || depth <= 0.0 { continue }
-        let speed = flow / depth
+        let lip = s.levels[edge.source.level][edge.source.index].ring.bed[edge.source.k]
+        if lip <= level { continue }
+        let u = if edge.north { p.ring.now.v[k] } else { p.ring.now.u[k] }
+        let speed = u + G * flow / (2.0 * u * u)
         let units = (flow.abs() * p.discharge).to_i64()
         if units <= 0 { continue }
         let jet = aion.core.water.Jet {
-            lip: [edge.x, lip, edge.z], width: p.ring.cell, discharge: flow.abs() * p.ring.cell
+            lip: [edge.x, lip + 0.5 * flow / speed, edge.z], width: p.ring.cell, discharge: flow.abs() * p.ring.cell
             velocity: if edge.north { [0.0, 0.0, speed] } else { [speed, 0.0, 0.0] }
         }
-        let supply = units.to_f32() / s.scale
+        let supply = units.to_f32() / p.ring.per_cube()
         if jet.release(level, seconds, mut supply) is .Some(flight) {
             s.levels[to.level][to.index].volume[to.k] -= units.to_i32()
             s.flying.push(Cargo { flight, units: units * s.unit })
+            s.casts.push(Cast { born: begin, cell: s.under(flight) })
+            s.due.push(s.touches(begin, flight))
         }
-    }
+    } } }
 }
 
 priv fn Rings.changed(mut s: Rings, cell: DropCell) {
@@ -132,28 +422,74 @@ priv fn Rings.seal_landings(mut s: Rings) {
     s.touched.clear()
 }
 
-priv fn Patch.land(mut p: Patch, k: u64, units: i64, scale: f32, momentum: [f64; 3]) {
-    let old = (p.volume[k].to_i64() - p.ring.count(p.ring.bed[k])).to_f64() / scale.to_f64()
-    let total = old + units.to_f64() / scale.to_f64()
-    if total <= 0.0 { return }
+priv fn Patch.land(mut p: Patch, k: u64, units: i64, momentum: [f64; 3], heading: [f32; 3]) {
+    let old = p.volume[k].to_i64() - p.ring.count(p.ring.bed[k])
+    if old + units <= 0 { return }
+    let share = 1.0 / (old + units).to_f64()
+    let (kept, gained) = (old.to_f64() * share, p.ring.per_cube().to_f64() * share)
     p.volume[k] += units.to_i32()
+    p.peak = p.peak.max(p.volume[k].to_f32().abs())
     p.ring.now.surface[k] = p.ring.elevation(p.volume[k])
     let depth = p.ring.now.surface[k] - p.ring.bed[k]
-    p.ring.now.u[k] = ((p.ring.now.u[k].to_f64() * old + momentum[0]) / total).to_f32()
-    p.ring.now.v[k] = ((p.ring.now.v[k].to_f64() * old + momentum[2]) / total).to_f32()
-    p.ring.now.qx[k] = p.ring.now.u[k] * depth
-    p.ring.now.qy[k] = p.ring.now.v[k] * depth
-    p.ring.wake(k / (p.ring.grid.width + 8))
+    let g = p.ring.grid
+    let stride = g.width + 8
+    let y = k / stride
+    let x = k - y * stride - 4
+    let east = if heading[0] >= 0.0 { k } else if x > 0 { k - 1 } else { k + g.width - 1 }
+    let north = if heading[2] >= 0.0 { k } else if y > 0 { k - stride } else { k + (g.height - 1) * stride }
+    p.ring.now.u[east] = (p.ring.now.u[east].to_f64() * kept + momentum[0] * gained).to_f32()
+    p.ring.now.v[north] = (p.ring.now.v[north].to_f64() * kept + momentum[2] * gained).to_f32()
+    p.ring.now.qx[east] = p.ring.now.u[east] * depth
+    p.ring.now.qy[north] = p.ring.now.v[north] * depth
+    if x > 4 && x + 4 < g.width { return }
+    p.ring.wake(y)
+    if north != k { p.ring.wake(if y > 0 { y - 1 } else { g.height - 1 }) }
 }
 
-fn Rings.falls(mut s: Rings) {
+priv fn Rings.arrive(mut s: Rings, f: aion.core.water.Flight, middle: DropCell, landed: i64, amount: f64, momentum: [f64; 3], mut quiet: f64) {
+    let size = s.levels[middle.level][middle.index].ring.cell
+    let parts = if size < f.jet.width { (f.jet.width / size).round().to_i64() } else { 1i64 }
+    let share = 1.0 / parts.to_f64()
+    for n in 0..parts {
+        let point = f.impact.position
+        let cell = middle
+        if parts > 1 {
+            point[if f.jet.velocity[0] == 0.0 { 0u64 } else { 2 }] += ((n.to_f32() + 0.5) * share.to_f32() - 0.5) * f.jet.width
+            cell = s.at_point(point[0], point[2])
+        }
+        let units = landed * (n + 1) / parts - landed * n / parts
+        let more = units.to_f64() / s.unit.to_f64() + s.levels[cell.level][cell.index].volume[cell.k].to_f64().abs() + 1.0
+        if more >= quiet {
+            s.room(more)
+            quiet = s.quiet()
+        }
+        let credit = units + s.remainder
+        s.remainder = credit % s.unit
+        let push = [momentum[0] * share, momentum[1] * share, momentum[2] * share]
+        s.levels[cell.level][cell.index].land(cell.k, credit / s.unit, push, f.jet.velocity)
+        if s.contacts { s.hits.push(Landing { point, cell, amount: amount * share, momentum: push }) }
+    }
+}
+
+fn Rings.falls(mut s: Rings, begin: i64) {
     if s.flying.is_empty() { return }
     let seconds = 1.0 / (s.rate * s.parts).to_f32()
-    let original = s.scale.to_f64() * s.unit.to_f64()
-    let count = 0u64
-    for i in 0..s.flying.len() {
+    let original = s.levels[0][0].ring.per_cube().to_f64() * s.unit.to_f64()
+    let end = begin + CLOCK / s.parts.to_i64()
+    let quiet = s.quiet()
+    let landing = std.mem.take(mut s.landing)
+    while landing.len() < s.flying.len() { landing.push(0) }
+    let n = 0u64
+    for i in 0..s.due.len() {
+        landing[n] = i
+        n += if s.due[i] <= end { 1u64 } else { 0 }
+    }
+    while n > 0 {
+        n -= 1
+        let i = landing[n]
         let previous = s.flying[i].units
         let f = s.flying[i].flight
+        f.age = s.elapsed(s.casts[i].born, begin)
         let amount = 0.0f64
         let momentum = [0.0f64; 3]
         f.advance(seconds, mut amount, mut momentum)
@@ -161,23 +497,26 @@ fn Rings.falls(mut s: Rings) {
         if amount > 0.0 {
             units = std.num.min(units, ((f.volume.to_f64() + f.spray.to_f64()) * original).to_i64())
             let landed = previous - units
-            if landed > 0 {
-                let point = f.impact.position
-                let cell = s.at_point(point[0], point[2])
-                let credit = landed + s.remainder
-                s.remainder = credit % s.unit
-                s.levels[cell.level][cell.index].land(cell.k, credit / s.unit, s.scale, momentum)
-                s.changed(cell)
-                if s.contacts { s.hits.push(Landing { point, cell, amount: landed.to_f64() / original, momentum }) }
-            }
+            if landed > 0 { s.arrive(f, s.casts[i].cell, landed, landed.to_f64() / original, momentum, mut quiet) }
         }
         if units > 0 {
-            s.flying[count] = Cargo { flight: f, units }
-            count += 1
+            s.flying[i].flight.volume = f.volume
+            s.flying[i].flight.spray = f.spray
+            s.flying[i].units = units
+            s.due[i] = s.touches(s.casts[i].born, f)
+            continue
         }
+        let last = s.flying.len() - 1
+        if i < last {
+            s.flying[i] = Cargo { flight: s.flying[last].flight, units: s.flying[last].units }
+            s.casts[i] = s.casts[last]
+            s.due[i] = s.due[last]
+        }
+        s.flying.truncate(last)
+        s.casts.truncate(last)
+        s.due.truncate(last)
     }
-    s.flying.truncate(count)
-    s.seal_landings()
+    s.landing = move landing
 }
 
 fn Rings.strikes(mut s: Rings, mut bodies: [aion.core.Body], origin: [f32; 3]) fails { aion.core.Halt } {
@@ -190,7 +529,7 @@ fn Rings.strikes(mut s: Rings, mut bodies: [aion.core.Body], origin: [f32; 3]) f
         aion.core.Body.strike(mut bodies, point, hit.amount, mut remaining)?
         if remaining == hit.momentum { continue }
         let c = hit.cell
-        s.levels[c.level][c.index].land(c.k, 0, s.scale, [remaining[0] - hit.momentum[0], 0.0, remaining[2] - hit.momentum[2]])
+        s.levels[c.level][c.index].land(c.k, 0, [remaining[0] - hit.momentum[0], 0.0, remaining[2] - hit.momentum[2]], [hit.momentum[0].to_f32(), 0.0, hit.momentum[2].to_f32()])
         s.changed(c)
     }
     hits.clear()

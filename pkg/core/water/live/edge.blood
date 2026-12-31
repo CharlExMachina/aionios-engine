@@ -6,17 +6,18 @@ priv fn offset(a: f32, b: f32, c: f32, d: f32) -> f32 {
 }
 
 @inline(always)
-priv fn tap(r: Ring, i: u64, mid: f32) -> f32 {
-    if r.now.surface[i] <= r.bed[i] { mid } else { r.now.surface[i] }
+priv fn tap(r: Ring, i: u64, mid: f32, bed: f32) -> f32 {
+    if r.now.surface[i].min(mid) <= r.bed[i].max(bed) { mid } else { r.now.surface[i] }
 }
 
 priv fn quarters(r: Ring, x: u64, y: u64, e: f32) -> [f32; 4] {
     let left = [0.0f32; 5]
     let right = [0.0f32; 5]
+    let bed = r.bed[r.grid.row(y) + x]
     for k in 0u64..5 {
         let i = r.grid.row(y + k + r.grid.height * 2 - 2) + x
-        let mid = tap(r, i, e)
-        let slope = offset(tap(r, i - 2, e), tap(r, i - 1, e), tap(r, i + 1, e), tap(r, i + 2, e))
+        let mid = tap(r, i, e, bed)
+        let slope = offset(tap(r, i - 2, e, bed), tap(r, i - 1, e, bed), tap(r, i + 1, e, bed), tap(r, i + 2, e, bed))
         left[k] = mid - slope
         right[k] = mid + slope
     }
@@ -26,9 +27,10 @@ priv fn quarters(r: Ring, x: u64, y: u64, e: f32) -> [f32; 4] {
 }
 
 @inline(always)
-priv fn wet_level(surface: [f32], bed: [f32], k: u64, mid: simd<f32, 4>) -> simd<f32, 4> {
+priv fn joined(surface: [f32], bed: [f32], k: u64, mid: simd<f32, 4>, floor: simd<f32, 4>) -> simd<f32, 4> {
     let h = four(surface, k)
-    std.simd.f32x4.select(h <= four(bed, k), mid, h)
+    let under = four(bed, k)
+    std.simd.f32x4.select((h <= under) | (h <= floor) | (mid <= under), mid, h)
 }
 
 @inline(always)
@@ -70,8 +72,8 @@ priv fn Patch.band(mut p: Patch, outer: Ring, y: u64, start: u64, end: u64) {
         for k in 0u64..5 {
             let surface = outer.now.surface[lines[k] + x / 2 - 2..][..8]
             let bed = outer.bed[lines[k] + x / 2 - 2..][..8]
-            let mid = wet_level(surface, bed, 2, e)
-            let slope = fourth(wet_level(surface, bed, 0, e), wet_level(surface, bed, 1, e), wet_level(surface, bed, 3, e), wet_level(surface, bed, 4, e))
+            let mid = joined(surface, bed, 2, e, b)
+            let slope = fourth(joined(surface, bed, 0, e, b), joined(surface, bed, 1, e, b), joined(surface, bed, 3, e, b), joined(surface, bed, 4, e, b))
             l[k] = mid - slope
             r[k] = mid + slope
         }
@@ -82,22 +84,24 @@ priv fn Patch.band(mut p: Patch, outer: Ring, y: u64, start: u64, end: u64) {
         interleave(mut p.ring.now.surface, row + x, limited(e, b, l[2] - a), limited(e, b, r[2] - d))
         interleave(mut p.ring.now.surface, next + x, limited(e, b, l[2] + a), limited(e, b, r[2] + d))
     }
-    if y + 2 < c.y || y >= c.y + c.height + 2 { return }
-    let left = std.num.max(start, c.x - 2)
+    if y + 4 < c.y || y >= c.y + c.height + 2 { return }
+    let left = std.num.max(start, c.x.saturating_sub(3))
     let right = std.num.min(end, c.x + c.width + 2)
     for x in left..right {
         let u = lines[2] + x / 2
-        for d in y..y + 2 {
+        for d in std.num.max(y, c.y.saturating_sub(3))..y + 2 {
             let v = g.row(d) + x
             p.ring.now.age[v] = outer.now.age[u]
             p.ring.now.viscosity[v] = outer.now.viscosity[u]
-            if x + 1 != c.x || d < c.y || d >= c.y + c.height {
-                p.ring.now.u[v] = outer.now.u[u]
-                p.ring.now.qx[v] = outer.now.qx[u]
+            if d + 3 != c.y && (x + 1 != c.x || d < c.y || d >= c.y + c.height) {
+                let l = if x & 1 == 0 { u - 1 } else { u }
+                p.ring.now.u[v] = 0.5 * (outer.now.u[l] + outer.now.u[u])
+                p.ring.now.qx[v] = 0.5 * (outer.now.qx[l] + outer.now.qx[u])
             }
-            if d + 1 != c.y || x < c.x || x >= c.x + c.width {
-                p.ring.now.v[v] = outer.now.v[u]
-                p.ring.now.qy[v] = outer.now.qy[u]
+            if x + 3 != c.x && (d + 1 != c.y || x < c.x || x >= c.x + c.width) {
+                let l = if d & 1 == 0 { lines[1] + x / 2 } else { u }
+                p.ring.now.v[v] = 0.5 * (outer.now.v[l] + outer.now.v[u])
+                p.ring.now.qy[v] = 0.5 * (outer.now.qy[l] + outer.now.qy[u])
             }
         }
     }
@@ -117,37 +121,78 @@ fn Patch.fill(mut p: Patch, outer: Patch) {
 }
 
 @inline(always)
-priv fn damp(mut velocity: [f32], mut flow: [f32], surface: [f32], bed: [f32], first: u64, stride: u64) {
-    let mid = first + 2 * stride
-    let fourth = (velocity[first] + velocity[first + 4 * stride] -
-        4.0 * (velocity[first + stride] + velocity[first + 3 * stride]) + 6.0 * velocity[mid]) * (1.0 / 256.0)
-    for lane in 0u64..5 {
-        let i = first + lane * stride
-        let weight = if lane == 2 { 6.0f32 } else if lane & 1 == 1 { -4.0f32 } else { 1.0f32 }
-        let speed = velocity[i] - weight * fourth
-        let donor = if speed >= 0.0 { i } else { i + stride }
-        velocity[i] = speed
-        flow[i] = speed * (surface[donor] - bed[donor])
+priv fn abreast(field: [f32], i: u64, across: u64) -> simd<f32, 4> {
+    if across == 1 { return four(field, i) }
+    std.simd.f32x4.from_array([field[i], field[i + across], field[i + 2 * across], field[i + 3 * across]])
+}
+
+@inline(always)
+priv fn apart(mut field: [f32], i: u64, across: u64, v: simd<f32, 4>) {
+    if across == 1 {
+        put(mut field, i, v)
+        return
+    }
+    let lines = std.simd.f32x4.to_array(v)
+    for n in 0u64..4 { field[i + n * across] = lines[n] }
+}
+
+@inline(always)
+priv fn bend(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>) -> simd<f32, 4> {
+    (a + e) - (b + d) * 4.0 + c * 6.0
+}
+
+@inline(always)
+priv fn damp(mut velocity: [f32], mut flow: [f32], surface: [f32], bed: [f32], first: u64, along: u64, across: u64) {
+    let none = wide(0.0)
+    let (depth, step, speed, carried, known, rough) = ([none; 8], [none; 8], [none; 8], [none; 8], [none; 8], [none; 12])
+    let deepest = wide(1.0e-9)
+    let (level, floor) = (abreast(surface, first, across), abreast(bed, first, across))
+    for n in 0u64..8 {
+        let i = first + n * along
+        let (next, ground) = (abreast(surface, i + along, across), abreast(bed, i + along, across))
+        speed[n] = abreast(velocity, i, across)
+        let calm = speed[n] * speed[n] * 4.0 < (level.min(next) - floor.max(ground)) * G
+        depth[n] = std.simd.f32x4.select(calm, ((level - floor) + (next - ground)) * 0.5, none)
+        step[n] = std.simd.f32x4.select(calm, (next - level) * 0.5, none)
+        carried[n] = std.simd.f32x4.select(calm, abreast(flow, i, across), none)
+        known[n] = std.simd.f32x4.select(calm | (speed[n] == none), wide(1.0), none)
+        deepest = deepest.max(depth[n])
+        level = next
+        floor = ground
+    }
+    let share = wide(1.0 / 256.0) / deepest
+    for n in 0u64..4 {
+        let least = known[n] * known[n + 1] * known[n + 2] * known[n + 3] * known[n + 4]
+        rough[n + 4] = std.simd.f32x4.select(least > none, share * bend(carried[n], carried[n + 1], carried[n + 2], carried[n + 3], carried[n + 4]), none)
+    }
+    for n in 0u64..8 {
+        let i = first + n * along
+        let change = std.simd.f32x4.select(depth[n] > none, bend(rough[n], rough[n + 1], rough[n + 2], rough[n + 3], rough[n + 4]), none)
+        let after = speed[n] - change
+        apart(mut velocity, i, across, after)
+        apart(mut flow, i, across, abreast(flow, i, across) - change * depth[n] - after.abs() * step[n])
     }
 }
 
-priv fn project(mut r: Ring, edge: Rectangle, outside: bool, vertical: bool) {
+priv fn project(mut r: Ring, edge: Rectangle, outside: bool, open: [[bool; 2]; 2]) {
     let g = r.grid
     for side in 0u64..2 {
         let reverse = (side == 1) != outside
-        for n in 1u64..5 {
-            let a = edge.x + side * edge.width - 1
-            let x = if reverse { a - n - 4 } else { a + n }
-            for k in edge.y..edge.y + edge.height {
-                damp(mut r.now.u, mut r.now.qx, r.now.surface, r.bed, g.row(k) + x, 1)
+        if open[0][side] {
+            let a = edge.x + side * edge.width
+            let x = if reverse { a - 9 } else { a }
+            for lane in 0..edge.height / 4 {
+                damp(mut r.now.u, mut r.now.qx, r.now.surface, r.bed, g.row(edge.y + 4 * lane) + x, 1, g.width + 8)
             }
-            if vertical {
-                let b = edge.y + side * edge.height - 1
-                let y = if reverse { b - n - 4 } else { b + n }
-                for k in edge.x..edge.x + edge.width {
-                    damp(mut r.now.v, mut r.now.qy, r.now.surface, r.bed, g.row(y) + k, g.width + 8)
-                }
+            for k in edge.y + edge.height / 4 * 4..edge.y + edge.height {
+                damp(mut r.now.u, mut r.now.qx, r.now.surface, r.bed, g.row(k) + x, 1, 0)
             }
+        }
+        if !open[1][side] { continue }
+        let b = edge.y + side * edge.height
+        let y = if reverse { b - 9 } else { b }
+        for lane in 0..edge.width / 4 {
+            damp(mut r.now.v, mut r.now.qy, r.now.surface, r.bed, g.row(y) + edge.x + 4 * lane, g.width + 8, 1)
         }
     }
 }

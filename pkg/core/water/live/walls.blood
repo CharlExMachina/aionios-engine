@@ -2,12 +2,13 @@ namespace aion.core.engine.water
 
 fn Grid.apart(g: Grid, next: Grid, mut depth: Vec<f32>) -> Grid {
     let room = g.room(next)
-    if room.width == g.width { return g }
+    if room.width == g.width && room.height == g.height { return g }
     let out = room.field()
     let known = Vec.filled(out.len(), false)
     for y in 0..g.height { for x in 0..g.width {
-        out[room.row(y) + x] = depth[g.row(y) + x]
-        known[room.row(y) + x] = true
+        let to = room.row(if y < g.height - g.before { y } else { y + room.height - g.height }) + (if x < g.width - g.before { x } else { x + room.width - g.width })
+        out[to] = depth[g.row(y) + x]
+        known[to] = true
     } }
     room.extend(known, mut out)
     depth = move out
@@ -16,9 +17,23 @@ fn Grid.apart(g: Grid, next: Grid, mut depth: Vec<f32>) -> Grid {
 
 fn Patch.closed(p: Patch) -> bool { !p.inside.is_empty() && p.cells.width == p.ring.grid.width }
 
+fn Patch.pad(mut p: Patch, end: [u64; 2], banks: [bool; 2]) {
+    let grid = p.ring.grid
+    for l in 0..p.ring.filter.levels.len() {
+        let (unit, room) = (2u64 << l, if l == 0 { 12u64 } else if l == 1 { 6u64 } else { 4 })
+        let size = [grid.width / 2, grid.height / 2]
+        for k in 0u64..2 { if banks[k] { size[k] = (std.num.max((end[k] + unit - 1) / unit + room, size[k]) + 4 - 1) / 4 * 4 } }
+        grid = Grid { width: size[0], height: size[1] }
+        p.ring.filter.levels[l] = Layer { grid, weight: grid.field(), gain: grid.field(), wide_weight: grid.field(), wide_gain: grid.field(), swell: grid.field(), value: grid.field() }
+    }
+    p.ring.filter.row = Vec.filled(4 * p.ring.filter.levels[0].grid.width + 64, 0.0)
+    p.ring.filter.rim = Vec.filled(std.num.max(p.ring.grid.width, p.ring.filter.levels[0].grid.width), 0.0)
+}
+
 fn Patch.part(mut p: Patch) {
     let g = p.ring.grid
-    if !p.closed() || p.wet.width > 0 { return }
+    if !p.closed() { return }
+    let laid = p.wet.width > 0
     let low = [g.width, g.height]
     let high = [0u64; 2]
     for y in 0..g.height { for x in 0..g.width {
@@ -28,6 +43,7 @@ fn Patch.part(mut p: Patch) {
     } }
     if high[0] == 0 { return }
     p.wet = Rectangle { x: low[0], y: low[1], width: high[0] - low[0], height: high[1] - low[1] }
+    if laid { return }
     let most = std.num.max(p.wet.width, p.wet.height)
     let full = 8 * most > 7 * g.width
     if full { p.ring.filter.row = Vec.filled(g.width / 4 * 9 + 32, 0.0) }
@@ -36,11 +52,12 @@ fn Patch.part(mut p: Patch) {
     for l in 0..p.ring.filter.levels.len() {
         let side = if l == 0 && full { g.width / 8 * 9 } else if l == 2 && full { g.width / 2 } else if l == 3 && !full && 2 * most > g.width { g.width / 4 } else { 0 }
         if side > 0 {
+            if l == 2 { p.ring.filter.levels[1].grid.before = (grid.width - g.width / 4) / 2 }
             grid = Grid { width: side, height: side }
             apart = true
         }
         grid = grid.coarse()
-        if apart { p.ring.filter.levels[l] = Layer { grid, weight: grid.field(), gain: grid.field(), swell: grid.field(), value: grid.field() } }
+        if apart { p.ring.filter.levels[l] = Layer { grid, weight: grid.field(), gain: grid.field(), wide_weight: grid.field(), wide_gain: grid.field(), swell: grid.field(), value: grid.field() } }
     }
 }
 
@@ -57,6 +74,7 @@ priv struct Run {
     priv low: f64
     priv high: f64
     priv lean: [f64; 2]
+    priv room: [f64; 2] = [0.0; 2]
 }
 
 @derive(Copy)
@@ -65,15 +83,150 @@ priv struct Tap {
     priv turn: [f32; 4]
 }
 
+priv struct Stroke {
+    priv to: u64
+    priv from: u64
+    priv turned: bool
+    priv fresh: bool = true
+    priv share: [[f32; 4]; 4]
+}
+
+@derive(Copy)
+priv struct Rung {
+    priv to: u64
+    priv fresh: bool = true
+    priv from: [u64; 4]
+    priv share: [f32; 4]
+}
+
+priv fn draw(mut list: Vec<Stroke>, long: u64, to: u64, from: u64, turned: bool, share: f32) {
+    let lane = to % 4
+    let (block, start) = (to - lane + 4, if turned { from + lane + 1 } else { from + 4 - lane })
+    if turned { lane = 3 - lane }
+    for s in mut list {
+        if s.to != block || s.turned != turned || start < s.from || start > s.from + 3 { continue }
+        s.share[start - s.from][lane] += share
+        return
+    }
+    let s = Stroke { to: block, from: std.num.min(start, long + 1), turned, share: [[0.0; 4]; 4] }
+    s.share[start - s.from][lane] = share
+    list.push(s)
+}
+
+priv fn climb(mut list: Vec<Rung>, to: u64, from: u64, share: f32) {
+    for r in mut list {
+        if r.to != to { continue }
+        for n in 0u64..4 {
+            if r.share[n] != 0.0 { continue }
+            r.from[n] = from
+            r.share[n] = share
+            return
+        }
+    }
+    list.push(Rung { to, from: [from; 4], share: [share, 0.0, 0.0, 0.0] })
+}
+
+@inline(always)
+priv fn across(strokes: [Stroke], mut row: [f32], mut sum: [f32]) {
+    let n = 0u64
+    for s in strokes {
+        let near = row[s.from..][..7]
+        let v = four(near, 0) * std.simd.f32x4.from_array(s.share[0]) + four(near, 1) * std.simd.f32x4.from_array(s.share[1]) +
+            four(near, 2) * std.simd.f32x4.from_array(s.share[2]) + four(near, 3) * std.simd.f32x4.from_array(s.share[3])
+        if s.turned {
+            let a = std.simd.f32x4.to_array(v)
+            v = std.simd.f32x4.from_array([a[3], a[2], a[1], a[0]])
+        }
+        if s.fresh { n += 4 } else { v += four(sum, n) }
+        put(mut sum, n, v)
+    }
+    n = 0
+    for s in strokes {
+        if !s.fresh { continue }
+        n += 4
+        put(mut row, s.to, four(row, s.to) + four(sum, n))
+    }
+}
+
+@inline(always)
+priv fn mix(mut out: [f32], a: [f32], b: [f32], c: [f32], d: [f32], share: [f32; 4], fresh: bool)
+        requires a.len == out.len() && b.len == out.len() && c.len == out.len() && d.len == out.len() {
+    for lane in 0..out.len() / 4 {
+        let i = 4 * lane
+        let v = four(a, i) * share[0] + four(b, i) * share[1] + four(c, i) * share[2] + four(d, i) * share[3]
+        put(mut out, i, if fresh { v } else { four(out, i) + v })
+    }
+}
+
+priv fn Grid.upward(g: Grid, rungs: [Rung], mut field: [f32], mut sum: [f32]) {
+    let w = g.width
+    let n = 0u64
+    for r in rungs {
+        if r.fresh { n += w }
+        mix(mut sum[n - w..n], field[g.row(r.from[0])..][..w], field[g.row(r.from[1])..][..w], field[g.row(r.from[2])..][..w], field[g.row(r.from[3])..][..w], r.share, r.fresh)
+    }
+    n = 0
+    for r in rungs {
+        if !r.fresh { continue }
+        let i = g.row(r.to)
+        for lane in 0..w / 4 { put(mut field, i + 4 * lane, four(field, i + 4 * lane) + four(sum, n + 4 * lane)) }
+        n += w
+    }
+}
+
 struct Fold {
+    priv grid: Grid = Grid { width: 0, height: 0 }
+    priv strokes: Vec<Vec<Stroke>> = []
+    priv rungs: Vec<Vec<Rung>> = []
+    priv room: Vec<f32> = []
     priv to: Vec<u32> = []
     priv first: Vec<u32> = []
     priv taps: Vec<Tap> = []
     priv sum: Vec<[f32; 2]> = []
     priv area: Vec<f32> = []
+    priv low: u64 = 0
+    priv high: u64 = 0
+}
+
+priv fn Grid.span(g: Grid, area: [f32]) -> (u64, u64) {
+    let (first, end) = (g.height, 0u64)
+    for y in 0..g.height {
+        let i = g.row(y)
+        for x in i..i + g.width {
+            if area[x] == 0.0 { continue }
+            first = std.num.min(first, y)
+            end = y + 1
+        }
+    }
+    (std.num.min(first, end) * (g.width + 8), end * (g.width + 8))
+}
+
+fn Fold.soak(f: Fold, mut east: [f32], mut north: [f32]) {
+    for i in 0..f.low { east[i] = 0.0; north[i] = 0.0 }
+    soak(mut east[f.low..f.high], f.area[f.low..f.high])
+    soak(mut north[f.low..f.high], f.area[f.low..f.high])
+    for i in f.high..east.len() { east[i] = 0.0; north[i] = 0.0 }
+}
+
+priv fn Fold.across(mut f: Fold, n: u64, mut east: [f32], mut north: [f32]) {
+    let long = f.grid.width + 8
+    for y in f.low / long..f.high / long {
+        across(f.strokes[n], mut east[y * long..y * long + long], mut f.room)
+        across(f.strokes[n + 1], mut north[y * long..y * long + long], mut f.room)
+    }
+}
+
+priv fn Fold.upward(mut f: Fold, n: u64, mut east: [f32], mut north: [f32]) {
+    f.grid.upward(f.rungs[n], mut east, mut f.room)
+    f.grid.upward(f.rungs[n + 1], mut north, mut f.room)
 }
 
 fn Fold.gather(mut f: Fold, mut east: [f32], mut north: [f32]) {
+    if !f.strokes.is_empty() {
+        f.upward(0, mut east, mut north)
+        f.across(0, mut east, mut north)
+        return
+    }
     for k in 0..f.to.len() {
         let sum = wide(0.0)
         for t in f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()] {
@@ -91,6 +244,11 @@ fn Fold.gather(mut f: Fold, mut east: [f32], mut north: [f32]) {
 }
 
 fn Fold.scatter(mut f: Fold, mut east: [f32], mut north: [f32]) {
+    if !f.strokes.is_empty() {
+        f.across(2, mut east, mut north)
+        f.upward(2, mut east, mut north)
+        return
+    }
     for k in 0..f.to.len() {
         let i = f.to[k].to_u64()
         f.sum[k] = [east[i], north[i]]
@@ -104,48 +262,47 @@ fn Fold.scatter(mut f: Fold, mut east: [f32], mut north: [f32]) {
     }
 }
 
-priv fn runs(inside: [bool], start: u64, step: u64, count: u64) -> Vec<[f64; 2]> {
-    let out: Vec<[f64; 2]> = []
-    let from = 0u64
-    for x in 0..count + 1 {
-        if x < count && inside[start + x * step] { continue }
-        if x > from { out.push([from.to_f64(), x.to_f64()]) }
-        from = x + 1
-    }
-    out
+priv fn Patch.bounds(p: Patch, line: u64, face: u64, axis: u64) -> bool {
+    let g = p.ring.grid
+    let (start, step, long) = if axis == 0 { (g.row(line), 1u64, g.width) } else { (g.row(0) + line, g.width + 8, g.height) }
+    let before = face > 0 && p.inside[start + (face - 1) * step]
+    let after = face < long && p.inside[start + face * step]
+    before != after
 }
 
-priv fn lean(lines: [Vec<[f64; 2]>], y: u64, run: [f64; 2], end: u64, reach: u64) -> f64 {
-    let rises: Vec<f64> = []
-    for up in [false, true] {
-        if !up && y < reach || up && y + reach >= lines.len { continue }
-        let near = std.f64.MAX
-        for r in lines[if up { y + reach } else { y - reach }] {
-            if r[0] >= run[1] || r[1] <= run[0] { continue }
-            let rise = (r[end] - run[end]) / (if up { reach.to_f64() } else { -reach.to_f64() })
-            if rise.abs() < near.abs() { near = rise }
+priv fn Patch.offset(p: Patch, cut: f64, lean: f64, at: f64, reach: f64, axis: u64) -> f64 {
+    let g = p.ring.grid
+    let (long, lines) = if axis == 0 { (g.width, g.height) } else { (g.height, g.width) }
+    let (sum, count) = (0.0f64, 0.0f64)
+    for line in (at - reach).max(0.0).to_u64()..std.num.min((at + reach).max(0.0).to_u64(), lines) {
+        let x = cut + (line.to_f64() + 0.5 - at) * lean
+        if x < 0.0 || x > long.to_f64() { continue }
+        for face in [x.floor().to_u64(), x.floor().to_u64() + 1] {
+            if face > long || (face.to_f64() - x).abs() > 0.5 || !p.bounds(line, face, axis) { continue }
+            sum += face.to_f64() - x
+            count += 1.0
         }
-        if near < std.f64.MAX { rises.push(near) }
     }
-    if rises.is_empty() { return if reach > 1 { lean(lines, y, run, end, reach / 2) } else { 0.0 } }
-    if rises.len() == 1 { return rises[0] }
-    if rises[0] * rises[1] <= 0.0 { return 0.0 }
-    let mean = 0.5 * (rises[0] + rises[1])
-    let most = 2.0 * rises[0].abs().min(rises[1].abs())
-    if mean.abs() > most { if mean > 0.0 { most } else { -most } } else { mean }
+    sum / count.max(1.0)
 }
 
-priv fn across(lines: [Vec<[f64; 2]>], size: u64, count: u64) -> Vec<Vec<Run>> {
-    let out: Vec<Vec<Run>> = []
-    let some: Vec<u64> = []
-    let reach = std.num.max(size / 2, 4)
-    for m in 0..count {
-        let known = [y for y in std.num.min(m * size, lines.len)..std.num.min((m + 1) * size, lines.len) if !lines[y].is_empty()]
-        if known.is_empty() { out.push([]); continue }
-        some.push(m)
-        let y = known[known.len() / 2]
-        out.push([Run { low: r[0] / size.to_f64(), high: r[1] / size.to_f64(), lean: [lean(lines, y, r, 0, reach), lean(lines, y, r, 1, reach)] } for r in lines[y]])
+priv fn Patch.runs(p: Patch, at: f64, reach: f64, axis: u64) -> Vec<Run> {
+    let cuts: Vec<[f64; 2]> = []
+    for i in 0..p.bank.len() {
+        let (a, b) = (p.bank[i], p.bank[(i + 1) % p.bank.len()])
+        if (a[1 - axis] > at) == (b[1 - axis] > at) { continue }
+        let lean = (b[axis] - a[axis]) / (b[1 - axis] - a[1 - axis])
+        let cut = a[axis] + (at - a[1 - axis]) * lean
+        cuts.push([cut + p.offset(cut, lean, at, reach, axis), lean])
     }
+    cuts.sort_by({ a, b => a[0].cmp(b[0]) })
+    [Run { low: cuts[2 * n][0], high: cuts[2 * n + 1][0], lean: [cuts[2 * n][1], cuts[2 * n + 1][1]] } for n in 0..cuts.len() / 2 if cuts[2 * n + 1][0] - cuts[2 * n][0] >= 0.5]
+}
+
+priv fn Patch.across(p: Patch, size: f64, count: u64, long: u64, axis: u64) -> Vec<Vec<Run>> {
+    let out = [[Run { low: r.low / size, high: r.high / size, lean: r.lean } for r in p.runs((m.to_f64() + 0.5) * size, (0.5 * size).max(4.0), axis)] for m in 0..count]
+    for m in 0..count { spaced(mut out[m], long.to_f64()) }
+    let some = [m for m in 0..count if !out[m].is_empty()]
     for m in 0..count {
         if !out[m].is_empty() { continue }
         let near = 8u64
@@ -162,7 +319,7 @@ priv fn times(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3]]
 }
 
-priv fn Run.images(r: Run, at: f64, room: f64, axis: u64) -> Vec<Bounce> {
+priv fn Run.images(r: Run, at: f64, axis: u64) -> Vec<Bounce> {
     let out: Vec<Bounce> = []
     for side in 0u64..2 {
         let place = at
@@ -173,7 +330,7 @@ priv fn Run.images(r: Run, at: f64, room: f64, axis: u64) -> Vec<Bounce> {
         while true {
             way = -way
             place = 2.0 * [r.low, r.high][end] - place
-            if place < r.low - room - 1.0 || place > r.high + room + 1.0 { break }
+            if place < r.low - r.room[0] - 1.0 || place > r.high + r.room[1] + 1.0 { break }
             let t = r.lean[end]
             let c = 1.0 / (1.0 + t * t)
             let h = -t * c
@@ -186,7 +343,13 @@ priv fn Run.images(r: Run, at: f64, room: f64, axis: u64) -> Vec<Bounce> {
     out
 }
 
-priv fn Run.room(r: Run, long: u64) -> f64 { ((long.to_f64() - r.high + r.low) * 0.5).min(3.0) }
+priv fn spaced(mut list: Vec<Run>, long: f64) {
+    for n in 0..list.len() {
+        let before = if n == 0 { list[list.len() - 1].high - long } else { list[n - 1].high }
+        let after = if n + 1 == list.len() { list[0].low + long } else { list[n + 1].low }
+        list[n].room = [((list[n].low - before) * 0.5).min(3.0), ((after - list[n].high) * 0.5).min(3.0)]
+    }
+}
 
 priv fn beside(list: [Run], at: f64, long: f64) -> Option<(Run, f64)> {
     let best: Option<(Run, f64)> = .None
@@ -202,11 +365,10 @@ priv fn Run.taps(r: Run, place: f64, long: u64) -> [(u64, f64); 4] {
     let base = (place - 0.5).floor()
     let t = place - 0.5 - base
     let taps = [-t * (t - 1.0) * (t - 2.0) / 6.0, (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0, -(t + 1.0) * t * (t - 2.0) / 2.0, (t + 1.0) * t * (t - 1.0) / 6.0]
-    let room = r.room(long)
     let out = [(0u64, 0.0f64); 4]
     for j in 0u64..4 {
         let spot = base + j.to_f64() - 0.5
-        let kept = spot > r.low - room && spot < r.high + room
+        let kept = spot > r.low - r.room[0] && spot < r.high + r.room[1]
         out[j] = (((spot - 0.5).to_i64() + 4 * long.to_i64()).to_u64() % long, if kept { taps[j] } else { 0.0 })
     }
     out
@@ -227,31 +389,40 @@ priv fn Mix.add(mut m: Mix, n: u64, share: f64, turn: [f64; 4]) {
     for e in 0u64..4 { m.turn[n][e] += share * turn[e] }
 }
 
-priv fn Bounce.at(b: Bounce, face: [f64; 2], e: u64) -> f64 { b.place + b.way * face[e / 2] - face[e % 2] }
-
 priv fn only(turn: [f64; 4], e: u64) -> [f64; 4] {
     let out = [0.0f64; 4]
     out[e] = turn[e]
     out
 }
 
-priv fn Grid.fold(g: Grid, rows: [Vec<Run>], columns: [Vec<Run>], move area: Vec<f32>, face: f64) -> Fold {
-    let f = Fold { first: [0], area: move area }
-    let mix = Mix { turn: Vec.filled(g.width * g.height, [0.0f64; 4]), known: Vec.filled(g.width * g.height, false) }
-    for y in 0..g.height { for x in 0..g.width {
-        if f.area[g.row(y) + x] == 0.0 { continue }
-        let row = beside(rows[y], x.to_f64() + 0.5, g.width.to_f64())
-        let column = beside(columns[x], y.to_f64() + 0.5, g.height.to_f64())
-        let sideways: Vec<Bounce> = if row is .Some((r, i)) { r.images(i, r.room(g.width), 0) } else { [] }
-        let upright: Vec<Bounce> = if column is .Some((r, j)) { r.images(j, r.room(g.height), 1) } else { [] }
-        if row is .Some((r, _)) { for b in sideways { for e in 0u64..4 { if b.turn[e] == 0.0 { continue }; for (k, t) in r.taps(b.at([face, 0.0], e), g.width) { mix.add(y * g.width + k, t, only(b.turn, e)) } } } }
-        if column is .Some((r, _)) { for b in upright { for e in 0u64..4 { if b.turn[e] == 0.0 { continue }; for (k, t) in r.taps(b.at([0.0, face], e), g.height) { mix.add(k * g.width + x, t, only(b.turn, e)) } } } }
+priv struct Banks {
+    priv rows: Vec<Vec<Run>>
+    priv columns: Vec<Vec<Run>>
+}
+
+priv fn Banks.images(banks: Banks, g: Grid, x: u64, y: u64, mut mix: Mix) {
+    let row = beside(banks.rows[y], x.to_f64() + 0.5, g.width.to_f64())
+    let column = beside(banks.columns[x], y.to_f64() + 0.5, g.height.to_f64())
+    let sideways: Vec<Bounce> = if row is .Some((r, i)) { r.images(i, 0) } else { [] }
+    let upright: Vec<Bounce> = if column is .Some((r, j)) { r.images(j, 1) } else { [] }
+    for e in 0u64..4 {
+        if row is .Some((r, _)) { for b in sideways { if b.turn[e] == 0.0 { continue }; for (k, t) in r.taps(b.place, g.width) { mix.add(y * g.width + k, t, only(b.turn, e)) } } }
+        if column is .Some((r, _)) { for b in upright { if b.turn[e] == 0.0 { continue }; for (k, t) in r.taps(b.place, g.height) { mix.add(k * g.width + x, t, only(b.turn, e)) } } }
         if row is .Some((r, _)) { if column is .Some((c, _)) { for a in sideways { for b in upright {
             let part = a.share + b.share - 1.0
-            if part <= 0.0 { continue }
             let turn = times(a.turn, b.turn)
-            for e in 0u64..4 { if turn[e] == 0.0 { continue }; for (k, t) in r.taps(a.at([face, 0.0], e), g.width) { for (l, s) in c.taps(b.at([0.0, face], e), g.height) { mix.add(l * g.width + k, t * s * part, only(turn, e)) } } }
+            if part <= 0.0 || turn[e] == 0.0 { continue }
+            for (k, t) in r.taps(a.place, g.width) { for (l, s) in c.taps(b.place, g.height) { mix.add(l * g.width + k, t * s * part, only(turn, e)) } }
         } } } }
+    }
+}
+
+priv fn Grid.fold(g: Grid, banks: Banks, move area: Vec<f32>) -> Fold {
+    let (low, high) = g.span(area)
+    let f = Fold { grid: g, first: [0], area: move area, low, high }
+    let mix = Mix { turn: Vec.filled(g.width * g.height, [0.0f64; 4]), known: Vec.filled(g.width * g.height, false) }
+    for y in 0..g.height { for x in 0..g.width {
+        if f.area[g.row(y) + x] > 0.0 { banks.images(g, x, y, mut mix) }
         if mix.used.is_empty() { continue }
         f.to.push((g.row(y) + x).to_u32())
         f.sum.push([0.0; 2])
@@ -267,35 +438,101 @@ priv fn Grid.fold(g: Grid, rows: [Vec<Run>], columns: [Vec<Run>], move area: Vec
     f
 }
 
+priv fn Patch.boxed(p: Patch) -> bool {
+    let n = p.bank.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let (a, b) = (p.bank[i], p.bank[(i + 1) % n])
+        if a[0] != b[0] && a[1] != b[1] { return false }
+    }
+    let count = 0u64
+    for v in p.inside { if v { count += 1 } }
+    count == p.wet.width * p.wet.height
+}
+
+priv fn Grid.box(g: Grid, wet: Rectangle, move area: Vec<f32>, size: f64) -> Fold {
+    let (low, high) = g.span(area)
+    let f = Fold { grid: g, area: move area, low, high, room: Vec.filled(g.width * g.height + 8, 0.0), strokes: [[], [], [], []], rungs: [[], [], [], []] }
+    let (middle, center) = ((2 * wet.x + wet.width).to_f64() * 0.5 / size, (2 * wet.y + wet.height).to_f64() * 0.5 / size)
+    for way in 0u64..2 { for axis in 0u64..2 {
+        let (start, extent, long) = if axis == 0 { (wet.x, wet.width, g.width) } else { (wet.y, wet.height, g.height) }
+        let run = Run { low: start.to_f64() / size, high: (start + extent).to_f64() / size, lean: [0.0; 2] }
+        let list: Vec<Run> = [run]
+        spaced(mut list, long.to_f64())
+        for x in 0..long {
+            if f.area[if axis == 0 { g.row(center.to_u64()) + x } else { g.row(x) + middle.to_u64() }] == 0.0 { continue }
+            let Some((r, at)) = beside(list, x.to_f64() + 0.5, long.to_f64()) else { continue }
+            for bounce in r.images(at, axis) {
+                for (k, t) in r.taps(bounce.place, long) {
+                    let share = (t * bounce.turn[3 * way]).to_f32()
+                    if share == 0.0 { continue }
+                    if axis == 0 {
+                        draw(mut f.strokes[way], long, x, k, bounce.way < 0.0, share)
+                        draw(mut f.strokes[way + 2], long, k, x, bounce.way < 0.0, share)
+                    } else {
+                        climb(mut f.rungs[way], x, k, share)
+                        climb(mut f.rungs[way + 2], k, x, share)
+                    }
+                }
+            }
+        }
+    } }
+    for n in 0u64..4 {
+        f.strokes[n].sort_by({ a, b => a.to.cmp(b.to) })
+        f.rungs[n].sort_by({ a, b => a.to.cmp(b.to) })
+        for i in 1..f.strokes[n].len() { f.strokes[n][i].fresh = f.strokes[n][i].to != f.strokes[n][i - 1].to }
+        for i in 1..f.rungs[n].len() { f.rungs[n][i].fresh = f.rungs[n][i].to != f.rungs[n][i - 1].to }
+    }
+    f
+}
+
 fn Patch.walls(p: Patch, grids: [Grid], first: u64) -> Vec<Fold> {
     let g = p.ring.grid
     let out: Vec<Fold> = []
-    let rows = [runs(p.inside, g.row(y), 1, g.width) for y in 0..g.height]
-    let columns = [runs(p.inside, g.row(0) + x, g.width + 8, g.height) for x in 0..g.width]
-    let edge = 2 * g.width
+    let boxed = p.boxed()
+    let edge = 2 * std.num.max(g.width, g.height)
     let wet = Vec.filled(edge * edge, 0.0f32)
     for y in 0..g.height { for x in 0..g.width { if p.inside[g.row(y) + x] { wet[y * edge + x] = 1.0 } } }
     for l in 0..grids.len {
         let size = 1u64 << (l + 1)
         let half = edge / 2
-        let next = Vec.filled(half * half, 0.0f32)
-        for y in 0..half { for x in 0..half {
-            let a = 2 * y * edge + 2 * x
-            next[y * half + x] = (wet[a] + wet[a + 1] + wet[a + edge] + wet[a + edge + 1]) * 0.25
-        } }
-        wet = move next
+        wet = halved_field(wet, edge)
         edge = half
         if l < first { out.push(Fold {}); continue }
-        let (n, m) = (grids[l].width, grids[l].height)
-        let area = grids[l].field()
-        for y in 0..std.num.min(half, m) { for x in 0..std.num.min(half, n) {
-            let v = wet[y * half + x]
-            if v == 0.0 { continue }
-            for b in 0u64..3 { for a in 0u64..3 {
-                area[grids[l].row(y + m - 1 + b) + (x + n - 1 + a) % n] += v * [0.25f32, 0.5, 0.25][a] * [0.25f32, 0.5, 0.25][b]
-            } }
-        } }
-        out.push(grids[l].fold(across(rows, size, m), across(columns, size, n), move area, 0.5 / size.to_f64()))
+        let g = grids[l]
+        let long = size.to_f64()
+        let area = g.blurred(wet, half)
+        if boxed { out.push(g.box(p.wet, move area, long)); continue }
+        let banks = Banks {
+            rows: p.across(long, g.height, g.width, 0)
+            columns: p.across(long, g.width, g.height, 1)
+        }
+        out.push(g.fold(banks, move area))
     }
     out
+}
+
+priv fn halved_field(field: [f32], edge: u64) -> Vec<f32> {
+    let half = edge / 2
+    let out = Vec.filled(half * half, 0.0f32)
+    for y in 0..half { for x in 0..half {
+        let a = 2 * y * edge + 2 * x
+        out[y * half + x] = (field[a] + field[a + 1] + field[a + edge] + field[a + edge + 1]) * 0.25
+    } }
+    out
+}
+
+priv fn Grid.blurred(g: Grid, wet: [f32], half: u64) -> Vec<f32> {
+    let (n, m) = (g.width, g.height)
+    let area = g.field()
+    for y in 0..half { for x in 0..half {
+        let v = wet[y * half + x]
+        if v == 0.0 { continue }
+        let along = if 2 * x < half { x } else { x + n - half }
+        let up = if 2 * y < half { y } else { y + m - half }
+        for b in 0u64..3 { for a in 0u64..3 {
+            area[g.row((up + m - 1 + b) % m) + (along + n - 1 + a) % n] += v * [0.25f32, 0.5, 0.25][a] * [0.25f32, 0.5, 0.25][b]
+        } }
+    } }
+    area
 }

@@ -5,17 +5,38 @@ pub struct Span {
     priv y: u64
     priv first: u64
     priv end: u64
+    priv north: u64
+    priv east: bool
 }
 
-struct Draft {
-    priv drag_x: Vec<f32>
-    priv drag_y: Vec<f32>
-    priv push_x: Vec<f32>
-    priv push_y: Vec<f32>
+@derive(Copy)
+struct Drive {
+    priv push_x: simd<f32, 4>
+    priv push_y: simd<f32, 4>
+    priv shear_x: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    priv shear_y: simd<f32,4> = std.simd.f32x4.splat(0.0)
+    priv across: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv along: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv drag_x: simd<f32, 4>
+    priv drag_y: simd<f32, 4>
 }
+
+struct Draft { priv lanes: Vec<Drive> }
 
 fn Draft.new(w: u64) -> Draft {
-    Draft { drag_x: Vec.filled(w, 0.0), drag_y: Vec.filled(w, 0.0), push_x: Vec.filled(w, 0.0), push_y: Vec.filled(w, 0.0) }
+    let calm = wide(0.0)
+    Draft { lanes: Vec.filled(w / 4, Drive { push_x: calm, push_y: calm, drag_x: calm, drag_y: calm }) }
+}
+
+@derive(Copy)
+struct Most {
+    priv speed: f32 = 0.0
+    priv flow: f32 = 0.0
+}
+
+fn Most.join(mut m: Most, other: Most) {
+    m.speed = m.speed.max(other.speed)
+    m.flow = m.flow.max(other.flow)
 }
 
 pub struct Motion {
@@ -24,7 +45,7 @@ pub struct Motion {
     priv v: Vec<f32>
     priv qx: Vec<f32>
     priv qy: Vec<f32>
-    priv fast: bool = false
+    priv most: Most = Most {}
 }
 
 priv fn Motion.new(w: u64) -> Motion {
@@ -34,14 +55,14 @@ priv fn Motion.new(w: u64) -> Motion {
 }
 
 @inline
-priv fn Step.write(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, rest: [f32], gain: [f32], level: f32, row: Span, mut m: Motion) {
-    m.fast = p.kick(g, s, bed, east, north, rest, gain, level, row, mut m.draft, mut m.u, mut m.v, mut m.qx, mut m.qy)
+priv fn Step.write(p: Step, g: Grid, s: State, moved: [f32], bed: [f32], east: Axis, north: Axis, rest: [Vec<f32>; 2], gain: [Vec<f32>; 2], level: f32, pours: Pours, row: Span, mut m: Motion) {
+    m.most = p.kick(g, s, moved, bed, east, north, rest, gain, level, pours, row, mut m.draft, mut m.u, mut m.v, mut m.qx, mut m.qy)
 }
 
 pub fn Step.band(p: Step, r: Ring, rows: [Span], first: u64, mut band: [Motion]) {
     let i = first
     for m in mut band {
-        p.write(r.grid, r.now, r.bed, r.east, r.north, r.filter.rest, r.filter.gain, r.summary.level, rows[i], mut m)
+        p.write(r.grid, r.now, r.previous.surface, r.bed, r.east, r.north, r.filter.rest, r.filter.gain, r.still, r.pours, rows[i], mut m)
         i += 1
     }
 }
@@ -50,18 +71,23 @@ priv fn serial(p: Step, r: Ring, rows: [Span], mut work: Vec<Motion>) {
     p.band(r, rows, 0, mut work[..rows.len])
 }
 
-fn Step.sweep(p: Step, mut r: Ring, rows: [Span], width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> ()) -> bool {
-    let fast = false
+fn Step.sweep(p: Step, mut r: Ring, rows: [Span], width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> ()) -> Most {
+    let most = Most {}
     let g = r.grid
     if rows.len <= 8 || width == 1 {
         let work = std.mem.take(mut r.work)
         if work.is_empty() { work.push(Motion.new(g.width)) }
         for row in rows {
-            let risk = p.momentum(g, r.now, mut r.previous, r.bed, r.east, r.north, r.filter.rest, r.filter.gain, r.summary.level, row, mut work[0].draft)
-            fast = fast || risk
+            if !row.east || row.north != row.first || row.first % 4 != 0 || row.end % 4 != 0 {
+                p.write(g, r.now, r.previous.surface, r.bed, r.east, r.north, r.filter.rest, r.filter.gain, r.still, r.pours, row, mut work[0])
+                most.join(work[0].most)
+                work[0].apply(g, row, mut r.previous)
+                continue
+            }
+            most.join(p.momentum(g, r.now, mut r.previous, r.bed, r.east, r.north, r.filter.rest, r.filter.gain, r.still, r.pours, row, mut work[0].draft))
         }
         r.work = move work
-        return fast
+        return most
     }
     while r.work.len() < rows.len { r.work.push(Motion.new(g.width)) }
     let work = std.mem.take(mut r.work)
@@ -69,17 +95,21 @@ fn Step.sweep(p: Step, mut r: Ring, rows: [Span], width: u64, bands: (Step, Ring
     r.work = move work
     for k in 0..rows.len {
         let span = rows[k]
-        let first = 4 * span.first
-        let count = 4 * span.end - first
-        let base = g.row(span.y)
-        let at = base + first
-        let w: view Motion = r.work[k]
-        fast = fast || w.fast
-        r.previous.u.items.copy_from_slice(at, w.u, first, count)
-        r.previous.v.items.copy_from_slice(at, w.v, first, count)
-        r.previous.qx.items.copy_from_slice(at, w.qx, first, count)
-        r.previous.qy.items.copy_from_slice(at, w.qy, first, count)
-        if span.end * 4 == g.width { r.previous.wrap_motion(g, base) }
+        most.join(r.work[k].most)
+        r.work[k].apply(g, span, mut r.previous)
     }
-    fast
+    most
+}
+
+priv fn Motion.apply(w: Motion, g: Grid, span: Span, mut out: State) {
+    let first = span.first
+    let base = g.row(span.y)
+    if span.east {
+        out.u.items.copy_from_slice(base + first, w.u, first, span.end - first)
+        out.qx.items.copy_from_slice(base + first, w.qx, first, span.end - first)
+    }
+    let north = span.north
+    out.v.items.copy_from_slice(base + north, w.v, north, span.end - north)
+    out.qy.items.copy_from_slice(base + north, w.qy, north, span.end - north)
+    if first < 4 || span.end + 4 > g.width { out.wrap_motion(g, base) }
 }

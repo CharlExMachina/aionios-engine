@@ -191,11 +191,6 @@ priv fn Patch.stretch(p: Patch, east: bool, y: u64, x: u64, end: u64) -> Stretch
         if c.y > 0 && (y + 1 == c.y || y + 1 == c.y + c.height) { s.area *= 1.5 }
         return s
     }
-    if y < p.ring.grid.wall_rows {
-        let wall = p.ring.grid.wall
-        if x + 1 == wall { return Stretch { first: wall, end: wall, area } }
-        if x < wall { s.end = std.num.min(s.end, wall - 1) }
-    }
     if c.x > 0 {
         for seam in [c.x - 1, c.x + c.width - 1] {
             if x == seam {
@@ -267,7 +262,6 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
     if c.x > 0 && (x0 < c.x + 2 || x1 + 2 > c.x + c.width) ||
         c.y > 0 && (y0 < c.y + 2 || y1 + 2 > c.y + c.height) { split = true }
     joined = joined || split
-    split = split || y0 < p.ring.grid.wall_rows && x1 >= p.ring.grid.wall
     let inverse = 1.0 / (xx * zz - w.xz * w.xz)
     let along = zz * inverse
     let turned = w.xz * inverse
@@ -307,7 +301,7 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
 }
 
 @inline(never)
-priv fn Patch.apply(p: Patch, y: u64, line: Line, east: bool, mut sum: [f32], mut flow: [f32], mut speed: [f32], mut carry: simd<f32, 4>) -> f64 {
+priv fn Patch.apply(p: Patch, y: u64, line: Line, east: bool, mut sum: [f32], mut flow: [f32], mut speed: [f32], mut carry: simd<f32, 4>) -> f32 {
     let r: view Ring = p.ring
     let c = p.cells
     let n = sum.len
@@ -319,8 +313,7 @@ priv fn Patch.apply(p: Patch, y: u64, line: Line, east: bool, mut sum: [f32], mu
     let whole = wide(if !east && c.y > 0 && (y + 1 == c.y || y + 1 == c.y + c.height) { 1.5 * square } else { square })
     let (near, far) = if east && c.x > 0 { (wide(c.x.to_f32() - 1.0), wide((c.x + c.width).to_f32() - 1.0)) } else { (wide(-1.0), wide(-1.0)) }
     let at = std.simd.f32x4.from_array([-4.0, -3.0, -2.0, -1.0]) + line.first.to_f32()
-    let share = 1.0 / p.column()
-    let (spent, missed) = (zero, zero)
+    let (widest, missed) = (zero, zero)
     for lane in 0..n / 4 {
         let k = lane * 4
         let push = four(sum, k)
@@ -339,16 +332,16 @@ priv fn Patch.apply(p: Patch, y: u64, line: Line, east: bool, mut sum: [f32], mu
         carry = zero
         let depth = (h + next) * 0.5
         let rise = std.simd.f32x4.select(open, gain / depth, zero)
-        spent += (before * rise + gain * (prior + rise)).max(zero) * (depth * share).max(wide(1.0)) * area
+        widest = widest.max(after.abs())
         put(mut flow, k, after)
         put(mut speed, k, prior + rise)
         put(mut sum, k, zero)
     }
     carry = missed
-    total(spent)
+    highest(widest)
 }
 
-priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, mut edges: [Edge], mut sum: [f32], mut carry: simd<f32, 4>) -> f64 {
+priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, mut edges: [Edge], mut sum: [f32], mut carry: simd<f32, 4>) {
     let first = line.first
     let (from, beside) = p.ring.beside(y, first, east)
     for crest in part.crests {
@@ -371,7 +364,7 @@ priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, m
     let n = (count + 3) / 4 * 4
     let flow = if east { std.mem.take(mut p.ring.now.qx) } else { std.mem.take(mut p.ring.now.qy) }
     let speed = if east { std.mem.take(mut p.ring.now.u) } else { std.mem.take(mut p.ring.now.v) }
-    let work = p.apply(y, line, east, mut sum[0..n], mut flow[from..from + n], mut speed[from..from + n], mut carry)
+    p.flow = p.flow.max(p.apply(y, line, east, mut sum[0..n], mut flow[from..from + n], mut speed[from..from + n], mut carry))
     if east {
         p.ring.now.qx = move flow
         p.ring.now.u = move speed
@@ -379,12 +372,12 @@ priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, m
         p.ring.now.qy = move flow
         p.ring.now.v = move speed
     }
-    work
 }
 
 priv struct Receiver {
     priv left: f64
     priv bottom: f64
+    priv basin: u64
     priv sides: [Side; 2]
 }
 
@@ -405,13 +398,14 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
             let (left, bottom) = s.corner(i, j, x, z)
             let g = s.levels[i][j].ring.grid
             widest = std.num.max(widest, g.width)
-            patches.push(Receiver { left, bottom, sides: [Side { lines: Vec.filled(g.height, Line {}) }, Side { lines: Vec.filled(g.height, Line {}) }] })
+            patches.push(Receiver { left, bottom, basin: s.root(i, j), sides: [Side { lines: Vec.filled(g.height, Line {}) }, Side { lines: Vec.filled(g.height, Line {}) }] })
         }
     }
     let density = aion.core.shaders.water.DENSITY.to_f64()
     let joined = false
     for index in 0..wakes.len {
         let wake: view aion.core.Wake = wakes[index]
+        let basin = s.basin(wake.x - x, wake.z - z)
         let cell = s.levels[0][0].ring.cell.to_f64()
         for side in 0u64..2 {
             if !wake.pushes() { break }
@@ -421,7 +415,7 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
                 for p in level {
                     let to = patches[part].left
                     let low = patches[part].bottom
-                    if p.near(wake, to, low) {
+                    if (basin ?? patches[part].basin) == patches[part].basin && p.near(wake, to, low) {
                         let (a, b) = patches[part].sides[side].collect(wake, index, p, to, low, side == 0, mut joined)
                         if a > 0.0 { cell = cell.min(p.ring.cell.to_f64()) }
                         weight += a
@@ -449,7 +443,6 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
             })
         }
     }
-    let work = 0.0f64
     let changed = false
     let sum: Vec<f32> = Vec.filled(widest + 8, 0.0)
     let edges: Vec<Edge> = Vec.filled(widest + 1, Edge { low: std.simd.f64x2.splat(0.0), middle: std.simd.f64x2.splat(0.0), high: std.simd.f64x2.splat(0.0) })
@@ -464,7 +457,7 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
                     let line = patches[part].sides[side].lines[y]
                     if line.first == line.end { continue }
                     touched = true
-                    work += p.gather(patches[part].sides[side], y, line, side == 0, mut edges, mut sum, mut carry[side])
+                    p.gather(patches[part].sides[side], y, line, side == 0, mut edges, mut sum, mut carry[side])
                 }
                 if touched {
                     p.ring.wake(y)
@@ -476,9 +469,8 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
         }
     }
     if changed {
-        s.add_energy(work / G.to_f64())
         s.active = true
         s.refresh_edges = s.refresh_edges || joined
-        s.stage = std.num.min(s.stage, 2)
+        s.stage = 0
     }
 }

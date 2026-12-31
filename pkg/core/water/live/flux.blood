@@ -5,6 +5,8 @@ priv fn quartet(v: [f32], k: u64, t: u64) -> f32 {
     ((v[k] + v[k + 1]) + (v[t] + v[t + 1])) * 0.25
 }
 
+priv const REACH: u64 = 2
+
 fn Patch.restrict_to(p: Patch, mut outer: Patch, full: bool, leaving: bool = false) {
     let c = p.cells
     let h = p.footprint
@@ -12,6 +14,8 @@ fn Patch.restrict_to(p: Patch, mut outer: Patch, full: bool, leaving: bool = fal
         let i = outer.ring.grid.row(j + h.y) + h.x
         let a = p.ring.grid.row(c.y + 2 * j) + c.x
         let b = a + p.ring.grid.width + 8
+        let below = p.ring.grid.row(c.y + 2 * j + p.ring.grid.height - 1) + c.x
+        let low = outer.ring.grid.row(j + h.y + outer.ring.grid.height - 1) + h.x
         for lane in 0..h.width / 4 {
             let k = a + lane * 8
             let t = b + lane * 8
@@ -20,11 +24,16 @@ fn Patch.restrict_to(p: Patch, mut outer: Patch, full: bool, leaving: bool = fal
             put(mut outer.ring.now.surface, i + lane * 4, ((l + r) + (u + v)) * 0.25)
         }
         if !full { continue }
-        let edge = if leaving || j == 0 || j + 1 == h.height { h.width } else { 1u64 }
+        let edge = if leaving || j < REACH || j + REACH >= h.height { h.width } else { REACH }
         for n in 0..std.num.min(2 * edge, h.width) {
             let x = if n < edge { n } else { h.width + n - 2 * edge }
             let k = a + 2 * x
             let t = b + 2 * x
+            let d = below + 2 * x
+            outer.ring.now.u[i + x - 1] = (p.ring.now.u[k - 1] + p.ring.now.u[t - 1]) * 0.5
+            outer.ring.now.v[low + x] = (p.ring.now.v[d] + p.ring.now.v[d + 1]) * 0.5
+            outer.ring.now.qx[i + x - 1] = (p.ring.now.qx[k - 1] + p.ring.now.qx[t - 1]) * 0.5
+            outer.ring.now.qy[low + x] = (p.ring.now.qy[d] + p.ring.now.qy[d + 1]) * 0.5
             outer.ring.now.u[i + x] = (p.ring.now.u[k + 1] + p.ring.now.u[t + 1]) * 0.5
             outer.ring.now.v[i + x] = (p.ring.now.v[t] + p.ring.now.v[t + 1]) * 0.5
             outer.ring.now.qx[i + x] = (p.ring.now.qx[k + 1] + p.ring.now.qx[t + 1]) * 0.5
@@ -103,6 +112,24 @@ priv fn Patch.replace_faces(mut p: Patch, mut outer: Patch, pass: Exchange) {
     }
 }
 
+@inline(always)
+priv fn Patch.ample(p: Patch, k: u64, below: u64, lanes: u64) -> u64 {
+    let n = 4 * lanes
+    let (flow_x, flow_y, under) = (p.ring.now.qx[k - 1..][..n + 1], p.ring.now.qy[k..][..n], p.ring.now.qy[below..][..n])
+    let (bed, volume) = (p.ring.bed[k..][..n], p.volume[k..][..n])
+    for lane in 0..lanes {
+        let x = 4 * lane
+        let out_x = four(flow_x, x + 1).max(wide(0.0)) - four(flow_x, x).min(wide(0.0))
+        let out_y = four(flow_y, x).max(wide(0.0)) - four(under, x).min(wide(0.0))
+        let request = (out_x + out_y) * p.discharge
+        let floor = (four(bed, x) - wide(p.ring.still)) * p.ring.area
+        let stock = std.simd.i32x4.load_slice(volume, x).to_f32()
+        let margin = (stock.abs() + floor.abs()) * (4.0 / 8388608.0) + wide(1.0)
+        if ((request > wide(0.0)) & (request > (stock - floor - margin) * 0.999999)).any() { return x }
+    }
+    n
+}
+
 fn Patch.budget(mut p: Patch) {
     let g = p.ring.grid
     let c = p.cells
@@ -113,8 +140,14 @@ fn Patch.budget(mut p: Patch) {
         while at < c.x + c.width {
             let (first, end) = c.span(p.holes, y, at)
             at = end
-            for x in first..end {
+            if !p.holes.is_empty() { for k in row + first..row + end { p.ring.east.slope[k] = 1.0 } }
+            let next = first
+            loop {
+                next += p.ample(row + next, below + next, (end - next) / 4)
+                if next == end { break }
+                let x = next
                 let k = row + x
+                next += 1
                 let left = if x == 0 { row + g.width - 1 } else { k - 1 }
                 let dx = p.ring.now.qx[k].max(0.0) - p.ring.now.qx[left].min(0.0)
                 let dy = p.ring.now.qy[k].max(0.0) - p.ring.now.qy[below + x].min(0.0)
@@ -136,15 +169,16 @@ fn Patch.budget(mut p: Patch) {
 fn Patch.drift(mut p: Patch, due: bool) {
     let c = p.cells
     let g = p.ring.grid
-    let update = Step.new(p.seconds(), p.ring.cell, 0.012)
+    let update = Step.new(p.seconds(), p.ring.cell, p.roughness)
     let part = 1.0 / (p.rate * p.parts)
     let share = 1.0 / p.parts
     let oldest = wide(0.0)
+    let tallest = wide(0.0)
     let discharge = p.discharge
     let across = 1.0 / p.ring.cell
     let trigger = G * 0.15 * 0.15 * 0.999999
-    let rest = wide(p.ring.summary.level)
-    let unit = 1.0 / p.area
+    let rest = wide(p.ring.still)
+    let unit = 1.0 / p.ring.area
     let joining = p.period > 1
     for y in c.y..c.y + c.height {
         let i = g.row(y)
@@ -177,15 +211,19 @@ fn Patch.drift(mut p: Patch, due: bool) {
                 let bottom = four(flow_below, at)
                 let amount = std.simd.i32x4.load_slice(volume, at)
                 let next_amount = transport(mut volume, at, qx, left, qy, bottom, discharge)
-                let surface = rest + next_amount.to_f32() * unit
+                let tall = next_amount.to_f32()
+                let surface = rest + tall * unit
                 if x < first || x + 4 > end {
                     let old = std.simd.i32x4.to_array(amount)
                     let levels = std.simd.f32x4.to_array(surface)
+                    let own = std.simd.f32x4.to_array(tall)
                     for m in 0u64..4 {
-                        if x + m < first || x + m >= end { volume[at + m] = old[m] }
+                        if x + m < first || x + m >= end { volume[at + m] = old[m]; own[m] = 0.0 }
                         else { level[at + m] = levels[m] }
                     }
+                    tall = std.simd.f32x4.from_array(own)
                 } else { put(mut level, at, surface) }
+                tallest = longer(tallest, tall.abs())
                 let arrivals = if joining { four(inflow, at) } else { wide(0.0) }
                 if !due {
                     let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
@@ -193,8 +231,8 @@ fn Patch.drift(mut p: Patch, due: bool) {
                     continue
                 }
                 let depth = surface - four(bed, at)
-                let h = depth.max(wide(update.dry))
-                let rate = (left - qx + bottom - qy) * across
+                let h = longer(depth, wide(update.dry))
+                let rate = ((left - qx) + (bottom - qy)) * across
                 let rise = rate.max(wide(0.0))
                 if (rise * rise < h * trigger).all() {
                     put(mut age_out, at, wide(0.0))
@@ -202,7 +240,7 @@ fn Patch.drift(mut p: Patch, due: bool) {
                     continue
                 }
                 let speed = std.simd.f32x4.sqrt(h * G)
-                let age = carried(p.ring.now.age, k, b + x, t + x, qx, qy)
+                let age = carried(p.ring.now.age, k, b + x, t + x, left + qx, bottom + qy)
                 let before = depth - rate * part
                 let gain = update.compression(rate, before, p.ring.now.u, p.ring.now.v, k, b + x)
                 let (next, mixing) = update.breaker(gain, age, h, speed)
@@ -220,32 +258,88 @@ fn Patch.drift(mut p: Patch, due: bool) {
             g.wrap(mut p.ring.previous.viscosity, i)
         }
     }
+    p.peak = highest(tallest)
     if due {
         std.mem.swap(mut p.ring.previous.age, mut p.ring.now.age)
         std.mem.swap(mut p.ring.previous.viscosity, mut p.ring.now.viscosity)
         p.ring.now.breaking = (oldest > wide(0.0)).any()
-        p.course = if p.period == 1 && p.ring.now.breaking { p.crossing() } else { 0.0f32 }
     }
-    p.seal()
+}
+
+@inline(always)
+priv fn Patch.pace(p: Patch, k: u64, speed: simd<f32, 4>) -> simd<f32, 4> {
+    let calm = four(p.ring.now.age, k) == wide(0.0)
+    if calm.all() { return speed * 1.01 }
+    let depth = (four(p.ring.now.surface, k) - four(p.ring.bed, k)).max(wide(0.0))
+    std.simd.f32x4.select(calm, speed * 1.01, speed + std.simd.f32x4.sqrt(depth * (2.5 * G)))
 }
 
 @inline(never)
-priv fn Patch.crossing(p: Patch) -> f32 {
-    let most = 0.0f32
-    for y in p.cells.y..p.cells.y + p.cells.height {
-        let row = p.ring.grid.row(y)
-        for k in row + p.cells.x..row + p.cells.x + p.cells.width {
-            if p.ring.now.age[k] == 0.0 { continue }
-            let speed = p.ring.now.u[k].abs() + p.ring.now.v[k].abs()
-            most = most.max(speed + (2.5 * G * (p.ring.now.surface[k] - p.ring.bed[k]).max(0.0)).sqrt())
+fn Patch.crossing(p: Patch) -> f32 {
+    let most = wide(0.0)
+    let c = p.cells
+    for y in c.y..c.y + c.height {
+        let row = p.ring.grid.row(y) + c.x
+        let below = p.ring.grid.row(y + p.ring.grid.height - 1) + c.x
+        for lane in 0..c.width / 4 {
+            let k = row + 4 * lane
+            let across = four(p.ring.now.u, k - 1).abs() + four(p.ring.now.u, k).abs()
+            let along = four(p.ring.now.v, below + 4 * lane).abs() + four(p.ring.now.v, k).abs()
+            most = longer(most, p.pace(k, (across + along) * 0.5))
         }
     }
-    most / p.ring.cell
+    highest(most) / p.ring.cell
+}
+
+@inline(never)
+fn Patch.rapids(p: Patch) -> Rectangle {
+    let limit = wide(p.ring.cell * p.rate)
+    let c = p.cells
+    let g = p.ring.grid
+    let (left, right, low, high) = (0u64, 0u64, 0u64, 0u64)
+    let cyclic_x = c.x == 0 && !p.closed()
+    let cyclic_y = c.y == 0 && !p.closed()
+    let (x0, y0) = (0u64, 0u64)
+    for y in c.y..c.y + c.height {
+        let row = g.row(y) + c.x
+        let below = g.row(y + g.height - 1) + c.x
+        for lane in 0..c.width / 4 {
+            let x = 4 * lane
+            let k = row + x
+            let across = longer(four(p.ring.now.u, k - 1).abs(), four(p.ring.now.u, k).abs())
+            let along = longer(four(p.ring.now.v, below + x).abs(), four(p.ring.now.v, k).abs())
+            let pace = p.pace(k, across + along)
+            if !(pace > limit).any() { continue }
+            let speed = std.simd.f32x4.to_array(pace)
+            for n in 0u64..4 {
+                if speed[n] <= p.ring.cell * p.rate { continue }
+                if right == 0 {
+                    x0 = x + n
+                    y0 = y
+                    left = c.width + c.x
+                    low = c.height + c.y
+                }
+                let i = if cyclic_x { (x + n + c.width + c.width / 2 - x0) % c.width } else { c.x + x + n }
+                left = std.num.min(left, i)
+                right = std.num.max(right, i + 1)
+            }
+            let j = if cyclic_y { (y + c.height + c.height / 2 - y0) % c.height } else { y }
+            low = std.num.min(low, j)
+            high = std.num.max(high, j + 1)
+        }
+    }
+    let (x, width) = short_arc(left, right, x0, c.width, cyclic_x)
+    let (y, height) = short_arc(low, high, y0, c.height, cyclic_y)
+    Rectangle { x, y, width, height }
+}
+
+priv fn short_arc(lo: u64, hi: u64, base: u64, span: u64, wraps: bool) -> (u64, u64) {
+    if !wraps { return (lo, hi - lo) }
+    if (hi - lo) * 2 >= span { return (0, span) }
+    ((lo + base + span / 2) % span, hi - lo)
 }
 
 @overflow(wrap)
-
-
 fn Patch.seal(mut p: Patch) {
     let c = p.cells
     let g = p.ring.grid

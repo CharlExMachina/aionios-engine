@@ -1,58 +1,66 @@
 namespace aion.core.engine.water
 
-priv fn response(period: u64, depth: f32, fine: bool, side: u64) -> Vec<f32> {
+priv fn response(period: u64, depth: f32, fine: bool) -> Vec<f32> {
     let g = Grid { width: 512, height: 1 }
     let mid = g.width / 2
     let r = Ring.empty(g, 1.0, 0.0, Vec.filled<f32>(g.width, -depth))
     let w = Bands.new(period, depth, nominal(period), mut r.filter)
     let i = g.row(0)
     for x in 0..g.width {
-        r.east.slope[i + x] = if (side == 0 && x + 1 >= mid) || (side == 1 && x + 1 <= mid) { 1.0 } else { 0.0 }
+        r.east.slope[i + x] = if x + 1 >= mid { 1.0 } else { 0.0 }
     }
     if fine { r.east.slope[i + mid - 1] += 0.5 }
     g.wrap(mut r.east.slope, i)
     let extent = Rectangle { x: 0, y: 0, width: g.width, height: 1 }
-    w.filter(g, mut r.filter, mut r.east, extent, [], 1, whole, Thrust {}, false)
+    w.filter(g, mut r.filter, mut r.east, extent, [], 1, whole, Thrust {}, .East)
     w.correct(mut r, extent, [])
     for x in 0..g.width {
         let k = i + x
-        r.east.force[k] += (depth - r.filter.rest[k]) * r.east.slope[k]
+        r.east.force[k] += (depth - r.filter.rest[0][k]) * r.east.slope[k]
     }
     for x in i + 1..i + g.width { r.east.slope[x - i] = r.east.force[x] - r.east.force[x - 1] }
     move r.east.slope
 }
 
-fn Patch.tractions(mut p: Patch, depth: f32) {
-    let span = p.cells.x
-    if span == 0 || depth <= 0.0 { return }
+fn Patch.room(p: Patch, side: u64, north: bool) -> u64 {
+    let (at, long, whole) = if north { (p.cells.y, p.cells.height, p.ring.grid.height) } else { (p.cells.x, p.cells.width, p.ring.grid.width) }
+    if side == 0 { at } else { whole - at - long }
+}
+
+fn Patch.open(p: Patch, side: u64, north: bool) -> bool {
+    let room = p.room(side, north)
+    room > 0 && room >= p.traction.len() / 4
+}
+
+fn Patch.tractions(mut p: Patch, depth: f32, span: u64) {
+    if depth <= 0.0 { return }
     p.line = Vec.filled(std.num.max(p.cells.width, p.cells.height) + span, 0.0)
-    for side in 0u64..2 {
-        let fine = response(p.period, depth, true, side)
-        let coarse = response(p.period + 1, depth, false, side)
-        let mid = (fine.len() - 8) / 2
-        for j in 0..2 * span {
-            let k = mid + j - span
-            p.traction.push((fine[k] - 0.5 * coarse[mid / 2 + k / 2]) / depth)
-        }
+    let (fine, coarse) = (response(p.period, depth, true), response(p.period + 1, depth, false))
+    let mid = (fine.len() - 8) / 2
+    for j in 0..2 * span {
+        let k = mid + j - span
+        p.traction.push((fine[k] - 0.5 * coarse[mid / 2 + k / 2]) / depth)
     }
+    for j in 0..2 * span { p.traction.push(-p.traction[2 * span - 1 - j]) }
 }
 
 @inline(always)
-priv fn column(r: Ring, k: u64, reference: simd<f32, 4>, floor: f32) -> simd<f32, 4> {
-    let water = (wide(r.summary.level) - four(r.bed, k)).max(wide(0.0)).min(wide(floor))
-    (four(r.now.surface, k) - reference) * water
+priv fn column(r: Ring, k: u64, reference: simd<f32, 4>, bottom: simd<f32, 4>, floor: f32) -> simd<f32, 4> {
+    let water = (wide(r.still) - four(r.bed, k)).max(wide(0.0)).min(wide(floor))
+    (joined(r.now.surface, r.bed, k, reference, bottom) - reference) * water
 }
 
 @inline(always)
 priv fn wet_surface(r: Ring, k: u64) -> simd<f32, 4> {
     let water = four(r.now.surface, k)
-    std.simd.f32x4.select(water > four(r.bed, k), water, wide(r.summary.level))
+    std.simd.f32x4.select(water > four(r.bed, k), water, wide(r.still))
 }
 
 priv fn Patch.spread(mut p: Patch, side: u64, north: bool) {
     let c = p.cells
     let g = p.ring.grid
-    let span = c.x
+    let span = p.traction.len() / 4
+    if !p.open(side, north) { return }
     let floor = deepest(p.period, p.ring.cell)
     let count = if north { c.width } else { c.height }
     let length = if north { c.height } else { c.width }
@@ -65,22 +73,25 @@ priv fn Patch.spread(mut p: Patch, side: u64, north: bool) {
     if north {
         for lane in 0..count / 4 {
             let i = edge + lane * 4
-            let a = wet_surface(p.ring, i)
+            let own = i - stride * side
+            let (a, b) = (wet_surface(p.ring, own), four(p.ring.bed, own))
             let sum = wide(0.0)
-            for k in 0..2 * span {
-                let j = i - span * stride + k * stride
-                sum += column(p.ring, j, a, floor) * p.traction[offset + k]
+            for k in 0..span {
+                let (low, high) = (i - span * stride + k * stride, i + (span - 1 - k) * stride)
+                sum += column(p.ring, low, a, b, floor) * p.traction[offset + k] + column(p.ring, high, a, b, floor) * p.traction[offset + 2 * span - 1 - k]
             }
             put(mut p.line, radius + lane * 4, sum)
         }
     } else {
         for y in 0..count {
             let i = edge + y * along
-            let a = wide(if p.ring.now.surface[i] > p.ring.bed[i] { p.ring.now.surface[i] } else { p.ring.summary.level })
+            let own = i - side
+            let a = wide(if p.ring.now.surface[own] > p.ring.bed[own] { p.ring.now.surface[own] } else { p.ring.still })
+            let b = wide(p.ring.bed[own])
             let sum = wide(0.0)
-            for lane in 0..span / 2 {
-                let k = lane * 4
-                sum += four(p.traction, offset + k) * column(p.ring, i - span + k, a, floor)
+            for lane in 0..span / 4 {
+                let (low, high) = (lane * 4, 2 * span - 4 - lane * 4)
+                sum += four(p.traction, offset + low) * column(p.ring, i - span + low, a, b, floor) + four(p.traction, offset + high) * column(p.ring, i - span + high, a, b, floor)
             }
             let v = std.simd.f32x4.to_array(sum)
             p.line[radius + y] = (v[0] + v[1]) + (v[2] + v[3])

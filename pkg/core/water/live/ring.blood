@@ -1,15 +1,16 @@
 namespace aion.core.engine.water
 
+priv const FRONT: f32 = 0.364
 priv const DRY: f32 = 1.0e-5
 
+priv const WHOLES: f32 = 8_388_608.0
 priv const QUANTA: f32 = 274877906944.0
 
 @derive(Copy)
 struct Grid {
     priv width: u64
     priv height: u64
-    priv wall: u64 = 0
-    priv wall_rows: u64 = 0
+    priv before: u64 = 0
 }
 
 struct State {
@@ -20,7 +21,6 @@ struct State {
     priv qy: Vec<f32>
     priv age: Vec<f32>
     priv viscosity: Vec<f32>
-    priv wet: Vec<bool>
     priv breaking: bool
 }
 
@@ -28,8 +28,8 @@ pub struct Ring {
     priv grid: Grid
     priv cell: f32
     priv bed: Vec<f32>
+    priv still: f32
     priv area: f32
-    priv amounts: Vec<i32> = []
     priv now: State
     priv previous: State
     priv east: Axis
@@ -37,15 +37,15 @@ pub struct Ring {
     priv summary: Summary
     priv marks: Vec<u8>
     priv filter: Filter
-    priv active: bool
     priv incoming: Vec<[f32; 5]> = []
     priv wind: [f32; 2] = [0.0; 2]
     priv work: Vec<Motion> = []
     priv rows: Vec<Span> = []
+    priv pours: Pours = Pours {}
 }
 
 @inline
-priv fn Grid.line(g: Grid, y: u64) -> u64 { if y < g.height { y } else { y % g.height } }
+fn Grid.line(g: Grid, y: u64) -> u64 { if y < g.height { y } else { y % g.height } }
 
 @inline
 fn Grid.row(g: Grid, y: u64) -> u64 { g.line(y) * (g.width + 8) + 4 }
@@ -53,36 +53,36 @@ fn Grid.row(g: Grid, y: u64) -> u64 { g.line(y) * (g.width + 8) + 4 }
 priv const BEYOND: u64 = std.u64.MAX
 
 @inline(always)
+@overflow(wrap)
 fn Grid.starts(g: Grid, y: u64, count: u64) -> [u64; 18] {
     let rows = [0u64; 18]
-    let at = if y < count { y } else { y % count }
+    let long = g.width + 8
+    let (end, edge) = (count * long + 4, g.height * long + 4)
+    let at = (if y < count { y } else { y % count }) * long + 4
     for n in 0u64..18 {
-        rows[n] = if at < g.height { at * (g.width + 8) + 4 } else { BEYOND }
-        at += 1
-        if at == count { at = 0 }
+        rows[n] = if at < edge - g.before * long { at } else if at >= end - g.before * long { at - (end - edge) } else { BEYOND }
+        at += long
+        if at == end { at = 4 }
     }
     rows
 }
 
 fn Grid.field(g: Grid) -> Vec<f32> { Vec.filled((g.width + 8) * g.height, 0.0) }
 
-@inline
-fn Grid.wrap(g: Grid, mut f: [f32], i: u64) {
-    put(mut f, i - 4, four(f, i + g.width - 4))
-    put(mut f, i + g.width, four(f, i))
+@inline(always)
+priv fn wrapped(mut row: [f32], n: u64) requires row.len() == n + 8 {
+    put(mut row, 0, four(row, n))
+    put(mut row, n + 4, four(row, 4))
 }
+
+@inline(always)
+fn Grid.wrap(g: Grid, mut f: [f32], i: u64) { wrapped(mut f[i - 4..i + g.width + 4], g.width) }
 
 priv fn State.new(g: Grid) -> State {
     State {
         surface: g.field(), u: g.field(), v: g.field(), qx: g.field(), qy: g.field(),
-        age: g.field(), viscosity: g.field(), wet: Vec.filled(g.height, false), breaking: false
+        age: g.field(), viscosity: g.field(), breaking: false
     }
-}
-
-fn Ring.new(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
-    let r = Ring.empty(grid, cell, level, bottom)
-    r.filter.weigh(grid, cell, level, r.bed)
-    r
 }
 
 fn Ring.empty(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
@@ -99,8 +99,8 @@ fn Ring.empty(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
         grid.wrap(mut now.surface, i)
     }
     Ring {
-        grid, cell, bed, area: QUANTA * cell * cell, previous: State.new(grid), now, east: Axis.new(grid), north: Axis.new(grid), filter: Filter.new(grid), active: false,
-        summary: Summary.new(grid, cell, level, bottom), marks: Vec.filled(grid.height * 32, 0)
+        grid, cell, bed, still: level, area: QUANTA * cell * cell, previous: State.new(grid), now, east: Axis.new(grid), north: Axis.new(grid), filter: Filter.new(grid),
+        summary: Summary { level, digest: aion.core.replay.Digest.from_bytes([0; 32]) }, marks: Vec.filled(grid.height * 32, 0)
     }
 }
 
@@ -148,63 +148,67 @@ fn Ring.energy(r: Ring) -> (f64, f64, f64) {
 }
 
 @inline
-fn Ring.count(r: Ring, height: f32) -> i64 { ((height - r.summary.level) * r.area).round().to_i64() }
-
-@inline
-fn Ring.elevation(r: Ring, amount: i32) -> f32 { r.summary.level + amount.to_f32() * (1.0 / r.area) }
-
-fn Ring.align_bed(mut r: Ring) {
-    let level = r.summary.level
-    for i in 0..r.bed.len() { r.bed[i] = level + ((r.bed[i] - level) * r.area).ceil() * (1.0 / r.area) }
+priv fn quanta(height: f32, level: f32, area: f32) -> i64 {
+    let n = (height - level) * area
+    if n.abs() >= WHOLES { return n.to_i64() }
+    ((height.to_f64() - level.to_f64()) * area.to_f64()).round().to_i64()
 }
 
-fn Ring.claim(mut r: Ring) {
-    r.align_bed()
-    r.amounts = Vec.filled(r.bed.len(), 0)
-    let carry = 0.0f64
-    let level = r.summary.level
-    let area = r.area.to_f64()
+@inline
+fn Ring.count(r: Ring, height: f32) -> i64 { quanta(height, r.still, r.area) }
+
+@inline
+fn Ring.bed_level(r: Ring, bed: f32) -> f32 {
+    let unit = 1.0 / r.area
+    let n = r.count(bed).to_f32()
+    let above = r.still + n * unit
+    if above >= bed { return above }
+    let next = n + 1.0
+    if next == n { next = std.f32.from_bits(if n > 0.0 { n.to_bits() + 1 } else { n.to_bits() - 1 }) }
+    r.still + next * unit
+}
+
+@inline
+fn Ring.elevation(r: Ring, amount: i32) -> f32 { r.still + amount.to_f32() * (1.0 / r.area) }
+
+fn Ring.align_bed(mut r: Ring, initial: bool = false) {
+    for i in 0..r.bed.len() {
+        let floor = r.bed_level(r.bed[i])
+        if initial && r.now.surface[i] <= r.bed[i] { r.now.surface[i] = floor }
+        r.bed[i] = floor
+    }
+}
+
+priv fn Ring.claim(mut r: Ring) -> Vec<i32> {
+    r.align_bed(true)
+    let claimed = Vec.filled(r.bed.len(), 0i32)
+    let level = r.still
     let unit = 1.0 / r.area
     let n = r.grid.width
     for y in 0..r.grid.height {
         let row = r.grid.row(y)
         let bed = r.bed[row..][..n]
         let surface = r.now.surface.slice_mut(row, row + n)
-        let amounts = r.amounts.slice_mut(row, row + n)
+        let amounts = claimed.slice_mut(row, row + n)
         for x in 0..n {
-            let wanted = (surface[x].max(bed[x]) - level).to_f64() * area + carry
-            let whole = (wanted + 0.5).floor()
-            carry = wanted - whole
-            let amount = whole.to_i32()
+            let amount = quanta(surface[x].max(bed[x]), level, r.area).to_i32()
             amounts[x] = amount
             surface[x] = level + amount.to_f32() * unit
         }
         r.grid.wrap(mut r.now.surface, row)
     }
+    claimed
 }
 
-fn Ring.volume(r: Ring) -> i64 {
-    let sum = 0i64
-    for y in 0..r.grid.height {
-        let i = r.grid.row(y)
-        for k in i..i + r.grid.width { sum += r.amounts[k].to_i64() - r.count(r.bed[k]) }
-    }
-    sum
-}
-
-fn Ring.start(mut r: Ring, area: f32 = 0.0) {
-    if area == 0.0 {
-        let (energy, reach, stock) = r.energy()
-        r.area = precision(reach + energy.sqrt(), stock)
-    } else { r.area = area }
+fn Ring.start(mut r: Ring, area: f32) -> (Vec<i32>, bool) {
+    r.area = area
     let g = r.grid
     let n = g.width
     let active = false
-    r.claim()
+    let volume = r.claim()
     for y in 0..g.height {
         let i = g.row(y)
         let j = g.row(y + 1)
-        if y < g.wall_rows { r.now.u[i + g.wall - 1] = 0.0 }
         let bed = r.bed[i..][..n + 1]
         let bed_above = r.bed[j..][..n]
         let surface = r.now.surface[i..][..n + 1]
@@ -213,7 +217,6 @@ fn Ring.start(mut r: Ring, area: f32 = 0.0) {
         let north = r.now.v[i..][..n]
         let qx = r.now.qx.slice_mut(i, i + n)
         let qy = r.now.qy.slice_mut(i, i + n)
-        let shut = if y < g.wall_rows { g.wall } else { 0u64 }
         for lane in 0..n / 4 {
             let x = 4 * lane
             let (s, b) = (four(surface, x), four(bed, x))
@@ -223,28 +226,19 @@ fn Ring.start(mut r: Ring, area: f32 = 0.0) {
             put(mut qx, x, u * std.simd.f32x4.select(u >= wide(0.0), s - b, near - right))
             put(mut qy, x, v * std.simd.f32x4.select(v >= wide(0.0), s - b, over - top))
             if active { continue }
-            if shut > x && shut <= x + 4 {
-                let lanes = std.simd.f32x4.to_array(near)
-                lanes[shut - 1 - x] = surface[shut - 1]
-                near = std.simd.f32x4.from_array(lanes)
-            }
             let (side, end) = (b.max(right), b.max(top))
             active = (u != wide(0.0)).any() || (v != wide(0.0)).any() || (s.max(side) != near.max(side)).any() || (s.max(end) != over.max(end)).any()
         }
         r.now.wrap_motion(g, i)
-        r.now.seal(g, y, mut r.marks, r.amounts)
     }
-    r.active = active
-    r.summary.digest = aion.core.replay.Digest.of(r.marks)
     r.refresh()
+    (move volume, active)
 }
 
 fn Ring.wake(mut r: Ring, y: u64) {
     let i = r.grid.row(y)
     r.grid.wrap(mut r.now.surface, i)
     r.now.wrap_motion(r.grid, i)
-    r.now.wet[y] = true
-    r.active = true
 }
 
 fn Ring.refresh(mut r: Ring) {
@@ -252,31 +246,35 @@ fn Ring.refresh(mut r: Ring) {
     r.now.breaking = false
     for y in 0..g.height {
         let first = g.row(y)
-        let wet = false
-        for i in first..first + g.width {
-            wet = wet || r.now.surface[i] > r.bed[i]
-            r.now.breaking = r.now.breaking || r.now.age[i] > 0.0
-        }
-        r.now.wet[y] = wet
+        for i in first..first + g.width { r.now.breaking = r.now.breaking || r.now.age[i] > 0.0 }
     }
     r.previous.repeat(r.now)
 }
 
 @inline(always)
 priv fn thinned(still: simd<f32, 4>, column: f32) -> simd<f32, 4> {
-    std.simd.f32x4.select(still > wide(column), wide(std.f32.MAX), wide(0.5) / still.max(wide(1.0e-9)))
+    wide(0.5) / still.max(wide(1.0e-9)).min(wide(column))
 }
 
-priv fn slopes(g: Grid, s: State, cell: f32, rest: f32, bed: [f32], still: [f32], column: f32, seconds: f32, mut east: [f32], mut north: [f32]) {
-    let n = g.width / 4 * 4
-    for y in 0..g.height {
-        let i = g.row(y)
-        let j = g.row(y + 1)
-        tilt(n / 4, cell, rest, column, seconds / cell, s.surface[i..][..n + 1], s.surface[j..][..n], bed[i..][..n + 1], bed[j..][..n],
-            still[i..][..n], s.u[i..][..n], s.v[i..][..n], mut east[i..i + n], mut north[i..i + n])
-        if y < g.wall_rows { east[i + g.wall - 1] = 0.0 }
-        g.wrap(mut east, i)
-        g.wrap(mut north, i)
+priv fn slopes(faces: Rectangle, rim: Rectangle, cells: Rectangle, g: Grid, s: State, cell: f32, rest: f32, bed: [f32], still: [Vec<f32>; 2], column: f32, seconds: f32, mut east: [f32], mut north: [f32]) {
+    let first = faces.x / 4 * 4
+    let lanes = (faces.x + faces.width + 3) / 4 - faces.x / 4
+    let n = lanes * 4
+    for y in faces.y..faces.y + faces.height {
+        let row = g.row(y)
+        let i = row + first
+        let j = g.row(y + 1) + first
+        let end = i + n - 4
+        let (left, right) = (std.simd.f32x4.to_array(four(east, i)), std.simd.f32x4.to_array(four(east, end)))
+        let (near, far) = (std.simd.f32x4.to_array(four(north, i)), std.simd.f32x4.to_array(four(north, end)))
+        let keep = north[row + faces.x]
+        tilt(y != rim.y || rim.y == cells.y, lanes, cell, rest, column, seconds / cell, s.surface[i..][..n + 1], s.surface[j..][..n], bed[i..][..n + 1], bed[j..][..n],
+            still[0][i..][..n], still[1][i..][..n], around(s.u, i, n), around(s.u, j, n), s.v[g.row(y + g.height - 1) + first..][..n + 1], s.v[i..][..n + 1], mut east[i..i + n], mut north[i..i + n])
+        for k in 0..faces.x - first { east[i + k] = left[k]; north[i + k] = near[k] }
+        for k in 4 - ((first + n) - (faces.x + faces.width))..4 { east[end + k] = right[k]; north[end + k] = far[k] }
+        if faces.x == rim.x && rim.x != cells.x { north[row + faces.x] = keep }
+        g.wrap(mut east, row)
+        g.wrap(mut north, row)
     }
 }
 
@@ -289,10 +287,23 @@ priv fn drops(level: simd<f32, 4>, next: simd<f32, 4>, above: simd<f32, 4>, bed:
 }
 
 @inline(always)
-priv fn tilt(lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32],
-        still: [f32], u: [f32], v: [f32], mut east: [f32], mut north: [f32])
+priv fn steep_face(a: simd<f32, 4>, b: simd<f32, 4>, floor: simd<f32, 4>, step: simd<f32, 4>, depth: simd<f32, 4>, jump: simd<f32, 4>, rest: f32, limit: simd<f32, 4>) -> simd<bool, 4> {
+    let range = (wide(rest) - floor) * 0.28
+    let low = wide(rest) - a.min(b) > range
+    (a.max(b) - rest > range) | (low & (jump.abs() > depth * 0.28) & (step.abs() <= limit))
+}
+
+@inline(always)
+priv fn roomy(ahead: simd<f32, 4>, across: simd<f32, 4>, ratio: f32) -> simd<f32, 4> {
+    let room = (wide(1.0) - (ahead.abs() + across.abs()) * ratio).max(wide(0.0))
+    room * room * (0.4 / (G * ratio * ratio))
+}
+
+@inline(always)
+priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32],
+        still: [f32], still_above: [f32], u: [f32], u_above: [f32], v_below: [f32], v: [f32], mut east: [f32], mut north: [f32])
         requires east.len() == lanes * 4 && north.len() == lanes * 4 {
-    let limit = wide(0.364 * cell)
+    let limit = wide(FRONT * cell)
     let dry = cell * DRY
     for lane in 0..lanes {
         let k = lane * 4
@@ -304,61 +315,28 @@ priv fn tilt(lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface:
         let bottom_above = four(bed_above, k)
         let right = bottom.max(bottom_right)
         let top = bottom.max(bottom_above)
-        let near = level - bottom
-        let right_depth = next - bottom_right
-        let top_depth = above - bottom_above
-        let (dx, dy) = drops(level, next, above, bottom, bottom_right, bottom_above, dry)
-        let calm = four(still, k)
-        let share = thinned(calm, column)
-        let sx = dx * ((near + right_depth) * share).min(wide(1.0))
-        let sy = dy * ((near + top_depth) * share).min(wide(1.0))
-        if (dx.abs().max(dy.abs()) > limit).any() {
-            let tall_x = next.max(level) - rest > (wide(rest) - right) * 0.28
-            let tall_y = above.max(level) - rest > (wide(rest) - top) * 0.28
-            let room = (wide(1.0) - (four(u, k).abs() + four(v, k).abs()) * ratio).max(wide(0.0))
-            let reach = room * room * (0.4 / (G * ratio * ratio))
-            sx = std.simd.f32x4.select((dx.abs() > limit) & tall_x & (near.max(right_depth) <= reach), wide(0.0), sx)
-            sy = std.simd.f32x4.select((dy.abs() > limit) & tall_y & (near.max(top_depth) <= reach), wide(0.0), sy)
+        let (calm_x, calm_y) = (four(still, k), four(still_above, k))
+        let (sx, sy) = (next - level, above - level)
+        let least = level.min(next).min(above) - right.max(top)
+        if ((longer(sx.abs(), sy.abs()) > limit) | (longer(calm_x, calm_y) > least)).any() {
+            let near = level - bottom
+            let right_depth = next - bottom_right
+            let top_depth = above - bottom_above
+            let (dx, dy) = drops(level, next, above, bottom, bottom_right, bottom_above, dry)
+            sx = dx * ((near + right_depth) * thinned(calm_x, column)).min(wide(1.0))
+            sy = dy * ((near + top_depth) * thinned(calm_y, column)).min(wide(1.0))
+            if (longer(dx.abs(), dy.abs()) > limit).any() {
+                let tall_x = steep_face(level, next, right, bottom_right - bottom, near.min(right_depth), dx, rest, limit)
+                let tall_y = steep_face(level, above, top, bottom_above - bottom, near.min(top_depth), dy, rest, limit)
+                let across = ((four(v, k) + four(v, k + 1)) + (four(v_below, k) + four(v_below, k + 1))) * 0.25
+                let along = ((four(u, k) + four(u, k + 1)) + (four(u_above, k) + four(u_above, k + 1))) * 0.25
+                let reach_x = roomy(four(u, k + 1), across, ratio)
+                let reach_y = roomy(four(v, k), along, ratio)
+                sx = std.simd.f32x4.select((dx.abs() > limit) & tall_x & (near.max(right_depth) <= reach_x), wide(0.0), sx)
+                sy = std.simd.f32x4.select((dy.abs() > limit) & tall_y & (near.max(top_depth) <= reach_y), wide(0.0), sy)
+            }
         }
-        put(mut east, k, sx)
+        if sideways { put(mut east, k, sx) }
         put(mut north, k, sy)
     }
-}
-
-fn Ring.step(mut r: Ring, seconds: f32, manning: f32) {
-    r.advance(seconds, manning, 1, serial)
-}
-
-fn Ring.advance(mut r: Ring, seconds: f32, manning: f32, width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> ()) {
-    if !r.active { return }
-    let g = r.grid
-    slopes(g, r.now, r.cell, r.summary.level, r.bed, r.filter.rest, std.f32.MAX, seconds, mut r.east.slope, mut r.north.slope)
-    r.filter.follow(g, r.now.surface, r.summary.level, r.filter.levels.len())
-    r.filter.apply(g, mut r.east, -1.0)
-    r.filter.apply(g, mut r.north, 1.0)
-    let update = Step.new(seconds, r.cell, manning)
-    let rows = std.mem.take(mut r.rows)
-    rows.clear()
-    for y in 0..g.height {
-        if g.needed(r.now, r.previous, y) { rows.push(Span { y, first: 0, end: g.width / 4 }) }
-    }
-    let fast = update.sweep(mut r, rows, width, bands)
-    if fast && update.drain(g, r.now, mut r.previous, r.bed) {
-        for row in rows {
-            r.previous.wrap_motion(g, g.row(row.y))
-        }
-    }
-    let clearing = r.previous.breaking
-    r.previous.breaking = false
-    for row in rows {
-        update.continuity(g, r.now, mut r.previous, r.bed, row.y, clearing, mut r.marks, mut r.amounts, r.area, r.summary.level)
-    }
-    r.rows = move rows
-    r.summary.digest = aion.core.replay.Digest.of(r.marks)
-    std.mem.swap(mut r.now, mut r.previous)
-}
-
-@inline
-priv fn Grid.needed(g: Grid, s: State, next: State, y: u64) -> bool {
-    s.wet[y] || s.wet[g.line(y + 1)] || s.wet[g.line(y + g.height - 1)] || next.wet[y]
 }
