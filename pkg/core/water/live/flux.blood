@@ -166,12 +166,37 @@ fn Patch.budget(mut p: Patch) {
     for y in c.y..c.y + c.height { p.ring.now.wrap_motion(g, g.row(y)) }
 }
 
+@derive(Copy)
+priv struct Pulse {
+    priv seconds: simd<f32, 4>
+    priv part: simd<f32, 4>
+    priv share: simd<f32, 4>
+}
+
+@inline(always)
+priv fn Pulse.choose(a: Pulse, here: simd<bool, 4>, b: Pulse) -> Pulse {
+    Pulse { seconds: std.simd.f32x4.select(here, a.seconds, b.seconds), part: std.simd.f32x4.select(here, a.part, b.part), share: std.simd.f32x4.select(here, a.share, b.share) }
+}
+
+@inline(always)
+priv fn Rectangle.lanes(r: Rectangle, g: Grid, x: u64, y: u64) -> simd<bool, 4> {
+    let own = [0.0f32; 4]
+    if (y + g.height - r.y) % g.height < r.height {
+        let at = (x + g.width - r.x) % g.width
+        for m in 0u64..4 { if at + m < r.width || at + m >= g.width && at + m - g.width < r.width { own[m] = 1.0 } }
+    }
+    std.simd.f32x4.from_array(own) > wide(0.0)
+}
+
 fn Patch.drift(mut p: Patch, due: bool) {
     let c = p.cells
     let g = p.ring.grid
     let update = Step.new(p.seconds(), p.ring.cell, p.roughness)
-    let part = 1.0 / (p.rate * p.parts)
-    let share = 1.0 / p.parts
+    let inner = Pulse { seconds: wide(update.seconds), part: wide(1.0 / (p.rate * p.parts)), share: wide(1.0 / p.parts) }
+    let outer = Pulse { seconds: wide(1.0 / p.rate), part: wide(1.0 / p.rate), share: wide(1.0) }
+    let split = p.rapid is .Some(_)
+    let rapid = p.rapid.unwrap_or(c)
+    let held = split && !due
     let oldest = wide(0.0)
     let tallest = wide(0.0)
     let discharge = p.discharge
@@ -180,6 +205,7 @@ fn Patch.drift(mut p: Patch, due: bool) {
     let rest = wide(p.ring.still)
     let unit = 1.0 / p.ring.area
     let joining = p.period > 1
+    let fresh = due || !joining
     for y in c.y..c.y + c.height {
         let i = g.row(y)
         let b = g.row(y + g.height - 1)
@@ -210,6 +236,7 @@ fn Patch.drift(mut p: Patch, due: bool) {
                 let left = four(flow_x, at)
                 let bottom = four(flow_below, at)
                 let amount = std.simd.i32x4.load_slice(volume, at)
+                let prior = four(level, at)
                 let next_amount = transport(mut volume, at, qx, left, qy, bottom, discharge)
                 let tall = next_amount.to_f32()
                 let surface = rest + tall * unit
@@ -225,41 +252,54 @@ fn Patch.drift(mut p: Patch, due: bool) {
                 } else { put(mut level, at, surface) }
                 tallest = longer(tallest, tall.abs())
                 let arrivals = if joining { four(inflow, at) } else { wide(0.0) }
-                if !due {
+                if !fresh {
                     let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
-                    put(mut inflow, at, arrivals + incoming * share)
+                    put(mut inflow, at, arrivals + incoming * inner.share)
+                    continue
+                }
+                let inside = if split { rapid.lanes(g, x, y) } else { std.simd.boolx4.splat(true) }
+                if held && !inside.any() {
+                    let age = four(p.ring.now.age, k)
+                    oldest = oldest.max(age)
+                    put(mut age_out, at, age)
+                    put(mut viscosity_out, at, four(p.ring.now.viscosity, k))
                     continue
                 }
                 let depth = surface - four(bed, at)
                 let h = longer(depth, wide(update.dry))
-                let rate = ((left - qx) + (bottom - qy)) * across
+                let rate = (surface - prior) * (p.rate * p.parts)
                 let rise = rate.max(wide(0.0))
-                if (rise * rise < h * trigger).all() {
+                if !held && (rise * rise < h * trigger).all() {
                     put(mut age_out, at, wide(0.0))
                     put(mut viscosity_out, at, wide(0.0))
                     continue
                 }
+                let pulse = if split { inner.choose(inside, outer) } else { inner }
                 let speed = std.simd.f32x4.sqrt(h * G)
                 let age = carried(p.ring.now.age, k, b + x, t + x, left + qx, bottom + qy)
-                let before = depth - rate * part
+                let before = depth - rate * pulse.part
                 let gain = update.compression(rate, before, p.ring.now.u, p.ring.now.v, k, b + x)
-                let (next, mixing) = update.breaker(gain, age, h, speed)
+                let (next, mixing) = breaker(gain, age, h, speed, pulse.seconds, p.ring.cell)
                 let incoming = left.max(wide(0.0)) - qx.min(wide(0.0)) + (bottom.max(wide(0.0)) - qy.min(wide(0.0)))
-                let retained = (depth - (arrivals + incoming * share) * (1.0 / p.rate * across)).max(wide(0.0))
+                let retained = (depth - (arrivals + incoming * pulse.share) * (1.0 / p.rate * across)).max(wide(0.0))
                 let viscosity = mixing * retained
+                if held {
+                    next = std.simd.f32x4.select(inside, next, four(p.ring.now.age, k))
+                    viscosity = std.simd.f32x4.select(inside, viscosity, four(p.ring.now.viscosity, k))
+                }
                 oldest = oldest.max(next)
                 put(mut age_out, at, next)
                 put(mut viscosity_out, at, viscosity)
             }
         }
         g.wrap(mut p.ring.now.surface, i)
-        if due {
+        if fresh {
             g.wrap(mut p.ring.previous.age, i)
             g.wrap(mut p.ring.previous.viscosity, i)
         }
     }
     p.peak = highest(tallest)
-    if due {
+    if fresh {
         std.mem.swap(mut p.ring.previous.age, mut p.ring.now.age)
         std.mem.swap(mut p.ring.previous.viscosity, mut p.ring.now.viscosity)
         p.ring.now.breaking = (oldest > wide(0.0)).any()
@@ -355,13 +395,22 @@ fn Patch.seal(mut p: Patch) {
             let (left, end) = c.span(p.holes, first, at)
             at = end
             let lanes = (end + 3) / 4 - left / 4
-            let k = g.row(first) + left / 4 * 4
+            let start = left / 4 * 4
+            let k = g.row(first) + start
             let (q, r, s, t) = (p.strip(k, lanes * 4), p.strip(k + next, lanes * 4), p.strip(k + 2 * next, lanes * 4), p.strip(k + 3 * next, lanes * 4))
             for lane in 0..lanes {
+                let old = [a, b, d, e]
                 a = a.follow(q, lane * 4)
                 b = b.follow(r, lane * 4)
                 d = d.follow(s, lane * 4)
                 e = e.follow(t, lane * 4)
+                let x = start + lane * 4
+                if x >= left && x + 4 <= end { continue }
+                let open = Rectangle { x: left, y: first, width: end - left, height: 1 }.lanes(g, x, first)
+                a = a.over(old[0], open)
+                b = b.over(old[1], open)
+                d = d.over(old[2], open)
+                e = e.over(old[3], open)
             }
         }
         a.store(mut marks, y)
@@ -391,6 +440,11 @@ priv const SEED: Trace = Trace { motion: std.simd.u32x4.splat(2166136261), state
 priv fn Trace.store(t: Trace, mut marks: [u8], y: u64) {
     std.simd.u32x4.store(t.motion, mut marks, y * 32)
     std.simd.u32x4.store(t.state, mut marks, y * 32 + 16)
+}
+
+@inline(always)
+priv fn Trace.over(t: Trace, old: Trace, open: simd<bool, 4>) -> Trace {
+    Trace { motion: std.simd.u32x4.select(open, t.motion, old.motion), state: std.simd.u32x4.select(open, t.state, old.state) }
 }
 
 @inline(always)
