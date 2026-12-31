@@ -1,0 +1,155 @@
+namespace aion.web
+
+priv const STAMP_PAIRS: u64 = 128
+priv const PAIR_BYTES: u64 = 16
+priv const RESOLVED: f64 = 512.0
+const MAPPED: f64 = 1.0
+
+@derive(Copy)
+enum TimedPart { Upload, Mipmaps, Draw(u64), Compute(u64) }
+
+@derive(Default)
+struct Stamps {
+    device: aion.web.wasm.Ref = aion.web.wasm.NOTHING
+    word: aion.web.wasm.Ref = aion.web.wasm.NOTHING
+    sets: Vec<aion.web.wasm.Ref> = []
+    writes: Vec<aion.web.wasm.Ref> = []
+    solved: aion.web.wasm.Ref = aion.web.wasm.NOTHING
+    read: aion.web.wasm.Ref = aion.web.wasm.NOTHING
+    room: u64 = 0
+    parts: Vec<TimedPart> = []
+    names: Vec<str> = []
+    sample: aion.web.profile.Frame = aion.web.profile.Frame {}
+    clock: aion.web.wasm.Ref = aion.web.wasm.NOTHING
+    started: u64 = 0
+    submitted: Option<u64> = .None
+    timed: bool = false
+    reporting: bool = false
+}
+
+fn Stamps.release(s: Stamps) needs { aion.web.wasm.Browser } {
+    if !s.word.is_none() { aion.web.wasm.Browser.free(s.word) }
+    for writes in s.writes { aion.web.wasm.Browser.free(writes) }
+    for set in s.sets { aion.web.wasm.Browser.free(set) }
+    if s.room > 0 { for buffer in [s.solved, s.read] { aion.web.wasm.Browser.free(buffer) } }
+}
+
+fn Stamps.mark(mut s: Stamps, paper: aion.web.wasm.Ref, part: TimedPart) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let at = s.parts.len()
+    if at == s.writes.len() {
+        if at == 0 { s.word = keep(aion.web.wasm.Browser.text("timestampWrites")) }
+        let index = at % STAMP_PAIRS * 2
+        if index == 0 {
+            let options = made_of([(.type, text("timestamp")), (.count, .Num((STAMP_PAIRS * 2).to_f64()))])?
+            s.sets.push(keep(send(s.device, "createQuerySet", [options])?))
+        }
+        let writes = aion.web.wasm.record([])?
+        writes.assign(text("querySet"), .Of(s.sets[at / STAMP_PAIRS]))?
+        writes.assign(text("beginningOfPassWriteIndex"), .Num(index.to_f64()))?
+        writes.assign(text("endOfPassWriteIndex"), .Num((index + 1).to_f64()))?
+        s.writes.push(keep(writes))
+    }
+    paper.assign(.Of(s.word), .Of(s.writes[at]))?
+    s.parts.push(part)
+}
+
+fn Stamps.render(mut s: Stamps, encoder: aion.web.wasm.Ref, paper: aion.web.wasm.Ref, part: TimedPart) -> aion.web.wasm.Ref needs { aion.core.engine.build.Kind, aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    if aion.core.engine.build.Kind.dev() && s.timed {
+        s.mark(paper, part)?
+        let pass = encoder.call(.beginRenderPass, [.Of(paper)])?
+        paper.assign(.Of(s.word), .Of(aion.web.wasm.NOTHING))?
+        return pass
+    }
+    encoder.call(.beginRenderPass, [.Of(paper)])?
+}
+
+fn Stamps.buffer(s: Stamps, usage: f64) -> aion.web.wasm.Ref needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    keep(s.device.call(.createBuffer, [made_of([(.size, .Num(s.room.to_f64())), (.usage, .Num(usage))])?])?)
+}
+
+fn Stamps.bytes(s: Stamps) -> f64 { (s.parts.len() * PAIR_BYTES).to_f64() }
+
+fn Stamps.resolve(mut s: Stamps, encoder: aion.web.wasm.Ref) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    if !s.timed { return }
+    if s.room < s.parts.len() * PAIR_BYTES {
+        if s.room > 0 {
+            for buffer in [s.solved, s.read] {
+                act(buffer, .destroy, [])?
+                aion.web.wasm.Browser.free(buffer)
+            }
+        }
+        s.room = s.sets.len() * STAMP_PAIRS * PAIR_BYTES
+        s.solved = s.buffer(RESOLVED + COPIED)?
+        s.read = s.buffer(MAPPED + FILLED)?
+    }
+    let first = 0u64
+    while first < s.parts.len() {
+        let count = std.num.min(STAMP_PAIRS, s.parts.len() - first)
+        let _ = send(encoder, "resolveQuerySet", [.Of(s.sets[first / STAMP_PAIRS]), .Num(0.0), .Num((count * 2).to_f64()), .Of(s.solved), .Num((first * PAIR_BYTES).to_f64())])?
+        first += count
+    }
+    act(encoder, .copyBufferToBuffer, [.Of(s.solved), .Num(0.0), .Of(s.read), .Num(0.0), .Num(s.bytes())])?
+}
+
+fn Stamps.submit(mut s: Stamps) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    s.submitted = .Some(if s.timed { 0 } else { micros(aion.web.wasm.Browser.number(s.clock.call(.now, [])?)) })
+}
+
+fn Renderer.name(r: Renderer, part: TimedPart) -> str {
+    match part {
+        .Upload => "upload"
+        .Mipmaps => "mipmaps"
+        .Compute(run) => {
+            let paths: Vec<str> = []
+            for launch in r.desk.launches {
+                if launch.run != .Some(run) { continue }
+                let path = r.desk.works.recipes[launch.work].vertex
+                if !paths.contains(path) { paths.push(path.clone()) }
+            }
+            std.text.join(paths, " + ")
+        }
+        .Draw(index) => {
+            let run = r.desk.runs[index]
+            let end = if r.look.is_empty() { 1u64 } else { r.look[0].turning.len() }
+            let at = run.key % (end + ENDS)
+            if at >= end { return ["edge detection", "antialiasing", "captions", "present"][at - end].clone() }
+            if r.look.is_empty() { return "models" }
+            let look: view Look = r.look[0]
+            let pass = if at == look.passes.len() { look.paints[look.front[0].paint].pass } else { at }
+            let pipelines: Vec<aion.web.wasm.Ref> = []
+            let paths: Vec<str> = []
+            for i in run.first..run.end {
+                let pipeline = r.desk.ledger.strokes[i].pipeline
+                if pipelines.contains(pipeline) { continue }
+                pipelines.push(pipeline)
+                let .Some(work) = r.desk.works.works.find_index({ w => w is .Made(p) && p == pipeline }) else { continue }
+                let recipe: view Recipe = r.desk.works.recipes[work]
+                let shader = if recipe.fragment.is_empty() { recipe.vertex } else { recipe.fragment }
+                if !paths.contains(shader) { paths.push(shader.clone()) }
+            }
+            let label = if paths.is_empty() { "${look.passes[pass].target}" } else { std.text.join(paths, " + ") }
+            "pass $pass $label"
+        }
+    }
+}
+
+fn Stamps.collect(mut s: Stamps) needs { aion.web.wasm.Browser } fails { aion.web.wasm.Thrown } {
+    let mapped = s.read.call(.getMappedRange, [.Num(0.0), .Num(s.bytes())])?.bytes()
+    act(s.read, .unmap, [])?
+    let (first, last) = (std.u64.MAX, 0u64)
+    for i in 0..s.parts.len() {
+        let start = std.bytes.load_u64_le(mapped, i * PAIR_BYTES)
+        let end = std.bytes.load_u64_le(mapped, i * PAIR_BYTES + 8)
+        if end < start || end == 0 { continue }
+        first = std.num.min(first, start)
+        last = std.num.max(last, end)
+        if s.reporting {
+            s.sample.passes.push(aion.web.profile.Interval { part: s.names[i].clone(), compute: s.parts[i] is .Compute(_), start_ns: start, end_ns: end })
+        }
+    }
+    if last > first { s.sample.gpu_ns = .Some(last - first) }
+    for range in mut s.sample.passes {
+        range.start_ns -= first
+        range.end_ns -= first
+    }
+}

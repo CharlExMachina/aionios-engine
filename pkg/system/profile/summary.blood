@@ -1,0 +1,218 @@
+namespace aion.system.profile
+
+priv const LIMIT: u64 = 60_000
+const FRAMES: str = "frames.ndjson"
+
+@derive(std.Json)
+struct Part {
+    part: str
+    kind: str
+    median_us: f64
+    p95_us: f64
+    worst_us: f64
+    floor_us: Option<f64> = .None
+    floor_how: str = "unknown"
+    cause: str = "unknown"
+    unexplained_us: f64 = 0.0
+    @std.Json(rename: "where")
+    source: str
+}
+
+@derive(std.Json)
+struct Holding {
+    owner: str
+    bytes: u64
+}
+
+@derive(std.Json)
+struct Residency {
+    owner: str
+    first_submission: u64
+    last_submission: u64
+    peak_submission: u64
+    peak_bytes: u64
+}
+
+priv fn holdings(frame: std.json.Value) -> Vec<Holding> {
+    let all: Vec<Holding> = []
+    if frame.get_view("process") is .Some(process) && number(process, "footprintBytes") is .Some(bytes) {
+        all.push(Holding { owner: "process", bytes })
+    }
+    if number(frame, "allocatedBytes") is .Some(bytes) { all.push(Holding { owner: "device", bytes }) }
+    if frame.get_view("memory") is .Some(memory) {
+        for i in 0..memory.len() {
+            let .Some(item) = memory.at_view(i) else { continue }
+            if field(item, "owner") is .Some(owner) && number(item, "bytes") is .Some(bytes) {
+                all.push(Holding { owner, bytes })
+            }
+        }
+    }
+    all
+}
+
+priv fn observe(mut memory: Vec<Residency>, id: u64, item: Holding) {
+    if item.bytes == 0 { return }
+    if memory.find_index({ m => m.owner == item.owner }) is .Some(i) {
+        memory[i].last_submission = id
+        if item.bytes > memory[i].peak_bytes {
+            memory[i].peak_bytes = item.bytes
+            memory[i].peak_submission = id
+        }
+    } else {
+        memory.push(Residency { owner: item.owner.clone(), first_submission: id, last_submission: id, peak_submission: id, peak_bytes: item.bytes })
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Summary {
+    @std.Json(flatten: true)
+    recorded: Recorded
+    artifacts: str
+    backend: str
+    device: str
+    scope: str
+    timer: str
+    required: Gate
+    ok: bool
+    verdict: Verdict
+    budget_ms: f64
+    hardware_measured: bool
+    rows: Vec<Part>
+    memory: Vec<Residency>
+    omitted: u64 = 0
+}
+
+fn part(name: str, source: str, move times: Vec<u64>, kind: str = "cpu") -> Part requires times.len() > 0 {
+    times.sort()
+    Part {
+        part: name.clone()
+        kind: kind.clone()
+        median_us: (percentile_ms(times, 0.5) ?? 0.0) * 1000.0
+        p95_us: (percentile_ms(times, 0.95) ?? 0.0) * 1000.0
+        worst_us: times[times.len() - 1].to_f64() / 1000.0
+        source: source.clone()
+    }
+}
+
+priv fn submissions(context: std.json.Value) -> Option<view std.json.Value> {
+    for run in ["playback", "synchronized"] {
+        if context.get_view(run) is .Some(series) && series.get_view("submissions") is .Some(frames) {
+            return .Some(frames)
+        }
+    }
+    .None
+}
+
+fn Analysis.parts(a: Analysis) -> (Vec<Part>, Vec<Residency>) {
+    let memory: Vec<Residency> = []
+    let rows: Vec<Part> = []
+    let (steps, presents, rest): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for section in a.sections {
+        let .Some(context) = section.context else { continue }
+        let .Some(frames) = submissions(context.value) else { continue }
+        for i in 0..frames.len() {
+            let .Some(frame) = frames.at_view(i) else { continue }
+            if number(frame, "submission") is .Some(id) {
+                for item in holdings(frame) { observe(mut memory, id, item) }
+            }
+            let .Some(work) = number(frame, "cpuNs") else { continue }
+            let step = number(frame, "stepNs")
+            let present = number(frame, "presentNs")
+            if step is .Some(ns) { steps.push(ns) }
+            if present is .Some(ns) { presents.push(ns) }
+            rest.push(work.saturating_sub(step ?? 0).saturating_sub(present ?? 0))
+        }
+    }
+    if !rest.is_empty() {
+        let item = part("unexplained", "", move rest)
+        item.cause = "outside measured spans"
+        item.unexplained_us = item.median_us
+        rows.push(move item)
+    }
+    if !steps.is_empty() { rows.push(part("rules", if a.backend == "webgpu" { "pkg/web/step.blood:32" } else { "pkg/studio/profile.blood:194" }, move steps)) }
+    if !presents.is_empty() { rows.push(part("present", if a.backend == "webgpu" { "pkg/web/step.blood:44" } else { "pkg/desktop/player/show.blood:615" }, move presents)) }
+    for section in a.sections {
+        let .Some(middle) = section.gpu_ms.p50 else { continue }
+        rows.push(Part {
+            part: section.name.clone()
+            kind: "gpu"
+            median_us: middle * 1000.0
+            p95_us: (section.gpu_ms.p95 ?? 0.0) * 1000.0
+            worst_us: (section.gpu_peak_ms ?? 0.0) * 1000.0
+            source: ""
+        })
+    }
+    if a.backend == "webgpu" { a.web_parts(mut rows) }
+    (rows, memory)
+}
+
+fn Measurement.frames(m: Measurement) -> std.bytes.Bytes {
+    let lines = std.bytes.Bytes.new()
+    for section in m.sections {
+        let name = std.json.encode(section.name)
+        let start = lines.len()
+        if section.context is .Some(context) {
+            for run in ["playback", "isolated", "synchronized"] {
+                let .Some(series) = context.value.get_view(run) else { continue }
+                let .Some(frames) = series.get_view("submissions") else { continue }
+                for i in 0..frames.len() {
+                    let .Some(frame) = frames.at_view(i) else { continue }
+                    lines.push_str("{\"section\":$name,\"run\":\"$run\",\"frame\":")
+                    lines.push_str(std.json.encode(frame))
+                    lines.push_str(",\"memory\":")
+                    lines.push_str(std.json.encode(holdings(frame)))
+                    lines.push_str("}\n")
+                }
+            }
+        }
+        if start == lines.len() {
+            for time in section.gpu_ns {
+                lines.push_str("{\"section\":$name,\"run\":\"playback\",\"memory\":[],\"frame\":{\"gpuNs\":${std.json.encode(time)}}}\n")
+            }
+        }
+    }
+    lines
+}
+
+fn Report.save(r: Report) -> aion.system.project.Answer needs { std.sys.Fs } fails { aion.system.project.Refused } {
+    let a: view Analysis = r.analysis
+    let summary = Summary {
+        recorded: Recorded {
+            schema: r.schema, id: r.id.clone(), project: r.project.clone(), engine: r.engine.clone(),
+            target: a.target.clone(), fps: a.fps, measurement_blake3: r.measurement_blake3.clone(),
+        }
+        artifacts: r.artifacts.clone()
+        backend: a.backend.clone()
+        device: a.device.clone()
+        scope: a.scope.clone()
+        timer: a.timer.clone()
+        required: r.required
+        ok: r.ok
+        verdict: a.verdict
+        budget_ms: a.budget_ms
+        hardware_measured: a.hardware_measured
+        rows: []
+        memory: []
+        omitted: r.rows.len() + r.memory.len()
+    }
+    let size = std.json.encode(summary).len()
+    for row in r.rows {
+        let added = std.json.encode(row).len() + 1
+        if size + added >= LIMIT { continue }
+        summary.rows.push(row.clone())
+        summary.omitted -= 1
+        size += added
+    }
+    for item in r.memory {
+        let added = std.json.encode(item).len() + 1
+        if size + added >= LIMIT { continue }
+        summary.memory.push(item.clone())
+        summary.omitted -= 1
+        size += added
+    }
+    let answer = aion.system.project.Answer.of(r.ok, summary)?
+    if answer.text.len() >= LIMIT { fail refuse("profile header exceeds the summary size limit") }
+    std.sys.Fs.write_atomic(std.path.join(r.artifacts, SUMMARY), answer.text) catch { e => fail refuse("cannot save $e") }
+    answer
+}
