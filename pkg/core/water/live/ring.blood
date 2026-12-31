@@ -36,7 +36,7 @@ pub struct Ring {
     priv previous: State
     priv east: Axis
     priv north: Axis
-    priv near: Vec<bool> = []
+    priv near: Vec<u64> = []
     priv summary: Summary
     priv marks: Vec<u8>
     priv filter: Filter
@@ -45,6 +45,7 @@ pub struct Ring {
     priv work: Vec<Motion> = []
     priv rows: Vec<Span> = []
     priv pours: Pours = Pours {}
+    priv smooth: Vec<f32>
 }
 
 @inline
@@ -128,6 +129,7 @@ fn Ring.empty(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
     Ring {
         grid, cell, bed, still: level, area: QUANTA * cell * cell, previous: State.new(grid), now, east: Axis.new(grid, 1), north: Axis.new(grid, 2), filter: Filter.new(grid),
         summary: Summary { level, digest: aion.core.replay.Digest.from_bytes([0; 32]) }, marks: Vec.filled(grid.height * 32, 0)
+        smooth: Vec.filled((grid.width + 8) * grid.height / 4, 0.0)
     }
 }
 
@@ -285,22 +287,28 @@ priv fn thinned(still: simd<f32, 4>, column: f32) -> simd<f32, 4> {
     wide(0.5) / still.max(wide(1.0e-9)).min(wide(column))
 }
 
-priv fn slopes(faces: Rectangle, rim: Rectangle, cells: Rectangle, g: Grid, s: State, cell: f32, rest: f32, bed: [f32], still: [Field; 2], column: f32, seconds: f32, gates: [[f32]; 2], fences: [bool], mut east: [f32], mut north: [f32]) {
+priv fn slopes(faces: Rectangle, rim: Rectangle, cells: Rectangle, g: Grid, s: State, cell: f32, rest: f32, bed: [f32], still: [Field; 2], column: f32, seconds: f32, near: [u64], mut east: [f32], mut north: [f32], mut smooth: [f32]) {
     let first = faces.x / 4 * 4
     let lanes = (faces.x + faces.width + 3) / 4 - faces.x / 4
     let n = lanes * 4
+    for y in [faces.y + g.height - 1, faces.y + faces.height] {
+        let beyond = (g.row(y) + first) / 4
+        for k in beyond - 1..beyond + lanes + 1 { smooth[k] = 0.0 }
+    }
     for y in faces.y..faces.y + faces.height {
         let row = g.row(y)
         let i = row + first
         let j = g.row(y + 1) + first
         let end = i + n - 4
         let (left, right) = (std.simd.f32x4.to_array(four(east, i)), std.simd.f32x4.to_array(four(east, end)))
-        let (near, far) = (std.simd.f32x4.to_array(four(north, i)), std.simd.f32x4.to_array(four(north, end)))
+        let (low, high) = (std.simd.f32x4.to_array(four(north, i)), std.simd.f32x4.to_array(four(north, end)))
         let keep = north[row + faces.x]
         tilt(y != rim.y || rim.y == cells.y, lanes, cell, rest, column, seconds / cell, s.surface[i..][..n + 1], s.surface[j..][..n], bed[i..][..n + 1], bed[j..][..n],
-            still[0].view()[i..][..n], still[1].view()[i..][..n], around(s.u, i, n), around(s.u, j, n), s.v[g.row(y + g.height - 1) + first..][..n + 1], s.v[i..][..n + 1], gates, fences, i, mut east[i..i + n], mut north[i..i + n])
-        for k in 0..faces.x - first { east[i + k] = left[k]; north[i + k] = near[k] }
-        for k in 4 - ((first + n) - (faces.x + faces.width))..4 { east[end + k] = right[k]; north[end + k] = far[k] }
+            still[0].view()[i..][..n], still[1].view()[i..][..n], around(s.u, i, n), around(s.u, j, n), s.v[g.row(y + g.height - 1) + first..][..n + 1], s.v[i..][..n + 1], near, i, mut east[i..i + n], mut north[i..i + n], mut smooth[i / 4..i / 4 + lanes])
+        smooth[i / 4 - 1] = if n == g.width { smooth[i / 4 + lanes - 1] } else { 0.0 }
+        smooth[i / 4 + lanes] = if n == g.width { smooth[i / 4] } else { 0.0 }
+        for k in 0..faces.x - first { east[i + k] = left[k]; north[i + k] = low[k] }
+        for k in 4 - ((first + n) - (faces.x + faces.width))..4 { east[end + k] = right[k]; north[end + k] = high[k] }
         if faces.x == rim.x && rim.x != cells.x { north[row + faces.x] = keep }
         g.wrap(mut east, row)
         g.wrap(mut north, row)
@@ -348,10 +356,10 @@ priv fn roomy(ahead: simd<f32, 4>, across: simd<f32, 4>, ratio: f32) -> simd<f32
 
 @inline(always)
 priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32],
-        still: [f32], still_above: [f32], u: [f32], u_above: [f32], v_below: [f32], v: [f32], gates: [[f32]; 2], fences: [bool], i: u64, mut east: [f32], mut north: [f32])
-        requires east.len() == lanes * 4 && north.len() == lanes * 4 {
+        still: [f32], still_above: [f32], u: [f32], u_above: [f32], v_below: [f32], v: [f32], near: [u64], i: u64, mut east: [f32], mut north: [f32], mut smooth: [f32])
+        requires east.len() == lanes * 4 && north.len() == lanes * 4 && smooth.len() == lanes {
     let limit = wide(FRONT * cell)
-    let marks = if fences.is_empty() { fences } else { fences[i / 4..][..lanes] }
+    let marks = if near.is_empty() { near } else { near[i / 4..][..lanes] }
     for lane in 0..lanes {
         let k = lane * 4
         let level = four(surface, k)
@@ -360,8 +368,10 @@ priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, rati
         let bottom = four(bed, k)
         let bottom_right = four(bed, k + 1)
         let bottom_above = four(bed_above, k)
-        if lane < marks.len && marks[lane] {
-            let (open_x, open_y) = (four(gates[0], i + k) > wide(0.0), four(gates[1], i + k) > wide(0.0))
+        let beside = lane < marks.len && marks[lane] != 0
+        if beside {
+            let walls = sides(marks[lane])
+            let (open_x, open_y) = (walls.east, walls.north)
             next = std.simd.f32x4.select(open_x, next, level)
             above = std.simd.f32x4.select(open_y, above, level)
             bottom_right = std.simd.f32x4.select(open_x, bottom_right, bottom)
@@ -374,12 +384,13 @@ priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, rati
         let least = level.min(next).min(above) - right.max(top)
         let steepest = tear(least, limit) * START
         if ((longer(sx.abs(), sy.abs()) > steepest) | (longer(calm_x, calm_y) > least)).any() {
-            let near = level - bottom
+            smooth[lane] = if (longer(sx.abs(), sy.abs()) > limit * START).any() { 0.0 } else { -1.0 }
+            let depth = level - bottom
             let right_depth = next - bottom_right
             let top_depth = above - bottom_above
             let (dx, dy) = (next.max(right) - level.max(right), above.max(top) - level.max(top))
-            sx = dx * ((near + right_depth) * thinned(calm_x, column)).min(wide(1.0))
-            sy = dy * ((near + top_depth) * thinned(calm_y, column)).min(wide(1.0))
+            sx = dx * ((depth + right_depth) * thinned(calm_x, column)).min(wide(1.0))
+            sy = dy * ((depth + top_depth) * thinned(calm_y, column)).min(wide(1.0))
             if (longer(dx.abs(), dy.abs()) > steepest).any() {
                 let across = ((four(v, k) + four(v, k + 1)) + (four(v_below, k) + four(v_below, k + 1))) * 0.25
                 let along = ((four(u, k) + four(u, k + 1)) + (four(u_above, k) + four(u_above, k + 1))) * 0.25
@@ -387,7 +398,7 @@ priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, rati
                 sx *= std.simd.f32x4.sqrt(wide(1.0) - part_x)
                 sy *= std.simd.f32x4.sqrt(wide(1.0) - part_y)
             }
-        }
+        } else { smooth[lane] = if beside || (shorter(shorter(calm_x, calm_y), steepest) <= wide(0.0)).any() { -1.0 } else { std.simd.f32x4.reduce_min(steepest) } }
         if sideways { put(mut east, k, sx) }
         put(mut north, k, sy)
     }
