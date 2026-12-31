@@ -6,7 +6,6 @@ priv const G: f32 = aion.core.shaders.water.GRAVITY
 pub struct Step {
     priv seconds: f32
     priv ratio: f32
-    priv diffusion: f32
     priv dry: f32
     priv friction: f32
     priv drag: f32
@@ -18,8 +17,8 @@ pub struct Step {
 
 fn Step.new(seconds: f32, cell: f32, manning: f32) -> Step {
     Step {
-        seconds, ratio: seconds / cell, diffusion: seconds / cell / cell,
-        dry: cell * DRY, friction: seconds * G * manning * manning, drag: cell * manning * manning
+        seconds, ratio: seconds / cell, dry: cell * DRY
+        friction: seconds * G * manning * manning, drag: cell * manning * manning
     }
 }
 
@@ -77,8 +76,8 @@ priv fn Step.thrust(p: Step, speed: simd<f32, 4>, advection: simd<f32, 4>, local
 }
 
 @inline(always)
-priv fn eased(local: simd<f32, 4>, slope: simd<f32, 4>, fill: simd<f32, 4>, mut used: simd<f32, 4>, mut force: simd<f32, 4>) {
-    let share = std.simd.f32x4.select((slope != wide(0.0)) | (local == wide(0.0)), fill.min(wide(1.0)), wide(0.0))
+priv fn eased(local: simd<f32, 4>, slope: simd<f32, 4>, whole: simd<f32, 4>, mut used: simd<f32, 4>, mut force: simd<f32, 4>) {
+    let share = std.simd.f32x4.select((slope != wide(SHUT)) | (local == wide(0.0)), whole, wide(0.0))
     used *= share * share
     force *= share
 }
@@ -86,7 +85,7 @@ priv fn eased(local: simd<f32, 4>, slope: simd<f32, 4>, fill: simd<f32, 4>, mut 
 @inline(always)
 priv fn braced(local: simd<f32, 4>, step: simd<f32, 4>, front: simd<f32, 4>, mut used: simd<f32, 4>) {
     let wall = (step.abs() * FRONT / front).min(wide(1.0))
-    used -= std.simd.f32x4.select(local.abs() > front, wall * used.min(local.abs() * 0.5), wide(0.0))
+    used -= wall * ((local.abs() - front) / front).max(wide(0.0)).min(wide(1.0)) * used.min(local.abs() * 0.5)
 }
 
 @inline(always)
@@ -95,17 +94,17 @@ priv fn drop(level: simd<f32, 4>, next: simd<f32, 4>, sill: simd<f32, 4>, depth:
 }
 
 @inline(always)
-priv fn bore(slope: simd<f32, 4>, level: simd<f32, 4>, next: simd<f32, 4>, sill: simd<f32, 4>, depth: simd<f32, 4>, rest: f32, dry: f32, ratio: f32, size: f32) -> simd<f32, 4> {
+priv fn bore(part: simd<f32, 4>, level: simd<f32, 4>, next: simd<f32, 4>, sill: simd<f32, 4>, depth: simd<f32, 4>, flow: simd<f32, 4>, rest: f32, dry: f32, ratio: f32, size: f32) -> simd<f32, 4> {
     let zero = wide(0.0)
     let low = level.min(next) - sill
     let high = level.max(next) - sill
     let calm = (wide(rest) - sill).max(wide(dry))
-    let limit = ((high + low - calm).min(low - dry)).max(zero)
+    let limit = (high + low - calm).min(low - dry).max(zero)
     let jump = (next - level).min(limit).max(-limit)
-    let speed = std.simd.f32x4.sqrt(depth * G) * 0.5
-    let excess = (jump.abs() - size * FRONT).max(zero).min(jump.abs())
-    let ripple = std.simd.f32x4.select(jump >= zero, excess, -excess) * speed.min(wide(0.125/ratio))
-    std.simd.f32x4.select((slope == zero) & ((next - level).abs() > wide(size * FRONT)), jump * speed.min(wide(0.125 / ratio)), ripple)
+    let wave = std.simd.f32x4.sqrt(depth * G)
+    let speed = (wave - flow * flow / wave).max(zero) * 0.5
+    let excess = (jump.abs() - (wide(1.0) - part) * (size * FRONT)).max(zero)
+    std.simd.f32x4.select(jump >= zero, excess, -excess) * speed.min(wide(0.125 / ratio))
 }
 
 @inline(always)
@@ -117,23 +116,6 @@ priv fn Step.column(p: Step, speed: simd<f32, 4>, donor: simd<f32, 4>, mean: sim
 }
 
 @inline(always)
-priv fn diffuse(s: State, k: u64, b: u64, t: u64) -> (simd<f32, 4>, simd<f32, 4>) {
-    let n = four(s.viscosity, k)
-    let right = four(s.viscosity, k + 1)
-    let top = four(s.viscosity, t)
-    let ne = n.min(right).min(top.min(four(s.viscosity, t + 1)))
-    let nw = n.min(four(s.viscosity, k - 1)).min(top.min(four(s.viscosity, t - 1)))
-    let se = n.min(four(s.viscosity, b)).min(right.min(four(s.viscosity, b + 1)))
-    let x = four(s.u, k)
-    let y = four(s.v, k)
-    let dx = (ne * (four(s.u, t) - x) - se * (x - four(s.u, b))) +
-        (right * (four(s.u, k + 1) - x) - n * (x - four(s.u, k - 1)))
-    let dy = (ne * (four(s.v, k + 1) - y) - nw * (y - four(s.v, k - 1))) +
-        (top * (four(s.v, t) - y) - n * (y - four(s.v, b)))
-    (dx, dy)
-}
-
-@inline(always)
 priv fn around(field: [f32], i: u64, n: u64) -> [f32] from { field } { field[i - 1..][..n + 2] }
 
 @inline
@@ -141,7 +123,7 @@ fn Step.momentum(p: Step, g: Grid, s: State, mut out: State, bed: [f32], east: A
     let i = g.row(row.y)
     let most = p.kick(g, s, out.surface, bed, east, north, rest, gain, level, pours, row, mut draft,
         mut out.u[i..i + g.width], mut out.v[i..i + g.width], mut out.qx.slice_mut(i, i + g.width), mut out.qy.slice_mut(i, i + g.width))
-    if row.first == 0 || row.end == g.width { out.wrap_motion(g, i) }
+    if row.first < 4 || row.end + 4 > g.width { out.wrap_motion(g, i) }
     most
 }
 
@@ -249,9 +231,12 @@ priv struct Block {
     priv far: simd<f32, 4>
     priv local_x: simd<f32, 4>
     priv local_y: simd<f32, 4>
+    priv side_x: simd<f32, 4>
+    priv side_y: simd<f32, 4>
     priv hx: simd<f32, 4>
     priv hy: simd<f32, 4>
     priv least: simd<f32, 4>
+    priv shoal: simd<f32, 4>
     priv still_x: simd<f32, 4>
     priv still_y: simd<f32, 4>
     priv used_x: simd<f32, 4>
@@ -263,7 +248,7 @@ priv struct Block {
 }
 
 @inline(always)
-priv fn block(surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32], rest: [f32], rest_above: [f32], gain: [f32], gain_above: [f32],
+priv fn block(surface: [f32], surface_above: [f32], moved: [f32], high: [f32], bed: [f32], bed_above: [f32], rest: [f32], rest_above: [f32], gain: [f32], gain_above: [f32],
         east_slope: [f32], east_force: [f32], north_slope: [f32], north_force: [f32], stillness: f32, at: u64) -> Block {
     let (level, next, far) = (four(surface, at + 1), four(surface, at + 2), four(surface_above, at + 1))
     let h = level - four(bed, at)
@@ -274,7 +259,8 @@ priv fn block(surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32]
     let (still_x, still_y) = (four(rest, at), four(rest_above, at))
     let tall = level - wide(stillness)
     Block {
-        level, next, far, local_x, local_y, hx, hy, still_x, still_y, least: shorter(shorter(h, right), top)
+        level, next, far, local_x, local_y, side_x: four(moved, at + 1) - four(moved, at), side_y: four(high, at) - four(moved, at), hx, hy, still_x, still_y, least: shorter(shorter(h, right), top)
+        shoal: shorter(shorter(four(moved, at) - four(bed, at), four(moved, at + 1) - four(bed, at + 1)), four(high, at) - four(bed_above, at))
         used_x: shorter((still_x + four(gain, at) * (tall + local_x * 0.5)).max(wide(0.0)), hx)
         used_y: shorter((still_y + four(gain_above, at) * (tall + local_y * 0.5)).max(wide(0.0)), hy)
         slope_x: four(east_slope, at), slope_y: four(north_slope, at), force_x: four(east_force, at), force_y: four(north_force, at)
@@ -282,10 +268,12 @@ priv fn block(surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32]
 }
 
 @inline(always)
-priv fn Block.edged(b: Block, deep_x: simd<f32, 4>, deep_y: simd<f32, 4>, dry: f32, front: simd<f32, 4>) -> bool {
-    let zero = wide(0.0)
-    (((b.slope_x == zero) & (b.local_x != zero)) | ((b.slope_y == zero) & (b.local_y != zero)) | (b.still_x > deep_x) | (b.still_y > deep_y) |
-        (shorter(b.still_x, b.still_y) <= zero) | (b.least <= wide(dry)) | (longer(b.local_x.abs(), b.local_y.abs()) > front)).any()
+priv fn steeper(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { longer(a.abs(), b.abs()) }
+
+@inline(always)
+priv fn Block.edged(b: Block, deep_x: simd<f32, 4>, deep_y: simd<f32, 4>, dry: f32) -> simd<bool, 4> {
+    ((b.slope_x == wide(SHUT)) & (b.local_x != wide(0.0))) | ((b.slope_y == wide(SHUT)) & (b.local_y != wide(0.0))) | (b.still_x > deep_x) | (b.still_y > deep_y) |
+        (shorter(b.still_x, b.still_y) <= wide(0.0)) | (b.least <= wide(dry))
 }
 
 @inline(always)
@@ -294,6 +282,8 @@ priv fn Block.shut(mut b: Block, east: simd<bool, 4>, north: simd<bool, 4>, deep
     let (right, top) = (std.simd.f32x4.select(east, b.next - side, h), std.simd.f32x4.select(north, b.far - roof, h))
     b.next = std.simd.f32x4.select(east, b.next, b.level)
     b.far = std.simd.f32x4.select(north, b.far, b.level)
+    b.side_x = std.simd.f32x4.select(east, b.side_x, wide(0.0))
+    b.side_y = std.simd.f32x4.select(north, b.side_y, wide(0.0))
     b.local_x = b.next - b.level
     b.local_y = b.far - b.level
     b.still_x = std.simd.f32x4.select(east, b.still_x, deep_x)
@@ -302,11 +292,9 @@ priv fn Block.shut(mut b: Block, east: simd<bool, 4>, north: simd<bool, 4>, deep
 }
 
 @inline(always)
-priv fn Step.quicken(p: Step, b: Block, drive: Drive, deep_x: simd<f32, 4>, deep_y: simd<f32, 4>, moved: [f32], high: [f32], old_x: simd<f32, 4>, old_y: simd<f32, 4>, at: u64) -> Drive {
-    let zero = wide(0.0)
-    let here = four(moved, at)
-    let side_x = std.simd.f32x4.select(b.slope_x == zero, b.local_x, four(moved, at + 1) - here)
-    let side_y = std.simd.f32x4.select(b.slope_y == zero, b.local_y, four(high, at) - here)
+priv fn Step.quicken(p: Step, b: Block, drive: Drive, deep_x: simd<f32, 4>, deep_y: simd<f32, 4>, old_x: simd<f32, 4>, old_y: simd<f32, 4>) -> Drive {
+    let side_x = std.simd.f32x4.select(b.slope_x == wide(SHUT), b.local_x, b.side_x)
+    let side_y = std.simd.f32x4.select(b.slope_y == wide(SHUT), b.local_y, b.side_y)
     Drive {
         push_x: p.thrust(old_x + drive.shear_x, drive.push_x, side_x, b.force_x, b.used_x, deep_x)
         push_y: p.thrust(old_y + drive.shear_y, drive.push_y, side_y, b.force_y, b.used_y, deep_y)
@@ -328,11 +316,80 @@ priv fn Step.stride(p: Step, own: Stride, across: simd<f32, 4>, along: simd<f32,
 }
 
 @inline(always)
-priv fn stirred(mixing: [f32], mixing_above: [f32], at: u64) -> bool { (longer(longer(four(mixing, at), four(mixing, at + 1)), four(mixing_above, at)) > wide(0.0)).any() }
+priv fn Step.parted(p: Step, moved: [f32], high: [f32], bed: [f32], bed_above: [f32], stillness: f32, u: simd<f32, 4>, v: simd<f32, 4>, drive: Drive, at: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    parted([four(moved, at), four(moved, at + 1), four(high, at)], [four(bed, at), four(bed, at + 1), four(bed_above, at)], stillness, p.seconds / p.ratio, roomy(u, drive.across, p.ratio), roomy(v, drive.along, p.ratio))
+}
+
+@inline(always)
+priv fn mean(v: [f32], i: u64, j: u64) -> simd<f32, 4> { (four(v, i) + four(v, j)) * 0.5 }
+
+@inline(always)
+priv fn Step.torn(p: Step, moved: [f32], floor: [f32], rest: f32, k: u64, next: u64, ahead: [f32], across: simd<f32, 4>) -> simd<f32, 4> {
+    let (level, far, bed, bed_far) = (four(moved, k), four(moved, next), four(floor, k), four(floor, next))
+    let cell = p.seconds / p.ratio
+    let front = FRONT * cell
+    let rise = drop(level, far, bed.max(bed_far), (level - bed).min(far - bed_far), p.dry)
+    let part = broken(level, far, bed, bed_far, rise, rest, front, wide(front), roomy(four(ahead, k), across, p.ratio))
+    std.simd.f32x4.select(level.min(far) >= bed.max(bed_far), part, wide(0.0))
+}
+
+priv struct Squeeze {
+    priv deep: simd<f32, 4>
+    priv speed: simd<f32, 4>
+    priv closing: simd<f32, 4>
+    priv back: simd<f32, 4>
+    priv front: simd<f32, 4>
+}
+
+@inline(always)
+priv fn Step.squeeze(p: Step, s: State, floor: [f32], back: u64, k: u64, front: u64, speeds: [f32]) -> Squeeze {
+    let (level, bed) = (four(s.surface, k), four(floor, k))
+    let deep = (level - bed).max(wide(0.0))
+    let whole = wide(1.0) / deep.max(wide(p.dry))
+    let open_back = ((level - bed.max(four(floor, back))) * whole).max(wide(0.0))
+    let open_front = ((level - bed.max(four(floor, front))) * whole).max(wide(0.0))
+    let (enter, leave) = (four(speeds, back) * open_back, four(speeds, k) * open_front)
+    let speed = (std.simd.f32x4.sqrt(deep * G) + (enter + leave).abs() * 0.5) * 0.5
+    Squeeze { deep, speed: speed.min(wide(0.125 / p.ratio)), closing: (leave - enter).min(wide(0.0)), back: open_back, front: open_front }
+}
+
+@inline(always)
+priv fn Squeeze.push(q: Squeeze, part: simd<f32, 4>) -> simd<f32, 4> { part * q.deep * q.speed * q.closing }
+
+@inline(always)
+priv fn Step.abrupt(p: Step, moved: [f32], back: u64, k: u64, next: u64, beyond: u64) -> bool {
+    let (a, b, c, d) = (four(moved, back), four(moved, k), four(moved, next), four(moved, beyond))
+    (longer(longer((b - a).abs(), (c - b).abs()), (d - c).abs()) > wide(FRONT * (p.seconds / p.ratio)) * START).any()
+}
+
+@inline(never)
+priv fn Step.shock(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], rest: f32, y: u64, x: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (k, b, t, tt) = (g.row(y) + x, g.row(y + g.height - 1) + x, g.row(y + 1) + x, g.row(y + 2) + x)
+    let (push_x, push_y) = (wide(0.0), wide(0.0))
+    if p.abrupt(moved, k - 1, k, k + 1, k + 2) {
+        let (here, right) = (p.squeeze(s, floor, k - 1, k, k + 1, s.u), p.squeeze(s, floor, k, k + 1, k + 2, s.u))
+        if (here.closing.min(right.closing) < wide(0.0)).any() {
+            let west = p.torn(moved, floor, rest, k - 1, k, s.u, (mean(s.v, k - 1, k) + mean(s.v, b - 1, b)) * 0.5)
+            let own = p.torn(moved, floor, rest, k, k + 1, s.u, (mean(s.v, k, k + 1) + mean(s.v, b, b + 1)) * 0.5)
+            let east = p.torn(moved, floor, rest, k + 1, k + 2, s.u, (mean(s.v, k + 1, k + 2) + mean(s.v, b + 1, b + 2)) * 0.5)
+            push_x = (right.push(own.max(east)) * right.back - here.push(west.max(own)) * here.front) * p.ratio / ((depth(s, floor, k) + depth(s, floor, k + 1)) * 0.5).max(wide(p.dry))
+        }
+    }
+    if p.abrupt(moved, b, k, t, tt) {
+        let (here, above) = (p.squeeze(s, floor, b, k, t, s.v), p.squeeze(s, floor, k, t, tt, s.v))
+        if (here.closing.min(above.closing) < wide(0.0)).any() {
+            let south = p.torn(moved, floor, rest, b, k, s.v, (mean(s.u, b, b - 1) + mean(s.u, k, k - 1)) * 0.5)
+            let up = p.torn(moved, floor, rest, k, t, s.v, (mean(s.u, k, k - 1) + mean(s.u, t, t - 1)) * 0.5)
+            let north = p.torn(moved, floor, rest, t, tt, s.v, (mean(s.u, t, t - 1) + mean(s.u, tt, tt - 1)) * 0.5)
+            push_y = (above.push(up.max(north)) * above.back - here.push(south.max(up)) * here.front) * p.ratio / ((depth(s, floor, k) + depth(s, floor, t)) * 0.5).max(wide(p.dry))
+        }
+    }
+    (push_x, push_y)
+}
 
 @inline(never)
 priv fn Step.press(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], east: Axis, north: Axis, still: [Field; 2], gains: [Field; 2], stillness: f32, row: Span, start: u64,
-        mut drives: [Drive], mut strides: [Stride], mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> Most
+        drives: [Drive], mut strides: [Stride], mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> Most
         requires strides.len() == drives.len() && u_out.len() == 4 * drives.len() && v_out.len() == 4 * drives.len() && qx_out.len() == 4 * drives.len() && qy_out.len() == 4 * drives.len() {
     let lanes = drives.len()
     let n = 4 * lanes
@@ -341,24 +398,38 @@ priv fn Step.press(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], east:
     let (bed, bed_above, before, before_above) = (floor[k..][..n + 1], floor[t..][..n], moved[k..][..n + 1], moved[t..][..n])
     let (rest, rest_above, gain, gain_above, u, v) = (still[0].view()[k..][..n], still[1].view()[k..][..n], gains[0].view()[k..][..n], gains[1].view()[k..][..n], s.u[k..][..n], s.v[k..][..n])
     let (east_slope, east_force, north_slope, north_force) = (east.slope.view()[k..][..n], east.force[k..][..n], north.slope.view()[k..][..n], north.force[k..][..n])
-    let (mixing, mixing_above) = (s.viscosity[k..][..n + 1], s.viscosity[t..][..n])
+    let (before_below, before_far) = (moved[b..][..n], moved[g.row(row.y + 2) + start..][..n])
+    let row_moved = moved[k - 1..][..n + 3]
     let front = wide(FRONT * (p.seconds / p.ratio))
+    let sheer = front * START
     let (fastest, widest) = (wide(0.0), wide(0.0))
     let calm = true
     let walled = !east.edges.is_empty()
     for lane in 0..lanes {
         let at = lane * 4
-        let here = block(surface, surface_above, bed, bed_above, rest, rest_above, gain, gain_above, east_slope, east_force, north_slope, north_force, stillness, at)
+        let here = block(surface, surface_above, before, before_above, bed, bed_above, rest, rest_above, gain, gain_above, east_slope, east_force, north_slope, north_force, stillness, at)
         let (deep_x, deep_y) = (longer(here.hx, wide(p.dry)), longer(here.hy, wide(p.dry)))
-        let mixed = s.breaking && stirred(mixing, mixing_above, at)
-        let odd = mixed || !row.holds(start + at)
-        let edged = here.edged(deep_x, deep_y, p.dry, front)
         let marked = walled && (east.edges[k / 4 + lane] || north.edges[k / 4 + lane])
         if marked {
             let (open_x, open_y) = (east.open(k + at), north.open(k + at))
             here.shut(open_x, open_y, deep_x, deep_y, four(bed, at), four(bed, at + 1), four(bed_above, at))
-            edged = here.edged(deep_x, deep_y, p.dry, front)
-            odd = true
+        }
+        let own = longer(steeper(here.local_x, here.local_y), steeper(here.side_x, here.side_y))
+        let around = longer(steeper(four(row_moved, at + 1) - four(row_moved, at), four(row_moved, at + 3) - four(row_moved, at + 2)), steeper(four(before, at) - four(before_below, at), four(before_far, at) - four(before_above, at)))
+        let limit = shorter(sheer, here.shoal * (0.28 * START))
+        let edges = here.edged(deep_x, deep_y, p.dry)
+        let edged = false
+        strides[lane].odd = marked || !row.holds(start + at)
+        strides[lane].steep = false
+        strides[lane].torn = false
+        if (edges | (longer(own, around) > limit)).any() {
+            let rises = own > limit
+            edged = (edges | rises).any()
+            strides[lane].torn = (longer(steeper(here.side_x, here.side_y), around) > sheer).any()
+            strides[lane].steep = rises.any()
+            strides[lane].odd = strides[lane].odd || strides[lane].torn
+            strides[lane].part_x = wide(0.0)
+            strides[lane].part_y = wide(0.0)
         }
         if edged {
             let (bottom, side, roof) = (four(bed, at), four(bed, at + 1), four(bed_above, at))
@@ -367,20 +438,32 @@ priv fn Step.press(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], east:
             here.local_y = drop(here.level, here.far, bottom.max(roof), h.min(top), p.dry)
             let inverse_x = std.simd.f32x4.select(here.still_x > wide(0.0), wide(1.0) / here.still_x.max(wide(1.0e-9)).min(wide(p.column)), wide(0.0))
             let inverse_y = std.simd.f32x4.select(here.still_y > wide(0.0), wide(1.0) / here.still_y.max(wide(1.0e-9)).min(wide(p.column)), wide(0.0))
-            eased(here.local_x, here.slope_x, deep_x * inverse_x, mut here.used_x, mut here.force_x)
-            eased(here.local_y, here.slope_y, deep_y * inverse_y, mut here.used_y, mut here.force_y)
-            braced(here.local_x, side - bottom, front, mut here.used_x)
-            braced(here.local_y, roof - bottom, front, mut here.used_y)
-            odd = odd || (longer(here.local_x.abs(), here.local_y.abs()) > front).any()
+            let (whole_x, whole_y) = ((deep_x * inverse_x).min(wide(1.0)), (deep_y * inverse_y).min(wide(1.0)))
+            if (longer(steeper(here.local_x, here.local_y), steeper(here.side_x, here.side_y)) > limit).any() {
+                let (part_x, part_y) = p.parted(before, before_above, bed, bed_above, stillness, four(u, at), four(v, at), drives[lane], at)
+                strides[lane].part_x = part_x
+                strides[lane].part_y = part_y
+                strides[lane].odd = true
+                strides[lane].torn = true
+                here.side_x += (here.local_x - here.side_x) * part_x
+                here.side_y += (here.local_y - here.side_y) * part_y
+                eased(here.local_x, here.slope_x, whole_x * (wide(1.0) - part_x), mut here.used_x, mut here.force_x)
+                eased(here.local_y, here.slope_y, whole_y * (wide(1.0) - part_y), mut here.used_y, mut here.force_y)
+                braced(here.local_x, side - bottom, front, mut here.used_x)
+                braced(here.local_y, roof - bottom, front, mut here.used_y)
+            } else {
+                eased(here.local_x, here.slope_x, whole_x, mut here.used_x, mut here.force_x)
+                eased(here.local_y, here.slope_y, whole_y, mut here.used_y, mut here.force_y)
+            }
         }
-        let force = p.quicken(here, drives[lane], deep_x, deep_y, before, before_above, four(u, at), four(v, at), at)
-        strides[lane] = Stride { x: force.push_x / force.drag_x, y: force.push_y / force.drag_y, hx: here.hx, hy: here.hy, local_x: here.local_x, local_y: here.local_y, least: here.least, odd }
-        if mixed {
-            drives[lane].push_x = force.push_x
-            drives[lane].push_y = force.push_y
-            drives[lane].drag_x = force.drag_x
-            drives[lane].drag_y = force.drag_y
-        }
+        let force = p.quicken(here, drives[lane], deep_x, deep_y, four(u, at), four(v, at))
+        strides[lane].x = force.push_x / force.drag_x
+        strides[lane].y = force.push_y / force.drag_y
+        strides[lane].hx = here.hx
+        strides[lane].hy = here.hy
+        strides[lane].local_x = here.local_x
+        strides[lane].local_y = here.local_y
+        strides[lane].least = here.least
     }
     for lane in 0..lanes {
         let at = lane * 4
@@ -389,7 +472,7 @@ priv fn Step.press(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], east:
         let (hx, hy) = p.stride(strides[lane], across, along, surface, surface_below, surface_above, four(u, at), four(v, at), at)
         let swift = longer(a.abs(), c.abs())
         let flow = swift * longer(hx, hy)
-        if strides[lane].odd || p.rough(four(u, at), four(v, at), swift, flow, strides[lane].least) {
+        if strides[lane].odd || p.rough(four(u, at), four(v, at), longer(swift, longer(across.abs(), along.abs())), flow, strides[lane].least) {
             strides[lane].hx = hx
             strides[lane].hy = hy
             strides[lane].odd = true
@@ -403,46 +486,71 @@ priv fn Step.press(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], east:
         put(mut qx_out, at, a * hx)
         put(mut qy_out, at, c * hy)
     }
-    if calm { return Most { speed: highest(fastest), flow: highest(widest) } }
+    let most = Most { speed: highest(fastest), flow: highest(widest) }
+    if !calm { most.join(p.mend(g, s, moved, floor, east, north, stillness, row, start, [b, k, t], drives, strides, mut u_out, mut v_out, mut qx_out, mut qy_out)) }
+    most
+}
+
+@inline(never)
+priv fn Step.mend(p: Step, g: Grid, s: State, moved: [f32], floor: [f32], east: Axis, north: Axis, stillness: f32, row: Span, start: u64, rows: [u64; 3],
+        drives: [Drive], strides: [Stride], mut u_out: [f32], mut v_out: [f32], mut qx_out: [f32], mut qy_out: [f32]) -> Most
+        requires strides.len() == drives.len() && u_out.len() == 4 * drives.len() && v_out.len() == 4 * drives.len() && qx_out.len() == 4 * drives.len() && qy_out.len() == 4 * drives.len() {
+    let lanes = drives.len()
+    let n = 4 * lanes
+    let (b, k, t) = (rows[0], rows[1], rows[2])
+    let (surface, surface_below, surface_above) = (around(s.surface, k, n), around(s.surface, b, n), around(s.surface, t, n))
+    let (bed, bed_below, bed_above) = (around(floor, k, n), around(floor, b, n), around(floor, t, n))
+    let (u, v) = (s.u[k..][..n], s.v[k..][..n])
+    let (fastest, widest) = (wide(0.0), wide(0.0))
     for lane in 0..lanes {
         if !strides[lane].odd { continue }
         let at = lane * 4
         let drive = drives[lane]
         let (a, c, hx, hy) = (strides[lane].x, strides[lane].y, strides[lane].hx, strides[lane].hy)
-        if s.breaking && stirred(mixing, mixing_above, at) {
-            let (dx, dy) = diffuse(s, k + at, b + at, t + at)
-            a = (drive.push_x + dx * p.diffusion) / drive.drag_x
-            c = (drive.push_y + dy * p.diffusion) / drive.drag_y
+        if strides[lane].torn {
+            let (push_x, push_y) = p.shock(g, s, moved, floor, stillness, row.y, start + at)
+            a += push_x
+            c += push_y
         }
         let (open_x, open_y) = (east.open(k + at), north.open(k + at))
         a = std.simd.f32x4.select(open_x, a, wide(0.0))
         c = std.simd.f32x4.select(open_y, c, wide(0.0))
         let (qx, qy) = (a * hx, c * hy)
         let swift = longer(a.abs(), c.abs())
-        if p.rough(four(u, at), four(v, at), swift, swift * longer(hx, hy), strides[lane].least) {
-            let (speed_x, speed_y, flow_x, flow_y) = p.brim(g, s, floor, k + at, b + at, t + at, a, c, hx, hy, drive, open_x, open_y)
+        if p.rough(four(u, at), four(v, at), longer(swift, longer(drive.across.abs(), drive.along.abs())), swift * longer(hx, hy), strides[lane].least) {
+            let (speed_x, speed_y, flow_x, flow_y) = p.brim(g, s, floor, k + at, [surface_below, surface, surface_above], [bed_below, bed, bed_above], four(u, at), four(v, at), at, a, c, hx, hy, drive, open_x, open_y)
             a = speed_x
             c = speed_y
             qx = flow_x
             qy = flow_y
         }
-        if (longer(strides[lane].local_x.abs(), strides[lane].local_y.abs()) > front).any() {
+        if strides[lane].steep {
             let (level, next, far) = (four(surface, at + 1), four(surface, at + 2), four(surface_above, at + 1))
-            let (bottom, side, roof) = (four(bed, at), four(bed, at + 1), four(bed_above, at))
+            let (bottom, side, roof) = (four(bed, at + 1), four(bed, at + 2), four(bed_above, at + 1))
             let (h, dry) = (level - bottom, wide(p.dry))
-            qx -= bore(four(east_slope, at), level, next, bottom.max(side), longer((h + (next - side)) * 0.5, dry), stillness, p.dry, p.ratio, p.seconds / p.ratio)
-            qy -= bore(four(north_slope, at), level, far, bottom.max(roof), longer((h + (far - roof)) * 0.5, dry), stillness, p.dry, p.ratio, p.seconds / p.ratio)
+            qx -= bore(strides[lane].part_x, level, next, bottom.max(side), longer((h + (next - side)) * 0.5, dry), a, stillness, p.dry, p.ratio, p.seconds / p.ratio)
+            qy -= bore(strides[lane].part_y, level, far, bottom.max(roof), longer((h + (far - roof)) * 0.5, dry), c, stillness, p.dry, p.ratio, p.seconds / p.ratio)
             qx = std.simd.f32x4.select(open_x, qx, wide(0.0))
             qy = std.simd.f32x4.select(open_y, qy, wide(0.0))
         }
-        if !row.holds(start + at) {
-            a = if row.east { row.own(start + at, row.first, a) } else { wide(0.0) }
-            c = row.own(start + at, row.north, c)
-            qx = if row.east { row.own(start + at, row.first, qx) } else { wide(0.0) }
-            qy = row.own(start + at, row.north, qy)
+        let (own_x, own_y) = (std.simd.boolx4.splat(true), std.simd.boolx4.splat(true))
+        let partial = !row.holds(start + at)
+        if partial {
+            own_x = row.own(start + at, if row.east { row.first } else { row.end })
+            own_y = row.own(start + at, row.north)
+            a = std.simd.f32x4.select(own_x, a, wide(0.0))
+            c = std.simd.f32x4.select(own_y, c, wide(0.0))
+            qx = std.simd.f32x4.select(own_x, qx, wide(0.0))
+            qy = std.simd.f32x4.select(own_y, qy, wide(0.0))
         }
         fastest = longer(fastest, longer(a.abs() + drive.across.abs(), c.abs() + drive.along.abs()))
         widest = longer(widest, longer(qx.abs(), qy.abs()))
+        if partial {
+            a = std.simd.f32x4.select(own_x, a, four(u_out, at))
+            c = std.simd.f32x4.select(own_y, c, four(v_out, at))
+            qx = std.simd.f32x4.select(own_x, qx, four(qx_out, at))
+            qy = std.simd.f32x4.select(own_y, qy, four(qy_out, at))
+        }
         put(mut u_out, at, a)
         put(mut v_out, at, c)
         put(mut qx_out, at, qx)
@@ -470,11 +578,9 @@ priv fn still(mut out: [f32]) { for v in mut out { v = 0.0 } }
 priv fn Span.holds(s: Span, x: u64) -> bool { s.east && x >= s.north && x + 4 <= s.end }
 
 @inline(always)
-priv fn Span.own(s: Span, x: u64, first: u64, v: simd<f32, 4>) -> simd<f32, 4> {
-    if s.holds(x) { return v }
-    let own = std.simd.f32x4.to_array(v)
-    for m in 0u64..4 { if x + m < first || x + m >= s.end { own[m] = 0.0 } }
-    std.simd.f32x4.from_array(own)
+priv fn Span.own(s: Span, x: u64, first: u64) -> simd<bool, 4> {
+    let at = wide(x.to_f32()) + std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    (at >= wide(first.to_f32())) & (at < wide(s.end.to_f32()))
 }
 
 @inline(always)
@@ -487,18 +593,24 @@ priv fn Step.rough(p: Step, old_x: simd<f32, 4>, old_y: simd<f32, 4>, swift: sim
 @inline(always)
 priv fn depth(s: State, floor: [f32], i: u64) -> simd<f32, 4> { four(s.surface, i) - four(floor, i) }
 
-@inline(never)
-priv fn Step.brim(p: Step, g: Grid, s: State, floor: [f32], k: u64, b: u64, t: u64, speed_x: simd<f32, 4>, speed_y: simd<f32, 4>, hx: simd<f32, 4>, hy: simd<f32, 4>, drive: Drive, east: simd<bool, 4>, north: simd<bool, 4>) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+@inline(always)
+priv fn weighed(speed: simd<f32, 4>, mean: simd<f32, 4>, column: simd<f32, 4>, most: simd<f32, 4>, jump: simd<f32, 4>, least: simd<f32, 4>) -> simd<f32, 4> {
+    let steep = (jump.abs() * 8.0 / least.max(wide(1.0e-9))).min(wide(1.0))
+    let gentle = speed * mean
+    gentle + ((speed * column).max(-most).min(most) - gentle) * steep
+}
+
+@inline(always)
+priv fn Step.brim(p: Step, g: Grid, s: State, floor: [f32], k: u64, surface: [[f32]; 3], ground: [[f32]; 3], old_x: simd<f32, 4>, old_y: simd<f32, 4>, at: u64, speed_x: simd<f32, 4>, speed_y: simd<f32, 4>, hx: simd<f32, 4>, hy: simd<f32, 4>, drive: Drive, east: simd<bool, 4>, north: simd<bool, 4>) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
     let quarter = wide(0.249999 / p.ratio)
-    let h = depth(s, floor, k)
-    let right = depth(s, floor, k + 1)
-    let top = depth(s, floor, t)
-    let old_x = four(s.u, k)
-    let old_y = four(s.v, k)
+    let (low, row, high) = (surface[0], surface[1], surface[2])
+    let (bed_low, bed, bed_high) = (ground[0], ground[1], ground[2])
+    let (level, next, far) = (four(row, at + 1), four(row, at + 2), four(high, at + 1))
+    let (bottom, side, roof) = (four(bed, at + 1), four(bed, at + 2), four(bed_high, at + 1))
+    let (h, right, top) = (level - bottom, next - side, far - roof)
     let (a, c) = (speed_x, speed_y)
-    let (level, bottom) = (four(s.surface, k), four(floor, k))
-    let open_x = east & (level.max(four(s.surface, k + 1)) - bottom.max(four(floor, k + 1)) > wide(p.dry))
-    let open_y = north & (level.max(four(s.surface, t)) - bottom.max(four(floor, t)) > wide(p.dry))
+    let open_x = east & (level.max(next) - bottom.max(side) > wide(p.dry))
+    let open_y = north & (level.max(far) - bottom.max(roof) > wide(p.dry))
     a = std.simd.f32x4.select(open_x, a, wide(0.0))
     c = std.simd.f32x4.select(open_y, c, wide(0.0))
     let from_x = std.simd.f32x4.select(a >= wide(0.0), h, right)
@@ -508,10 +620,10 @@ priv fn Step.brim(p: Step, g: Grid, s: State, floor: [f32], k: u64, b: u64, t: u
     let (fast_x, fast_y) = (a * a + across * across > mean_x * G, c * c + along * along > mean_y * G)
     let (face_x, face_y) = (hx, hy)
     if (fast_x | fast_y).any() {
-        let (south, west, se) = (depth(s, floor, b), depth(s, floor, k - 1), depth(s, floor, b + 1))
-        let (ne, nw) = (depth(s, floor, t + 1), depth(s, floor, t - 1))
-        let beside_x = std.simd.f32x4.select(a > wide(0.0), std.simd.f32x4.select(across > wide(0.0), top, south) - h, std.simd.f32x4.select(across > wide(0.0), ne, se) - right)
-        let beside_y = std.simd.f32x4.select(c > wide(0.0), std.simd.f32x4.select(along > wide(0.0), right, west) - h, std.simd.f32x4.select(along > wide(0.0), ne, nw) - top)
+        let (south, west, se) = (four(low, at + 1) - four(bed_low, at + 1), four(row, at) - four(bed, at), four(low, at + 2) - four(bed_low, at + 2))
+        let (ne, nw) = (four(high, at + 2) - four(bed_high, at + 2), four(high, at) - four(bed_high, at))
+        let beside_x = std.simd.f32x4.select(a > wide(0.0), h - std.simd.f32x4.select(across > wide(0.0), south, top), right - std.simd.f32x4.select(across > wide(0.0), se, ne))
+        let beside_y = std.simd.f32x4.select(c > wide(0.0), h - std.simd.f32x4.select(along > wide(0.0), west, right), top - std.simd.f32x4.select(along > wide(0.0), nw, ne))
         let swept_x = mean_x - (old_x * (right - h) + across.abs() * beside_x) * (0.5 * p.ratio)
         let swept_y = mean_y - (old_y * (top - h) + along.abs() * beside_y) * (0.5 * p.ratio)
         face_x = std.simd.f32x4.select(fast_x, swept_x.max(wide(0.0)), hx)
@@ -519,8 +631,8 @@ priv fn Step.brim(p: Step, g: Grid, s: State, floor: [f32], k: u64, b: u64, t: u
     }
     let most_x = from_x * quarter.max(a.abs())
     let most_y = from_y * quarter.max(c.abs())
-    let qx = std.simd.f32x4.select((h-right).abs()*8.0 < h.min(right)-p.dry, a*face_x, (a * p.column(a, from_x, face_x)).max(-most_x).min(most_x))
-    let qy = std.simd.f32x4.select((h-top).abs()*8.0 < h.min(top)-p.dry, c*face_y, (c * p.column(c, from_y, face_y)).max(-most_y).min(most_y))
+    let qx = weighed(a, face_x, p.column(a, from_x, face_x), most_x, h - right, h.min(right) - p.dry)
+    let qy = weighed(c, face_y, p.column(c, from_y, face_y), most_y, h - top, h.min(top) - p.dry)
     let fan_x = east & (h != right) & ((old_x * old_x >= h.min(right) * G) | (h.min(right) <= wide(p.dry)))
     let fan_y = north & (h != top) & ((old_y * old_y >= h.min(top) * G) | (h.min(top) <= wide(p.dry)))
     if fan_x.any() {
@@ -566,7 +678,7 @@ fn Step.kick(p: Step, g: Grid, s: State, moved: [f32], bed: [f32], east: Axis, n
         draft.last = Reach { y: y + 1, first: start / 4, end: end / 4 }
         if pours.active { p.enclose(g, s, bed, pours, y, start, mut draft.lanes[..n / 4]) }
         most.join(p.press(g, s, moved, bed, east, north, rest, gain, stillness, span, start,
-            mut draft.lanes[..n / 4], mut draft.strides[..n / 4], mut u_out[start..end], mut v_out[start..end], mut qx_out[start..end], mut qy_out[start..end]))
+            draft.lanes[..n / 4], mut draft.strides[..n / 4], mut u_out[start..end], mut v_out[start..end], mut qx_out[start..end], mut qy_out[start..end]))
     }
     most
 }
@@ -596,13 +708,10 @@ fn Step.compression(p: Step, rate: simd<f32, 4>, before: simd<f32, 4>, u: [f32],
 }
 
 @inline(always)
-priv fn breaker(rate: simd<f32, 4>, age: simd<f32, 4>, h: simd<f32, 4>, c: simd<f32, 4>, seconds: simd<f32, 4>, cell: f32) -> (simd<f32, 4>, simd<f32, 4>) {
+priv fn breaker(rate: simd<f32, 4>, age: simd<f32, 4>, h: simd<f32, 4>, c: simd<f32, 4>, seconds: simd<f32, 4>) -> simd<f32, 4> {
     let progress = (age * c / (h * 5.0)).min(wide(1.0))
     let threshold = (wide(0.65) - progress * 0.5) * c
-    let strength = (rate / threshold - wide(1.0)).max(wide(0.0)).min(wide(1.0))
-    let next = std.simd.f32x4.select(strength > wide(0.0), age + seconds, wide(0.0))
-    let viscosity = (strength * 1.2 * h * rate.max(wide(0.0))).min(wide(0.25 * cell * cell) / seconds)
-    (next, viscosity)
+    std.simd.f32x4.select(rate > threshold, age + seconds, wide(0.0))
 }
 
 @inline(always)

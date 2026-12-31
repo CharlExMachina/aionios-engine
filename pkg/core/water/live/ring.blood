@@ -1,7 +1,9 @@
 namespace aion.core.engine.water
 
 priv const FRONT: f32 = 0.364
+priv const START: f32 = 0.9
 priv const DRY: f32 = 1.0e-5
+priv const SHUT: f32 = 1.0e-30
 
 priv const WHOLES: f32 = 8_388_608.0
 priv const QUANTA: f32 = 274877906944.0
@@ -20,7 +22,6 @@ struct State {
     priv qx: Field
     priv qy: Field
     priv age: Vec<f32>
-    priv viscosity: Vec<f32>
     priv breaking: bool
     priv swift: Option<Rectangle>
 }
@@ -106,7 +107,7 @@ fn Grid.wrap(g: Grid, mut f: [f32], i: u64) { wrapped(mut f[i - 4..i + g.width +
 priv fn State.new(g: Grid) -> State {
     State {
         surface: g.field(), u: g.field(), v: g.field(), qx: g.offset(7), qy: g.offset(4),
-        age: g.field(), viscosity: g.field(), breaking: false, swift: .None
+        age: g.field(), breaking: false, swift: .None
     }
 }
 
@@ -314,10 +315,27 @@ priv fn drops(level: simd<f32, 4>, next: simd<f32, 4>, above: simd<f32, 4>, bed:
 }
 
 @inline(always)
-priv fn steep_face(a: simd<f32, 4>, b: simd<f32, 4>, floor: simd<f32, 4>, step: simd<f32, 4>, depth: simd<f32, 4>, jump: simd<f32, 4>, rest: f32, limit: simd<f32, 4>) -> simd<bool, 4> {
-    let range = (wide(rest) - floor) * 0.28
-    let low = wide(rest) - a.min(b) > range
-    (a.max(b) - rest > range) | (low & (jump.abs() > depth * 0.28) & (step.abs() <= limit))
+priv fn tear(depth: simd<f32, 4>, front: simd<f32, 4>) -> simd<f32, 4> { shorter(front, depth.max(wide(0.0)) * 0.28) }
+
+@inline(always)
+priv fn broken(a: simd<f32, 4>, b: simd<f32, 4>, bed: simd<f32, 4>, bed_next: simd<f32, 4>, rise: simd<f32, 4>, rest: f32, front: f32, limit: simd<f32, 4>, reach: simd<f32, 4>) -> simd<f32, 4> {
+    let (near, far) = (a - bed, b - bed_next)
+    let range = (wide(rest) - bed.max(bed_next)) * 0.28
+    let crest = a.max(b) - rest - range
+    let trough = (wide(rest) - a.min(b) - range).min(rise.abs() - near.min(far) * 0.28)
+    let tall = std.simd.f32x4.select((bed_next - bed).abs() <= wide(front), crest.max(trough), crest)
+    let margin = (rise.abs() - limit * START).min(tall).min(reach - near.max(far)).max(wide(0.0))
+    (margin / limit).min(wide(1.0))
+}
+
+@inline(never)
+priv fn parted(level: [simd<f32, 4>; 3], bed: [simd<f32, 4>; 3], rest: f32, cell: f32, reach_x: simd<f32, 4>, reach_y: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (rise_x, rise_y) = drops(level[0], level[1], level[2], bed[0], bed[1], bed[2], cell * DRY)
+    let front = FRONT * cell
+    let depth = level[0] - bed[0]
+    let limit_x = tear(depth.min(level[1] - bed[1]), wide(front)).max(wide(1.0e-6))
+    let limit_y = tear(depth.min(level[2] - bed[2]), wide(front)).max(wide(1.0e-6))
+    (broken(level[0], level[1], bed[0], bed[1], rise_x, rest, front, limit_x, reach_x), broken(level[0], level[2], bed[0], bed[2], rise_y, rest, front, limit_y, reach_y))
 }
 
 @inline(always)
@@ -351,22 +369,20 @@ priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, rati
             next = std.simd.f32x4.select(open(shut[0], i + k), next, level)
             above = std.simd.f32x4.select(open(shut[1], i + k), above, level)
         }
-        if marked || ((longer(sx.abs(), sy.abs()) > limit) | (longer(calm_x, calm_y) > least)).any() {
+        let steepest = tear(least, limit) * START
+        if marked || ((longer(sx.abs(), sy.abs()) > steepest) | (longer(calm_x, calm_y) > least)).any() {
             let near = level - bottom
             let right_depth = next - bottom_right
             let top_depth = above - bottom_above
             let (dx, dy) = drops(level, next, above, bottom, bottom_right, bottom_above, dry)
             sx = dx * ((near + right_depth) * thinned(calm_x, column)).min(wide(1.0))
             sy = dy * ((near + top_depth) * thinned(calm_y, column)).min(wide(1.0))
-            if (longer(dx.abs(), dy.abs()) > limit).any() {
-                let tall_x = steep_face(level, next, right, bottom_right - bottom, near.min(right_depth), dx, rest, limit)
-                let tall_y = steep_face(level, above, top, bottom_above - bottom, near.min(top_depth), dy, rest, limit)
+            if (longer(dx.abs(), dy.abs()) > steepest).any() {
                 let across = ((four(v, k) + four(v, k + 1)) + (four(v_below, k) + four(v_below, k + 1))) * 0.25
                 let along = ((four(u, k) + four(u, k + 1)) + (four(u_above, k) + four(u_above, k + 1))) * 0.25
-                let reach_x = roomy(four(u, k + 1), across, ratio)
-                let reach_y = roomy(four(v, k), along, ratio)
-                sx = std.simd.f32x4.select((dx.abs() > limit) & tall_x & (near.max(right_depth) <= reach_x), wide(0.0), sx)
-                sy = std.simd.f32x4.select((dy.abs() > limit) & tall_y & (near.max(top_depth) <= reach_y), wide(0.0), sy)
+                let (part_x, part_y) = parted([level, next, above], [bottom, bottom_right, bottom_above], rest, cell, roomy(four(u, k + 1), across, ratio), roomy(four(v, k), along, ratio))
+                sx *= wide(1.0) - part_x
+                sy *= wide(1.0) - part_y
             }
         }
         if sideways { put(mut east, k, sx) }
