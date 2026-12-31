@@ -1,13 +1,23 @@
 namespace aion.graphics.engine
 
+priv const BAND_RADIUS: u64 = 64
 priv const MODES: u64 = 192
 priv const EARTH_PULL: f64 = 9.81
 priv const RADIANS: f64 = 6.283185307179586
 priv const CAPILLARY_WAVENUMBER: f64 = 369.8
 pub const SIDE: u32 = 512
-pub const WAVE_ROWS: u64 = 64 + 4 * MODES
+pub const WAVE_ROWS: u64 = BAND_RADIUS + 4 * MODES
 
 struct WindSeed { pub next: u64 = 101 }
+
+@derive(Copy)
+priv struct GridWave {
+    priv x: f64
+    priv z: f64
+    priv power: f64 = 0.0
+    priv sine: f64 = 0.0
+    priv cosine: f64 = 0.0
+}
 
 @overflow(wrap)
 priv fn WindSeed.draw(mut r: WindSeed) -> f64 {
@@ -28,19 +38,24 @@ fn WindSeed.band(mut seed: WindSeed, sea: bool, small: bool, speed: f64, bearing
     let fetch = if sea { 25000.0 } else { 600.0 }
     let depth = if sea { 35.0 } else { 1.2 }
     let low = if small { 4.0 } else { 1.0 }
-    let step = aion.core.libm.ln(64.0 / low) / MODES.to_f64()
+    let radius = BAND_RADIUS.to_f64()
+    let span = 2 * BAND_RADIUS + 1
+    let step = aion.core.libm.ln(radius / low) / MODES.to_f64()
     let peak = 22.0 * aion.core.libm.cbrt(EARTH_PULL * EARTH_PULL / (speed.max(0.01) * fetch))
     let alpha = 0.076 * aion.core.libm.pow(speed * speed / (EARTH_PULL * fetch), 0.22)
-    let bins: Vec<Vec<[f32; 4]>> = [[] for _ in 0..64]
+    let log_peak_gain = aion.core.libm.ln(3.3)
+    let waves: Vec<GridWave> = []
+    waves.reserve(MODES)
+    let index: Vec<u16> = Vec.filled(span * span, 0)
     for m in 0..MODES {
         let k = low * RADIANS / width * aion.core.libm.exp((m.to_f64() + seed.draw()) * step)
-        let kh = k * depth
-        let t = aion.core.libm.tanh(kh)
-        let omega = (EARTH_PULL * k * t).sqrt()
+        let omega = (EARTH_PULL * k * aion.core.libm.tanh(k * depth)).sqrt()
         let p = (omega / peak - 1.0) / (if omega < peak { 0.07 } else { 0.09 })
-        let spectrum = alpha * EARTH_PULL * EARTH_PULL / aion.core.libm.pow(omega, 5.0)
-        let energy = spectrum * aion.core.libm.exp(-1.25 * aion.core.libm.pow(peak / omega, 4.0)) * aion.core.libm.pow(3.3, aion.core.libm.exp(-0.5 * p * p))
-        let height = (energy * step * omega).sqrt() * t * 0.5
+        let ratio = peak / omega
+        let ratio_squared = ratio * ratio
+        let log_shape = log_peak_gain * aion.core.libm.exp(-0.5 * p * p) - 1.25 * ratio_squared * ratio_squared
+        let power = 0.25 * alpha * step * aion.core.libm.exp(log_shape) / (k * k)
+        let height = power.sqrt()
         let angle = loop {
             let a = std.f64.PI * (seed.draw() - 0.5)
             let c = aion.core.libm.cos(a)
@@ -49,18 +64,34 @@ fn WindSeed.band(mut seed: WindSeed, sea: bool, small: bool, speed: f64, bearing
         let (s, c) = aion.core.libm.sin_cos(angle)
         let x = (k * s * width / RADIANS).round()
         let z = (k * c * width / RADIANS).round()
-        let phase = RADIANS * seed.draw()
+        let (sine, cosine) = aion.core.libm.sin_cos(RADIANS * seed.draw())
+        let cell = (z + radius).to_u64() * span + (x + radius).to_u64()
+        if index[cell] == 0 {
+            waves.push(GridWave { x, z })
+            index[cell] = waves.len().to_u16()
+        }
+        let i = index[cell].to_u64() - 1
+        waves[i].power += power
+        waves[i].sine += height * sine
+        waves[i].cosine += height * cosine
+    }
+    let bins: Vec<Vec<[f32; 4]>> = [[] for _ in 0..BAND_RADIUS]
+    for wave in waves {
+        let GridWave { x, z, power, sine, cosine } = wave
+        let height = power.sqrt()
+        let phase = aion.core.libm.atan2(sine, cosine)
         let grid_k = RADIANS / width * (x * x + z * z).sqrt()
         let phase_step = angular_frequency(grid_k, depth) / 60.0
         for sign in [1.0f64, -1.0] {
-            let row = (z * sign + 64.0).to_u64()
-            let slot: f32 = if row < 64 { 2.0 } else if row >= 128 { 1.0 } else { 0.0 }
-            let at = row % 64
+            let row = (z * sign + radius).to_u64()
+            let slot: f32 = if row < BAND_RADIUS { 2.0 } else if row >= 2 * BAND_RADIUS { 1.0 } else { 0.0 }
+            let at = row % BAND_RADIUS
             bins[at].push([height.to_f32(), (phase * sign).to_f32(), (-phase_step * sign).to_f32(), (x * sign * RADIANS / 512.0).to_f32()])
             bins[at].push([(1.0 - x * sign * RADIANS / width).to_f32(), (z * sign * RADIANS / width).to_f32(), slot, 0.0])
         }
     }
-    let packed: Vec<[f32; 4]> = Vec.filled(64, [0.0; 4])
+    let packed: Vec<[f32; 4]> = Vec.filled(BAND_RADIUS, [0.0; 4])
+    packed.reserve(4 * waves.len())
     let i: u64 = 0
     for bin in move bins {
         packed[i] = [packed.len().to_f32(), (bin.len() / 2).to_f32(), 0.0, 0.0]
