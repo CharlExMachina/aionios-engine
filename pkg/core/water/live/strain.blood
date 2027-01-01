@@ -337,11 +337,15 @@ priv fn Grid.lanes(g: Grid, wet: [f32]) -> Vec<(u64, u64)> {
 }
 
 @inline(always)
-priv fn shear(w: simd<f32, 4>, u: [[f32]; 9], v: [[f32]; 9], k: u64, j: u64, mut turn: [simd<f32, 4>; 4]) {
-    turn[0] += w * (four(u[4], k + j) - four(u[4], k - j))
-    turn[1] += w * (four(v[4], k + j) - four(v[4], k - j))
-    turn[2] += w * (four(u[4 + j], k) - four(u[4 - j], k))
-    turn[3] += w * (four(v[4 + j], k) - four(v[4 - j], k))
+priv fn shear(w: simd<f32, 4>, u: [[f32]; 9], v: [[f32]; 9], e: [[f32]; 9], d: [[f32]; 9], k: u64, j: u64, mut turn: [simd<f32, 4>; 4]) {
+    let (bx, cx) = ((four(e[4], k + j) + four(d[4], k + j)).max(wide(0.0)), (four(e[4], k - j) + four(d[4], k - j)).max(wide(0.0)))
+    let scale_x = w * 2.0 / (bx + cx).max(wide(1.0e-6))
+    turn[0] += scale_x * (four(u[4], k + j) * cx - four(u[4], k - j) * bx)
+    turn[1] += scale_x * (four(v[4], k + j) * cx - four(v[4], k - j) * bx)
+    let (by, cy) = ((four(e[4 + j], k) + four(d[4 + j], k)).max(wide(0.0)), (four(e[4 - j], k) + four(d[4 - j], k)).max(wide(0.0)))
+    let scale_y = w * 2.0 / (by + cy).max(wide(1.0e-6))
+    turn[2] += scale_y * (four(u[4 + j], k) * cy - four(u[4 - j], k) * by)
+    turn[3] += scale_y * (four(v[4 + j], k) * cy - four(v[4 - j], k) * by)
 }
 
 @inline(always)
@@ -361,6 +365,7 @@ priv fn Strain.measure(mut t: Strain, size: f32) {
         for m in 0u64..9 { rows[m] = g.row(y + 4 * g.height + m - 4) + first }
         let i = rows[4]
         let (u, v, e) = (lines(t.u, rows, n), lines(t.v, rows, n), lines(t.swell, rows, n))
+        let d = lines(t.depth, rows, n)
         let (deep, bend) = (t.depth[i..][..n], t.rise[i..][..n])
         let (stress, rise, calm) = (t.stress.slice_mut(i, i + n), t.slopes[0].slice_mut(i, i + n), t.calm.slice_mut(i, i + n))
         for lane in 0..lanes {
@@ -372,21 +377,21 @@ priv fn Strain.measure(mut t: Strain, size: f32) {
             let whole = (square * (0.25 * SPAN) - wide(blur)).max(wide(1.0))
             let reach = std.simd.f32x4.sqrt(whole).min(wide(4.0))
             let turn = [wide(0.0); 4]
-            shear(hat(reach, 1), u, v, k, 1, mut turn)
+            shear(hat(reach, 1), u, v, e, d, k, 1, mut turn)
             if (reach > wide(1.0)).any() {
-                shear(hat(reach, 2), u, v, k, 2, mut turn)
+                shear(hat(reach, 2), u, v, e, d, k, 2, mut turn)
                 if (reach > wide(2.0)).any() {
-                    shear(hat(reach, 3), u, v, k, 3, mut turn)
-                    if (reach > wide(3.0)).any() { shear(hat(reach, 4), u, v, k, 4, mut turn) }
+                    shear(hat(reach, 3), u, v, e, d, k, 3, mut turn)
+                    if (reach > wide(3.0)).any() { shear(hat(reach, 4), u, v, e, d, k, 4, mut turn) }
                 }
             }
             let (ux, vx, uy, vy) = (turn[0], turn[1], turn[2], turn[3])
             let step_x = longer((four(e[4], k - 1) - surface).abs(), (four(e[4], k + 1) - surface).abs())
             let step_y = longer((four(e[3], k) - surface).abs(), (four(e[5], k) - surface).abs())
-            let steep = longer(step_x, step_y) > wide(FRONT * size)
+            let kept = wide(1.0) - (longer(step_x, step_y) / (FRONT * size) - wide(START)).max(wide(0.0)).min(wide(1.0))
             let shift = h * unit * (ux * ux + vy * vy + ux * vy + uy * vx) / whole * (1.0 / 6.0 / G)
-            put(mut stress, x, std.simd.f32x4.select(steep, wide(0.0), shift))
-            put(mut rise, x, std.simd.f32x4.select(steep, wide(0.0), four(bend, x)))
+            put(mut stress, x, shift * kept)
+            put(mut rise, x, four(bend, x) * kept)
             let far = std.simd.f32x4.sqrt((square * (4.0 / 3.0) - wide(haze)).max(wide(1.0))).min(wide(4.0))
             let mean = wide(0.0) + hat(far, 1) * ring_sum(e, k, 1)
             if (far > wide(1.0)).any() {
@@ -491,19 +496,20 @@ priv fn Patch.take(mut p: Patch, t: Strain, size: f32, x: f64, y: f64) {
     p.push = move push
 }
 
-priv fn Strain.interrupt(mut t: Strain, first: u64, count: u64, north: bool) {
+priv fn Grid.interrupt(g: Grid, mut cover: [f32], first: u64, count: u64, north: bool, left: f32 = 0.0) {
     for n in 0..count {
-        let k = t.grid.onward(first, n, north)
-        t.slopes[0][k] = 0.0
-        t.slopes[1][k] = 0.0
+        let k = g.onward(first, n, north)
+        cover[k] = cover[k].min(left)
     }
 }
 
 priv fn Rings.tear(s: Rings, mut t: Strain) {
     let p: view Patch = s.levels[0][0]
+    let cover = std.mem.take(mut t.u)
+    for v in mut cover { v = 1.0 }
     for ridge in t.ridges {
         if p.ring.now.surface[ridge.sides[0].to_u64()].min(p.ring.now.surface[ridge.sides[1].to_u64()]) <= ridge.height {
-            t.interrupt(ridge.first.to_u64(), ridge.count, ridge.north)
+            t.grid.interrupt(mut cover[0..], ridge.first.to_u64(), ridge.count, ridge.north)
         }
     }
     let g = t.grid
@@ -514,7 +520,9 @@ priv fn Rings.tear(s: Rings, mut t: Strain) {
         let stride = p.ring.grid.width + 8
         let shift = l + t.level
         for i in 0..p.ledges.len() {
-            if p.ring.bed[p.lips[i].from.to_u64()] >= p.ring.still || !p.broken(p.lips[i]) { continue }
+            if p.ring.bed[p.lips[i].from.to_u64()] >= p.ring.still { continue }
+            let covered = p.covered(p.lips[i])
+            if covered == 1.0 { continue }
             let (face, north) = (p.ledges[i].face.k, p.ledges[i].north)
             let x = left + face % stride - 4 + (if north { 0u64 } else { 1 }) - p.cells.x
             let y = bottom + face / stride + (if north { 1u64 } else { 0 }) - p.cells.y
@@ -522,9 +530,14 @@ priv fn Rings.tear(s: Rings, mut t: Strain) {
             let end = along >> shift
             let first = (end + length * STENCIL - STENCIL) % length
             let count = if along == end << shift { 2 * STENCIL } else { 2 * STENCIL + 1 }
-            t.interrupt(if north { g.row(first) + (line >> shift) } else { g.row(line >> shift) + first }, count, north)
+            t.grid.interrupt(mut cover[0..], if north { g.row(first) + (line >> shift) } else { g.row(line >> shift) + first }, count, north, covered)
         }
     } }
+    for k in 0..cover.len() {
+        t.slopes[0][k] *= cover[k]
+        t.slopes[1][k] *= cover[k]
+    }
+    t.u = move cover
 }
 
 fn Grid.onward(g: Grid, k: u64, n: u64, north: bool) -> u64 {
@@ -574,6 +587,7 @@ fn Rings.strain(mut s: Rings) {
     }
     t.echoes.fill(mut t.u, mut t.v)
     t.echoes.level(mut t.swell)
+    t.echoes.reflect(mut t.depth)
     if t.covered {
         ease(t.hold, open[0], mut t.u)
         ease(t.hold, open[1], mut t.v)
@@ -581,6 +595,7 @@ fn Rings.strain(mut s: Rings) {
     }
     t.grid.hem(mut t.u)
     t.grid.hem(mut t.v)
+    t.grid.hem(mut t.depth)
     t.grid.hem(mut t.swell)
     t.measure(size)
     open = t.open([t.stress, t.calm])
