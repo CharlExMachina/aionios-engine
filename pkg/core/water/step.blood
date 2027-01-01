@@ -16,9 +16,6 @@ pub fn Water.step(mut w: Water, hz: Hertz, mut bodies: [Body], contact: WaterCon
 priv fn Water.stir(mut w: Water, move wakes: Vec<Wake>, hz: Hertz, beds: [Bed], contacts: bool) {
     if w.live.is_empty() { return }
     for wake in mut wakes {
-        let (x, z) = w.ashore(wake.x, wake.z, beds)
-        wake.x = x
-        wake.z = z
         wake.pool = w.ashore(wake.pool.0, wake.pool.1, beds)
     }
     Wake.order(mut wakes)
@@ -26,9 +23,9 @@ priv fn Water.stir(mut w: Water, move wakes: Vec<Wake>, hz: Hertz, beds: [Bed], 
 }
 
 @inline(always)
-priv fn plane(place: linear.DVec3, point: Surface, wet: bool) -> WaterPlane {
+priv fn plane(place: linear.DVec3, point: Surface) -> WaterPlane {
     WaterPlane {
-        place, wet, floor: point.floor
+        place, floor: point.floor
         ground: linear.DVec3 { x: -point.rise[0], y: 1.0, z: -point.rise[1] }
         level: point.y
         gradient: linear.DVec3 { x: -point.dx, y: 1.0, z: -point.dz }
@@ -38,10 +35,10 @@ priv fn plane(place: linear.DVec3, point: Surface, wet: bool) -> WaterPlane {
 
 priv fn Surface.toward(s: Surface) -> linear.DVec3 { linear.DVec3 { x: s.bank[0], y: 0.0, z: s.bank[1] } }
 
-priv fn Water.meet(w: Water, p: linear.DVec3, body: Footing, beds: [Bed]) -> WaterPlane {
+priv fn Water.meet(w: Water, p: linear.DVec3, body: Footing, beds: [Bed]) -> Vec<WaterPlane> {
     let (here, wet) = w.contact(p.x, p.z, beds)
     let reach = body.reach
-    if here.edge <= -reach { return plane(p, here, false) }
+    if here.edge <= -reach { return [] }
     let steep = (here.rise[0] * here.rise[0] + here.rise[1] * here.rise[1]).sqrt()
     let place = if here.edge < 0.0 { p.add(here.toward().scale(-here.edge)) } else { p }
     let (point, wet) = if here.edge < 0.0 {
@@ -51,19 +48,85 @@ priv fn Water.meet(w: Water, p: linear.DVec3, body: Footing, beds: [Bed]) -> Wat
         let down = reach / steep
         w.contact(place.x - here.rise[0] * down, place.z - here.rise[1] * down, beds)
     }
-    let water = plane(place, Surface { floor: here.floor, rise: here.rise, ..point }, wet)
-    if !wet || here.edge >= reach { return water }
-    water.edge = here.edge
-    water.toward = here.toward()
-    let probes = body.probes()
-    for q in probes {
-        let near = w.shore(p.x + q.x, p.z + q.z)
-        let straight = Surface { edge: here.edge + water.toward.dot(q), bank: here.bank }
-        let cover = body.covered(near)
-        if cover > 0.0 { water.spots.push((p.add(q), cover)) }
-        water.bent += (cover - body.covered(straight)) / probes.len().to_f64()
+    let planes: Vec<WaterPlane> = []
+    if wet { planes.push(plane(place, Surface { floor: here.floor, rise: here.rise, ..point })) }
+    if w.behind(p, here, reach, beds) is .Some(far) {
+        for near in mut planes { near.place = near.place.add(near.ashore()) }
+        planes.push(far)
     }
-    water
+    if planes.is_empty() || here.edge >= reach { return planes }
+    let probes = body.probes()
+    let count = probes.len()
+    probes.push(here.toward().scale(-reach))
+    let shores = [w.shore(p.x + q.x, p.z + q.z) for q in probes]
+    let covers = [body.covered(shores[i]) for i in 0..count]
+    covers.push(0.0)
+    let under = [i for i in 0..count + 1 if covers[i] > 0.0 || i == count && shores[i].edge >= 0.0]
+    if planes.len() == 2 {
+        let bent = body.bent(here, probes[..count], covers)
+        let low = [[water.over(q) for water in planes] for q in probes]
+        for i in 0u64..2 {
+            planes[i].bank(here, bent)
+            for n in under { if covers[n] > 0.0 && low[n][i] <= low[n][1 - i] { planes[i].spots.push((p.add(probes[n]), covers[n])) } }
+        }
+        return planes
+    }
+    let places = [p.add(probes[n]) for n in under]
+    let inner = [here.edge + here.toward().dot(probes[n]) for n in under]
+    let roots = if inner.any({ e => e < 0.0 }) { w.pools([places[i].add(shores[under[i]].toward().scale((0.001 - shores[under[i]].edge).max(0.0))) for i in 0..under.len()], reach, beds) } else { Vec.filled(under.len(), 0u64) }
+    if roots.all({ r => r == 0 }) {
+        planes[0].bank(here, body.bent(here, probes[..count], covers))
+        for i in 0..under.len() { if covers[under[i]] > 0.0 { planes[0].spots.push((places[i], covers[under[i]])) } }
+        return planes
+    }
+    let near = 0u64
+    for i in 1..under.len() { if inner[i] > inner[near] { near = i } }
+    let parted: Vec<WaterPlane> = []
+    for root in 0..under.len() {
+        if roots[root] != root { continue }
+        let (bank, best, across) = (here, root, Vec.filled(count + 1, false))
+        for i in 0..under.len() {
+            across[under[i]] = roots[i] != root
+            if roots[i] != root { continue }
+            if shores[under[i]].edge > shores[under[best]].edge { best = i }
+        }
+        let water = planes[0].clone()
+        if root != roots[near] {
+            let side = shores[under[best]]
+            bank = Surface { edge: side.edge - side.toward().dot(probes[under[best]]), ..side }
+            let place = if bank.edge > 0.0 { places[best] } else { p.sub(bank.toward().scale(bank.edge)) }
+            let (point, wet) = w.column(place.x, place.z, beds, Surface { edge: 0.0, ..w.shore(place.x, place.z) })
+            if !wet { continue }
+            water = plane(place, Surface { floor: here.floor, rise: here.rise, ..point })
+        }
+        water.bank(bank, body.bent(bank, probes[..count], covers, across))
+        for i in root..under.len() { if roots[i] == root && covers[under[i]] > 0.0 { water.spots.push((places[i], covers[under[i]])) } }
+        parted.push(move water)
+    }
+    parted
+}
+
+priv fn Water.behind(w: Water, p: linear.DVec3, here: Surface, reach: f64, beds: [Bed]) -> Option<WaterPlane> {
+    let steep = (here.rise[0] * here.rise[0] + here.rise[1] * here.rise[1]).sqrt()
+    if steep == 0.0 || here.y - here.floor > steep * reach { return .None }
+    let up = linear.DVec3 { x: here.rise[0] / steep, y: 0.0, z: here.rise[1] / steep }
+    for k in 1u64..9 {
+        let far = reach * k.to_f64() / 8.0
+        let q = p.add(up.scale(far))
+        let face = w.ground(q.x, q.z, beds, here)
+        let fall = -(face.rise[0] * up.x + face.rise[1] * up.z)
+        if fall <= 0.0 { continue }
+        let end = p.add(up.scale(reach))
+        let (point, wet) = w.contact(end.x, end.z, beds)
+        if !wet { return .None }
+        let crest = ((face.floor + fall * far - here.floor) / (steep + fall)).clamp(0.0, reach)
+        let water = plane(p, Surface { floor: face.floor + fall * far, rise: face.rise, ..point })
+        let beyond = water.ashore()
+        water.place = p.add(if beyond.dot(up) > crest { beyond } else { up.scale(crest + 0.01 * (reach - crest)) })
+        water.top = here.floor + steep * crest
+        return .Some(water)
+    }
+    .None
 }
 
 @inline(always)
