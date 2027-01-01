@@ -4,50 +4,45 @@ priv const SPECTRUM: str = "aion.graphics.spectrum"
 priv const LAYERS: u32 = 10
 priv const TRANSFORM: u32 = 3
 priv const BAND_KERNELS: u32 = TRANSFORM + LAYERS
-priv const WIDTH: u32 = 320
-priv const HEIGHT: u32 = 480
+priv const TILE_SIDE: u32 = 16
 priv const FIELD_WORDS: u64 = 1048576
 priv const SPAN: u32 = 3
-priv const LAKES: u32 = if aion.graphics.features.LAKE { 1 } else { 0 }
-priv const SEAS: u32 = if aion.graphics.features.SEA { 1 } else { 0 }
-priv const BANDS: u32 = LAKES + 2 * SEAS
-priv const KINDS: u32 = LAKES + SEAS
-priv const TIDES: u32 = if aion.graphics.features.WATER { KINDS + BANDS * BAND_KERNELS } else { 0 }
+priv const BANDS: u32 = 2
+priv const TIDES: u32 = if aion.graphics.features.WATER { 1 + BANDS * BAND_KERNELS } else { 0 }
 
 struct Tide {
     priv mesh: u32 = 0
     priv paint: [u32; 2] = [0; 2]
     priv first: u32 = 0
     priv streams: u32 = 0
-    priv wind: [f32; 2] = [0.0; 2]
-    priv sent: [Option<([f32; 2], u64)>; 2] = [.None; 2]
-    priv waves: Vec<(WaterBody, Water)> = []
+    priv sent: Option<u64> = .None
+    priv waves: Vec<WaterDraw> = []
+    priv surface: Vec<u32> = []
+    priv beds: Vec<aion.core.replay.Digest> = []
+    priv capacity: u64 = 0
     priv drawn: u64 = 0
     priv veils: bool = false
-    priv lean: [[f32; 2]; 2] = [[0.0; 2]; 2]
+    priv lean: [f32; 2] = [0.0; 2]
 }
 
 struct Ripples {
-    priv textures: Vec<Vec<u8>> = []
-    priv lean: [[f32; 2]; 2] = [[0.0; 2]; 2]
+    priv texels: Vec<u8> = []
+    priv lean: [f32; 2] = [0.0; 2]
 }
 
 fn Ripples.build(mut r: Ripples) {
-    for sea in [false, true] {
-        if !included(sea) { continue }
-        let texels = aion.graphics.engine.capillaries(sea)
-        let (xx, xz, zz) = (0i64, 0i64, 0i64)
-        for i in 0..texels.len() / 4 {
-            let x = texels[4 * i].to_i64() - 128
-            let z = texels[4 * i + 1].to_i64() - 128
-            xx += x * x
-            xz += x * z
-            zz += z * z
-        }
-        let power = (xx + zz).to_f64()
-        r.lean[if sea { 1u64 } else { 0u64 }] = [((xx - zz).to_f64() / power).to_f32(), ((2 * xz).to_f64() / power).to_f32()]
-        r.textures.push(texels)
+    let texels = aion.graphics.engine.capillaries()
+    let (xx, xz, zz) = (0i64, 0i64, 0i64)
+    for i in 0..texels.len() / 4 {
+        let x = texels[4 * i].to_i64() - 128
+        let z = texels[4 * i + 1].to_i64() - 128
+        xx += x * x
+        xz += x * z
+        zz += z * z
     }
+    let power = (xx + zz).to_f64()
+    r.lean = [((xx - zz).to_f64() / power).to_f32(), ((2 * xz).to_f64() / power).to_f32()]
+    r.texels = move texels
 }
 
 struct WaterGrid {
@@ -55,17 +50,17 @@ struct WaterGrid {
     priv corners: Vec<u32> = []
 }
 
-fn WaterGrid.build(mut g: WaterGrid) {
-    g.points.reserve((WIDTH + 1).to_u64() * (HEIGHT + 1).to_u64())
-    g.corners.reserve(WIDTH.to_u64() * HEIGHT.to_u64() * 6)
-    for j in 0u32..HEIGHT + 1 {
-        let t = j.to_f32() / HEIGHT.to_f32()
-        for i in 0u32..WIDTH + 1 {
-            let u = i.to_f32() / WIDTH.to_f32()
+fn WaterGrid.build(mut g: WaterGrid, side: u32 = TILE_SIDE) {
+    g.points.reserve((side + 1).to_u64() * (side + 1).to_u64())
+    g.corners.reserve(side.to_u64() * side.to_u64() * 6)
+    for j in 0u32..side + 1 {
+        let t = j.to_f32() / side.to_f32()
+        for i in 0u32..side + 1 {
+            let u = i.to_f32() / side.to_f32()
             g.points.push(aion.core.Vertex { position: [u, 0.0, t], normal: [0.0, 1.0, 0.0], uv: [u, t], color: [255; 4] })
-            if j == HEIGHT || i == WIDTH { continue }
-            let v = j * (WIDTH + 1) + i
-            let next = v + WIDTH + 1
+            if j == side || i == side { continue }
+            let v = j * (side + 1) + i
+            let next = v + side + 1
             for k in [v, next, v + 1, v + 1, next, next + 1] { g.corners.push(k) }
         }
     }
@@ -139,61 +134,48 @@ priv fn column_pass(sheet: u32, column: u32) -> aion.core.render.Kernel {
     }
 }
 
-priv fn included(sea: bool) -> bool { if sea { aion.graphics.features.SEA } else { aion.graphics.features.LAKE } }
-
-priv fn start_band(sea: bool) -> u32 { if sea { LAKES } else { 0 } }
-
 fn Tide.prepare(t: Tide, sheet: u32, mut pictures: Vec<aion.core.render.Target>, mut kernels: Vec<aion.core.render.Kernel>, mut paints: Vec<aion.core.render.Pipeline>) {
     let columns = pictures.len().to_u32()
     let early: Vec<aion.core.render.Kernel> = []
-    for i in 0u32..KINDS {
-        early.push(column_pass(sheet, pictures.len().to_u32()))
-        pictures.push(aion.core.render.Target { format: .Rgba16Float, size: .Fixed { width: 16, height: 64 } })
-    }
+    early.push(column_pass(sheet, pictures.len().to_u32()))
+    pictures.push(aion.core.render.Target { format: .Rgba16Float, size: .Fixed { width: 16, height: 64 } })
     let base = pictures.len().to_u32()
     for _ in 0..2 * BANDS { pictures.push(aion.core.render.Target { format: .Rgba16Float, size: .Fixed { width: aion.graphics.engine.SIDE, height: aion.graphics.engine.SIDE }, extra_mip_levels: LAYERS - 1 }) }
     for stage in 0u32..BAND_KERNELS { for band in 0u32..BANDS { early.push(wave_pass(stage, t.streams + band * SPAN, base + band * 2)) } }
     let pass = paints[SKY.to_u64()].pass
-    let misty: Vec<aion.core.render.Pipeline> = []
-    for sea in [false, true] {
-        if !included(sea) { continue }
-        let band = start_band(sea)
-        let first = t.streams + band * SPAN + 2
-        let at = base + band * 2
-        let second = if sea { at + 2 } else { at }
-        let paint = lit(if sea { "aion.graphics.water:SEA" } else { "aion.graphics.water" }, "waves_fragment", false)
-        paint.vertex = "waves_vertex"
-        paint.cull_back = false
-        paint.mesh = .Some(aion.core.render.MeshBinding { vertices: BufferSlot.Points.slot() })
-        paint.buffers = [
-            aion.core.render.BufferBinding { slot: BufferSlot.Weights.slot(), buffer: first }
-            aion.core.render.BufferBinding { slot: BufferSlot.Changed.slot(), buffer: if sea { first + SPAN } else { first } }
-        ]
-        paint.uniforms = [air(), table<aion.graphics.water.Basin>("basin", aion.graphics.water.BASIN)]
-        paint.textures[0] = waves_art("base_color_map", ImageSlot.BaseColorMap.slot(), at)
-        paint.textures.push(waves_art("variance", aion.graphics.water.Maps.Variance.slot(), at + 1))
-        paint.textures.push(waves_art("ripples", aion.graphics.water.Maps.Ripples.slot(), second))
-        paint.textures.push(waves_art("creases", aion.graphics.water.Maps.Creases.slot(), second + 1))
-        paint.textures.push(read("bottom", aion.graphics.water.Maps.Bottom.slot(), ABOVE))
-        paint.textures.push(seen("column", aion.graphics.water.Maps.Column.slot(), columns + band, SamplerSlot.Soft.slot(), false))
-        paint.textures.push(aion.core.render.TextureBinding {
-            name: "response"
-            slot: aion.graphics.water.Maps.Response.slot()
-            from: .DataTexture(sheet + 1)
-            reads: .Data
-            sampler: .Some(aion.core.render.Sampler { slot: SamplerSlot.Soft.slot() })
-        })
-        paint.textures.push(aion.core.render.TextureBinding {
-            name: "detail"
-            slot: aion.graphics.water.Maps.Detail.slot()
-            from: .DataTexture(sheet + 2 + band)
-            reads: .Data
-            sampler: .Some(sharp())
-        })
-        if t.veils { misty.push(aion.core.render.Pipeline { pass, ..veiled(paint, paints.len().to_u32()) }) }
-        paints.push(aion.core.render.Pipeline { pass, ..move paint })
+    let paint = lit("aion.graphics.water", "waves_fragment", false)
+    paint.vertex = "waves_vertex"
+    paint.cull_back = false
+    paint.alpha_blend = true
+    paint.mesh = .Some(aion.core.render.MeshBinding { vertices: BufferSlot.Points.slot() })
+    paint.buffers = [aion.core.render.BufferBinding { slot: BufferSlot.Heights.slot(), buffer: t.streams + BANDS * SPAN }]
+    paint.uniforms = [air(), table<aion.graphics.water.Basin>("basin", aion.graphics.water.BASIN)]
+    paint.textures[0] = waves_art("base_color_map", ImageSlot.BaseColorMap.slot(), base)
+    paint.textures.push(waves_art("variance", aion.graphics.water.Maps.Variance.slot(), base + 1))
+    paint.textures.push(waves_art("ripples", aion.graphics.water.Maps.Ripples.slot(), base + 2))
+    paint.textures.push(waves_art("creases", aion.graphics.water.Maps.Creases.slot(), base + 3))
+    paint.textures.push(seen("column", aion.graphics.water.Maps.Column.slot(), columns, SamplerSlot.Soft.slot(), false))
+    paint.textures.push(aion.core.render.TextureBinding {
+        name: "response"
+        slot: aion.graphics.water.Maps.Response.slot()
+        from: .DataTexture(sheet + 1)
+        reads: .Data
+        sampler: .Some(aion.core.render.Sampler { slot: SamplerSlot.Soft.slot() })
+    })
+    paint.textures.push(aion.core.render.TextureBinding {
+        name: "detail"
+        slot: aion.graphics.water.Maps.Detail.slot()
+        from: .DataTexture(sheet + 2)
+        reads: .Data
+        sampler: .Some(sharp())
+    })
+    paint.pass = pass
+    let i = paints.len().to_u32()
+    paints.push(move paint)
+    if t.veils {
+        let misty = veiled(paints[i.to_u64()], i)
+        paints.push(move misty)
     }
-    paints.append_move(misty)
     let late: Vec<aion.core.render.Kernel> = []
     for kernel in move std.mem.take(mut kernels) { if kernels.len() < t.first.to_u64() { kernels.push(move kernel) } else { late.push(move kernel) } }
     kernels.append_move(early)
@@ -215,21 +197,21 @@ priv fn waves_art(name: str, slot: u64, picture: u32) -> aion.core.render.Textur
     aion.core.render.TextureBinding { name: name.clone(), slot, from: .RenderTarget(picture), sampler: .Some(sharp()) }
 }
 
-fn Tide.run(t: Tide, first_band: u32, end_band: u32, tick: u64, hz: u32, mut out: aion.core.Frame) {
-    for band in first_band..end_band {
+fn Tide.run(t: Tide, tick: u64, hz: u32, mut out: aion.core.Frame) {
+    for band in 0u32..BANDS {
         let slot = t.streams + band * SPAN
         out.reserve_buffer(slot, aion.graphics.engine.WAVE_ROWS * 4)
         out.reserve_buffer(slot + 1, FIELD_WORDS)
         out.reserve_buffer(slot + 2, FIELD_WORDS)
     }
-    let first = t.first + KINDS
+    let first = t.first + 1
     for i in 0u32..TRANSFORM {
         let phase = if i == 0 { tick.to_f32() * (60.0 / hz.to_f32()) } else if i == 1 { 8.0 } else { 64.0 }
         let data = out.write_uniforms([[phase, 0.0, 0.0, 0.0]])
-        for band in first_band..end_band { out.run(first + i * BANDS + band, .Threads { x: aion.graphics.engine.SIDE, y: 64 }, uniforms: [data]) }
+        for band in 0u32..BANDS { out.run(first + i * BANDS + band, .Threads { x: aion.graphics.engine.SIDE, y: 64 }, uniforms: [data]) }
     }
     for i in 0u32..LAYERS {
         let side = aion.graphics.engine.SIDE >> i
-        for band in first_band..end_band { out.run(first + (TRANSFORM + i) * BANDS + band, .Threads { x: side, y: side }) }
+        for band in 0u32..BANDS { out.run(first + (TRANSFORM + i) * BANDS + band, .Threads { x: side, y: side }) }
     }
 }

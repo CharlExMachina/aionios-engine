@@ -1,30 +1,7 @@
 namespace aion.graphics
 
-@derive(Copy, Eq)
-pub enum Water { Lake, Sea }
-
-@derive(Copy)
-pub struct WaterBody {
-    pub center_meters: [f32; 3]
-    pub size_meters: [f32; 2]
-    pub depth_meters: Option<f32> = .None
-}
-
-priv const DOUBLE_GRAVITY: f32 = 2.0 * 9.81
-
-pub fn World.set_wind(mut w: World, meters_per_second: [f32; 2]) {
-    if !aion.graphics.features.WATER { return }
-    if meters_per_second.any({ v => !v.is_finite() }) { return w.refuse("Wind needs two speeds in meters per second along x and z") }
-    w.playing.water.items[0].wind = meters_per_second
-}
-
-pub fn World.draw_water(mut w: World, body: WaterBody, kind: Water) {
-    if !aion.graphics.features.WATER { return }
-    if body.center_meters.any({ v => !v.is_finite() }) || body.size_meters.any({ v => !v.is_finite() || v <= 0.0 }) {
-        return w.refuse("Give the water a center at the water line and a positive width and length in meters")
-    }
-    if body.depth_meters is .Some(depth) && (!depth.is_finite() || depth <= 0.0) { return w.refuse("Give the water a positive depth in meters or let the terrain decide") }
-    w.playing.water.items[0].waves.push((body, kind))
+pub fn World.draw_water(mut w: World, water: aion.core.Water) {
+    if aion.graphics.features.WATER { w.playing.water.items[0].submit(water) }
 }
 
 priv fn sun_slice(up: f32) -> f32 {
@@ -37,78 +14,81 @@ priv fn sun_slice(up: f32) -> f32 {
 
 priv fn ripple_period_ticks(hz: u32) -> u64 { aion.graphics.water.RIPPLE_PERIOD_SECONDS.to_u64() * hz.to_u64() }
 
-fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, mut out: aion.core.Frame) {
-    if full { t.sent = [.None; 2] }
+fn Tide.stir(mut t: Tide, full: bool, tick: u64, hz: u32, sun: f32, beds: [aion.core.Bed], mut out: aion.core.Frame) {
+    if full {
+        t.sent = .None
+        t.beds.clear()
+        t.capacity = 0
+    }
     if t.waves.is_empty() { return }
-    let active = [t.waves.any({ w => w.1 == Water.Lake }), t.waves.any({ w => w.1 == Water.Sea })]
+    t.send_surfaces(beds, full, mut out)
+    let data = out.write_uniforms([[sun_slice(sun), 0.0, 0.0, 0.0]])
+    out.run(t.first, .Threads { x: 16, y: 64 }, uniforms: [data])
+    if !t.waves.any({ d => d.water.wind != [0.0; 2] }) { return }
     let period = tick / ripple_period_ticks(hz)
-    for index in 0u64..active.len {
-        if !active[index] { continue }
-        let sea = index == 1
-        let at = start_band(sea)
-        let data = out.write_uniforms([[sun_slice(sun) + 32.0 * at.to_f32(), 0.0, 0.0, 0.0]])
-        out.run(t.first + at, .Threads { x: 16, y: 64 }, uniforms: [data])
-        if t.sent[index] == .Some((t.wind, period)) { continue }
-        let start_seconds = (period * aion.graphics.water.RIPPLE_PERIOD_SECONDS.to_u64()).to_f64()
-        let bearing = aion.core.libm.atan2(t.wind[0].to_f64(), t.wind[1].to_f64())
+    if t.sent != .Some(period) {
+        let seconds = (period * aion.graphics.water.RIPPLE_PERIOD_SECONDS.to_u64()).to_f64()
         let r = aion.graphics.engine.WindSeed {}
-        for j in 0u32..(if sea { 2 } else { 1 }) {
-            let modes = r.band(sea, j == 1, t.speed(), bearing, start_seconds)
+        for j in 0u32..BANDS {
+            let modes = r.band(j, seconds)
             for v in modes { for value in v { out.buffer_words.push(value.to_bits()) } }
-            out.update_buffer(t.streams + (at + j) * SPAN, 0)
+            out.update_buffer(t.streams + j * SPAN, 0)
         }
-        t.sent[index] = .Some((t.wind, period))
+        t.sent = .Some(period)
     }
-    let first = if active[0] { 0u32 } else { LAKES }
-    let end = if active[1] { BANDS } else { LAKES }
-    t.run(first, end, tick % ripple_period_ticks(hz), hz, mut out)
+    t.run(tick % ripple_period_ticks(hz), hz, mut out)
 }
 
-fn Tide.speed(t: Tide) -> f64 { (t.wind[0].to_f64() * t.wind[0].to_f64() + t.wind[1].to_f64() * t.wind[1].to_f64()).sqrt() }
-
-fn Tide.bounds(t: Tide, basin: WaterBody, meter: f32) -> Bounds {
-    let crest = (t.speed() * t.speed()).to_f32() / DOUBLE_GRAVITY
-    Bounds { middle: sum([0.0; 3], basin.center_meters, meter), half: [basin.size_meters[0] * 0.5 * meter, crest * meter, basin.size_meters[1] * 0.5 * meter] }
-}
-
-fn Tide.depths(t: Tide, level: Level, meter: f32) -> f32 {
-    let deep = level.half * (0.5 * aion.graphics.light.DEPTHS)
-    for (basin, _) in t.waves {
-        let at = basin.center_meters
-        if (level.middle[0] - at[0] * meter).abs() > level.half + basin.size_meters[0] * (0.5 * meter) { continue }
-        if (level.middle[1] + at[2] * meter).abs() > level.half + basin.size_meters[1] * (0.5 * meter) { continue }
-        deep = deep.max(level.middle[2] - (at[1] - aion.graphics.water.UNSOUNDED) * meter)
+fn WaterDraw.bounds(b: WaterDraw, meter: f32, eye: [f32; 3]) -> Bounds {
+    let crest = (b.height + b.water.depth + b.water.swell) * meter
+    let middle = sum([0.0; 3], b.center, meter)
+    if b.half[0] == 0.0 {
+        let far = REACHES[LEVELS - 1] * meter
+        return Bounds { middle: [eye[0], middle[1], eye[2]], half: [far, crest, far] }
     }
-    if deep > level.half * (0.5 * aion.graphics.light.DEPTHS) { (2.0 * deep / level.half).ceil() } else { aion.graphics.light.DEPTHS }
+    Bounds { middle, half: [b.half[0] * meter, crest, b.half[1] * meter] }
 }
 
-fn Tide.draw(mut t: Tide, air: u32, veil: Option<u32>, joins: bool, tick: u64, hz: u32, meter: f32, gaze: Gaze, bed: [u8; 4], mut out: aion.core.Frame) {
-    let speed = t.speed()
-    let (c, s, _, _) = aion.graphics.engine.ripple_frame(t.wind, speed)
-    let axial = c * c - s * s
-    let mixed = 2.0 * c * s
+fn Tide.draw(mut t: Tide, air: u32, veil: Option<u32>, joins: bool, tick: u64, hz: u32, meter: f32, gaze: Gaze, mut out: aion.core.Frame) {
     let first = t.paint[if joins { 1 } else { 0 }]
     let at = aion.graphics.water.Basin_ROW
-    for (b, kind) in t.waves {
-        let sea = kind == Water.Sea
-        let m = t.lean[if sea { 1u64 } else { 0u64 }]
-        let bias = axial * m[0] + mixed * m[1]
-        let cross = axial * m[1] - mixed * m[0]
-        let rough = (if sea { 0.0141436 * speed / 8.0 } else { 0.0064821 * speed / 3.5 }).to_f32()
-        let texel_variance: f32 = if sea { 0.94092 } else { 0.96875 }
-        let scale = (0.5 * texel_variance * rough).sqrt() / 32.0
-        let block = out.uniform_rows.len().to_u32()
-        let rows = out.reserve_uniforms(shade.row_count<aion.graphics.water.Basin>().to_u32())
-        rows[at.middle] = row(b.center_meters, b.depth_meters ?? 0.0)
-        rows[at.half] = [b.size_meters[0] * 0.5, b.size_meters[1] * 0.5, if sea { 128.0 } else { 12.0 }, rough]
-        rows[at.right] = row(gaze.right, gaze.wide)
-        rows[at.time] = [meter, (tick % ripple_period_ticks(hz)).to_f32() / hz.to_f32(), gaze.high, 0.0]
-        rows[at.sand] = row(shade.pack3(aion.graphics.light.painted(bed)), 0.0)
-        rows[at.ripple] = [c, s, c * scale, -s * scale]
-        rows[at.fine] = [(1.0 + bias) * rough, cross * rough, (1.0 - bias) * rough, 0.0]
-        let part: aion.core.render.Part = .ProceduralInstances { mesh: t.mesh, count: 1 }
-        if t.veils && veil is .Some(suit) { out.draw(first + KINDS + start_band(sea), part, uniforms: [air, block, suit]) } else { out.draw(first + start_band(sea), part, uniforms: [air, block]) }
+    t.drawn = 0
+    for b in t.waves {
+        let o = b.water
+        let (across, along, projected) = b.tiles()
+        let (x, z) = (o.wind[0].to_f64(), o.wind[1].to_f64())
+        let speed = (x * x + z * z).sqrt()
+        let (c, s) = aion.graphics.engine.ripple_frame(o.wind, speed)
+        let axial = c * c - s * s
+        let mixed = 2.0 * c * s
+        let bias = axial * t.lean[0] + mixed * t.lean[1]
+        let cross = axial * t.lean[1] - mixed * t.lean[0]
+        let rough = b.energy[2]
+        let scale = (0.5 * 0.94092 * rough).sqrt() / 32.0
+        for k in 0u32..2 {
+            if k == 1 && b.strips == 0 { break }
+            let block = out.uniform_rows.len().to_u32()
+            let rows = out.reserve_uniforms(shade.row_count<aion.graphics.water.Basin>().to_u32())
+            rows[at.middle] = row(b.center, o.depth)
+            rows[at.live] = [o.at[0], o.at[2], across.to_f32(), along.to_f32()]
+            rows[at.bank] = [b.points.to_f32(), b.radius, if projected { 1.0 } else { 0.0 }, 0.0]
+            rows[at.medium] = [o.clarity, o.silt, 0.0, 0.0]
+            if o.below is .Some(layer) {
+                rows[at.medium][2] = layer.depth
+                rows[at.medium][3] = layer.clarity
+                rows[at.bank][3] = layer.silt
+            }
+            rows[at.half] = [b.half[0], b.half[1], b.energy[0].sqrt(), b.energy[1].sqrt()]
+            rows[at.right] = row(gaze.right, gaze.wide)
+            rows[at.time] = [meter, (tick % ripple_period_ticks(hz)).to_f32() / hz.to_f32(), gaze.high, rough]
+            rows[at.ripple] = [c, s, c * scale, -s * scale]
+            rows[at.fine] = [(1.0 + bias) * rough, cross * rough, (1.0 - bias) * rough, 0.0]
+            let sheet = if k == 1 { (b.first + b.falls + 1).to_u32() } else { 0u32 }
+            rows[at.grid] = [std.f32.from_bits(b.first.to_u32()), std.f32.from_bits(b.patches.to_u32()), std.f32.from_bits(b.ground.to_u32()), std.f32.from_bits(sheet)]
+            let part: aion.core.render.Part = .ProceduralInstances { mesh: t.mesh + k, count: if k == 0 { (across * along).to_u64() } else { b.strips } }
+            if t.veils && veil is .Some(suit) { out.draw(first + 1, part, uniforms: [air, block, suit]) } else { out.draw(first, part, uniforms: [air, block]) }
+            t.drawn += 1
+        }
     }
-    t.drawn = t.waves.len()
     t.waves.clear()
 }

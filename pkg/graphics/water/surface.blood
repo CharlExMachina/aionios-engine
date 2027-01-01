@@ -1,0 +1,137 @@
+namespace aion.graphics
+
+struct WaterDraw {
+    priv center: [f32; 3]
+    priv half: [f32; 2]
+    priv energy: [f32; 3] = [0.0; 3]
+    priv height: f32 = 0.0
+    priv water: aion.core.WaterOptions
+    priv bed: Option<aion.core.replay.Digest> = .None
+    priv ground: u64 = 0
+    priv first: u64 = 0
+    priv patches: u64 = 0
+    priv falls: u64 = 0
+    priv strips: u64 = 0
+    priv points: u64 = 0
+    priv radius: f32 = 0.0
+}
+
+priv fn WaterDraw.bank(mut d: WaterDraw, mut words: Vec<u32>, point: [f32; 3], bend: f32, mut low: [f32; 2], mut high: [f32; 2]) {
+    for k in 0u64..2 {
+        low[k] = low[k].min(point[2 * k] - d.radius)
+        high[k] = high[k].max(point[2 * k] + d.radius)
+    }
+    d.height = d.height.max(point[1].abs())
+    for x in point { words.push(x.to_bits()) }
+    words.push(bend.to_bits())
+    d.points += 1
+}
+
+fn WaterDraw.tiles(d: WaterDraw) -> (u32, u32, bool) {
+    let extent = 2.0 * d.half[0].max(d.half[1])
+    let (levels, _, cell) = aion.core.engine.water.resolution(extent)
+    if extent == 0.0 || levels > 1 { return (20, 30, true) }
+    let step = if d.radius > 0.0 { cell.min(d.radius) } else { cell }
+    let scale = 4.0 / (step * TILE_SIDE.to_f32())
+    let x = (d.half[0] * scale).ceil().clamp(1.0, 20.0).to_u32()
+    let z = (d.half[1] * scale).ceil().clamp(1.0, 30.0).to_u32()
+    (x, z, false)
+}
+
+fn Tide.submit(mut t: Tide, w: aion.core.Water) {
+    let o = w.options().to_owned()
+    let d = WaterDraw { center: o.at, half: [0.0; 2], water: o, bed: w.bed() }
+    let (low, high) = ([std.f32.MAX; 2], [-std.f32.MAX; 2])
+    match w.shape() {
+        .Horizon => {}
+        .Rect(size) => d.half = [size[0] * 0.5, size[1] * 0.5]
+        .Outline(points) => {
+            for p in points { d.bank(mut t.surface, [p[0], 0.0, p[1]], 0.0, mut low, mut high) }
+        }
+        .Path { points, width } => {
+            d.radius = width * 0.5
+            for i in 0..points.len() { d.bank(mut t.surface, points[i], aion.core.engine.water.path_cut(points, i), mut low, mut high) }
+        }
+    }
+    if d.points > 0 {
+        for k in 0u64..2 {
+            d.center[2 * k] += (low[k] + high[k]) * 0.5
+            d.half[k] = (high[k] - low[k]) * 0.5
+        }
+    }
+    d.energy = aion.core.engine.water.roughness(w, d.half)
+    d.first = t.surface.len() / 4
+    d.patches = aion.core.engine.water.surface(w, mut t.surface)
+    d.falls = t.surface.len() / 4 - d.first
+    d.strips = falling(w.flights(), mut t.surface)
+    t.waves.push(move d)
+}
+
+fn Tide.send_surfaces(mut t: Tide, beds: [aion.core.Bed], full: bool, mut out: aion.core.Frame) {
+    let stream = t.streams + BANDS * SPAN
+    let rows = 0u64
+    let used: Vec<u64> = []
+    let send = full
+    for i in 0..beds.len() {
+        let key = beds[i].identity()
+        let found = false
+        for d in mut t.waves {
+            if d.bed != .Some(key) || d.ground != 0 { continue }
+            d.ground = rows + 1
+            found = true
+        }
+        if !found { continue }
+        if used.len() == t.beds.len() {
+            t.beds.push(key)
+            send = true
+        } else if t.beds[used.len()] != key {
+            t.beds[used.len()] = key
+            send = true
+        }
+        rows += aion.core.engine.heights(beds[i]).len / 16
+        used.push(i)
+    }
+    t.beds.truncate(used.len())
+    let words = rows * 4 + t.surface.len()
+    if words > 0 { out.reserve_buffer(stream, words) }
+    if send || words > t.capacity {
+        out.buffer_words.reserve(rows * 4)
+        for i in used {
+            let heights = aion.core.engine.heights(beds[i])
+            for j in 0..heights.len / 4 { out.buffer_words.push(std.bytes.load_u32_le(heights, j * 4)) }
+        }
+        if rows > 0 { out.update_buffer(stream, 0) }
+    }
+    t.capacity = std.num.max(t.capacity, words)
+    for d in mut t.waves {
+        if d.bed.is_some() && d.ground == 0 { out.refuse("Register the water bed in Game.beds so the scene can draw its shoreline") }
+        d.first += rows
+    }
+    if !t.surface.is_empty() {
+        out.buffer_words.append_copy(t.surface)
+        out.update_buffer(stream, rows.to_u32())
+        t.surface.clear()
+    }
+}
+
+priv fn falling(flights: [aion.core.water.Flight], mut words: Vec<u32>) -> u64 {
+    if flights.is_empty() { return 0 }
+    let first = words.len()
+    aion.core.water.sheets(flights) { sheet =>
+        let n = sheet.normal
+        let data = [-n[0] / n[1], -n[2] / n[1], sheet.thickness, 0.0]
+        for i in 0..4 {
+            let p = sheet.corners[i]
+            for v in [p[0], p[1], p[2], data[i]] { words.push(v.to_bits()) }
+        }
+    }
+    for f in flights {
+        if f.spray <= 0.0 { continue }
+        let p = f.spray_center()
+        let radius = (f.spray / f.jet.width).sqrt()
+        for v in [p[0], p[1], p[2], 0.0] { words.push(v.to_bits()) }
+        for _ in 0..11 { words.push(0) }
+        words.push(radius.to_bits())
+    }
+    (words.len() - first) / 16
+}
