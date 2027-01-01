@@ -9,27 +9,39 @@ struct Surface {
     pub vx: f64 = 0.0
     pub vz: f64 = 0.0
     pub floor: f64 = 0.0
+    pub rise: [f64; 2] = [0.0; 2]
+    pub bank: [f64; 2] = [0.0; 2]
 }
 
 priv fn banks(points: [[f32; 2]], x: f64, z: f64) -> Surface {
     let a = points[points.len - 1]
     let distance = std.f64.MAX
-    let inside = false
+    let (inside, bank) = (false, [0.0f64; 2])
     for b in points {
         let (dx, dz) = (b[0].to_f64() - a[0].to_f64(), b[1].to_f64() - a[1].to_f64())
         let (u, v) = (x - a[0].to_f64(), z - a[1].to_f64())
         if (a[1].to_f64() > z) != (b[1].to_f64() > z) && u < v * dx / dz { inside = !inside }
         let t = ((u * dx + v * dz) / (dx * dx + dz * dz)).clamp(0.0, 1.0)
         let (sx, sz) = (u - t * dx, v - t * dz)
-        distance = distance.min(sx * sx + sz * sz)
+        if sx * sx + sz * sz < distance {
+            distance = sx * sx + sz * sz
+            bank = if distance == 0.0 { [dz, -dx] } else { [sx, sz] }
+        }
         a = b
     }
-    Surface { edge: if inside { distance.sqrt() } else { -distance.sqrt() } }
+    let edge = if inside { distance.sqrt() } else { -distance.sqrt() }
+    let length = (bank[0] * bank[0] + bank[1] * bank[1]).sqrt() * (if inside { 1.0 } else { -1.0 })
+    Surface { edge, bank: [bank[0] / length, bank[1] / length] }
 }
 
-priv fn edge_of_box(u: f64, v: f64) -> f64 {
-    if u < 0.0 && v < 0.0 { -(u * u + v * v).sqrt() } else { u.min(v) }
+priv fn corner(u: f64, v: f64, across: [f64; 2], along: [f64; 2]) -> Surface {
+    if u >= 0.0 || v >= 0.0 { return if u < v { Surface { edge: u, bank: across } } else { Surface { edge: v, bank: along } } }
+    let edge = -(u * u + v * v).sqrt()
+    Surface { edge, bank: [(across[0] * u + along[0] * v) / edge, (across[1] * u + along[1] * v) / edge] }
 }
+
+@inline(always)
+priv fn inward(at: f64) -> f64 { if at > 0.0 { -1.0 } else { 1.0 } }
 
 @derive(Copy)
 priv struct Reach {
@@ -61,14 +73,16 @@ priv fn channel(points: [[f32; 3]], width: f64, x: f64, z: f64) -> Surface {
         let (first, last) = (i == 1, i + 1 == points.len)
         let side = radius - across.abs()
         let beyond = (-s).max(s - d.length)
-        let edge = if beyond > 0.0 && (s < 0.0 && !first || s > d.length && !last) {
-            radius - (beyond * beyond + across * across).sqrt()
+        let bank = if beyond > 0.0 && (s < 0.0 && !first || s > d.length && !last) {
+            let far = (beyond * beyond + across * across).sqrt()
+            let back = if s < 0.0 { beyond } else { -beyond }
+            Surface { edge: radius - far, bank: [(back * d.x + across * d.z) / far, (back * d.z - across * d.x) / far] }
         } else {
             let left = if first { s } else { std.f64.MAX }
             let right = if last { d.length - s } else { std.f64.MAX }
-            edge_of_box(side, left.min(right))
+            corner(side, left.min(right), [-inward(across) * d.z, inward(across) * d.x], if left < right { [d.x, d.z] } else { [-d.x, -d.z] })
         }
-        if edge <= result.edge { continue }
+        if bank.edge <= result.edge { continue }
         let start = if first { 0.0 } else { d.cut(reach(points[i - 2], a)) }
         let end = if last { 0.0 } else { d.cut(reach(b, points[i + 1])) }
         let begin = if start * across > 0.0 { start } else { 0.0 }
@@ -76,13 +90,13 @@ priv fn channel(points: [[f32; 3]], width: f64, x: f64, z: f64) -> Surface {
         let distance = s - begin * across
         let length = d.length + (finish - begin) * across
         if distance <= 0.0 {
-            result = Surface { edge, y: a[1].to_f64() }
+            result = Surface { y: a[1].to_f64(), ..bank }
         } else if distance >= length {
-            result = Surface { edge, y: b[1].to_f64() }
+            result = Surface { y: b[1].to_f64(), ..bank }
         } else {
             let slope = (b[1].to_f64() - a[1].to_f64()) / length
             let turn = begin + (finish - begin) * (distance / length)
-            result = Surface { edge, y: a[1].to_f64() + slope * distance, dx: slope * (d.x + turn * d.z), dz: slope * (d.z - turn * d.x) }
+            result = Surface { y: a[1].to_f64() + slope * distance, dx: slope * (d.x + turn * d.z), dz: slope * (d.z - turn * d.x), ..bank }
         }
     }
     result
@@ -103,25 +117,56 @@ pub fn Water.depth(w: Water, x: Fx, z: Fx, beds: [Bed]) -> Fx fails { Halt } {
     if wet { Fx.new(surface.y - surface.floor) } else { Fx.ZERO }
 }
 
-fn Water.contact(w: Water, x: f64, z: f64, beds: [Bed]) -> (Surface, bool) {
+fn Water.shore(w: Water, x: f64, z: f64) -> Surface {
     let at = w.options.at
     let (u, v) = (x - at[0].to_f64(), z - at[2].to_f64())
-    let surface = match w.shape {
+    match w.shape {
         .Horizon => Surface { edge: Fx.MAX.to_f64() }
-        .Rect(size) => Surface { edge: edge_of_box(size[0].to_f64() * 0.5 - u.abs(), size[1].to_f64() * 0.5 - v.abs()) }
+        .Rect(size) => corner(size[0].to_f64() * 0.5 - u.abs(), size[1].to_f64() * 0.5 - v.abs(), [inward(u), 0.0], [0.0, inward(v)])
         .Outline(points) => banks(points, u, v)
         .Path { points, width } => channel(points, width.to_f64(), u, v)
     }
+}
+
+fn Water.contact(w: Water, x: f64, z: f64, beds: [Bed]) -> (Surface, bool) {
+    let at = w.options.at
+    let surface = w.shore(x, z)
     surface.y += at[1].to_f64()
     surface.floor = surface.y - w.options.depth.to_f64()
     if w.bed is .Some(_) {
         for bed in beds {
             if !w.lies_on(bed) { continue }
             surface.floor = bed.height(Fx.new(x), Fx.new(z)).to_f64()
+            let slope = bed.slope(Fx.new(x), Fx.new(z))
+            surface.rise = [slope[0].to_f64(), slope[1].to_f64()]
             break
         }
     }
-    if w.live.is_empty() { (surface, surface.edge >= 0.0 && surface.y > surface.floor) } else { w.live[0].point(u, v, surface) }
+    if w.live.is_empty() { (surface, surface.edge >= 0.0 && surface.y > surface.floor) } else {
+        let (a, b) = w.ashore(x, z, beds)
+        w.live[0].point(a - at[0].to_f64(), b - at[2].to_f64(), surface)
+    }
+}
+
+fn Water.ashore(w: Water, x: f64, z: f64, beds: [Bed]) -> (f64, f64) {
+    if w.live.is_empty() || w.bed is .None { return (x, z) }
+    let (left, bottom) = (w.options.at[0].to_f64(), w.options.at[2].to_f64())
+    let .Some((true, cell, ox, oz, top)) = w.live[0].cell_at(x - left, z - bottom) else { return (x, z) }
+    for bed in beds {
+        if !w.lies_on(bed) { continue }
+        if bed.height(Fx.new(x + ox), Fx.new(z + oz)).to_f64().to_f32() >= top { break }
+        let slope = bed.slope(Fx.new(x), Fx.new(z))
+        let (dx, dz) = (slope[0].to_f64(), slope[1].to_f64())
+        let steep = (dx * dx + dz * dz).sqrt()
+        if steep == 0.0 { break }
+        for n in 1..9 {
+            let far = 0.25 * n.to_f64() * cell / steep
+            let (a, b) = (x - far * dx, z - far * dz)
+            if w.live[0].cell_at(a - left, b - bottom) is .Some((false, _, _, _, _)) { return (a, b) }
+        }
+        break
+    }
+    (x, z)
 }
 
 fn WaterShape.beside(shape: WaterShape, z: f64) -> Vec<[f64; 4]> {

@@ -60,7 +60,7 @@ priv fn Patch.bowl(p: Patch, d: Dent, left: f64, bottom: f64, level: u64, index:
             let wet = four(surface, i * 4) > four(bed, i * 4)
             let inside = (h > zero) & (u < end)
             banked = banked || (inside & !wet).any()
-            put(mut weight, b * stride + i * 4, std.simd.f32x4.select(inside & wet, h * h, zero))
+            put(mut weight, b * stride + i * 4, std.simd.f32x4.select(inside, h * h, zero))
             u = u + wide(4.0)
         }
     }
@@ -72,6 +72,12 @@ priv fn Patch.bowl(p: Patch, d: Dent, left: f64, bottom: f64, level: u64, index:
         let at = (start.1 - rows.0) * stride + start.0 - columns.0
         bowl.weight[at] = bowl.weight[at].max(std.f32.EPSILON)
     }
+    if !p.ring.room.is_empty() {
+        for b in 0..height {
+            let k = p.ring.grid.row(rows.0 + b) + columns.0
+            for a in 0..width { bowl.weight[b * stride + a] *= p.ring.room[k + a] }
+        }
+    }
     for h in p.holes { for b in std.num.max(rows.0, h.y)..std.num.max(std.num.min(rows.1, h.y + h.height), std.num.max(rows.0, h.y)) {
         for a in std.num.max(columns.0, h.x)..std.num.max(std.num.min(columns.1, h.x + h.width), std.num.max(columns.0, h.x)) { bowl.weight[(b - rows.0) * stride + a - columns.0] = 0.0 }
     } }
@@ -79,47 +85,24 @@ priv fn Patch.bowl(p: Patch, d: Dent, left: f64, bottom: f64, level: u64, index:
 }
 
 priv fn Patch.confine(p: Patch, mut bowl: Bowl, x: f64, y: f64) {
-    let (width, height) = (bowl.columns.1 - bowl.columns.0, bowl.rows.1 - bowl.rows.0)
-    let (start_x, start_y, least) = (width, height, std.f64.MAX)
-    for b in 0..height { for a in 0..width {
-        let k = p.ring.grid.row(bowl.rows.0 + b) + bowl.columns.0 + a
-        let (u, v) = ((bowl.columns.0 + a).to_f64() - x, (bowl.rows.0 + b).to_f64() - y)
-        let far = u * u + v * v
-        if far >= least || p.ring.now.surface[k] <= p.ring.bed[k] { continue }
-        start_x = a
-        start_y = b
-        least = far
-    } }
-    if start_x == width { return }
-    let start = start_y * bowl.stride + start_x
-    bowl.weight[start] = bowl.weight[start].max(std.f32.EPSILON)
-    let reached = Vec.filled(bowl.weight.len(), false)
-    reached[start] = true
-    let shore: Vec<u64> = [start]
-    let n = 0u64
-    while n < shore.len() {
-        let k = shore[n]
-        let (a, b) = (k % bowl.stride, k / bowl.stride)
-        n += 1
-        for (open, next) in [(a > 0, k.saturating_sub(1)), (a + 1 < width, k + 1), (b > 0, k.saturating_sub(bowl.stride)), (b + 1 < height, k + bowl.stride)] {
-            if !open || reached[next] || bowl.weight[next] == 0.0 { continue }
-            reached[next] = true
-            shore.push(next)
-        }
+    let bay = p.bay(x, y, bowl.columns, bowl.rows)
+    for (a, b) in bay.nearest {
+        let k = (b - bowl.rows.0) * bowl.stride + a - bowl.columns.0
+        bowl.weight[k] = bowl.weight[k].max(std.f32.EPSILON)
     }
-    for k in 0..bowl.weight.len() { if !reached[k] { bowl.weight[k] = 0.0 } }
+    for k in 0..bowl.weight.len() { if !bay.holds(bowl.columns.0 + k % bowl.stride, bowl.rows.0 + k / bowl.stride) { bowl.weight[k] = 0.0 } }
 }
 
 priv fn Patch.settle(mut p: Patch, k: u64, amount: i64) -> i64 {
-    let units = std.num.max(amount, 1 - (p.volume[k].to_i64() - p.ring.count(p.ring.bed[k])))
+    let units = std.num.max(amount, std.num.min(0, 1 - (p.volume[k].to_i64() - p.ring.count(k, p.ring.bed[k]))))
     p.volume[k] += units.to_i32()
-    p.ring.now.surface[k] = p.ring.elevation(p.volume[k])
+    p.ring.now.surface[k] = p.ring.elevation(k, p.volume[k])
     units
 }
 
 priv fn Patch.dent(mut p: Patch, b: Bowl, rate: f32) -> (i64, i64) {
     let (placed, short) = (0i64, 0i64)
-    let (still, height, zero) = (wide(p.ring.still), wide(1.0 / p.ring.area), wide(0.0))
+    let (still, zero) = (wide(p.ring.still), wide(0.0))
     let peak = wide(p.peak)
     for y in b.rows.0..b.rows.1 {
         let first = p.ring.grid.row(y) + b.columns.0
@@ -131,6 +114,7 @@ priv fn Patch.dent(mut p: Patch, b: Bowl, rate: f32) -> (i64, i64) {
             let amount = (weight * rate).to_i32()
             let units = std.simd.i32x4.to_array(amount)
             let (high, low) = (four(p.ring.now.surface, k), four(p.ring.bed, k))
+            let height = if p.ring.room.is_empty() { wide(1.0 / p.ring.area) } else { wide(1.0) / (four(p.ring.room, k) * p.ring.area) }
             let spare = (high - low) * 0.5 + amount.to_f32() * height > (high.abs() + low.abs()) * std.f32.EPSILON
             if rate < 0.0 && ((weight > zero) & !spare).any() {
                 for n in 0..4 { if units[n] != 0 {
@@ -143,7 +127,7 @@ priv fn Patch.dent(mut p: Patch, b: Bowl, rate: f32) -> (i64, i64) {
             for n in units { placed += n.to_i64() }
             let volume = std.simd.i32x4.load_slice(p.volume, k) + amount
             std.simd.i32x4.store_slice(volume, mut p.volume, k)
-            peak = peak.max(volume.to_f32().abs())
+            peak = peak.max(std.simd.f32x4.select(weight > zero, volume.to_f32().abs(), zero))
             put(mut p.ring.now.surface, k, std.simd.f32x4.select(weight > zero, still + volume.to_f32() * height, high))
         }
         p.ring.grid.wrap(mut p.ring.now.surface, p.ring.grid.row(y))

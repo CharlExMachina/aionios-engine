@@ -20,6 +20,26 @@ priv fn Cell.value(c: Cell, field: [f32]) -> f64 {
     (1.0 - c.v) * north + c.v * south
 }
 
+priv fn Grid.shore(
+    g: Grid, corners: [u64; 4], index: u64, surface: [f32], bed: [f32], prior: History, blend: f32,
+) -> Option<f64> {
+    let stride = g.width + 8
+    let k = corners[index]
+    let lowest = std.f64.MAX
+    for j in 0u64..4 {
+        if j == index { continue }
+        let near = corners[j]
+        let height = between(prior.surface, surface, near, blend)
+        if height <= bed[near] || bed[near] > bed[k] || 2 * near < k { continue }
+        let far = 2 * near - k
+        if far / stride >= g.height || far % stride < 4 || far % stride >= g.width + 4 { continue }
+        let other = between(prior.surface, surface, far, blend)
+        if other <= bed[far] || bed[far] >= height { continue }
+        lowest = lowest.min(2.0 * height.to_f64() - other.to_f64())
+    }
+    if lowest == std.f64.MAX { .None } else { .Some(lowest.min(bed[k].to_f64())) }
+}
+
 fn Grid.point(
     g: Grid, spacing: f32, surface: [f32], east: [f32], north: [f32], bed: [f32],
     x: f64, z: f64, base: aion.core.Surface, prior: History = History {}, blend: f32 = 1.0, inside: [bool] = [],
@@ -37,18 +57,29 @@ fn Grid.point(
     let weight_z = 0.0f64
     let corners = [c.nw, c.nw + 1, c.sw, c.sw + 1]
     let dry = [0.0f64; 4]
+    let (sheet, sheet_x, sheet_z) = (0.0f64, 0.0f64, 0.0f64)
     for i in 0..4 {
         let j = corners[i]
         let height = between(prior.surface, surface, j, blend)
         let a = if i % 2 == 0 { 1.0 - c.u } else { c.u }
         let b = if i < 2 { 1.0 - c.v } else { c.v }
-        if height <= bed[j] {
-            if inside.is_empty() || inside[j] { dry[i] = a * b }
-            continue
-        }
         let y = height.to_f64()
         let dx = if i % 2 == 0 { -b } else { b }
         let dz = if i < 2 { -a } else { a }
+        let ground = bed[j].to_f64()
+        let wet = height > bed[j]
+        if !wet && !inside.is_empty() && !inside[j] { continue }
+        if g.shore(corners, i, surface, bed, prior, blend) is .Some(at) {
+            if wet && at < ground {
+                sheet += a * b * (y - ground)
+                sheet_x += dx * (y - ground) / cell
+                sheet_z += dz * (y - ground) / cell
+            }
+            if !wet || at < ground { y = at }
+        } else if !wet {
+            dry[i] = a * b
+            continue
+        }
         total += a * b
         h += a * b * y
         slope_x += dx * y
@@ -73,7 +104,17 @@ fn Grid.point(
     }
     let floor = base.floor
     for i in 0..4 { floor += dry[i] * (h - bed[corners[i]].to_f64()).max(0.0) }
-    (aion.core.Surface { edge: base.edge, y: h, dx, dz, vx, vz, floor }, base.edge >= 0.0 && h > floor)
+    if sheet > 0.0 {
+        if h < floor {
+            h = floor
+            dx = base.rise[0]
+            dz = base.rise[1]
+        }
+        h += sheet
+        dx += sheet_x
+        dz += sheet_z
+    }
+    (aion.core.Surface { y: h, dx, dz, vx, vz, floor, ..base }, base.edge >= 0.0 && h > floor)
 }
 
 @derive(Copy)
@@ -99,6 +140,15 @@ priv fn Rings.spot(s: Rings, x: f64, z: f64) -> Option<Spot> {
         }
     }
     .None
+}
+
+fn Rings.cell_at(s: Rings, x: f64, z: f64) -> Option<(bool, f64, f64, f64, f32)> {
+    let .Some(at) = s.spot(x, z) else { return .None }
+    let r: view Ring = s.levels[at.level][at.patch].ring
+    let (cell, g) = (r.cell.to_f64(), r.grid)
+    let (u, v) = (at.x / cell + 0.5 * g.width.to_f64(), at.z / cell + 0.5 * g.height.to_f64())
+    let k = g.row(v.floor().to_u64()) + u.floor().to_u64()
+    .Some((r.now.surface[k] <= r.bed[k], cell, (u.floor() + 0.5 - u) * cell, (v.floor() + 0.5 - v) * cell, r.bed[k]))
 }
 
 fn Rings.point(s: Rings, x: f64, z: f64, base: aion.core.Surface) -> (aion.core.Surface, bool) {
@@ -144,6 +194,7 @@ priv fn Patch.slope(p: Patch, x: f64, z: f64, span: aion.core.Extent, blend: f32
     let right = (u + across + 1.0).min((c.x + c.width - 1).to_f64()).to_u64()
     let south = (v - along).floor().max(c.y.to_f64()).to_u64()
     let north = (v + along + 1.0).min((c.y + c.height - 1).to_f64()).to_u64()
+    let bay = p.bay(u, v, (left, right + 1), (south, north + 1))
     let dx = left.to_f64() - u
     let count = right + 1 - left
     let (east, rise, up, climb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
@@ -162,9 +213,9 @@ priv fn Patch.slope(p: Patch, x: f64, z: f64, span: aion.core.Extent, blend: f32
             let at = lane * 4
             let h = (t * bend + steep) * t + top
             let w = square(h)
-            let (here, wet) = p.lane(k + at, blend)
-            let (beside, open) = p.lane(k + at + 1, blend)
-            let (above, clear) = p.lane(l + at, blend)
+            let (here, wet) = p.lane(k + at, blend, bay, left + at, j)
+            let (beside, open) = p.lane(k + at + 1, blend, bay, left + at + 1, j)
+            let (above, clear) = p.lane(l + at, blend, bay, left + at, j + 1)
             let m = std.simd.f32x4.select(wet & open & (t < wide((count - 1).to_f32())), w + square(h + t * (2.0 * bend) + (steep + bend)), wide(0.0))
             let n = std.simd.f32x4.select(wet & clear & (t < wide(count.to_f32())), w + square(h + t * twist + lift), wide(0.0))
             let sample = std.simd.f32x4.select(wet & (t < wide(count.to_f32())), w, wide(0.0))
@@ -195,11 +246,11 @@ priv fn square(h: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @inline(always)
-priv fn Patch.lane(p: Patch, k: u64, blend: f32) -> (simd<f32, 4>, simd<bool, 4>) {
-    let y = four(p.ring.now.surface, k)
+priv fn Patch.lane(p: Patch, k: u64, blend: f32, bay: Bay, x: u64, y: u64) -> (simd<f32, 4>, simd<bool, 4>) {
+    let level = four(p.ring.now.surface, k)
     if blend != 1.0 {
         let old = four(p.prior.surface, k)
-        y = old + (y - old) * blend
+        level = old + (level - old) * blend
     }
-    (y, y > four(p.ring.bed, k))
+    (level, (level > four(p.ring.bed, k)) & std.simd.boolx4.from_array([bay.holds(x, y), bay.holds(x + 1, y), bay.holds(x + 2, y), bay.holds(x + 3, y)]))
 }

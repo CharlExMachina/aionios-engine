@@ -138,8 +138,10 @@ priv fn Crest.weigh(crest: Crest, r: Ring, east: bool, y: u64, x: u64, count: u6
         let (h, next) = depths(r, i + lane * 4, j + lane * 4)
         let least = h.min(next)
         let open = std.simd.f32x4.select(least > wide(r.cell * 1.0e-5), w.shape(t, count.to_f32()), wide(0.0))
-        weight += open * open
-        pressure += open * (open * (least.min(wide(crest.reach.to_f32())) * crest.blow.to_f32() + w.push.to_f32()) + ramp(w.twist, t))
+        let deep = least.min(wide(crest.reach.to_f32()))
+        let part = open * deep / crest.reach.to_f32()
+        weight += open * part
+        pressure += part * (open * (deep * crest.blow.to_f32() + w.push.to_f32()) + ramp(w.twist, t))
         t += wide(4.0)
     }
     (0.5 * total(weight), total(pressure))
@@ -161,16 +163,18 @@ priv fn Slice.join(w: Slice, share: f64, strength: f64, at: u64, end: u64, mut e
     edges[end] = Edge { low: b.low - low, middle: b.middle - middle, high: b.high - high }
 }
 
-priv fn Crest.slam(crest: Crest, w: Slice, r: Ring, i: u64, j: u64, at: u64, end: u64, mut edges: [Edge]) {
+priv fn Crest.drag(crest: Crest, w: Slice, r: Ring, i: u64, j: u64, at: u64, end: u64, mut edges: [Edge]) {
+    let one = std.simd.f64x2.from_array([0.0, 1.0])
     for x in at..end {
         let t = (x - at).to_f64()
         let off = t - w.peak
-        let depth = (r.now.surface[i + x - at] - r.bed[i + x - at]).min(r.now.surface[j + x - at] - r.bed[j + x - at]).to_f64()
+        let depth = (r.now.surface[i + x - at] - r.bed[i + x - at]).min(r.now.surface[j + x - at] - r.bed[j + x - at]).to_f64().min(crest.reach)
         let shape = (w.top - off * off * w.curve).max(0.0)
-        let push = shape * shape * crest.blow * depth.min(crest.reach) * crest.strength
-        let low = std.simd.f64x2.from_array([push, 0.0])
-        edges[x].low += low
+        let force = (shape * (w.push + crest.blow * depth) + w.twist.0 + w.twist.1 * t) * crest.strength
+        let low = std.simd.f64x2.from_array([shape * (0.5 * shape * crest.share + force) * depth / crest.reach, 0.0])
+        edges[x] = Edge { low: edges[x].low + low, middle: edges[x].middle, high: edges[x].high + one }
         edges[x + 1].low -= low
+        edges[x + 1].high -= one
     }
 }
 
@@ -249,6 +253,74 @@ priv fn Patch.near(p: Patch, w: aion.core.Wake, left: f64, bottom: f64) -> bool 
     w.x + x > left && w.x - x < left + p.cells.width.to_f64() * d && w.z + z > bottom && w.z - z < bottom + p.cells.height.to_f64() * d
 }
 
+struct Bay {
+    priv columns: (u64, u64)
+    priv rows: (u64, u64)
+    priv nearest: Vec<(u64, u64)> = []
+    priv cells: Vec<bool> = []
+}
+
+fn Bay.holds(b: Bay, x: u64, y: u64) -> bool {
+    b.cells.is_empty() || x >= b.columns.0 && x < b.columns.1 && y >= b.rows.0 && y < b.rows.1 && b.cells[(y - b.rows.0) * (b.columns.1 - b.columns.0) + x - b.columns.0]
+}
+
+fn Patch.bay(p: Patch, x: f64, y: f64, columns: (u64, u64), rows: (u64, u64)) -> Bay {
+    let bay = Bay { columns, rows }
+    let wide = columns.1 - columns.0
+    let (wet, top): (Vec<bool>, f32) = ([], -std.f32.MAX)
+    for b in rows.0..rows.1 { for k in p.ring.grid.row(b) + columns.0..p.ring.grid.row(b) + columns.1 {
+        wet.push(p.ring.now.surface[k] > p.ring.bed[k])
+        if wet[wet.len() - 1] { top = top.max(p.ring.now.surface[k]) }
+    } }
+    let open = wet.clone()
+    for k in 0..open.len() { open[k] = wet[k] || p.ring.bed[p.ring.grid.row(rows.0 + k / wide) + columns.0 + k % wide] < top.min(p.ring.still) }
+    let shore = bay.closest(open, x, y)
+    bay.nearest = [(columns.0 + k % wide, rows.0 + k / wide) for k in shore]
+    if !open.all({ v => v }) {
+        let cells = Vec.filled(open.len(), false)
+        for k in shore { cells[k] = true }
+        let n = 0u64
+        while n < shore.len() {
+            let k = shore[n]
+            n += 1
+            for (here, next) in [(k % wide > 0, k.saturating_sub(1)), (k % wide + 1 < wide, k + 1), (k >= wide, k.saturating_sub(wide)), (k + wide < open.len(), k + wide)] {
+                if !here || cells[next] || !open[next] { continue }
+                cells[next] = true
+                shore.push(next)
+            }
+        }
+        bay.cells = move cells
+    }
+    bay
+}
+
+priv fn Bay.closest(b: Bay, among: [bool], x: f64, y: f64) -> Vec<u64> {
+    let (out, least): (Vec<u64>, f64) = ([], std.f64.MAX)
+    let wide = b.columns.1 - b.columns.0
+    for k in 0..among.len {
+        let (u, v) = ((b.columns.0 + k % wide).to_f64() - x, (b.rows.0 + k / wide).to_f64() - y)
+        let far = u * u + v * v
+        if !among[k] || far > least { continue }
+        if far < least { out.clear() }
+        least = far
+        out.push(k)
+    }
+    out
+}
+
+priv fn Bay.runs(b: Bay, span: (u64, u64), y: u64, east: bool) -> Vec<(u64, u64)> {
+    if b.cells.is_empty() { return if span.0 < span.1 { [span] } else { [] } }
+    let out: Vec<(u64, u64)> = []
+    let first = span.0
+    for x in span.0..span.1 {
+        if b.holds(x, y) && (if east { b.holds(x + 1, y) } else { b.holds(x, y + 1) }) { continue }
+        if first < x { out.push((first, x)) }
+        first = x + 1
+    }
+    if first < span.1 { out.push((first, span.1)) }
+    out
+}
+
 priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_x: f64, low_z: f64, east: bool, after: bool, mut joined: bool) -> (f64, f64) {
     let c = p.cells
     let d = p.ring.cell.to_f64()
@@ -285,16 +357,15 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
     let curve = along * d * d
     let reach = w.reach(d)
     let depth = reach.to_f64()
-    let dry = p.ring.cell * 1.0e-5
     let crest = Crest {
         wake: index, split, columns: (x0, x1), x: origin_x, z: origin_z, cell: d, lean: slant / d, narrowing: 1.0 / zz, curve, chord: 1.0 / curve
         twist: (incline + climb * slant, climb * d), squeeze: side * stretch, blow: side * w.entry, reach: depth
-        deep: if w.entry == 0.0 { dry } else { reach.max(dry) }
+        deep: reach.max(p.ring.cell * 1.0e-5)
     }
     let (weight, pressure) = (0.0f64, 0.0f64)
-    for y in y0..y1 {
-        let (x, end) = crest.extent(y)
-        if x >= end { continue }
+    let bay = p.bay(c.x.to_f64() + (w.x - low_x) / d - 0.5, c.y.to_f64() + (w.z - low_z) / d - 0.5, (x0, x1 + 1), (y0, y1 + 1))
+    for y in y0..y1 { for run in bay.runs(crest.extent(y), y, east) {
+        let (x, end) = run
         let link = to.links.len()
         if to.lines[y].head == 0 { to.lines[y].head = link } else { to.links[to.lines[y].tail].next = link }
         to.lines[y].tail = link
@@ -309,7 +380,7 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
             weight += heavy * s.area.to_f64()
             pressure += hard * s.area.to_f64()
         }
-    }
+    } }
     to.crests.push(move crest)
     (weight, pressure)
 }
@@ -372,8 +443,7 @@ priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, m
             let slice = crest.slice(y, s.first, open)
             let k = s.first - first
             let count = s.end - s.first
-            slice.join(crest.share, crest.strength, k, k + count, mut edges)
-            if !open && crest.blow != 0.0 { crest.slam(slice, p.ring, from + k, beside + k, k, k + count, mut edges) }
+            if open { slice.join(crest.share, crest.strength, k, k + count, mut edges) } else { crest.drag(slice, p.ring, from + k, beside + k, k, k + count, mut edges) }
         }
     }
     let count = line.end - first
@@ -401,43 +471,69 @@ priv struct Receiver {
 fn Rings.submit(mut s: Rings, move wakes: Vec<aion.core.Wake>, hz: aion.core.Hertz, at: [f32; 3], contacts: bool = false) {
     s.contacts = contacts
     s.impacts.clear()
-    let batched = !s.pending.is_empty()
     s.pending.append_move(move wakes)
     s.waited += 1.0 / hz.to_f64()
     if s.steps(hz) == 0 { return }
-    let arrived = if batched && s.pending.len() > 1 { s.gathered(at[0].to_f64(), at[2].to_f64()) } else { std.mem.take(mut s.pending) }
+    let arrived = std.mem.take(mut s.pending)
     s.sink(arrived, s.waited, at[0].to_f64(), at[2].to_f64())
     s.waited = 0.0
     if !arrived.is_empty() { s.receive(arrived, at[0].to_f64(), at[2].to_f64()) }
 }
 
-priv fn Rings.gathered(mut s: Rings, x: f64, z: f64) -> Vec<aion.core.Wake> {
-    let wakes = std.mem.take(mut s.pending)
-    let order = [i for i in 0..wakes.len() if wakes[i].still != 0.0]
-    order.sort_by({ i, j => if wakes[i].z < wakes[j].z { .Less } else if wakes[i].z > wakes[j].z { .Greater } else { i.cmp(j) } })
-    let close = 0.5 * s.levels[s.levels.len() - 1][0].ring.cell.to_f64()
-    let joined = Vec.filled(wakes.len(), false)
-    for n in 0..order.len() {
-        let i = order[n]
-        if joined[i] { continue }
-        let basin = s.basin(wakes[i].x - x, wakes[i].z - z)
-        for m in n + 1..order.len() {
-            let j = order[m]
-            if wakes[j].z - wakes[i].z > close { break }
-            if joined[j] || (wakes[i].x - wakes[j].x).abs() > close || !wakes[i].matches(wakes[j], close) || s.basin(wakes[j].x - x, wakes[j].z - z) != basin { continue }
-            wakes[i] = wakes[i].join(wakes[j])
-            joined[j] = true
+priv fn Patch.held(p: Patch, w: aion.core.Wake, low_x: f64, low_z: f64, reach: f64, east: bool) -> (f64, f64) {
+    let (c, d, g) = (p.cells, p.ring.cell.to_f64(), p.ring.grid)
+    let (xx, zz) = (w.xx + 19.0 / 12.0 * d * d, w.zz + 19.0 / 12.0 * d * d)
+    let inverse = 1.0 / (xx * zz - w.xz * w.xz)
+    let (x, z) = (c.x.to_f64() + (w.x - low_x) / d - (if east { 1.0 } else { 0.5 }), c.y.to_f64() + (w.z - low_z) / d - (if east { 0.5 } else { 1.0 }))
+    let (low, high) = (c.y.to_f64(), (c.y + c.height).to_f64())
+    let (first, last) = (c.x.to_f64(), (c.x + c.width).to_f64())
+    let (left, right) = ((x - xx.sqrt() / d).clamp(first, last).to_u64(), (x + xx.sqrt() / d + 1.0).clamp(first, last).to_u64())
+    let (south, north) = ((z - zz.sqrt() / d).clamp(low, high).to_u64(), (z + zz.sqrt() / d + 1.0).clamp(low, high).to_u64())
+    if left >= right || south >= north { return (0.0, 0.0) }
+    let bay = p.bay(x + (if east { 0.5 } else { 0.0 }), z + (if east { 0.0 } else { 0.5 }), (left, right + 1), (south, north + 1))
+    let (volume, moment) = (0.0f64, 0.0f64)
+    for b in south..north {
+        let v = (b.to_f64() - z) * d
+        for a in left..right {
+            if !bay.holds(a, b) || !(if east { bay.holds(a + 1, b) } else { bay.holds(a, b + 1) }) { continue }
+            if p.holes.any({ h => a >= h.x && a < h.x + h.width && b >= h.y && b < h.y + h.height }) { continue }
+            let u = (a.to_f64() - x) * d
+            let shape = (1.0 - (u * u * zz - 2.0 * u * v * w.xz + v * v * xx) * inverse).max(0.0)
+            let (k, next) = p.ring.beside(b, a, east)
+            let depth = (p.ring.now.surface[k] - p.ring.bed[k]).min(p.ring.now.surface[next] - p.ring.bed[next]).to_f64().clamp(0.0, reach)
+            volume += shape * shape * depth * d * d
+            moment += shape * shape * depth * depth * d * d
         }
     }
-    let kept = 0u64
-    wakes.retain { _ =>
-        kept += 1
-        !joined[kept - 1]
-    }
-    wakes
+    (volume, moment)
 }
 
-fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
+priv fn Rings.carries(s: Rings, w: aion.core.Wake, x: f64, z: f64, east: bool) -> bool {
+    let reach = w.reach(s.levels[s.levels.len() - 1][0].ring.cell.to_f64()).to_f64()
+    let basin = s.basin(w.x - x, w.z - z)
+    let (volume, moment) = (0.0f64, 0.0f64)
+    for l in 0..s.levels.len() { for n in 0..s.levels[l].len() {
+        if basin is .Some(b) && s.root(l, n) != b { continue }
+        let (left, bottom) = s.corner(l, n, x, z)
+        let (more, deep) = s.levels[l][n].held(w, left, bottom, reach, east)
+        volume += more
+        moment += deep
+    } }
+    let (push, stress) = if east { (w.impulse.0.abs(), w.stress_xx) } else { (w.impulse.2.abs(), w.stress_zz) }
+    let squeeze = stress + (if volume > 0.0 { w.entry * moment / volume } else { w.entry * reach })
+    volume * aion.core.shaders.water.DENSITY.to_f64() * (w.pace + (G.to_f64() * reach).sqrt()) >= push + 3.0 * squeeze / w.xx.min(w.zz).sqrt()
+}
+
+priv fn Rings.spread(s: Rings, wake: aion.core.Wake, x: f64, z: f64) -> aion.core.Wake {
+    let w = wake.clone()
+    let root: view Ring = s.levels[0][0].ring
+    let side = root.cell.to_f64() * std.num.max(root.grid.width, root.grid.height).to_f64()
+    while w.xx.max(w.zz) < side * side && !(s.carries(w, x, z, true) && s.carries(w, x, z, false)) { w = w.doubled() }
+    w
+}
+
+fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
+    let wakes = [if w.pushes() { s.spread(w, x, z) } else { w.clone() } for w in arrived]
     let patches: Vec<Receiver> = []
     let widest = 0u64
     for i in 0..s.levels.len() {
@@ -450,7 +546,7 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
     }
     let density = aion.core.shaders.water.DENSITY.to_f64()
     let joined = false
-    for index in 0..wakes.len {
+    for index in 0..wakes.len() {
         let wake: view aion.core.Wake = wakes[index]
         let basin = s.basin(wake.x - x, wake.z - z)
         let cell = s.levels[0][0].ring.cell.to_f64()
@@ -494,7 +590,7 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
             })
         }
     }
-    let changed = false
+    let (changed, course) = (false, 0.0f32)
     let sum: Vec<f32> = Vec.filled(widest + 8, 0.0)
     let edges: Vec<Edge> = Vec.filled(widest + 1, Edge { low: std.simd.f64x2.splat(0.0), middle: std.simd.f64x2.splat(0.0), high: std.simd.f64x2.splat(0.0) })
     let carry = [wide(0.0); 2]
@@ -512,6 +608,7 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
                 }
                 if touched {
                     p.wake(y)
+                    course = course.max(p.haste(y))
                     p.fast = p.fast || s.tick % p.period != 0
                     changed = true
                 }
@@ -520,6 +617,7 @@ fn Rings.receive(mut s: Rings, wakes: [aion.core.Wake], x: f64, z: f64) {
         }
     }
     if changed {
+        s.split(std.num.max(s.parts, s.pieces(course)))
         s.stir()
         s.refresh_edges = s.refresh_edges || joined
         s.stage = 0

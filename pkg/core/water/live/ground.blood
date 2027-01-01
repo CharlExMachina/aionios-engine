@@ -118,6 +118,7 @@ fn Rings.fit(mut s: Rings) {
         p.bend()
         p.parch()
         p.ring.filter.quiet()
+        p.flood()
     } }
     s.strains()
 }
@@ -134,6 +135,97 @@ priv fn Patch.wet_under(p: Patch, x: u64, y: u64) -> [bool; 4] {
     let k = p.under(x, y)
     [p.inside[k[0]], p.inside[k[1]], p.inside[k[2]], p.inside[k[3]]]
 }
+
+priv fn stretches(shape: aion.core.WaterShape, line: f64, first: f64, cell: f64, start: u64, count: u64) -> Vec<(u64, f64, f64)> {
+    let marks = [(at - first) / cell for at in shape.crossings(line, 1)]
+    let out: Vec<(u64, f64, f64)> = []
+    for m in 0..marks.len() / 2 {
+        let (from, to) = (marks[2 * m].max(0.0), marks[2 * m + 1].min(count.to_f64()))
+        let n = from.to_u64()
+        while n.to_f64() < to {
+            let end = n.to_f64() + 1.0
+            out.push((start + n, to.min(end) - from.max(n.to_f64()), if to > end { 1.0 } else { 0.0 }))
+            n += 1
+        }
+    }
+    out
+}
+
+priv fn Patch.carve(mut p: Patch, shape: aion.core.WaterShape, left: f64, bottom: f64, inside: [bool]) {
+    let .Outline(_) = shape else { return }
+    let (g, c, cell) = (p.ring.grid, p.cells, p.ring.cell.to_f64())
+    let (w, count) = (c.width + 2, (c.width + 2) * (c.height + 2))
+    let wet = Vec.filled(count, false)
+    let room = Vec.filled(count, 0.0f64)
+    let faces = [Vec.filled(count, 0.0f64), Vec.filled(count, 0.0f64)]
+    for y in 0..c.height {
+        let n = (y + 1) * w + 1
+        for x in 0..c.width { wet[n + x] = inside[g.row(c.y + y) + c.x + x] }
+        for m in 0u64..64 {
+            for (k, part, across) in stretches(shape, bottom + (y.to_f64() + (m.to_f64() + 0.5) / 64.0) * cell, left, cell, n, c.width) {
+                room[k] += part / 64.0
+                faces[0][k] += across / 64.0
+            }
+        }
+        for (k, part, _) in stretches(shape, bottom + (y.to_f64() + 1.0) * cell, left, cell, n, c.width) { faces[1][k] += part }
+    }
+    let hosts = [[0.0f64, 0.0, 0.0, 0.0, if own { 1.0 } else { 0.0 }] for own in wet]
+    for n in w..count - w {
+        if wet[n] || room[n] == 0.0 { continue }
+        let open = [if wet[n + 1] { faces[0][n] } else { 0.0 }, if wet[n + w] { faces[1][n] } else { 0.0 }, if wet[n - 1] { faces[0][n - 1] } else { 0.0 }, if wet[n - w] { faces[1][n - w] } else { 0.0 }]
+        let sum = open[0] + open[1] + open[2] + open[3]
+        if sum == 0.0 { continue }
+        for k in 0u64..4 {
+            hosts[n][k] = open[k] / sum
+            if open[k] > 0.0 { room[if k < 2 { n + [1u64, w][k] } else { n - [1u64, w][k - 2] }] += room[n] * hosts[n][k] }
+        }
+    }
+    let open = [Vec.filled(count, 0.0f64), Vec.filled(count, 0.0f64)]
+    let long = w.to_i64()
+    let steps = [1i64, long, -1, -long, 0]
+    for way in 0u64..2 { for n in w..count - w {
+        let ahead = steps[way]
+        for i in 0u64..5 { for j in 0u64..5 {
+            let part = faces[way][n] * hosts[n][i] * hosts[n + ahead.to_u64()][j]
+            if part == 0.0 { continue }
+            let from = n.to_i64() + steps[i]
+            let step = ahead + steps[j] - steps[i]
+            let to = from + step
+            if step.abs() == 1 || step.abs() == long { open[if step.abs() == 1 { 0u64 } else { 1 }][std.num.min(from, to).to_u64()] += part }
+            if (step - ahead).abs() != steps[1 - way] { continue }
+            let (near, far) = (wet[(from + ahead).to_u64()], wet[(to - ahead).to_u64()])
+            let share = if near && far { 0.5 * part } else { part }
+            if near { open[way][from.to_u64()] += share }
+            if far { open[way][(to - ahead).to_u64()] += share }
+        } }
+    } }
+    p.ring.room = Vec.filled(p.ring.bed.len(), 1.0)
+    p.ring.ground = p.ring.bed.clone()
+    p.ring.east.swell = p.ring.room.clone()
+    p.ring.north.swell = p.ring.room.clone()
+    for y in 0..c.height { for x in 0..c.width {
+        let (k, n) = (g.row(c.y + y) + c.x + x, (y + 1) * w + 1 + x)
+        if !inside[k] { continue }
+        p.ring.room[k] = coarsened(room[n])
+        if x + 1 < c.width && p.ring.east.gates[k] > 0.0 {
+            p.ring.east.gates[k] = coarsened(open[0][n]).max(0.25)
+            if wet[n - w] == wet[n - w + 1] && wet[n + w] == wet[n + w + 1] { p.ring.east.swell[k] = ((room[n] + room[n + 1]) * 0.5).to_f32().sqrt() }
+        }
+        if y + 1 < c.height && p.ring.north.gates[k] > 0.0 {
+            p.ring.north.gates[k] = coarsened(open[1][n]).max(0.25)
+            if wet[n - 1] == wet[n + w - 1] && wet[n + 1] == wet[n + w + 1] { p.ring.north.swell[k] = ((room[n] + room[n + w]) * 0.5).to_f32().sqrt() }
+        }
+    } }
+    for y in 0..g.height {
+        g.wrap(mut p.ring.room, g.row(y))
+        g.wrap(mut p.ring.east.gates, g.row(y))
+        g.wrap(mut p.ring.north.gates, g.row(y))
+        g.wrap(mut p.ring.east.swell, g.row(y))
+        g.wrap(mut p.ring.north.swell, g.row(y))
+    }
+}
+
+priv fn coarsened(share: f64) -> f32 { (share * 64.0).round().max(1.0).to_f32() / 64.0 }
 
 priv fn Patch.enclose(mut p: Patch, shape: aion.core.WaterShape, left: f64, bottom: f64, initial: bool, finer: [Patch], index: u64) -> u64 {
     let g = p.ring.grid
@@ -198,6 +290,7 @@ priv fn Patch.enclose(mut p: Patch, shape: aion.core.WaterShape, left: f64, bott
     }
     p.ring.east.close(g, p.closed_x, inside)
     p.ring.north.close(g, p.closed_y, inside)
+    p.carve(shape, left, bottom, inside)
     p.ring.fence()
     p.inside = move inside
     p.ring.filter.walls = []

@@ -9,34 +9,65 @@ pub fn Water.step(mut w: Water, hz: Hertz, mut bodies: [Body], contact: WaterCon
     let beds = contact.beds
     w.require_bed(beds)?
     let wakes: Vec<Wake> = []
-    float_bodies(hz, mut bodies, { p, _ =>
-        let (point, wet) = w.contact(p.x, p.z, beds)
-        plane(point, wet)
-    }, { p, span, _ => w.tilt(p, span) }, !w.live.is_empty(), mut wakes)?
-    w.stir(move wakes, hz, !bodies.is_empty())
+    let held = [0.0f64]
+    float_bodies(hz, mut bodies, mut held, { _, p, body, _ => w.meet(p, body, beds) }, { _, p, span, _ => w.tilt(p, span, beds) }, !w.live.is_empty(), mut wakes)?
+    w.stir(move wakes, hz, beds, !bodies.is_empty())
 }
 
-priv fn Water.stir(mut w: Water, move wakes: Vec<Wake>, hz: Hertz, contacts: bool) {
+priv fn Water.stir(mut w: Water, move wakes: Vec<Wake>, hz: Hertz, beds: [Bed], contacts: bool) {
     if w.live.is_empty() { return }
+    for wake in mut wakes {
+        let (x, z) = w.ashore(wake.x, wake.z, beds)
+        wake.x = x
+        wake.z = z
+    }
     Wake.order(mut wakes)
     w.live[0].submit(move wakes, hz, w.options.at, contacts)
 }
 
 @inline(always)
-priv fn plane(point: Surface, wet: bool) -> WaterPlane {
+priv fn plane(place: linear.DVec3, point: Surface, wet: bool) -> WaterPlane {
     WaterPlane {
-        wet, floor: point.floor
+        place, wet, floor: point.floor
+        ground: linear.DVec3 { x: -point.rise[0], y: 1.0, z: -point.rise[1] }
         level: point.y
         gradient: linear.DVec3 { x: -point.dx, y: 1.0, z: -point.dz }
         flow: linear.DVec3 { x: point.vx, y: 0.0, z: point.vz }
     }
 }
 
+priv fn Surface.toward(s: Surface) -> linear.DVec3 { linear.DVec3 { x: s.bank[0], y: 0.0, z: s.bank[1] } }
+
+priv fn Water.meet(w: Water, p: linear.DVec3, body: Footing, beds: [Bed]) -> WaterPlane {
+    let (here, wet) = w.contact(p.x, p.z, beds)
+    let reach = body.reach
+    if here.edge <= -reach { return plane(p, here, false) }
+    let steep = (here.rise[0] * here.rise[0] + here.rise[1] * here.rise[1]).sqrt()
+    let place = if here.edge < 0.0 { p.add(here.toward().scale(0.001 - here.edge)) } else { p }
+    let (point, wet) = if here.edge < 0.0 { w.contact(place.x, place.z, beds) } else { (here, wet) }
+    let (point, wet) = if wet || steep == 0.0 { (point, wet) } else {
+        let down = reach / steep
+        w.contact(place.x - here.rise[0] * down, place.z - here.rise[1] * down, beds)
+    }
+    let water = plane(place, Surface { floor: here.floor, rise: here.rise, ..point }, wet)
+    if !wet || here.edge >= reach { return water }
+    water.edge = here.edge
+    water.toward = here.toward()
+    let probes = body.probes()
+    for q in probes {
+        let near = w.shore(p.x + q.x, p.z + q.z)
+        let straight = Surface { edge: here.edge + water.toward.dot(q), bank: here.bank }
+        water.bent += (body.covered(near) - body.covered(straight)) / probes.len().to_f64()
+    }
+    water
+}
+
 @inline(always)
-priv fn Water.tilt(w: Water, p: linear.DVec3, span: Extent) -> (linear.DVec3, f64, f64) {
+priv fn Water.tilt(w: Water, p: linear.DVec3, span: Extent, beds: [Bed]) -> (linear.DVec3, f64, f64) {
     if !w.live.is_empty() {
         let at = w.options.at
-        if w.live[0].slope(p.x - at[0].to_f64(), p.z - at[2].to_f64(), span) is .Some((dx, dz, mean, grain)) {
+        let (x, z) = w.ashore(p.x, p.z, beds)
+        if w.live[0].slope(x - at[0].to_f64(), z - at[2].to_f64(), span) is .Some((dx, dz, mean, grain)) {
             return (linear.DVec3 { x: -dx, y: 1.0, z: -dz }, mean, grain)
         }
     }
@@ -50,59 +81,20 @@ fn Afloat.order(a: Afloat) -> Vec<u64> {
     order
 }
 
-priv struct Berth {
-    priv water: u64
-    priv above: bool
-    priv plane: WaterPlane
-}
-
-priv fn berth(waters: [Water], order: [u64], beds: [Bed], p: linear.DVec3) -> Option<Berth> {
-    let best: Option<Berth> = .None
-    for i in order {
-        let (point, wet) = waters[i].contact(p.x, p.z, beds)
-        if !wet { continue }
-        let above = p.y > point.floor
-        if best is .Some(held) && (held.above && !above || held.above == above && held.plane.level >= point.y) { continue }
-        best = .Some(Berth { water: i, above, plane: plane(point, wet) })
-    }
-    best
-}
-
 priv fn float_among(mut waters: [Water], order: [u64], hz: Hertz, mut bodies: [Body], beds: [Bed]) fails { Halt } {
     let wakes: Vec<Vec<Wake>> = [[] for _ in 0..waters.len()]
     let live = waters.any({ w => !w.live.is_empty() })
     let made: Vec<Wake> = []
-    let touched: Vec<u64> = []
+    let held = Vec.filled(order.len, 0.0f64)
     for i in 0..bodies.len {
         made.clear()
-        touched.clear()
-        float_bodies(hz, mut bodies[i..i + 1], { p, _ =>
-            let .Some(found) = berth(waters, order, beds, p) else { return WaterPlane { wet: false, floor: 0.0 } }
-            if !touched.contains(found.water) { touched.push(found.water) }
-            found.plane
-        }, { p, span, _ =>
-            if berth(waters, order, beds, p) is .Some(found) { waters[found.water].tilt(p, span) } else { (linear.DVec3.Y, 0.0, 0.0) }
-        }, live, mut made)?
-        if made.is_empty() { continue }
-        let parts: Vec<f64> = if touched.len() == 1 { [1.0] } else { shares(waters, order, beds, touched, bodies[i])? }
-        for k in 0..touched.len() {
-            if parts[k] == 0.0 { continue }
-            for wake in made { wakes[touched[k]].push(wake.share(parts[k])) }
-        }
+        for v in mut held { v = 0.0 }
+        float_bodies(hz, mut bodies[i..i + 1], mut held[..], { k, p, body, _ => waters[order[k]].meet(p, body, beds) }, { k, p, span, _ => waters[order[k]].tilt(p, span, beds) }, live, mut made)?
+        let total = 0.0f64
+        for v in held { total += v }
+        for k in 0..held.len() { if held[k] > 0.0 { for wake in made { wakes[order[k]].push(wake.share(held[k] / total)) } } }
     }
-    for k in order { waters[k].stir(std.mem.take(mut wakes[k]), hz, !bodies.is_empty()) }
-}
-
-priv fn shares(waters: [Water], order: [u64], beds: [Bed], touched: [u64], body: Body) -> Vec<f64> fails { Halt } {
-    let hull = hull_of(body.shape)?
-    let turn = body_basis(body.turn)?
-    let volumes = [pressure(body.shape, hull, body_vector(body.place), turn, 0.0, { p, _ =>
-        if berth(waters, order, beds, p) is .Some(found) && found.water == k { found.plane } else { WaterPlane { wet: false, floor: 0.0 } }
-    }, { p, span, _ => waters[k].tilt(p, span) }).volume for k in touched]
-    let total = 0.0f64
-    for volume in volumes { total += volume }
-    if total == 0.0 { return Vec.filled(touched.len, 1.0 / touched.len.to_f64()) }
-    [volume / total for volume in volumes]
+    for k in order { waters[k].stir(std.mem.take(mut wakes[k]), hz, beds, !bodies.is_empty()) }
 }
 
 priv fn Wake.share(w: Wake, part: f64) -> Wake {
