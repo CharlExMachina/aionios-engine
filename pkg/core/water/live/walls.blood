@@ -17,6 +17,8 @@ fn Grid.apart(g: Grid, room: Grid, mut field: Vec<f32>) {
 
 fn Patch.closed(p: Patch) -> bool { !p.inside.is_empty() && p.cells.width == p.ring.grid.width }
 
+fn Patch.cyclic(p: Patch) -> [bool; 2] { [p.cells.x == 0 && !p.closed(), p.cells.y == 0 && !p.closed()] }
+
 fn Patch.banked(p: Patch) -> bool {
     if p.closed() || p.wetness.is_empty() { return p.closed() }
     let g = p.ring.grid
@@ -58,11 +60,6 @@ fn Patch.part(mut p: Patch) {
     p.pad(high, [true, true])
 }
 
-struct Tap {
-    priv from: u64
-    priv turn: [[f32; 4]; 4]
-}
-
 @derive(Copy)
 priv struct Depth {
     priv to: u32
@@ -72,14 +69,12 @@ priv struct Depth {
 
 struct Fold {
     priv cut: Cut = Cut {}
-    priv straight: bool = false
     priv grid: Grid = Grid { width: 0, height: 0 }
     priv wet: Rectangle = Rectangle { x: 0, y: 0, width: 0, height: 0 }
     priv pairs: [Vec<[u64; 2]>; 2] = [[], []]
-    priv to: Vec<u32> = []
-    priv first: Vec<u32> = []
-    priv taps: Vec<Tap> = []
-    priv sum: Vec<[f32; 2]> = []
+    priv taps: Vec<Tally> = []
+    priv back: Vec<Tally> = []
+    priv sum: Vec<f32> = []
     priv area: Vec<f32> = []
     priv levels: Vec<Depth> = []
     priv low: u64 = 0
@@ -150,50 +145,15 @@ fn Fold.fill(f: Fold, mut east: [f32], mut north: [f32]) {
     } }
 }
 
-@inline(always)
-priv fn glean(taps: [Tap], straight: bool, east: [f32], north: [f32]) -> [f32; 2] {
-    let (still, rise) = (wide(0.0), wide(0.0))
-    if straight {
-        for t in taps {
-            still += four(east, t.from) * std.simd.f32x4.from_array(t.turn[0])
-            rise += four(north, t.from) * std.simd.f32x4.from_array(t.turn[3])
-        }
-        return [std.simd.f32x4.reduce_add(still), std.simd.f32x4.reduce_add(rise)]
-    }
-    for t in taps {
-        let (a, b) = (four(east, t.from), four(north, t.from))
-        still += a * std.simd.f32x4.from_array(t.turn[0]) + b * std.simd.f32x4.from_array(t.turn[1])
-        rise += a * std.simd.f32x4.from_array(t.turn[2]) + b * std.simd.f32x4.from_array(t.turn[3])
-    }
-    [std.simd.f32x4.reduce_add(still), std.simd.f32x4.reduce_add(rise)]
-}
-
-@inline(always)
-priv fn strew(taps: [Tap], straight: bool, v: [f32; 2], mut east: [f32], mut north: [f32]) {
-    let (a, b) = (wide(v[0]), wide(v[1]))
-    if straight {
-        for t in taps {
-            put(mut east, t.from, four(east, t.from) + a * std.simd.f32x4.from_array(t.turn[0]))
-            put(mut north, t.from, four(north, t.from) + b * std.simd.f32x4.from_array(t.turn[3]))
-        }
-        return
-    }
-    for t in taps {
-        put(mut east, t.from, four(east, t.from) + a * std.simd.f32x4.from_array(t.turn[0]) + b * std.simd.f32x4.from_array(t.turn[2]))
-        put(mut north, t.from, four(north, t.from) + a * std.simd.f32x4.from_array(t.turn[1]) + b * std.simd.f32x4.from_array(t.turn[3]))
-    }
-}
-
-priv fn straight(taps: [Tap]) -> bool { !taps.any({ t => t.turn[1].any({ v => v != 0.0 }) || t.turn[2].any({ v => v != 0.0 }) }) }
-
 fn Fold.level(mut f: Fold, mut swell: [f32]) {
     let long = f.grid.width + 8
     for k in 0..f.levels.len() {
         let d = f.levels[k]
         let i = d.from.to_u64()
-        f.sum[k][0] = (swell[i] * d.share[0] + swell[i + 1] * d.share[1]) + (swell[i + long] * d.share[2] + swell[i + long + 1] * d.share[3])
+        f.sum[k] = (swell[i] * d.share[0] + swell[i + 1] * d.share[1]) + (swell[i + long] * d.share[2] + swell[i + long + 1] * d.share[3])
     }
-    for k in 0..f.levels.len() { swell[f.levels[k].to.to_u64()] = f.sum[k][0] }
+    for d in f.levels { swell[d.to.to_u64()] = 0.0 }
+    for k in 0..f.levels.len() { swell[f.levels[k].to.to_u64()] += f.sum[k] }
 }
 
 priv fn Fold.rise(mut f: Fold, coast: Coast, cover: [f32]) {
@@ -202,44 +162,24 @@ priv fn Fold.rise(mut f: Fold, coast: Coast, cover: [f32]) {
         let to = g.row(y) + x
         let at = coast.unwrap([x.to_f64() + 0.5, y.to_f64() + 0.5], g)
         if f.area[to] == 0.0 || cover[to] == 1.0 || coast.around(at).is_empty() { continue }
-        let images = coast.wet(at)
-        if images.is_empty() { continue }
-        let ((i, u), (j, v)) = (split(images[0].at[0] - 0.5), split(images[0].at[1] - 0.5))
-        let n = g.cell(i.to_i64(), j.to_i64())
-        if n % g.width + 1 == g.width || n / g.width + 1 == g.height { continue }
-        let from = g.row(n / g.width) + n % g.width
-        let share = [((1.0 - u) * (1.0 - v)).to_f32(), (u * (1.0 - v)).to_f32(), ((1.0 - u) * v).to_f32(), (u * v).to_f32()]
-        let sum = (cover[from] * share[0] + cover[from + 1] * share[1]) + (cover[from + long] * share[2] + cover[from + long + 1] * share[3])
-        if sum <= 0.0 { continue }
-        for m in 0u64..4 { share[m] /= sum }
-        f.levels.push(Depth { to: to.to_u32(), from: from.to_u32(), share })
+        for b in coast.wet(at) {
+            let ((i, u), (j, v)) = (split(b.at[0] - 0.5), split(b.at[1] - 0.5))
+            let n = g.cell(i.to_i64(), j.to_i64())
+            if n % g.width + 1 == g.width || n / g.width + 1 == g.height { continue }
+            let from = g.row(n / g.width) + n % g.width
+            let share = [single((1.0 - u) * (1.0 - v)), single(u * (1.0 - v)), single((1.0 - u) * v), single(u * v)]
+            let sum = (cover[from] * share[0] + cover[from + 1] * share[1]) + (cover[from + long] * share[2] + cover[from + long + 1] * share[3])
+            if sum <= 0.0 { continue }
+            for m in 0u64..4 { share[m] *= b.share.to_f32() / sum }
+            f.levels.push(Depth { to: to.to_u32(), from: from.to_u32(), share })
+        }
     } }
-    while f.sum.len() < f.levels.len() { f.sum.push([0.0; 2]) }
+    while f.sum.len() < f.levels.len() { f.sum.push(0.0) }
 }
 
-fn Fold.gather(mut f: Fold, mut east: [f32], mut north: [f32]) {
-    let n = east.len()
-    for k in 0..f.to.len() {
-        let (still, rise) = (east[..n], north[..n])
-        f.sum[k] = glean(f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()], f.straight, still, rise)
-    }
-    for k in 0..f.to.len() {
-        let i = f.to[k].to_u64()
-        east[i] += f.sum[k][0]
-        north[i] += f.sum[k][1]
-    }
-}
+fn Fold.gather(mut f: Fold, mut east: [f32], mut north: [f32]) { exchange(f.taps, mut f.sum, mut east, mut north) }
 
-fn Fold.scatter(mut f: Fold, mut east: [f32], mut north: [f32]) {
-    let n = east.len()
-    for k in 0..f.to.len() {
-        let i = f.to[k].to_u64()
-        f.sum[k] = [east[i], north[i]]
-    }
-    for k in 0..f.to.len() {
-        strew(f.taps[f.first[k].to_u64()..f.first[k + 1].to_u64()], f.straight, f.sum[k], mut east[..n], mut north[..n])
-    }
-}
+fn Fold.scatter(mut f: Fold, mut east: [f32], mut north: [f32]) { exchange(f.back, mut f.sum, mut east, mut north) }
 
 @derive(Copy)
 struct Bank {
@@ -249,9 +189,9 @@ struct Bank {
     priv scale: f64
 }
 
-@derive(Copy)
 struct Image {
     priv at: [f64; 2]
+    priv home: [f64; 2]
     priv turn: [f64; 4]
     priv share: f64
     priv bounces: u32
@@ -388,7 +328,9 @@ priv fn straightened(move bank: Vec<[f64; 2]>, most: f64) -> Vec<[f64; 2]> {
     bank
 }
 
-fn Patch.sides(p: Patch, size: f64) -> Vec<Bank> {
+fn Patch.sides(p: Patch, g: Grid, size: f64) -> Vec<Bank> {
+    let (cyclic, fine) = (p.cyclic(), p.ring.grid)
+    let unit = [if cyclic[0] { g.width.to_f64() / fine.width.to_f64() } else { 1.0 / size }, if cyclic[1] { g.height.to_f64() / fine.height.to_f64() } else { 1.0 / size }]
     let banks: Vec<Vec<[f64; 2]>> = []
     let outlined = !p.bank.is_empty()
     if outlined { banks.push(straightened(p.bank.clone(), 0.06)) }
@@ -418,15 +360,14 @@ fn Patch.sides(p: Patch, size: f64) -> Vec<Bank> {
         let line = cuts(laid, laid[m][i], end)
         for k in 0..line.len() {
             let (a, b) = (line[k], if k + 1 < line.len() { line[k + 1] } else { end })
-            let along = minus(b, a)
-            let long = dot(along, along).sqrt()
-            if long < CLOSE { continue }
+            if dot(minus(b, a), minus(b, a)).sqrt() < CLOSE { continue }
             let side = left(laid, outlined, a, b)
-            let way = (if side == 0.0 { lefts[m][i] } else { side }) / long
-            out.push(Bank { from: [a[0] / size, a[1] / size], along: [along[0] / size, along[1] / size], out: [along[1] * way, -along[0] * way], scale: size * size / (long * long) })
+            let along = [(b[0] - a[0]) * unit[0], (b[1] - a[1]) * unit[1]]
+            let way = (if side == 0.0 { lefts[m][i] } else { side }) / dot(along, along).sqrt()
+            out.push(Bank { from: [a[0] * unit[0], a[1] * unit[1]], along, out: [along[1] * way, -along[0] * way], scale: 1.0 / dot(along, along) })
         }
     } }
-    out
+    repeated(out, [g.width.to_f64(), g.height.to_f64()], cyclic, unit)
 }
 
 priv fn times(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
@@ -441,13 +382,18 @@ struct Coast {
     priv high: [f64; 2]
     priv start: [f64; 2]
     priv grid: Grid
+    priv room: [u64; 2]
     priv most: u64
 }
 
 priv const AROUND: f64 = 5.7
+priv const LOOKOUT: u64 = 8
+priv const SEEN: f64 = 4.9
 
-priv fn Coast.new(move sides: Vec<Bank>, g: Grid, size: f64, open: bool = false) -> Coast {
+priv fn Coast.new(move sides: Vec<Bank>, g: Grid, size: f64, open: bool = false, cyclic: [bool; 2] = [false, false]) -> Coast {
     let long = [g.width.to_f64(), g.height.to_f64()]
+    let room = [if cyclic[0] { LOOKOUT } else { 0 }, if cyclic[1] { LOOKOUT } else { 0 }]
+    let edge = [room[0].to_f64(), room[1].to_f64()]
     let (low, high) = ([std.f64.MAX; 2], [-std.f64.MAX; 2])
     for s in sides { for e in 0u64..2 {
         low[e] = low[e].min(s.from[e].min(s.from[e] + s.along[e]))
@@ -455,26 +401,27 @@ priv fn Coast.new(move sides: Vec<Bank>, g: Grid, size: f64, open: bool = false)
     } }
     let start = [0.0f64; 2]
     for e in 0u64..2 {
-        if open { low[e] = 0.0; high[e] = long[e]; continue }
+        if open { low[e] = -edge[e]; high[e] = long[e] + edge[e]; continue }
         let room = ((long[e] - high[e] + low[e]) * 0.5).min(3.0)
         start[e] = (low[e] + high[e] - long[e]) * 0.5
         low[e] -= room
         high[e] += room
     }
-    let c = Coast { sides: move sides, first: Vec.filled(g.width * g.height + 1, 0u32), low, high, start, grid: g, most: (2.0 * size).to_u64() }
+    let wide = g.width + 2 * room[0]
+    let c = Coast { sides: move sides, first: Vec.filled(wide * (g.height + 2 * room[1]) + 1, 0u32), low, high, start, grid: g, room, most: (2.0 * size).to_u64() }
     let found: Vec<[u32; 2]> = []
     for i in 0..c.sides.len() {
         let s = c.sides[i]
         let (from, to) = ([0u64; 2], [0u64; 2])
         for e in 0u64..2 {
-            let (a, b) = (s.from[e] - start[e], s.from[e] + s.along[e] - start[e])
-            from[e] = (a.min(b) - AROUND).clamp(0.0, long[e]).to_u64()
-            to[e] = (a.max(b) + AROUND).clamp(0.0, long[e]).ceil().to_u64()
+            let (a, b) = (s.from[e] - start[e] + edge[e], s.from[e] + s.along[e] - start[e] + edge[e])
+            from[e] = (a.min(b) - AROUND).clamp(0.0, long[e] + 2.0 * edge[e]).to_u64()
+            to[e] = (a.max(b) + AROUND).clamp(0.0, long[e] + 2.0 * edge[e]).ceil().to_u64()
         }
         for y in from[1]..to[1] { for x in from[0]..to[0] {
-            if s.apart([start[0] + x.to_f64() + 0.5, start[1] + y.to_f64() + 0.5]) > AROUND * AROUND { continue }
-            found.push([(y * g.width + x).to_u32(), i.to_u32()])
-            c.first[y * g.width + x + 1] += 1
+            if s.apart([start[0] + x.to_f64() + 0.5 - edge[0], start[1] + y.to_f64() + 0.5 - edge[1]]) > AROUND * AROUND { continue }
+            found.push([(y * wide + x).to_u32(), i.to_u32()])
+            c.first[y * wide + x + 1] += 1
         } }
     }
     for k in 1..c.first.len() { c.first[k] += c.first[k - 1] }
@@ -487,30 +434,63 @@ priv fn Coast.new(move sides: Vec<Bank>, g: Grid, size: f64, open: bool = false)
     c
 }
 
-fn Grid.cell(g: Grid, x: i64, y: i64) -> u64 { (y + 4 * g.height.to_i64()).to_u64() % g.height * g.width + (x + 4 * g.width.to_i64()).to_u64() % g.width }
+priv fn Bank.part(b: Bank, long: [f64; 2], cyclic: [bool; 2], lap: [f64; 2]) -> Option<Bank> {
+    let (first, last) = (0.0f64, 1.0f64)
+    for e in 0u64..2 {
+        if !cyclic[e] { continue }
+        let (low, high) = (-lap[e] - b.from[e], long[e] + lap[e] - b.from[e])
+        if b.along[e] == 0.0 {
+            if low > 0.0 || high < 0.0 { return .None }
+            continue
+        }
+        let (s, t) = (low / b.along[e], high / b.along[e])
+        first = first.max(s.min(t))
+        last = last.min(s.max(t))
+    }
+    if first == 0.0 && last == 1.0 { return .Some(b) }
+    let along = [(last - first) * b.along[0], (last - first) * b.along[1]]
+    if last <= first || dot(along, along) < CLOSE * CLOSE { return .None }
+    .Some(Bank { from: [b.from[0] + first * b.along[0], b.from[1] + first * b.along[1]], along, scale: 1.0 / dot(along, along), ..b })
+}
+
+priv fn repeated(sides: [Bank], long: [f64; 2], cyclic: [bool; 2], lap: [f64; 2]) -> Vec<Bank> {
+    let out: Vec<Bank> = []
+    let reach = LOOKOUT.to_f64() + AROUND
+    let many = [if cyclic[0] { (reach / long[0]).ceil().to_i64() } else { 0 }, if cyclic[1] { (reach / long[1]).ceil().to_i64() } else { 0 }]
+    for s in sides {
+        let .Some(b) = s.part(long, cyclic, lap) else { continue }
+        for j in -many[1]..many[1] + 1 { for i in -many[0]..many[0] + 1 {
+            let from = [b.from[0] + i.to_f64() * long[0], b.from[1] + j.to_f64() * long[1]]
+            if [0u64, 1].all({ e => !cyclic[e] || from[e].max(from[e] + b.along[e]) > -reach && from[e].min(from[e] + b.along[e]) < long[e] + reach }) { out.push(Bank { from, ..b }) }
+        } }
+    }
+    out
+}
+
+fn Grid.cell(g: Grid, x: i64, y: i64) -> u64 {
+    let (w, h) = (g.width.to_i64(), g.height.to_i64())
+    ((y % h + h) % h * w + (x % w + w) % w).to_u64()
+}
 
 fn Coast.around(c: Coast, at: [f64; 2]) -> [u32] {
-    let g = c.grid
-    let (x, y) = ((at[0] - c.start[0]).clamp(0.0, g.width.to_f64() - 0.5).to_u64(), (at[1] - c.start[1]).clamp(0.0, g.height.to_f64() - 0.5).to_u64())
-    let k = y * g.width + x
+    let (wide, high) = (c.grid.width + 2 * c.room[0], c.grid.height + 2 * c.room[1])
+    let (x, y) = ((at[0] - c.start[0] + c.room[0].to_f64()).clamp(0.0, wide.to_f64() - 0.5).to_u64(), (at[1] - c.start[1] + c.room[1].to_f64()).clamp(0.0, high.to_f64() - 0.5).to_u64())
+    let k = y * wide + x
     c.near[c.first[k].to_u64()..c.first[k + 1].to_u64()]
 }
 
-fn Coast.nearest(c: Coast, at: [f64; 2]) -> (u64, bool, f64) {
+fn Coast.nearest(c: Coast, at: [f64; 2]) -> (Vec<u32>, bool) {
     let near = c.around(at)
-    let least = std.f64.MAX
+    let least = SEEN * SEEN
     for n in near { least = least.min(c.sides[n.to_u64()].apart(at)) }
     least = least.sqrt() + CLOSE
-    let (best, most, sum, count) = (0u64, -std.f64.MAX, 0.0f64, 0.0f64)
+    let (most, sum) = (-std.f64.MAX, 0.0f64)
     for n in near {
-        let i = n.to_u64()
-        if c.sides[i].apart(at) > least * least { continue }
-        let beyond = c.sides[i].beyond(at)
-        sum += beyond
-        if beyond > most + CLOSE { best = i; most = beyond; count = 0.0 }
-        if beyond > most - CLOSE { count += 1.0 }
+        if c.sides[n.to_u64()].apart(at) > least * least { continue }
+        sum += c.sides[n.to_u64()].beyond(at)
+        most = most.max(c.sides[n.to_u64()].beyond(at))
     }
-    (best, sum > CLOSE, count)
+    ([n for n in near if c.sides[n.to_u64()].apart(at) <= least * least && c.sides[n.to_u64()].beyond(at) > most - CLOSE], sum > CLOSE)
 }
 
 priv fn Coast.holds(c: Coast, at: [f64; 2]) -> bool { at[0] > c.low[0] && at[0] < c.high[0] && at[1] > c.low[1] && at[1] < c.high[1] }
@@ -526,14 +506,35 @@ fn Coast.unwrap(c: Coast, at: [f64; 2], g: Grid) -> [f64; 2] {
 }
 
 fn Coast.wet(c: Coast, at: [f64; 2]) -> Vec<Image> {
-    let (place, turn) = (at, [1.0f64, 0.0, 0.0, 1.0])
-    for _ in 0..c.most + 1 {
-        let (i, beyond, _) = c.nearest(place)
-        if !beyond { return [Image { at: place, turn: [turn[0], turn[2], turn[1], turn[3]], share: 1.0, bounces: 0 }] }
-        turn = times(c.sides[i].turn(), turn)
-        place = c.sides[i].mirror(place)
+    let (open, out): (Vec<Image>, Vec<Image>) = ([], [])
+    let starts = c.settled(at)
+    for start in starts { Image.join(mut open, Image { at: start, home: start, turn: [1.0, 0.0, 0.0, 1.0], share: 1.0 / starts.len().to_f64(), bounces: 0 }) }
+    let (k, sum) = (0u64, 0.0f64)
+    while k < open.len() {
+        let b = open[k]
+        k += 1
+        let (facing, beyond) = c.nearest(b.at)
+        if !beyond {
+            Image.join(mut out, Image { home: b.at, turn: [b.turn[0], b.turn[2], b.turn[1], b.turn[3]], bounces: 0, ..b })
+            sum += b.share
+            continue
+        }
+        if b.bounces.to_u64() == c.most { continue }
+        for i in facing {
+            let side = c.sides[i.to_u64()]
+            Image.join(mut open, Image { at: side.mirror(b.at), turn: times(side.turn(), b.turn), share: b.share / facing.len().to_f64(), bounces: b.bounces + 1, ..b })
+        }
     }
-    []
+    for b in mut out { b.share /= sum }
+    out
+}
+
+priv fn Image.join(mut list: Vec<Image>, move b: Image) {
+    for o in mut list { if o.bounces == b.bounces && o.by == b.by && o.meets(b.at, b.turn) && (o.home[0] - b.home[0]).abs() + (o.home[1] - b.home[1]).abs() <= CLOSE {
+        o.share += b.share
+        return
+    } }
+    list.push(b)
 }
 
 priv fn Image.meets(b: Image, at: [f64; 2], turn: [f64; 4]) -> bool {
@@ -542,8 +543,6 @@ priv fn Image.meets(b: Image, at: [f64; 2], turn: [f64; 4]) -> bool {
 
 priv fn Coast.mirrored(c: Coast, from: Image, mut out: Vec<Image>) {
     if from.bounces.to_u64() == c.most { return }
-    let first = out.len()
-    while first > 0 && out[first - 1].bounces > from.bounces { first -= 1 }
     for n in c.around(from.at) {
         let i = n.to_u64()
         let s = c.sides[i]
@@ -553,14 +552,9 @@ priv fn Coast.mirrored(c: Coast, from: Image, mut out: Vec<Image>) {
         if !c.holds(spot) { continue }
         let own = (s.apart(spot).sqrt() - CLOSE).max(0.0)
         if c.around(spot).any({ o => c.sides[o.to_u64()].apart(spot) < own * own }) { continue }
-        let (j, beyond, count) = c.nearest(spot)
-        let same = j == i || inside > c.sides[j].beyond(spot) - CLOSE
-        if !beyond || !same { continue }
-        let turn = times(from.turn, s.turn())
-        let twin = first
-        while twin < out.len() && (out[twin].by != n || !out[twin].meets(spot, turn)) { twin += 1 }
-        if twin < out.len() { out[twin].share += from.share / count }
-        else { out.push(Image { at: spot, turn, share: from.share / count, bounces: from.bounces + 1, by: n }) }
+        let (facing, beyond) = c.nearest(spot)
+        if !beyond || inside <= c.sides[facing[0].to_u64()].beyond(spot) - CLOSE { continue }
+        Image.join(mut out, Image { at: spot, turn: times(from.turn, s.turn()), share: from.share / facing.len().to_f64(), bounces: from.bounces + 1, by: n, ..from })
     }
 }
 
@@ -588,27 +582,30 @@ priv fn split(v: f64) -> (f64, f64) {
     (whole, if v - whole < 1.0e-4 { 0.0 } else { v - whole })
 }
 
-fn Coast.settled(c: Coast, at: [f64; 2]) -> [f64; 2] {
-    let out = at
-    for i in c.around(at) {
-        let s = c.sides[i.to_u64()]
-        if s.apart(at) < 1.0e-10 && s.beyond(out).abs() < 1.0e-5 { out = [out[0] - 2.0e-5 * s.out[0], out[1] - 2.0e-5 * s.out[1]] }
+fn Coast.settled(c: Coast, at: [f64; 2]) -> Vec<[f64; 2]> {
+    let touched = [c.sides[i.to_u64()] for i in c.around(at) if c.sides[i.to_u64()].apart(at) < 1.0e-10]
+    let out: Vec<[f64; 2]> = []
+    for first in touched {
+        let spot = [at[0] - 2.0e-5 * first.out[0], at[1] - 2.0e-5 * first.out[1]]
+        for s in touched { if s.beyond(spot).abs() < 1.0e-5 { spot = [spot[0] - 2.0e-5 * s.out[0], spot[1] - 2.0e-5 * s.out[1]] } }
+        if !out.any({ o => (o[0] - spot[0]).abs() + (o[1] - spot[1]).abs() < 1.0e-5 }) { out.push(spot) }
     }
-    out
+    if out.is_empty() { [at] } else { out }
 }
 
-priv fn Coast.gather(c: Coast, g: Grid, x: u64, y: u64, area: [f32], mut mix: Mix) {
+priv fn Coast.gather(c: Coast, g: Grid, x: u64, y: u64, area: [f32], mut mix: Mix, mut homes: Homes) {
     let at = c.unwrap([x.to_f64() + 0.5, y.to_f64() + 0.5], g)
     if c.around(at).is_empty() { return }
-    at = c.settled(at)
     let cover = 0.0f64
-    let images = c.wet(at)
+    let n = homes.find(c, at)
+    if homes.amid[n] { return }
+    let (starts, images) = (c.settled(at), homes.list[n].clone())
     let k = 0u64
     while k < images.len() && (cover < 1.0 || images[k].bounces == images[k - 1].bounces) {
         let b = images[k]
         k += 1
         let before = cover
-        let own = (b.at[0] - at[0]).abs() + (b.at[1] - at[1]).abs() <= 1.0e-6
+        let own = starts.any({ o => (b.at[0] - o[0]).abs() + (b.at[1] - o[1]).abs() <= 1.0e-6 })
         if !own {
             let ((i, u), (j, v)) = (split(b.at[0] - 0.5), split(b.at[1] - 0.5))
             let (across, along) = (cubic(u), cubic(v))
@@ -618,7 +615,7 @@ priv fn Coast.gather(c: Coast, g: Grid, x: u64, y: u64, area: [f32], mut mix: Mi
                 let tap = [i + k.to_f64() - 0.5, j + l.to_f64() - 0.5]
                 if !c.holds(tap) { continue }
                 let n = g.cell((tap[0] - 0.5).to_i64(), (tap[1] - 0.5).to_i64())
-                if c.parted(images[0].at, tap) { continue }
+                if c.parted(b.home, tap, mut homes) { continue }
                 mix.add(n, share, b.turn)
                 cover += share * area[g.row(n / g.width) + n % g.width].to_f64()
             } }
@@ -629,16 +626,13 @@ priv fn Coast.gather(c: Coast, g: Grid, x: u64, y: u64, area: [f32], mut mix: Mi
     for n in mix.used { for e in 0u64..4 { mix.turn[n][e] /= cover } }
 }
 
-fn Mix.taps(mut m: Mix, g: Grid, mut out: Vec<Tap>) {
+priv fn single(v: f64) -> f32 { ((v * 1099511627776.0).round() / 1099511627776.0).to_f32() }
+
+fn Mix.ties(mut m: Mix, to: u64, mut out: Vec<Tie>) {
     m.used.sort()
-    let end = 0u64
     for n in m.used {
-        if n >= end {
-            end = std.num.min(n + 4, n - n % g.width + g.width)
-            out.push(Tap { from: g.row(n / g.width) + n % g.width, turn: [[0.0; 4]; 4] })
-        }
-        let i = out.len() - 1
-        for e in 0u64..4 { out[i].turn[e][g.row(n / g.width) + n % g.width - out[i].from] = m.turn[n][e].to_f32() }
+        let turn = m.turn[n]
+        out.push(Tie { to: to.to_u32(), from: n.to_u32(), turn: [single(turn[0]), single(turn[1]), single(turn[2]), single(turn[3])] })
     }
     m.clear()
 }
@@ -655,17 +649,15 @@ fn Grid.mix(g: Grid) -> Mix { Mix { turn: Vec.filled(g.width * g.height, [0.0f64
 
 priv fn Grid.fold(g: Grid, coast: Coast, move area: Vec<f32>) -> Fold {
     let (low, high) = g.span(area)
-    let f = Fold { grid: g, first: [0], area: move area, low, high }
-    let mix = g.mix()
+    let f = Fold { grid: g, area: move area, low, high }
+    let (mix, ties, homes): (Mix, Vec<Tie>, Homes) = (g.mix(), [], Homes {})
     for y in 0..g.height { for x in 0..g.width {
-        if f.area[g.row(y) + x] > 0.0 { coast.gather(g, x, y, f.area, mut mix) }
-        if mix.used.is_empty() { continue }
-        f.to.push((g.row(y) + x).to_u32())
-        f.sum.push([0.0; 2])
-        mix.taps(g, mut f.taps)
-        f.first.push(f.taps.len().to_u32())
+        if f.area[g.row(y) + x] > 0.0 { coast.gather(g, x, y, f.area, mut mix, mut homes) }
+        mix.ties(y * g.width + x, mut ties)
     } }
-    f.straight = straight(f.taps)
+    f.taps = tallied(ties, g, g)
+    f.back = tallied(turned_back(ties, g), g, g)
+    f.sum = Vec.filled(4 * ties.len(), 0.0)
     f
 }
 
@@ -711,7 +703,7 @@ priv fn Grid.box(g: Grid, wet: Rectangle, size: u64) -> Fold {
     f
 }
 
-priv fn Patch.coast(p: Patch, g: Grid, size: f64) -> Coast { Coast.new(if p.closed() && p.boxed() { p.wet.sides(size) } else { p.sides(size) }, g, size, !p.closed()) }
+priv fn Patch.coast(p: Patch, g: Grid, size: f64) -> Coast { Coast.new(if p.closed() && p.boxed() { p.wet.sides(size) } else { p.sides(g, size) }, g, size, !p.closed(), p.cyclic()) }
 
 fn Patch.walls(mut p: Patch, grids: [Grid]) {
     if grids.len <= p.ring.filter.walls.len() { return }
@@ -720,7 +712,7 @@ fn Patch.walls(mut p: Patch, grids: [Grid]) {
     let edge = 2 * std.num.max(g.width, g.height)
     let wet = Vec.filled(edge * edge, 0.0f32)
     for y in 0..g.height { for x in 0..g.width { wet[y * edge + x] = p.wetness[g.row(y) + x] } }
-    let (fine, cover) = (g, p.wetness.clone())
+    let (fine, cover, rows) = (g, p.wetness.clone(), g.height)
     for l in 0..grids.len {
         let mean = grids[l].field()
         fine.pool(grids[l], cover, mut mean)
@@ -728,8 +720,10 @@ fn Patch.walls(mut p: Patch, grids: [Grid]) {
         cover = move mean
         let size = 1u64 << (l + 1)
         let half = edge / 2
+        if rows == 1 && edge > 1 { for x in 0..edge { wet[edge + x] = wet[x] } }
         wet = halved_field(wet, edge)
         edge = half
+        rows = grids[l].height
         if l < p.ring.filter.walls.len() { continue }
         let g = grids[l]
         let long = size.to_f64()
@@ -739,7 +733,7 @@ fn Patch.walls(mut p: Patch, grids: [Grid]) {
             for i in 0..cover.len() {
                 if cover[i] <= 0.0 || cover[i] >= 1.0 { continue }
                 fold.levels.push(Depth { to: i.to_u32(), from: i.to_u32(), share: [1.0 / cover[i], 0.0, 0.0, 0.0] })
-                fold.sum.push([0.0; 2])
+                fold.sum.push(0.0)
             }
             p.ring.filter.walls.push(move fold)
             continue
@@ -761,12 +755,15 @@ priv struct Echo {
 }
 
 struct Echoes {
-    priv part: Vec<Echo> = []
+    priv part: Vec<Brim> = []
     priv near: Vec<Echo> = []
     priv far: Vec<Echo> = []
 }
 
-priv fn heard(echoes: [Echo], mut field: [f32]) { for e in echoes { field[e.to.to_u64()] = e.of(field) } }
+priv fn heard(echoes: [Echo], mut field: [f32]) {
+    for e in echoes { field[e.to.to_u64()] = 0.0 }
+    for e in echoes { field[e.to.to_u64()] += e.of(field) }
+}
 
 @inline(always)
 priv fn Echo.of(e: Echo, field: [f32]) -> f32 {
@@ -774,42 +771,66 @@ priv fn Echo.of(e: Echo, field: [f32]) -> f32 {
 }
 
 priv fn returned(echoes: [Echo], mut east: [f32], mut north: [f32]) {
+    for e in echoes { east[e.to.to_u64()] = 0.0; north[e.to.to_u64()] = 0.0 }
     for e in echoes {
         let (a, b) = (e.of(east), e.of(north))
-        east[e.to.to_u64()] = e.turn[0] * a + e.turn[1] * b
-        north[e.to.to_u64()] = e.turn[2] * a + e.turn[3] * b
+        east[e.to.to_u64()] += e.turn[0] * a + e.turn[1] * b
+        north[e.to.to_u64()] += e.turn[3] * b + e.turn[2] * a
     }
+}
+
+@derive(Copy)
+priv struct Brim {
+    priv at: u32
+    priv share: f32
+    priv turn: [f32; 4]
 }
 
 fn Echoes.mirror(e: Echoes, mut field: [f32]) { heard(e.near, mut field) }
 
 fn Echoes.turn(e: Echoes, mut east: [f32], mut north: [f32]) { returned(e.near, mut east, mut north) }
 
-fn Echoes.level(e: Echoes, mut field: [f32]) { for list in [e.part.view_of(), e.near.view_of(), e.far.view_of()] { heard(list, mut field) } }
+fn Echoes.level(e: Echoes, mut field: [f32]) {
+    for b in e.part { field[b.at.to_u64()] *= b.share }
+    for list in [e.near.view_of(), e.far.view_of()] { heard(list, mut field) }
+}
 
-fn Echoes.fill(e: Echoes, mut east: [f32], mut north: [f32]) { for list in [e.part.view_of(), e.near.view_of(), e.far.view_of()] { returned(list, mut east, mut north) } }
+fn Echoes.fill(e: Echoes, mut east: [f32], mut north: [f32]) {
+    for p in e.part {
+        let (a, b) = (east[p.at.to_u64()] * p.share, north[p.at.to_u64()] * p.share)
+        east[p.at.to_u64()] = p.turn[0] * a + p.turn[1] * b
+        north[p.at.to_u64()] = p.turn[3] * b + p.turn[2] * a
+    }
+    for list in [e.near.view_of(), e.far.view_of()] { returned(list, mut east, mut north) }
+}
 
 priv fn Bank.damped(s: Bank, share: f64) -> [f64; 4] {
     let (n, less) = (s.out, 1.0 - share)
     [1.0 - less * n[0] * n[0], -less * n[0] * n[1], -less * n[0] * n[1], 1.0 - less * n[1] * n[1]]
 }
 
-priv fn Coast.echo(c: Coast, g: Grid, to: u64, at: [f64; 2], known: [bool]) -> Option<(Echo, f64, [f64; 4])> {
-    let images = c.wet(at)
-    if images.is_empty() { return .None }
-    let ((i, u), (j, v)) = (split(images[0].at[0] - 0.5), split(images[0].at[1] - 0.5))
-    let e = Echo { to: to.to_u32(), from: [0; 4], share: [0.0; 4], turn: [0.0; 4] }
-    let shares = [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v]
-    let sum = 0.0f64
-    for m in 0u64..4 {
-        let n = g.cell(i.to_i64() + (m % 2).to_i64(), j.to_i64() + (m / 2).to_i64())
-        let from = g.row(n / g.width) + n % g.width
-        e.from[m] = from.to_u32()
-        if known[from] { sum += shares[m] } else { shares[m] = 0.0 }
+priv fn Coast.echo(c: Coast, g: Grid, to: u64, at: [f64; 2], known: [bool]) -> Vec<Echo> {
+    let (out, heard): (Vec<Echo>, f64) = ([], 0.0)
+    let facing = c.nearest(at).0
+    for b in c.wet(at) {
+        let ((i, u), (j, v)) = (split(b.at[0] - 0.5), split(b.at[1] - 0.5))
+        let e = Echo { to: to.to_u32(), from: [0; 4], share: [0.0; 4], turn: [0.0; 4] }
+        let shares = [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v]
+        for m in 0u64..4 {
+            let n = g.cell(i.to_i64() + (m % 2).to_i64(), j.to_i64() + (m / 2).to_i64())
+            e.from[m] = (g.row(n / g.width) + n % g.width).to_u32()
+            if !known[e.from[m].to_u64()] { shares[m] = 0.0 }
+        }
+        let sum = (shares[0] + shares[1]) + (shares[2] + shares[3])
+        if sum < CLOSE { continue }
+        heard += b.share
+        let turn = b.turn
+        if [c.sides[i.to_u64()] for i in facing].find({ s => b.meets(s.mirror(at), b.turn) }) is .Some(s) { turn = times(turn, s.damped(sum / (2.0 - sum))) }
+        for m in 0u64..4 { e.share[m] = (shares[m] * b.share / sum).to_f32(); e.turn[m] = turn[m].to_f32() }
+        out.push(e)
     }
-    if sum < CLOSE { return .None }
-    for m in 0u64..4 { e.share[m] = (shares[m] / sum).to_f32() }
-    .Some((e, sum, images[0].turn))
+    for e in mut out { for m in 0u64..4 { e.share[m] = (e.share[m].to_f64() / heard).to_f32() } }
+    out
 }
 
 fn Patch.echoes(p: Patch, g: Grid, size: f64, cover: [f32]) -> Echoes {
@@ -818,7 +839,7 @@ fn Patch.echoes(p: Patch, g: Grid, size: f64, cover: [f32]) -> Echoes {
     let out = Echoes {}
     let cells = [(g.row(k / g.width) + k % g.width, coast.unwrap([(k % g.width).to_f64() + 0.5, (k / g.width).to_f64() + 0.5], g)) for k in 0..g.width * g.height]
     for (to, at) in cells { known[to] = cover[to] > 0.0 && (coast.around(at).is_empty() || !coast.nearest(at).1) }
-    let narrow = [to for (to, at) in cells if cover[to] > 0.0 && !known[to] && coast.echo(g, to, at, known).is_none()]
+    let narrow = [to for (to, at) in cells if cover[to] > 0.0 && !known[to] && coast.echo(g, to, at, known).is_empty()]
     for to in narrow { known[to] = true }
     for (to, at) in cells {
         if !known[to] || cover[to] == 1.0 { continue }
@@ -828,20 +849,17 @@ fn Patch.echoes(p: Patch, g: Grid, size: f64, cover: [f32]) -> Echoes {
             let inside = 0.5 - side.beyond(at)
             if inside < 1.0 && side.apart(at) < 0.25 { turn = times(side.damped(2.0 - 1.0 / inside.max(0.5)), turn) }
         }
-        out.part.push(Echo { to: to.to_u32(), from: [to.to_u32(); 4], share: [1.0 / cover[to], 0.0, 0.0, 0.0], turn: [turn[0].to_f32(), turn[1].to_f32(), turn[2].to_f32(), turn[3].to_f32()] })
+        out.part.push(Brim { at: to.to_u32(), share: 1.0 / cover[to], turn: [turn[0].to_f32(), turn[1].to_f32(), turn[2].to_f32(), turn[3].to_f32()] })
     }
     for (to, at) in cells {
         if known[to] || coast.around(at).is_empty() { continue }
-        let .Some((e, sum, first)) = coast.echo(g, to, at, known) else { continue }
-        let side = coast.sides[coast.nearest(at).0]
-        let turn = if coast.nearest(side.mirror(at)).1 { first } else { times(first, side.damped(sum / (2.0 - sum))) }
-        for m in 0u64..4 { e.turn[m] = turn[m].to_f32() }
-        if side.apart(at) < 6.25 { out.near.push(e) } else { out.far.push(e) }
+        let near = coast.nearest(at).0.any({ i => coast.sides[i.to_u64()].apart(at) < 6.25 })
+        for e in coast.echo(g, to, at, known) { if near { out.near.push(e) } else { out.far.push(e) } }
     }
     out
 }
 
-fn Patch.cut(p: Patch, fine: Grid, next: Grid) -> Cut { Coast.new(p.sides(4.0), next, 4.0).cut(fine, next, 1) }
+fn Patch.cut(p: Patch, fine: Grid, next: Grid) -> Cut { Coast.new(p.sides(next, 4.0), next, 4.0).cut(fine, next, 1) }
 
 @derive(Copy)
 struct Stair {
@@ -857,7 +875,7 @@ priv fn fall(level: f32, next: f32, bed: f32, bed_next: f32) -> f32 { next.max(b
 
 fn Patch.stairs(mut p: Patch) {
     let g = p.ring.grid
-    let coast = Coast.new(p.sides(1.0), g, 1.0, true)
+    let (coast, seen) = (Coast.new(p.sides(g, 1.0), g, 1.0, true, p.cyclic()), Homes {})
     p.steps = []
     for y in 0..g.height - 1 { for x in 0..g.width - 1 {
         let (a, c) = (g.row(y) + x, g.row(y + 1) + x)
@@ -865,15 +883,20 @@ fn Patch.stairs(mut p: Patch) {
         if wet[0] == wet[1] && wet[1] == wet[2] && wet[2] == wet[3] { continue }
         let open = [0.0f32; 4]
         for (n, i, j) in [(0u64, 0u64, 1u64), (1, 2, 3), (2, 0, 2), (3, 1, 3)] { if wet[i] && wet[j] { open[n] = 1.0 } }
-        let own = [coast.home([(x + n % 2).to_f64() + 0.5, (y + n / 2).to_f64() + 0.5]) for n in 0u64..4 if wet[n]]
+        let own = [coast.wet([(x + n % 2).to_f64() + 0.5, (y + n / 2).to_f64() + 0.5]) for n in 0u64..4 if wet[n]]
         let (u, v) = ((x + 1).to_f64(), (y + 1).to_f64())
-        if own.any({ q => [[u, v - 0.5], [u, v + 0.5], [u - 0.5, v], [u + 0.5, v]].any({ f => coast.parted(q, f) }) }) { continue }
+        if own.any({ homes => homes.any({ q => [[u, v - 0.5], [u, v + 0.5], [u - 0.5, v], [u + 0.5, v]].any({ f => coast.parted(q.at, f, mut seen) }) }) }) { continue }
         if ![(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].all({ q => p.cells.holds(q.0, q.1) && !p.holes.any({ h => h.border().holds(q.0, q.1) }) }) { continue }
         let at = [(x + 1).to_f64(), (y + 1).to_f64()]
-        let s = coast.sides[coast.nearest(at).0]
-        if s.along[0] == 0.0 || s.along[1] == 0.0 { continue }
-        let half = -0.5 * s.beyond(at)
-        p.steps.push(Stair { at: a.to_u32(), above: c.to_u32(), along: [(-half * s.out[1]).to_f32(), (half * s.out[0]).to_f32()], open })
+        let facing = coast.nearest(at).0
+        let slanted = [coast.sides[i.to_u64()] for i in facing if coast.sides[i.to_u64()].along[0] != 0.0 && coast.sides[i.to_u64()].along[1] != 0.0]
+        if slanted.is_empty() { continue }
+        let along = [0.0f64; 2]
+        for s in slanted {
+            let half = -0.5 * s.beyond(at) / facing.len().to_f64()
+            along = [along[0] - half * s.out[1], along[1] + half * s.out[0]]
+        }
+        p.steps.push(Stair { at: a.to_u32(), above: c.to_u32(), along: [along[0].to_f32(), along[1].to_f32()], open })
     } }
     if p.ring.room.is_empty() || !p.ring.east.slant.is_empty() { return }
     let (east, north) = (Vec.filled(p.ring.bed.len(), 0.0f32), Vec.filled(p.ring.bed.len(), 0.0f32))

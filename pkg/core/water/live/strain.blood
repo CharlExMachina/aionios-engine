@@ -15,12 +15,16 @@ struct Strain {
     priv calm: Vec<f32> = []
     priv rise: Vec<f32> = []
     priv slopes: [Vec<f32>; 2] = [[], []]
-    priv spans: Vec<(u64, u64)> = []
+    priv spans: [Vec<(u64, u64)>; 2] = [[], []]
     priv echoes: Echoes = Echoes {}
     priv torn: Vec<u64> = []
     priv turn: u64 = 0
     priv ridges: Vec<Ridge> = []
     priv shore: Vec<Shallow> = []
+    priv brims: Vec<(u64, [f32; 2])> = []
+    priv fixed: Vec<u64> = []
+    priv hold: Vec<f32> = []
+    priv covered: bool = false
 }
 
 @derive(Copy)
@@ -37,6 +41,7 @@ struct Shallow {
     priv cell: u32
     priv to: u32
     priv land: f32
+    priv height: f32
 }
 
 struct Thrust {
@@ -79,16 +84,21 @@ priv fn Rings.stretch(mut s: Rings) -> Strain {
         let wet = s.levels[0][0].soaked(t.level - 1)
         let to = s.levels[0][0].ring.filter.levels[t.level - 1].grid
         let deep = to.field()
+        t.echoes = s.levels[0][0].echoes(to, (1u64 << t.level).to_f64(), wet)
         for y in 0..g.height {
             let row = to.row(y)
             for x in 0..g.width {
                 let i = row + x
-                if wet[i] > 0.0 { deep[i] = depth[g.row(y) + x] / wet[i] }
+                if wet[i] <= 0.0 { continue }
+                deep[i] = depth[g.row(y) + x] / wet[i]
+                if wet[i] < 1.0 { t.brims.push((i, [deep[i], depth[g.row(y) + x]])) }
             }
             to.wrap(mut deep, row)
         }
-        t.spans = to.lanes(wet)
-        t.echoes = s.levels[0][0].echoes(to, (1u64 << t.level).to_f64(), wet)
+        t.hold = Vec.filled(wet.len(), 1.0)
+        t.spans[0] = to.lanes(wet)
+        for y in 0..to.height { for x in 0..to.width { if s.levels[0][0].outside(x, y, t.level) { t.fixed.push(to.row(y) + x) } else { wet[to.row(y) + x] = 1.0 } } }
+        t.spans[1] = to.lanes(wet)
         depth = move deep
         g = to
     }
@@ -98,8 +108,7 @@ priv fn Rings.stretch(mut s: Rings) -> Strain {
     t.u = g.field()
     t.v = g.field()
     t.swell = g.field()
-    let floor = s.levels[0][0].column()
-    t.rise = [(if h > floor { if s.levels[0][0].inside.is_empty() { 0.0 } else { floor * floor } } else { h * h }) * 0.5 / (size * size) for h in depth]
+    t.rise = [s.levels[0][0].bends(h) * 0.5 / (size * size) for h in depth]
     t.depth = move depth
     t.stress = g.field()
     t.torn = Vec.filled(2 * t.stress.len(), 0)
@@ -107,6 +116,58 @@ priv fn Rings.stretch(mut s: Rings) -> Strain {
     for i in 0u64..2 { t.slopes[i] = g.field() }
     for l in 0..s.levels.len() { for n in 0..s.levels[l].len() { s.levels[l][n].receive(size) } }
     t
+}
+
+priv fn Patch.bends(p: Patch, h: f32) -> f32 { if h <= p.column() { h * h } else if p.inside.is_empty() { 0.0 } else { p.column() * p.column() } }
+
+priv fn Patch.outside(p: Patch, x: u64, y: u64, level: u64) -> bool {
+    let (g, size) = (p.ring.grid, 1u64 << level)
+    if p.inside.is_empty() { return false }
+    for j in y * size..(y + 1) * size { for i in x * size..(x + 1) * size { if i >= g.width || j >= g.height || !p.inside[g.row(j) + i] { return true } } }
+    false
+}
+
+priv fn lowest(field: [f32], rows: [u64], k: u64) -> simd<f32, 4> {
+    let least = four(field, rows[0] + k)
+    for at in rows { least = least.min(four(field, at + k)) }
+    least
+}
+
+priv fn Strain.cover(mut t: Strain, r: Ring) {
+    if t.shore.is_empty() { return }
+    let (g, over, n) = (t.grid, Vec.filled(t.hold.len(), std.f32.MAX), 0u64)
+    t.covered = false
+    while n < t.shore.len() {
+        let (to, least) = (t.shore[n].to, std.f32.MAX)
+        while n < t.shore.len() && t.shore[n].to == to {
+            let (height, depth) = (t.shore[n].height, r.now.surface[t.shore[n].cell.to_u64()] - t.shore[n].height)
+            least = least.min(if depth > 0.0 { depth / (height - r.still) } else { 0.0 })
+            n += 1
+        }
+        over[to.to_u64()] = least
+        t.covered = t.covered || least > 0.0
+    }
+    for v in mut t.hold { v = 1.0 }
+    if !t.covered { return }
+    let (line, out) = (Vec.filled(g.width + 2 * STENCIL + 4, 0.0f32), g.field())
+    for y in 0..g.height {
+        for x in 0..line.len() { line[x] = over[g.row(y) + (x + g.width * STENCIL - STENCIL) % g.width] }
+        for lane in 0..g.width / 4 { put(mut out, g.row(y) + 4 * lane, lowest(line, [m for m in 0..2 * STENCIL + 1], 4 * lane)) }
+    }
+    for y in 0..g.height {
+        let rows = [g.row((y + m + g.height * STENCIL - STENCIL) % g.height) for m in 0..2 * STENCIL + 1]
+        for lane in 0..g.width / 4 { put(mut t.hold, g.row(y) + 4 * lane, (wide(1.0) - lowest(out, rows, 4 * lane)).max(wide(0.0))) }
+    }
+    for k in t.fixed { t.hold[k] = 1.0 }
+}
+
+priv fn Strain.open(t: Strain, fields: [[f32]]) -> Vec<Vec<f32>> { if t.covered { [f.to_vec() for f in fields] } else { [] } }
+
+priv fn ease(hold: [f32], open: [f32], mut field: [f32]) {
+    for lane in 0..field.len / 4 {
+        let (k, wall) = (4 * lane, four(hold, 4 * lane))
+        put(mut field, k, four(field, k) * wall + four(open, k) * (wide(1.0) - wall))
+    }
 }
 
 priv fn Grid.place(g: Grid, way: u64, line: u64, at: u64) -> u64 { if way == 0 { g.row(line) + at } else { g.row(at) + line } }
@@ -142,10 +203,13 @@ priv fn Patch.ridges(p: Patch, to: Grid, level: u64) -> Vec<Ridge> {
 priv fn Patch.shore(p: Patch, to: Grid, level: u64) -> Vec<Shallow> {
     if p.strands.is_empty() { return [] }
     let (g, out): (Grid, Vec<Shallow>) = (p.ring.grid, [])
+    let tops = [if b >= p.ring.still { b } else { -std.f32.MAX } for b in p.ring.bed]
+    for s in p.sills { if s.height >= p.ring.still { for k in [s.face, s.face + (if s.north { g.width + 8 } else { 1u64 })] { tops[k] = tops[k].max(s.height) } } }
     for y in 0..g.height { for x in 0..g.width {
         let k = g.row(y) + x
-        if p.within(k) && p.wetness[k] < 1.0 { out.push(Shallow { cell: k.to_u32(), to: (to.row(y >> level) + (x >> level)).to_u32(), land: 1.0 - p.wetness[k] }) }
+        if p.within(k) && p.wetness[k] < 1.0 { out.push(Shallow { cell: k.to_u32(), to: (to.row(y >> level) + (x >> level)).to_u32(), land: 1.0 - p.wetness[k], height: if tops[k] >= p.ring.still { tops[k] } else { std.f32.MAX } }) }
     } }
+    out.sort_by({ a, b => a.to.cmp(b.to) })
     out
 }
 
@@ -260,7 +324,7 @@ priv fn stack(field: [f32], rows: [u64; 5], n: u64) -> [[f32]; 5] from { field }
 }
 
 @inline
-priv fn Strain.lanes(t: Strain, y: u64) -> (u64, u64) { if t.spans.is_empty() { (0, t.grid.width / 4) } else { (t.spans[y].0, t.spans[y].1) } }
+priv fn Strain.lanes(t: Strain, y: u64) -> (u64, u64) { if t.spans[0].is_empty() { (0, t.grid.width / 4) } else if t.covered { t.spans[1][y] } else { t.spans[0][y] } }
 
 priv fn Grid.lanes(g: Grid, wet: [f32]) -> Vec<(u64, u64)> {
     let spans = Vec.filled(g.height, (0u64, 0u64))
@@ -494,24 +558,51 @@ fn Rings.strain(mut s: Rings) {
     t.gather(s.levels[0][0].ring, if s.levels[0][0].closed() { s.levels[0][0].wet } else { s.levels[0][0].ring.grid.whole() })
     let share = 1.0 / (1u64 << (2 * t.level)).to_f32()
     let ring: view Ring = s.levels[0][0].ring
-    for c in t.shore {
-        let k = c.cell.to_u64()
-        t.swell[c.to.to_u64()] -= c.land * share * (ring.now.surface[k] - ring.bed[k].max(ring.still))
+    t.cover(ring)
+    for (k, deep) in t.brims {
+        t.depth[k] = t.hold[k] * deep[0] + (1.0 - t.hold[k]) * deep[1]
+        t.rise[k] = s.levels[0][0].bends(t.depth[k]) * 0.5 / (size * size)
+    }
+    let open = t.open([t.u, t.v, t.swell])
+    let n = 0u64
+    while n < t.shore.len() {
+        let (to, dry) = (t.shore[n].to, 0.0f64)
+        while n < t.shore.len() && t.shore[n].to == to {
+            let (k, land) = (t.shore[n].cell.to_u64(), t.shore[n].land)
+            dry += (land * share * (ring.now.surface[k] - ring.bed[k].max(ring.still))).to_f64()
+            n += 1
+        }
+        t.swell[to.to_u64()] -= dry.to_f32()
     }
     t.echoes.fill(mut t.u, mut t.v)
     t.echoes.level(mut t.swell)
+    if t.covered {
+        ease(t.hold, open[0], mut t.u)
+        ease(t.hold, open[1], mut t.v)
+        ease(t.hold, open[2], mut t.swell)
+    }
     t.grid.hem(mut t.u)
     t.grid.hem(mut t.v)
     t.grid.hem(mut t.swell)
     t.measure(size)
+    open = t.open([t.stress, t.calm])
     t.echoes.mirror(mut t.stress)
     t.echoes.mirror(mut t.calm)
+    if t.covered {
+        ease(t.hold, open[0], mut t.stress)
+        ease(t.hold, open[1], mut t.calm)
+    }
     t.grid.hem(mut t.stress)
     t.grid.hem(mut t.calm)
     t.incline(size)
     s.tear(mut t, size)
     let (east, north) = (std.mem.take(mut t.slopes[0]), std.mem.take(mut t.slopes[1]))
+    open = t.open([east, north])
     t.echoes.turn(mut east, mut north)
+    if t.covered {
+        ease(t.hold, open[0], mut east)
+        ease(t.hold, open[1], mut north)
+    }
     t.slopes = [move east, move north]
     for n in 0u64..2 { t.grid.hem(mut t.slopes[n]) }
     let (x, y) = s.corner(0, 0, 0.0, 0.0)
