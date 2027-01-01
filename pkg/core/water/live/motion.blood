@@ -896,7 +896,71 @@ priv fn Step.brim(p: Step, g: Grid, s: State, floor: [f32], room: [f32], below: 
         c = normal
         qy = flux
     }
+    let (rise_x, rise_y) = (std.simd.f32x4.select(a > zero, side - bottom, bottom - side), std.simd.f32x4.select(c > zero, roof - bottom, bottom - roof))
+    if ((rise_x > zero) | (rise_y > zero)).any() {
+        let (most_x, most_y) = shelved(s, floor, g, axes, [below, k, above], a > zero, c > zero, from_x, from_y, rise_x, rise_y, sides)
+        a = std.simd.f32x4.select(qx.abs() > most_x, a * (most_x / qx.abs().max(wide(1.0e-9))), a)
+        c = std.simd.f32x4.select(qy.abs() > most_y, c * (most_y / qy.abs().max(wide(1.0e-9))), c)
+        cap_x = cap_x.min(most_x)
+        cap_y = cap_y.min(most_y)
+        qx = held(qx, a, cap_x)
+        qy = held(qy, c, cap_y)
+    }
     (a, c, qx, qy, cap_x, cap_y)
+}
+
+@inline(always)
+priv fn grades(floor: [f32], axis: Axis, line: [u64; 5], uphill: simd<bool, 4>, low: simd<f32, 4>, high: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (a, b, c, d, e) = (line[0], line[1], line[2], line[3], line[4])
+    let (behind, ahead) = (four(floor, b), four(floor, d))
+    let back = std.simd.f32x4.select(axis.open(b), low - behind, wide(0.0))
+    let next = std.simd.f32x4.select(axis.open(c), high - ahead, wide(0.0))
+    let left = std.simd.f32x4.select(axis.open(a) & axis.open(b), behind - four(floor, a), wide(0.0))
+    let right = std.simd.f32x4.select(axis.open(c) & axis.open(d), ahead - four(floor, e), wide(0.0))
+    (std.simd.f32x4.select(uphill, back, next), std.simd.f32x4.select(uphill, next.abs().max(right.abs()), back.abs().max(left.abs())))
+}
+
+@inline(never)
+priv fn shelved(s: State, floor: [f32], g: Grid, axes: [view Axis; 2], rows: [u64; 3], east: simd<bool, 4>, north: simd<bool, 4>, from_x: simd<f32, 4>, from_y: simd<f32, 4>, rise_x: simd<f32, 4>, rise_y: simd<f32, 4>, sides: Option<Sides>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (b, k, t) = (rows[0], rows[1], rows[2])
+    let (bottom, side, roof) = (four(floor, k), four(floor, k + 1), four(floor, t))
+    let (south, over, west, right) = (four(floor, b), roof, four(floor, k - 1), side)
+    let (se, ne, nw, top) = (four(floor, b + 1), four(floor, t + 1), four(floor, t - 1), four(floor, t + 1))
+    if sides is .Some(walls) {
+        south = std.simd.f32x4.select(walls.south, south, bottom)
+        over = std.simd.f32x4.select(walls.north, over, bottom)
+        west = std.simd.f32x4.select(walls.west, west, bottom)
+        right = std.simd.f32x4.select(walls.east, right, bottom)
+        se = std.simd.f32x4.select(walls.next[0], se, side)
+        ne = std.simd.f32x4.select(walls.next[1], ne, side)
+        nw = std.simd.f32x4.select(walls.far[0], nw, roof)
+        top = std.simd.f32x4.select(walls.far[1], top, roof)
+    }
+    let (flow_x, flow_y) = (s.qx.view(), s.qy.view())
+    let (stride, size) = (g.width + 8, s.surface.len())
+    let next = past(t, stride, size)
+    let (back_x, beyond_x) = grades(floor, axes[0], [k - 2, k - 1, k + 1, k + 2, k + 3], east, bottom, side)
+    let (back_y, beyond_y) = grades(floor, axes[1], [before(b, stride, size), b, t, next, past(next, stride, size)], north, bottom, roof)
+    let (along_x, along_y) = (rise_x.max(back_x), rise_y.max(back_y))
+    let beside_x = std.simd.f32x4.select(east, lean(south, bottom, over), lean(se, side, ne))
+    let beside_y = std.simd.f32x4.select(north, lean(west, bottom, right), lean(nw, roof, top))
+    let (here_x, here_y) = (mean(flow_x, k - 1, k), mean(flow_y, b, k))
+    (
+        shelf(from_x, rise_x, beyond_x, along_x, beside_x, std.simd.f32x4.select(east, here_x, mean(flow_x, k, k + 1)), std.simd.f32x4.select(east, here_y, mean(flow_y, b + 1, k + 1))),
+        shelf(from_y, rise_y, beyond_y, along_y, beside_y, std.simd.f32x4.select(north, here_y, mean(flow_y, k, t)), std.simd.f32x4.select(north, here_x, mean(flow_x, t - 1, t)))
+    )
+}
+
+@inline(always)
+priv fn lean(back: simd<f32, 4>, here: simd<f32, 4>, next: simd<f32, 4>) -> simd<f32, 4> { (next - back).abs().min((next - here).abs().max((here - back).abs())) }
+
+@inline(always)
+priv fn shelf(depth: simd<f32, 4>, rise: simd<f32, 4>, beyond: simd<f32, 4>, along: simd<f32, 4>, beside: simd<f32, 4>, flow: simd<f32, 4>, aside: simd<f32, 4>) -> simd<f32, 4> {
+    let (zero, tiny, none) = (wide(0.0), wide(1.0e-9), wide(std.f32.MAX))
+    let facing = wide(1.0) / std.simd.f32x4.sqrt(along * along + beside * beside).max(tiny)
+    let speed = (flow.abs() * along + aside.abs() * beside) * facing / depth.max(tiny)
+    let head = (depth - rise + speed * speed * (0.5 / G)).max(zero) * (2.0 / 3.0)
+    std.simd.f32x4.select((rise > zero) & (beyond * 2.0 <= rise), head * std.simd.f32x4.sqrt(head * G) * along * facing, none)
 }
 
 @inline(never)
