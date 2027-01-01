@@ -252,7 +252,6 @@ priv fn Patch.wear(mut p: Patch, due: bool) {
     let (inner, outer) = (wide(p.seconds()), wide(1.0 / p.rate))
     let split = p.rapid is .Some(_)
     let rapid = p.rapid.unwrap_or(c)
-    let oldest = wide(0.0)
     for y in c.y..c.y + c.height {
         let (i, b, t) = (g.row(y), g.row(y + g.height - 1), g.row(y + 1))
         p.ring.previous.age.items.copy_from_slice(i - 4, p.ring.now.age, i - 4, g.width + 8)
@@ -270,14 +269,41 @@ priv fn Patch.wear(mut p: Patch, due: bool) {
                 let own = (at >= wide(first.to_f32())) & (at < wide(end.to_f32()))
                 if !due { own = own & inside }
                 age = std.simd.f32x4.select(own, age, four(p.ring.now.age, k))
-                oldest = oldest.max(age)
                 put(mut p.ring.previous.age, k, age)
             }
         }
         g.wrap(mut p.ring.previous.age, i)
     }
     std.mem.swap(mut p.ring.previous.age, mut p.ring.now.age)
-    p.ring.now.breaking = (oldest > wide(0.0)).any()
+}
+
+@inline(never)
+priv fn Patch.faces(p: Patch, k: u64, b: u64, t: u64) -> [(simd<f32, 4>, simd<f32, 4>, simd<f32, 4>); 4] {
+    let (s, bed, age) = (p.ring.now.surface.view_of(), p.ring.bed.view_of(), p.ring.now.age.view_of())
+    let (level, ground, own) = (four(s, k), four(bed, k), four(age, k))
+    let ages = [four(age, k + 1), four(age, t), four(age, k - 1), four(age, b)]
+    let (levels, grounds) = ([four(s, k + 1), four(s, t), four(s, k - 1), four(s, b)], [four(bed, k + 1), four(bed, t), four(bed, k - 1), four(bed, b)])
+    if fence(p.ring.near, k) is .Some(w) {
+        let open = [w.east, w.north, w.west, w.south]
+        for n in 0u64..4 {
+            levels[n] = std.simd.f32x4.select(open[n], levels[n], level)
+            grounds[n] = std.simd.f32x4.select(open[n], grounds[n], ground)
+        }
+    }
+    let (high, low) = (levels[0].max(levels[1]).max(levels[2]).max(levels[3]).max(level), levels[0].min(levels[1]).min(levels[2]).min(levels[3]).min(level))
+    let floor = grounds[0].max(grounds[1]).max(grounds[2]).max(grounds[3]).max(ground)
+    if (high - low <= tear(low - floor, wide(FRONT * p.ring.cell)) * (START * WORN)).all() { return [(wide(0.0), wide(START), level - ground); 4] }
+    let far = wide(std.f32.MAX)
+    let ((right, _), (top, _)) = parted([level, levels[0], levels[1]], [ground, grounds[0], grounds[1]], [own, ages[0], ages[1]], p.ring.still, p.ring.cell, far, far)
+    let ((left, _), (bottom, _)) = parted([level, levels[2], levels[3]], [ground, grounds[2], grounds[3]], [own, ages[2], ages[3]], p.ring.still, p.ring.cell, far, far)
+    let held = break_slope(own, level - ground)
+    let parts = [right, top, left, bottom]
+    let out = [(wide(0.0), held, level - ground); 4]
+    for n in 0u64..4 {
+        let deep = levels[n] - grounds[n]
+        out[n] = (parts[n], held.min(break_slope(ages[n], deep)), (level - ground).max(deep))
+    }
+    out
 }
 
 @inline(always)
@@ -293,36 +319,22 @@ priv fn Patch.worn(p: Patch, k: u64, b: u64, t: u64, seconds: simd<f32, 4>) -> s
     let moved = own + more / ((inward[0] + inward[2]) + (inward[1] + inward[3])).max(wide(p.ring.cell) / seconds)
     let calm = (moved - seconds).max(none).min(most)
     let closing = (west - east) + (south - north)
-    let (levels, grounds) = ([four(s, k + 1), four(s, t), four(s, k - 1), four(s, b)], [four(bed, k + 1), four(bed, t), four(bed, k - 1), four(bed, b)])
-    if fence(p.ring.near, k) is .Some(w) {
-        let open = [w.east, w.north, w.west, w.south]
-        for n in 0u64..4 {
-            levels[n] = std.simd.f32x4.select(open[n], levels[n], level)
-            grounds[n] = std.simd.f32x4.select(open[n], grounds[n], ground)
-        }
-    }
-    let (high, low) = (levels[0].max(levels[1]).max(levels[2]).max(levels[3]).max(level), levels[0].min(levels[1]).min(levels[2]).min(levels[3]).min(level))
-    let floor = grounds[0].max(grounds[1]).max(grounds[2]).max(grounds[3]).max(ground)
-    if (high - low <= tear(low - floor, wide(FRONT * p.ring.cell)) * (START * WORN)).all() { return calm }
-    let far = wide(std.f32.MAX)
-    let ((right, _), (top, _)) = parted([level, levels[0], levels[1]], [ground, grounds[0], grounds[1]], [own, ages[0], ages[1]], p.ring.still, p.ring.cell, far, far)
-    let ((left, _), (bottom, _)) = parted([level, levels[2], levels[3]], [ground, grounds[2], grounds[3]], [own, ages[2], ages[3]], p.ring.still, p.ring.cell, far, far)
-    let parts = [right, top, left, bottom]
+    let faces = p.faces(k, b, t)
     let tight = (closing * most / wide(p.ring.cell)).max(none).min(wide(1.0))
     let (share, oldest) = (none, moved)
     for n in 0u64..4 {
-        let hold = break_slope(own, level - ground).min(break_slope(ages[n], levels[n] - grounds[n]))
-        oldest = oldest.max(moved + (ages[n] - moved) * parts[n])
-        share = share.max((parts[n] - (wide(START * (1.0 + WORN) * 0.5) - hold).max(none)) * (1.0 / (1.0 - START)) - wide(1.0))
+        let (part, hold, _) = faces[n]
+        oldest = oldest.max(moved + (ages[n] - moved) * part)
+        share = share.max((part - (wide(START * (1.0 + WORN) * 0.5) - hold).max(none)) * (1.0 / (1.0 - START)) - wide(1.0))
     }
     std.simd.f32x4.select(level - ground > wide(DRY * p.ring.cell), (oldest + seconds * (share.min(wide(1.0)) * tight * 2.0 - wide(1.0))).max(none).min(most), calm)
 }
 
 @inline(always)
-priv fn Patch.pace(p: Patch, k: u64, speed: simd<f32, 4>) -> simd<f32, 4> {
-    let calm = four(p.ring.now.age, k) == wide(0.0)
-    if calm.all() { return speed * 1.01 }
-    std.simd.f32x4.select(calm, speed * 1.01, breaking(speed, four(p.ring.now.surface, k) - four(p.ring.bed, k)))
+priv fn Patch.pace(p: Patch, k: u64, b: u64, t: u64, speed: simd<f32, 4>) -> simd<f32, 4> {
+    let deep = wide(0.0)
+    for (part, _, depth) in p.faces(k, b, t) { deep = deep.max(rolling(part) * depth) }
+    (speed * 1.01).max(breaking(speed, deep))
 }
 
 @inline(always)
@@ -333,13 +345,13 @@ priv fn Patch.passing(p: Patch, y: u64) -> simd<f32, 4> {
     while at < c.x + c.width {
         let (first, end) = c.span(p.holes, y, at)
         at = end
-        let (row, below) = (g.row(y) + first, g.row(y + g.height - 1) + first)
+        let (row, below, above) = (g.row(y) + first, g.row(y + g.height - 1) + first, g.row(y + 1) + first)
         for lane in 0..(end - first + 3) / 4 {
             let x = 4 * lane
             let across = four(p.ring.now.u, row + x - 1).abs() + four(p.ring.now.u, row + x).abs()
             let along = four(p.ring.now.v, below + x).abs() + four(p.ring.now.v, row + x).abs()
             let own = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]) < wide((end - first - x).to_f32())
-            most = longer(most, std.simd.f32x4.select(own, p.pace(row + x, (across + along) * 0.5), wide(0.0)))
+            most = longer(most, std.simd.f32x4.select(own, p.pace(row + x, below + x, above + x, (across + along) * 0.5), wide(0.0)))
         }
     }
     most
@@ -368,14 +380,14 @@ fn Patch.rapids(p: Patch) -> Rectangle {
     let (x0, y0) = (0u64, 0u64)
     for y in c.y..c.y + c.height {
         let row = g.row(y) + c.x
-        let below = g.row(y + g.height - 1) + c.x
+        let (below, above) = (g.row(y + g.height - 1) + c.x, g.row(y + 1) + c.x)
         let width = c.width / 4 * 4
         let (u, v, under) = (p.ring.now.u[row - 1..][..width + 1], p.ring.now.v[row..][..width], p.ring.now.v[below..][..width])
         for lane in 0..width / 4 {
             let x = 4 * lane
             let across = longer(four(u, x).abs(), four(u, x + 1).abs())
             let along = longer(four(under, x).abs(), four(v, x).abs())
-            let pace = p.pace(row + x, across + along)
+            let pace = p.pace(row + x, below + x, above + x, across + along)
             if !(pace > limit).any() { continue }
             let speed = std.simd.f32x4.to_array(pace)
             for n in 0u64..4 {
