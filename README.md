@@ -46,6 +46,7 @@ Try `aionios new my-game marble` or replace `marble` with another starter.
 - [marble](samples/marble/sample.blood) rolls through grass with sound, sparks and a saved best distance.
 - [sample](samples/sample/sample.blood) switches between sprites and models.
 - [swarm](samples/swarm/sample.blood) animates up to two million birds on the GPU.
+- [water](samples/sample/water/rules.blood) shows live cutaways of buoyancy, floods and waves.
 
 [chart](samples/chart/chart.blood) checks HDR with color bars and lights.
 
