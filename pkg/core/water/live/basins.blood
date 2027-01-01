@@ -1,0 +1,363 @@
+namespace aion.core.engine.water
+
+struct Basins {
+    priv count: u64 = 0
+    priv part: Vec<u8> = []
+    priv faces: [Vec<u8>; 2] = [[], []]
+    priv pushes: Vec<Thrust> = []
+    priv deeps: Vec<[Vec<f32>; 2]> = []
+}
+
+priv struct Waters {
+    priv first: Vec<Vec<u64>> = []
+    priv level: Vec<f32> = []
+    priv floor: Vec<f32> = []
+    priv wet: Vec<bool> = []
+    priv ties: Vec<u32> = []
+}
+
+priv const LAYERS: u64 = 4
+priv const DRIED: u32 = std.u32.MAX
+priv const MIXED: u8 = 255
+
+fn Basins.parted(b: Basins) -> bool { b.count > 1 }
+
+fn Basins.owns(b: Basins, water: u64, k: u64, way: u64) -> bool { b.faces[way][k].to_u64() == water }
+
+priv fn Grid.ahead(g: Grid, k: u64, north: bool) -> u64 {
+    let (x, y) = (k % (g.width + 8) - 4, k / (g.width + 8))
+    if north { g.row((y + 1) % g.height) + x } else { g.row(y) + (x + 1) % g.width }
+}
+
+priv fn home(mut ties: Vec<u32>, k: u64) -> u32 {
+    let at = k.to_u32()
+    while ties[at.to_u64()] != at {
+        ties[at.to_u64()] = ties[ties[at.to_u64()].to_u64()]
+        at = ties[at.to_u64()]
+    }
+    at
+}
+
+priv fn join(mut ties: Vec<u32>, k: u64, next: u64) {
+    let (one, other) = (home(mut ties, k), home(mut ties, next))
+    if one < other { ties[other.to_u64()] = one } else { ties[one.to_u64()] = other }
+}
+
+fn Patch.crests(p: Patch) -> [Vec<f32>; 2] {
+    let out: [Vec<f32>; 2] = [[], []]
+    if p.sills.is_empty() && p.ring.east.gates.is_empty() { return out }
+    for way in 0u64..2 {
+        let axis = if way == 1 { p.ring.north.gates.view_of() } else { p.ring.east.gates.view_of() }
+        out[way] = if axis.is_empty() { Vec.filled(p.ring.bed.len(), std.f32.MIN) } else { [if gate > 0.0 { std.f32.MIN } else { std.f32.MAX } for gate in axis] }
+    }
+    for sill in p.sills {
+        let way = if sill.north { 1u64 } else { 0 }
+        let crest = out[way][sill.face].max(sill.height)
+        p.ring.grid.mark(mut out[way], sill.face, crest)
+    }
+    out
+}
+
+fn Patch.crest(p: Patch, crests: [Vec<f32>; 2], k: u64, next: u64, north: bool) -> f32 {
+    let over = p.ring.bed[k].max(p.ring.bed[next])
+    if crests[0].is_empty() { over } else { over.max(crests[if north { 1u64 } else { 0 }][k]) }
+}
+
+priv fn Patch.drains(p: Patch) -> bool {
+    let (g, now) = (p.ring.grid, p.ring.now.surface.view_of())
+    if p.sills.any({ v => v.height < p.ring.still && v.height >= now[v.face].min(now[g.ahead(v.face, v.north)]) }) { return true }
+    for y in 0..g.height { for k in g.row(y)..g.row(y) + g.width { if p.ring.bed[k] < p.ring.still && now[k] <= p.ring.bed[k] && p.within(k) { return true } } }
+    false
+}
+
+priv fn Patch.outer(p: Patch, g: Grid, x: u64, y: u64) -> u64 { g.row(p.footprint.y + y / 2 - p.cells.y / 2) + p.footprint.x + x / 2 - p.cells.x / 2 }
+
+priv fn Rings.waters(s: Rings) -> Waters {
+    let w = Waters {}
+    for level in s.levels {
+        let first: Vec<u64> = []
+        for p in level {
+            first.push(w.ties.len())
+            for k in 0..p.ring.bed.len() {
+                w.level.push(p.ring.now.surface[k].max(p.ring.bed[k]))
+                w.floor.push(p.ring.bed[k])
+                w.wet.push(false)
+                w.ties.push(DRIED)
+            }
+            let (at, c) = (first[first.len() - 1], p.cells)
+            for y in c.y..c.y + c.height { for x in c.x..c.x + c.width {
+                let k = p.ring.grid.row(y) + x
+                if !p.within(k) || p.holes.any({ h => h.holds(x, y) }) { continue }
+                w.wet[at + k] = p.ring.now.surface[k] > p.ring.bed[k]
+                if w.wet[at + k] || p.ring.bed[k] < p.ring.still { w.ties[at + k] = (at + k).to_u32() }
+            } }
+        }
+        w.first.push(move first)
+    }
+    w
+}
+
+priv fn Rings.each_face(s: Rings, first: [Vec<u64>], floor: [f32], visit: (u64, u64, f32) -> ()) {
+    for l in 0..s.levels.len() { for i in 0..s.levels[l].len() {
+        let p: view Patch = s.levels[l][i]
+        let (g, c, crests, at) = (p.ring.grid, p.cells, p.crests(), first[l][i])
+        for y in 0..g.height { for x in 0..g.width { for north in [false, true] {
+            let (u, v) = if north { (x, (y + 1) % g.height) } else { ((x + 1) % g.width, y) }
+            let (here, there) = (c.holds(x, y), c.holds(u, v))
+            if !here && !there || p.holes.any({ h => h.holds(x, y) || h.holds(u, v) }) { continue }
+            let (k, next) = (g.row(y) + x, g.row(v) + u)
+            let from = if here { at + k } else { first[l - 1][p.parent] + p.outer(s.levels[l - 1][p.parent].ring.grid, x, y) }
+            let to = if there { at + next } else { first[l - 1][p.parent] + p.outer(s.levels[l - 1][p.parent].ring.grid, u, v) }
+            visit(from, to, p.crest(crests, k, next, north).max(floor[from].max(floor[to])))
+        } } }
+    } }
+}
+
+priv fn Waters.settle(mut w: Waters) { for k in 0..w.ties.len() { if w.ties[k] != DRIED { w.ties[k] = home(mut w.ties, k) } } }
+
+priv fn Rings.pool(s: Rings, mut w: Waters) {
+    let ties = std.mem.take(mut w.ties)
+    s.each_face(w.first, w.floor, { k, next, crest =>
+        if ties[k] != DRIED && ties[next] != DRIED && w.level[k].min(w.level[next]) > crest { join(mut ties, k, next) }
+    })
+    w.ties = move ties
+    w.settle()
+}
+
+priv fn Rings.drain(s: Rings, mut w: Waters) {
+    let n = w.ties.len()
+    let (floor, lip, least, into) = (Vec.filled(n, std.f32.MAX), Vec.filled(n, std.f32.MAX), Vec.filled(n, std.f32.MAX), Vec.filled(n, DRIED))
+    for k in 0..n { if w.ties[k] != DRIED { floor[w.ties[k].to_u64()] = floor[w.ties[k].to_u64()].min(w.floor[k]) } }
+    let spills: Vec<(u32, u32)> = []
+    s.each_face(w.first, w.floor, { k, next, crest =>
+        if w.ties[k] == DRIED || w.ties[next] == DRIED || w.ties[k] == w.ties[next] || w.level[k] == w.level[next] { return }
+        let (from, to) = if w.level[k] > w.level[next] { (k, next) } else { (next, k) }
+        if w.level[from] < crest || crest > w.floor[k].max(w.floor[next]) { return }
+        let pool = w.ties[from].to_u64()
+        lip[pool] = lip[pool].min(crest)
+        if w.level[to] < least[pool] {
+            least[pool] = w.level[to]
+            into[pool] = w.ties[to]
+        } else if w.level[to] == least[pool] && into[pool] != w.ties[to] { into[pool] = DRIED }
+        spills.push((w.ties[from], w.ties[to]))
+    })
+    for (from, to) in spills {
+        let pool = from.to_u64()
+        if floor[pool] < lip[pool] || into[pool] == to { join(mut w.ties, pool, to.to_u64()) }
+    }
+    w.settle()
+}
+
+priv fn Rings.neighbours(s: Rings, w: Waters) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for l in 0..s.levels.len() { for i in 0..s.levels[l].len() {
+        let (p, at): (view Patch, u64) = (s.levels[l][i], w.first[l][i])
+        let (c, long) = (p.cells, [p.cells.width, p.cells.height])
+        for way in 0u64..2 { for line in 0..long[1 - way] {
+            let last = DRIED
+            for n in 0..long[way] {
+                let k = at + p.ring.grid.row(c.y + (if way == 0 { line } else { n })) + c.x + (if way == 0 { n } else { line })
+                let own = w.ties[k]
+                if own == DRIED { last = DRIED }
+                if own == DRIED || !w.wet[k] { continue }
+                if last != DRIED && last != own && (out.is_empty() || out[out.len() - 1].0 != last || out[out.len() - 1].1 != own) {
+                    out.push((last, own))
+                    out.push((own, last))
+                }
+                last = own
+            }
+        } }
+    } }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+priv fn Rings.layers(s: Rings, w: Waters) -> (Vec<u8>, u64) {
+    let (size, layer, beside) = (Vec.filled(w.ties.len(), 0u64), Vec.filled(w.ties.len(), 0u8), Vec.filled(w.ties.len(), 0u8))
+    for l in 0..s.levels.len() { for i in 0..s.levels[l].len() { for k in 0..s.levels[l][i].ring.bed.len() {
+        let at = w.first[l][i] + k
+        if w.wet[at] { size[w.ties[at].to_u64()] += 1 << (2 * (s.levels.len() - 1 - l)) }
+    } } }
+    let order = [k for k in 0..size.len() if size[k] > 0]
+    order.sort_by({ a, b => if size[a] == size[b] { a.cmp(b) } else { size[b].cmp(size[a]) } })
+    let (pairs, held) = (s.neighbours(w), Vec.filled(LAYERS, 0u64))
+    for k in order {
+        let n = 0u64
+        for m in 1..LAYERS {
+            let (near, other) = (beside[k] >> n.to_u8() & 1, beside[k] >> m.to_u8() & 1)
+            if other < near || other == near && held[m] < held[n] { n = m }
+        }
+        layer[k] = (n + 1).to_u8()
+        held[n] += size[k]
+        let (low, high) = (0u64, pairs.len())
+        while low < high { if pairs[(low + high) / 2].0.to_u64() < k { low = (low + high) / 2 + 1 } else { high = (low + high) / 2 } }
+        while low < pairs.len() && pairs[low].0.to_u64() == k {
+            beside[pairs[low].1.to_u64()] |= 1u8 << n.to_u8()
+            low += 1
+        }
+    }
+    (layer, std.num.min(order.len(), LAYERS))
+}
+
+fn Rings.severs(s: Rings) -> bool {
+    let (w, still) = (s.waters(), s.levels[0][0].ring.still)
+    for k in 0..w.ties.len() {
+        if w.floor[k] >= still { w.ties[k] = DRIED }
+        w.level[k] = still
+    }
+    s.pool(mut w)
+    let first = DRIED
+    for water in w.ties {
+        if water == DRIED || water == first { continue }
+        if first != DRIED { return true }
+        first = water
+    }
+    false
+}
+
+fn Rings.divide(mut s: Rings) {
+    let parted = s.severed || s.levels.any({ level => level.any({ p => p.drains() }) })
+    for level in mut s.levels { for p in mut level { p.basins = Basins {} } }
+    if !parted { return }
+    let w = s.waters()
+    s.pool(mut w)
+    s.drain(mut w)
+    let (layer, count) = s.layers(w)
+    let finer: Vec<Patch> = []
+    for m in 0..s.levels.len() {
+        let l = s.levels.len() - 1 - m
+        for i in 0..s.levels[l].len() {
+            let at = w.first[l][i]
+            s.levels[l][i].basins = Basins { count, part: [if w.wet[at + k] { layer[w.ties[at + k].to_u64()] } else { 0u8 } for k in 0..s.levels[l][i].ring.bed.len()] }
+            for c in finer { if c.parent == i { c.merge(mut s.levels[l][i]) } }
+        }
+        if m > 0 { s.levels[l + 1] = move finer }
+        finer = std.mem.take(mut s.levels[l])
+    }
+    s.levels[0] = move finer
+    let outer: Vec<Patch> = []
+    for l in 0..s.levels.len() {
+        let own = std.mem.take(mut s.levels[l])
+        for p in mut own {
+            if l > 0 { p.surround(outer[p.parent]) }
+            p.part_faces()
+        }
+        if l > 0 { s.levels[l - 1] = move outer }
+        outer = move own
+    }
+    s.levels[s.levels.len() - 1] = move outer
+}
+
+priv fn Patch.merge(p: Patch, mut outer: Patch) {
+    let h = p.footprint
+    for y in 0..h.height { for x in 0..h.width {
+        let own = 0u8
+        for k in p.under(x, y) {
+            let v = p.basins.part[k]
+            own = if v == 0 || v == own { own } else if own == 0 { v } else { MIXED }
+        }
+        let k = outer.ring.grid.row(h.y + y) + h.x + x
+        outer.basins.part[k] = if outer.ring.now.surface[k] > outer.ring.bed[k] { own } else { 0 }
+    } }
+}
+
+priv fn Patch.surround(mut p: Patch, outer: Patch) {
+    let g = p.ring.grid
+    for y in 0..g.height { for x in 0..g.width {
+        if !p.cells.holds(x, y) { p.basins.part[g.row(y) + x] = outer.basins.part[p.outer(outer.ring.grid, x, y)] }
+    } }
+}
+
+priv fn Patch.part_faces(mut p: Patch) {
+    let (g, b) = (p.ring.grid, std.mem.replace(mut p.basins, Basins {}))
+    for y in 0..g.height { for k in g.row(y)..g.row(y) + g.width {
+        let own = b.part[k]
+        g.mark(mut b.part, k, own)
+    } }
+    for way in 0u64..2 {
+        let faces = Vec.filled(b.part.len(), 0u8)
+        for y in 0..g.height { for k in g.row(y)..g.row(y) + g.width {
+            let next = g.ahead(k, way == 1)
+            let here = b.part[k] != 0 && (b.part[next] == 0 || p.ring.now.surface[k] >= p.ring.now.surface[next])
+            g.mark(mut faces, k, b.part[if here { k } else { next }])
+        } }
+        b.faces[way] = move faces
+    }
+    p.basins = move b
+}
+
+priv fn Basins.keep(b: Basins, g: Grid, n: u64, way: u64, from: [f32], mut to: [f32]) {
+    for y in 0..g.height {
+        for k in g.row(y)..g.row(y) + g.width { to[k] = if b.owns(n, k, way) { from[k] } else { 0.0 } }
+        g.wrap(mut to, g.row(y))
+    }
+}
+
+priv fn Basins.add(b: Basins, g: Grid, n: u64, way: u64, from: [f32], mut to: [f32]) {
+    for y in 0..g.height {
+        for k in g.row(y)..g.row(y) + g.width { if b.owns(n, k, way) { to[k] = from[k] } }
+        g.wrap(mut to, g.row(y))
+    }
+}
+
+fn Patch.sift(mut p: Patch, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    let (g, b) = (p.ring.grid, std.mem.replace(mut p.basins, Basins {}))
+    let (whole, sums) = ([p.ring.east.slope.view().to_vec(), p.ring.north.slope.view().to_vec()], [g.field(), g.field()])
+    for n in 1..=b.count {
+        b.keep(g, n, 0, whole[0], mut p.ring.east.slope.edit())
+        b.keep(g, n, 1, whole[1], mut p.ring.north.slope.edit())
+        if !b.pushes.is_empty() { p.push = b.pushes[n - 1].clone() }
+        if !b.deeps.is_empty() {
+            p.ring.east.deep = b.deeps[n - 1][0].clone()
+            p.ring.north.deep = b.deeps[n - 1][1].clone()
+        }
+        p.send_east(width, pressure, b.part, n)
+        p.send_north(width, pressure)
+        b.add(g, n, 0, p.ring.east.force, mut sums[0])
+        b.add(g, n, 1, p.ring.north.force, mut sums[1])
+    }
+    let (east, north) = (p.ring.east.slope.edit(), p.ring.north.slope.edit())
+    for k in 0..whole[0].len() {
+        east[k] = whole[0][k]
+        north[k] = whole[1][k]
+    }
+    p.ring.east.force = std.mem.take(mut sums[0])
+    p.ring.north.force = std.mem.take(mut sums[1])
+    p.basins = move b
+}
+
+fn Ring.isolate(r: Ring, level: [f32], part: [u8], water: u64) -> Vec<f32> {
+    [if part[k] == 0 || part[k].to_u64() == water { level[k] } else { r.bed[k].max(r.still) } for k in 0..level.len]
+}
+
+fn Basins.alone(b: Basins, r: Ring, n: u64, east: [f32], north: [f32]) -> [Vec<f32>; 3] {
+    let (g, out) = (r.grid, [r.isolate(r.now.surface, b.part, n), r.grid.field(), r.grid.field()])
+    b.keep(g, n, 0, east, mut out[1])
+    b.keep(g, n, 1, north, mut out[2])
+    out
+}
+
+fn Patch.brimmed(p: Patch, n: u64, to: Grid, level: u64, cover: [f32], reach: u64, mut swell: Vec<f32>) {
+    let (g, b, held, mean) = (p.ring.grid, p.basins.part.view_of(), Vec.filled(to.field().len(), 0.0f64), Vec.filled(to.field().len(), 0.0f64))
+    for y in 0..g.height { for x in 0..g.width {
+        let (k, c) = (g.row(y) + x, to.row(y >> level) + (x >> level))
+        if b[k].to_u64() != n || p.ring.bed[k] >= p.ring.still { continue }
+        let part = if p.wetness.is_empty() { 1.0f64 } else { p.wetness[k].to_f64() }
+        held[c] += part
+        mean[c] += part * (p.ring.now.surface[k] - p.ring.still).to_f64()
+    } }
+    for k in 0..mean.len() { if held[k] > 0.0 { mean[k] = (mean[k] / held[k]).to_f32().to_f64() } }
+    for _ in 0..reach {
+        let (known, last) = (held.clone(), mean.clone())
+        for y in 0..to.height { for x in 0..to.width {
+            let (k, sum, count) = (to.row(y) + x, 0.0f64, 0.0f64)
+            if known[k] > 0.0 { continue }
+            for j in 0u64..3 { for i in 0u64..3 {
+                let from = to.row((y + to.height + j - 1) % to.height) + (x + to.width + i - 1) % to.width
+                if known[from] > 0.0 { sum += last[from]; count += 1.0 }
+            } }
+            if count > 0.0 { mean[k] = (sum / count).to_f32().to_f64(); held[k] = 1.0 }
+        } }
+    }
+    for k in 0..mean.len() { swell[k] = mean[k].to_f32() * (if cover.is_empty() { 1.0f32 } else { cover[k] }) }
+}

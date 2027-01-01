@@ -11,7 +11,7 @@ fn Patch.restrict_to(p: Patch, mut outer: Patch) {
         let i = outer.ring.grid.row(j + h.y) + h.x
         let a = g.row(c.y + 2 * j) + c.x
         let b = a + g.width + 8
-        quartets(p.ring.now.surface, a, b, mut outer.ring.now.surface[i..i + h.width])
+        levels(p.ring.now.surface, p.ring.bed, a, b, outer.ring.bed[i..][..h.width], mut outer.ring.now.surface[i..i + h.width])
         quartets(p.ring.now.age, a, b, mut outer.ring.now.age[i..i + h.width])
         outer.ring.now.u[i - 1] = (p.ring.now.u[a - 1] + p.ring.now.u[b - 1]) * 0.5
         outer.ring.now.qx.set(i - 1, (p.ring.now.qx.view()[a - 1] + p.ring.now.qx.view()[b - 1]) * 0.5)
@@ -25,7 +25,6 @@ fn Patch.restrict_to(p: Patch, mut outer: Patch) {
         outer.ring.now.v[low + x] = (p.ring.now.v[k] + p.ring.now.v[k + 1]) * 0.5
         outer.ring.now.qy.set(low + x, (p.ring.now.qy.view()[k] + p.ring.now.qy.view()[k + 1]) * 0.5)
     }
-    p.stand(mut outer)
 }
 
 @inline(always)
@@ -34,6 +33,21 @@ priv fn quartets(field: [f32], a: u64, b: u64, mut out: [f32]) {
         let (l, r) = gather(field, a + lane * 8)
         let (u, v) = gather(field, b + lane * 8)
         put(mut out, lane * 4, ((l + r) + (u + v)) * 0.25)
+    }
+}
+
+@inline(always)
+priv fn levels(surface: [f32], bed: [f32], a: u64, b: u64, ground: [f32], mut out: [f32]) {
+    for lane in 0..out.len / 4 {
+        let (sum, count) = ([wide(0.0); 2], [wide(0.0); 2])
+        for row in 0u64..2 {
+            let k = (if row == 0 { a } else { b }) + lane * 8
+            let ((l, r), (under, below)) = (gather(surface, k), gather(bed, k))
+            sum[row] = std.simd.f32x4.select(l > under, l, wide(0.0)) + std.simd.f32x4.select(r > below, r, wide(0.0))
+            count[row] = std.simd.f32x4.select(l > under, wide(1.0), wide(0.0)) + std.simd.f32x4.select(r > below, wide(1.0), wide(0.0))
+        }
+        let (wet, floor) = (count[0] + count[1], four(ground, lane * 4))
+        put(mut out, lane * 4, std.simd.f32x4.select(wet > wide(0.0), (sum[0] + sum[1]) / wet.max(wide(1.0)), floor).max(floor))
     }
 }
 
@@ -269,10 +283,15 @@ priv fn Patch.wear(mut p: Patch, due: bool) {
 priv fn Patch.worn(p: Patch, k: u64, b: u64, t: u64, seconds: simd<f32, 4>) -> simd<f32, 4> {
     let none = wide(0.0)
     let (s, bed, u, v, age) = (p.ring.now.surface.view_of(), p.ring.bed.view_of(), p.ring.now.u.view_of(), p.ring.now.v.view_of(), p.ring.now.age.view_of())
-    let closing = (four(u, k - 1) - four(u, k)) + (four(v, b) - four(v, k))
+    let (west, east, south, north) = (four(u, k - 1), four(u, k), four(v, b), four(v, k))
     let (level, ground, own) = (four(s, k), four(bed, k), four(age, k))
     let most = roller_time(level - ground)
-    let calm = (own - seconds).max(none).min(most)
+    let ages = [four(age, k + 1), four(age, t), four(age, k - 1), four(age, b)]
+    let inward = [(-east).max(none), (-north).max(none), west.max(none), south.max(none)]
+    let more = ((ages[0] - own) * inward[0] + (ages[2] - own) * inward[2]) + ((ages[1] - own) * inward[1] + (ages[3] - own) * inward[3])
+    let moved = own + more / ((inward[0] + inward[2]) + (inward[1] + inward[3])).max(wide(p.ring.cell) / seconds)
+    let calm = (moved - seconds).max(none).min(most)
+    let closing = (west - east) + (south - north)
     let (levels, grounds) = ([four(s, k + 1), four(s, t), four(s, k - 1), four(s, b)], [four(bed, k + 1), four(bed, t), four(bed, k - 1), four(bed, b)])
     if fence(p.ring.near, k) is .Some(w) {
         let open = [w.east, w.north, w.west, w.south]
@@ -285,18 +304,17 @@ priv fn Patch.worn(p: Patch, k: u64, b: u64, t: u64, seconds: simd<f32, 4>) -> s
     let floor = grounds[0].max(grounds[1]).max(grounds[2]).max(grounds[3]).max(ground)
     if (high - low <= tear(low - floor, wide(FRONT * p.ring.cell)) * (START * WORN)).all() { return calm }
     let far = wide(std.f32.MAX)
-    let (ahead, behind) = ([own, four(age, k + 1), four(age, t)], [own, four(age, k - 1), four(age, b)])
-    let ((east, _), (north, _)) = parted([level, levels[0], levels[1]], [ground, grounds[0], grounds[1]], ahead, p.ring.still, p.ring.cell, far, far)
-    let ((west, _), (south, _)) = parted([level, levels[2], levels[3]], [ground, grounds[2], grounds[3]], behind, p.ring.still, p.ring.cell, far, far)
-    let (share, oldest) = (none, own)
-    for (part, beside) in [(east, ahead[1]), (north, ahead[2]), (west, behind[1]), (south, behind[2])] {
-        let before = own.max(beside)
-        let over = part - std.simd.f32x4.select(before > none, none, wide(1.0 - START))
-        oldest = std.simd.f32x4.select(over > none, oldest.max(own + (before - own) * part), oldest)
-        share = share.max(over * (1.0 / (1.0 - START)))
+    let ((right, _), (top, _)) = parted([level, levels[0], levels[1]], [ground, grounds[0], grounds[1]], [own, ages[0], ages[1]], p.ring.still, p.ring.cell, far, far)
+    let ((left, _), (bottom, _)) = parted([level, levels[2], levels[3]], [ground, grounds[2], grounds[3]], [own, ages[2], ages[3]], p.ring.still, p.ring.cell, far, far)
+    let parts = [right, top, left, bottom]
+    let tight = (closing * most / wide(p.ring.cell)).max(none).min(wide(1.0))
+    let (share, oldest) = (none, moved)
+    for n in 0u64..4 {
+        let hold = break_slope(own, level - ground).min(break_slope(ages[n], levels[n] - grounds[n]))
+        oldest = oldest.max(moved + (ages[n] - moved) * parts[n])
+        share = share.max((parts[n] - (wide(START * (1.0 + WORN) * 0.5) - hold).max(none)) * (1.0 / (1.0 - START)) - wide(1.0))
     }
-    let growth = share.min(wide(1.0)) * (closing * most / wide(p.ring.cell)).max(none).min(wide(1.0))
-    std.simd.f32x4.select((level - ground > wide(DRY * p.ring.cell)) & (share > none), (oldest + seconds * (growth * 2.0 - wide(1.0))).max(none).min(most), calm)
+    std.simd.f32x4.select(level - ground > wide(DRY * p.ring.cell), (oldest + seconds * (share.min(wide(1.0)) * tight * 2.0 - wide(1.0))).max(none).min(most), calm)
 }
 
 @inline(always)

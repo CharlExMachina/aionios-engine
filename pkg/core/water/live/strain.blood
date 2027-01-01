@@ -23,6 +23,7 @@ struct Strain {
     priv fixed: Vec<u64> = []
     priv hold: Vec<f32> = []
     priv covered: bool = false
+    priv wet: Vec<f32> = []
 }
 
 @derive(Copy)
@@ -54,9 +55,9 @@ struct Thrust {
 fn Rings.strains(mut s: Rings) {
     for level in mut s.levels { for p in mut level { p.push.level = 0 } }
     s.strain = s.stretch()
-    if s.strain.u.len() != s.before[0].len() { s.before = [[], []] }
-    if s.strain.grid.width == 0 { s.flow = [[], []] }
-    s.strain()
+    s.severed = s.severs()
+    if s.strain.grid.width == 0 { s.before = [[], []] }
+    s.strain(true)
 }
 
 priv fn Rings.stretch(mut s: Rings) -> Strain {
@@ -96,6 +97,7 @@ priv fn Rings.stretch(mut s: Rings) -> Strain {
             to.wrap(mut deep, row)
         }
         t.hold = Vec.filled(wet.len(), 1.0)
+        t.wet = wet.clone()
         t.spans[0] = to.lanes(wet)
         for y in 0..to.height { for x in 0..to.width { if s.levels[0][0].outside(x, y, t.level) { t.fixed.push(to.row(y) + x) } else { wet[to.row(y) + x] = 1.0 } } }
         t.spans[1] = to.lanes(wet)
@@ -239,7 +241,7 @@ priv fn Patch.receive(mut p: Patch, size: f32) {
     p.push.part = Vec.filled(to.width, 0.0)
 }
 
-priv fn Strain.gather(mut t: Strain, r: Ring, wet: Rectangle) {
+priv fn Strain.gather(mut t: Strain, r: Ring, level: [f32], qx: [f32], qy: [f32], wet: Rectangle) {
     let g = r.grid
     let c = t.grid
     let n = t.level
@@ -251,13 +253,13 @@ priv fn Strain.gather(mut t: Strain, r: Ring, wet: Rectangle) {
     let width = (right - left) * size
     let (across, along, up) = (std.mem.take(mut t.rows[0]), std.mem.take(mut t.rows[1]), std.mem.take(mut t.rows[2]))
     for y in wet.y >> n..std.num.max((wet.y + wet.height + size - 1) >> n, 1) {
-        let middle = r.now.qy.view()[g.row((y << n) + size / 2 - 1) + left * size..][..width]
+        let middle = qy[g.row((y << n) + size / 2 - 1) + left * size..][..width]
         for j in 0..size / 2 {
             let (i, l) = (g.row((y << n) + j) + left * size, g.row((y << n) + size - 1 - j) + left * size)
             let part = if j == 0 { 1.0f32 } else { 2.0 }
-            let (west, east, high_west, high_east) = (r.now.qx.view()[i - 1..][..width], r.now.qx.view()[i..][..width], r.now.qx.view()[l - 1..][..width], r.now.qx.view()[l..][..width])
-            let (south, north) = (r.now.qy.view()[g.row((y << n) + g.height + j - 1) + left * size..][..width], r.now.qy.view()[l..][..width])
-            let (surface, bed, high_surface, high_bed) = (r.now.surface[i..][..width], r.bed[i..][..width], r.now.surface[l..][..width], r.bed[l..][..width])
+            let (west, east, high_west, high_east) = (qx[i - 1..][..width], qx[i..][..width], qx[l - 1..][..width], qx[l..][..width])
+            let (south, north) = (qy[g.row((y << n) + g.height + j - 1) + left * size..][..width], qy[l..][..width])
+            let (surface, bed, high_surface, high_bed) = (level[i..][..width], r.bed[i..][..width], level[l..][..width], r.bed[l..][..width])
             let (a, b, c) = (across.slice_mut(0, width), along.slice_mut(0, width), up.slice_mut(0, width))
             for lane in 0..width / 4 {
                 let k = 4 * lane
@@ -558,29 +560,41 @@ fn Thrust.join(t: Thrust, north: bool, mut value: [f32]) {
 
 priv fn Grid.hem(g: Grid, mut field: [f32]) { for y in 0..g.height { g.wrap(mut field, g.row(y)) } }
 
-priv fn onward(mut flux: Vec<f32>, mut flow: Vec<f32>, before: [f32]) {
-    if flow.len() == flux.len() { flow.items.copy_from_slice(0, flux, 0, flux.len()) } else { flow = flux.clone() }
-    if before.len == 0 { return }
+priv fn onward(flow: [f32], before: [f32]) -> Vec<f32> {
+    let flux = flow.to_vec()
     for lane in 0..before.len / 4 {
         let now = four(flow, 4 * lane)
         put(mut flux, 4 * lane, now + (now - four(before, 4 * lane)) * 0.5)
     }
+    flux
 }
 
-fn Rings.strain(mut s: Rings) {
-    if s.strain.grid.width == 0 { return }
-    if !s.active() {
-        for way in 0u64..2 { s.flow[way] = s.strain.grid.field() }
-        return
-    }
+fn Rings.strain(mut s: Rings, fitted: bool = false) {
+    if fitted || s.active() { s.divide() }
+    if s.strain.grid.width == 0 || !s.active() { return }
+    let now: view State = s.levels[0][0].ring.now
+    let east = onward(now.qx.view(), s.before[0])
+    let north = onward(now.qy.view(), s.before[1])
+    for water in 1..=std.num.max(s.levels[0][0].basins.count, 1) { s.strain_of(water, east, north) }
+}
+
+priv fn Rings.strain_of(mut s: Rings, water: u64, qx: [f32], qy: [f32]) {
     let t = std.mem.replace(mut s.strain, Strain {})
     let size = s.levels[0][0].ring.cell * (1u64 << t.level).to_f32()
-    for v in mut t.u { v = 0.0 }
-    for v in mut t.v { v = 0.0 }
-    if s.levels[0][0].banked() { for v in mut t.swell { v = 0.0 } }
-    t.gather(s.levels[0][0].ring, if s.levels[0][0].closed() { s.levels[0][0].wet } else { s.levels[0][0].ring.grid.whole() })
-    onward(mut t.u, mut s.flow[0], s.before[0])
-    onward(mut t.v, mut s.flow[1], s.before[1])
+    if s.levels[0][0].banked() {
+        for v in mut t.u { v = 0.0 }
+        for v in mut t.v { v = 0.0 }
+        for v in mut t.swell { v = 0.0 }
+    }
+    let split = s.levels[0][0].basins.parted()
+    let extent = if s.levels[0][0].closed() { s.levels[0][0].wet } else { s.levels[0][0].ring.grid.whole() }
+    if split {
+        let own = s.levels[0][0].basins.alone(s.levels[0][0].ring, water, qx, qy)
+        t.gather(s.levels[0][0].ring, own[0], own[1], own[2], extent)
+    } else {
+        let now: view State = s.levels[0][0].ring.now
+        t.gather(s.levels[0][0].ring, now.surface, qx, qy, extent)
+    }
     let share = 1.0 / (1u64 << (2 * t.level)).to_f32()
     let ring: view Ring = s.levels[0][0].ring
     t.cover(ring)
@@ -589,8 +603,9 @@ fn Rings.strain(mut s: Rings) {
         t.rise[k] = s.levels[0][0].bends(t.depth[k]) * 0.5 / (size * size)
     }
     let open = t.open([t.u, t.v, t.swell])
+    if split { s.levels[0][0].brimmed(water, t.grid, t.level, t.wet, STENCIL, mut t.swell) }
     let n = 0u64
-    while n < t.shore.len() {
+    while n < t.shore.len() && !split {
         let (to, dry) = (t.shore[n].to, 0.0f64)
         while n < t.shore.len() && t.shore[n].to == to {
             let (k, land) = (t.shore[n].cell.to_u64(), t.shore[n].land)
@@ -638,6 +653,7 @@ fn Rings.strain(mut s: Rings) {
             if s.levels[l][n].push.level == 0 || s.tick % s.levels[l][n].period != 0 { continue }
             let (left, bottom) = s.corner(l, n, 0.0, 0.0)
             s.levels[l][n].take(t, size, left - x, bottom - y)
+            if s.levels[0][0].basins.parted() { s.levels[l][n].basins.pushes.push(s.levels[l][n].push.clone()) }
         }
     }
     s.strain = move t
