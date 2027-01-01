@@ -16,6 +16,7 @@ priv struct Crest {
     priv squeeze: f64
     priv blow: f64
     priv reach: f64
+    priv level: f64
     priv deep: f32
     priv share: f64 = 0.0
     priv strength: f64 = 0.0
@@ -52,6 +53,23 @@ priv struct Link {
     priv first: u64 = 0
     priv end: u64 = 0
     priv next: u64 = 0
+}
+
+@derive(Copy)
+priv struct Hold {
+    priv weight: f64 = 0.0
+    priv closed: f64 = 0.0
+    priv struck: f64 = 0.0
+    priv pressure: f64 = 0.0
+    priv blow: f64 = 0.0
+}
+
+priv fn Hold.join(mut a: Hold, b: Hold, scale: f64) {
+    a.weight += scale * b.weight
+    a.closed += scale * b.closed
+    a.struck += scale * b.struck
+    a.pressure += scale * b.pressure
+    a.blow += scale * b.blow
 }
 
 @derive(Copy)
@@ -97,13 +115,6 @@ priv fn Crest.slice(w: Crest, y: u64, x: u64, open: bool) -> Slice {
 }
 
 @inline(always)
-priv fn Slice.shape(w: Slice, t: simd<f32, 4>, count: f32) -> simd<f32, 4> {
-    let off = t - w.peak.to_f32()
-    let s = (wide(w.top.to_f32()) - off * off * w.curve.to_f32()).max(wide(0.0))
-    std.simd.f32x4.select(t < wide(count), s, wide(0.0))
-}
-
-@inline(always)
 priv fn Slice.sums(w: Slice, count: u64) -> (f64, f64) {
     let n = count.to_f64()
     let middle = 0.5 * (n - 1.0)
@@ -116,39 +127,34 @@ priv fn Slice.sums(w: Slice, count: u64) -> (f64, f64) {
 }
 
 @inline(always)
-priv fn ramp(line: (f64, f64), t: simd<f32, 4>) -> simd<f32, 4> { wide(line.0.to_f32()) + t * line.1.to_f32() }
-
-@inline(always)
-priv fn depths(r: Ring, i: u64, j: u64) -> (simd<f32, 4>, simd<f32, 4>) {
-    (four(r.now.surface, i) - four(r.bed, i), four(r.now.surface, j) - four(r.bed, j))
-}
-
-@inline(always)
 priv fn Ring.beside(r: Ring, y: u64, x: u64, east: bool) -> (u64, u64) {
     let i = r.grid.row(y) + x
     (i, if east { i + 1 } else { r.grid.row(y + 1) + x })
 }
 
 @inline(never)
-priv fn Crest.weigh(crest: Crest, r: Ring, east: bool, y: u64, x: u64, count: u64) -> (f64, f64) {
+priv fn Crest.weigh(crest: Crest, r: Ring, east: bool, y: u64, x: u64, count: u64) -> Hold {
     let w = crest.slice(y, x, false)
     let (i, j) = r.beside(y, x, east)
-    let t = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
-    let (weight, pressure, reach) = (wide(0.0), wide(0.0), wide(crest.reach.to_f32()))
-    let own = if crest.after { j } else { i }
-    for lane in 0..(count + 3) / 4 {
-        let (h, next) = depths(r, i + lane * 4, j + lane * 4)
-        let least = h.min(next)
-        let level = four(r.now.surface, i + lane * 4).min(four(r.now.surface, j + lane * 4)) - four(r.bed, own + lane * 4)
-        let shape = w.shape(t, count.to_f32())
-        let open = std.simd.f32x4.select(least > wide(r.cell * 1.0e-5), shape, wide(0.0))
-        let part = open * least.min(reach) / reach
-        let held = shape * least.max(level).min(reach)
-        weight += open * part
-        pressure += part * (open * w.push.to_f32() + ramp(w.twist, t)) + held * held * (crest.blow / crest.reach).to_f32()
-        t += wide(4.0)
+    let (weight, struck, pressure, blow) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for n in 0..count {
+        let (a, b) = (i + n, j + n)
+        let (h, next) = (r.now.surface[a], r.now.surface[b])
+        let least = (h - r.bed[a]).min(next - r.bed[b])
+        let bed = if crest.after { r.bed[b] } else { r.bed[a] }
+        let off = n.to_f64() - w.peak
+        let shape = (w.top - off * off * w.curve).max(0.0)
+        if least > r.cell * 1.0e-5 {
+            let part = shape * least.to_f64().min(crest.reach) / crest.reach
+            weight += shape * part
+            pressure += part * (shape * w.push + w.twist.0 + w.twist.1 * n.to_f64())
+        }
+        let level = h.min(next) - bed
+        let beneath = (crest.level - r.bed[a].max(r.bed[b]).to_f64()).clamp(0.0, crest.reach)
+        struck += shape * shape * beneath
+        blow += shape * shape * least.max(level).to_f64().min(crest.reach) * (crest.level - bed.to_f64()).clamp(0.0, crest.reach)
     }
-    (0.5 * total(weight), total(pressure))
+    Hold { weight: 0.5 * weight, struck: 0.5 * struck / crest.reach, pressure, blow: blow * crest.blow / crest.reach }
 }
 
 priv fn Slice.join(w: Slice, share: f64, strength: f64, at: u64, end: u64, mut edges: [Edge]) {
@@ -174,7 +180,8 @@ priv fn Crest.drag(crest: Crest, w: Slice, r: Ring, i: u64, j: u64, at: u64, end
         let off = t - w.peak
         let depth = (r.now.surface[i + x - at] - r.bed[i + x - at]).min(r.now.surface[j + x - at] - r.bed[j + x - at]).to_f64().min(crest.reach)
         let shape = (w.top - off * off * w.curve).max(0.0)
-        let force = (shape * (w.push + crest.blow * depth) + w.twist.0 + w.twist.1 * t) * crest.strength
+        let beneath = (crest.level - r.bed[i + x - at].max(r.bed[j + x - at]).to_f64()).clamp(0.0, crest.reach)
+        let force = (shape * (w.push + crest.blow * beneath) + w.twist.0 + w.twist.1 * t) * crest.strength
         let low = std.simd.f64x2.from_array([shape * (0.5 * shape * crest.share + force) * depth / crest.reach, 0.0])
         edges[x] = Edge { low: edges[x].low + low, middle: edges[x].middle, high: edges[x].high + one }
         edges[x + 1].low -= low
@@ -182,7 +189,7 @@ priv fn Crest.drag(crest: Crest, w: Slice, r: Ring, i: u64, j: u64, at: u64, end
     }
 }
 
-priv fn trace(mut edges: [Edge], mut sum: [f32]) requires edges.len() == sum.len() {
+priv fn trace(mut edges: [Edge], mut sum: [f64]) requires edges.len() == sum.len() {
     let zero = std.simd.f64x2.splat(0.0)
     let (low, middle, high) = (zero, zero, zero)
     for x in 0..sum.len {
@@ -192,7 +199,7 @@ priv fn trace(mut edges: [Edge], mut sum: [f32]) requires edges.len() == sum.len
         edges[x] = Edge { low: zero, middle: zero, high: zero }
         let (a, b, c) = (std.simd.f64x2.to_array(low), std.simd.f64x2.to_array(middle), std.simd.f64x2.to_array(high))
         let t = x.to_f64()
-        sum[x] = if c[1] > 0.5 { (a[0] + t * (a[1] + t * (b[0] + t * (b[1] + t * c[0])))).to_f32() } else { 0.0 }
+        sum[x] = if c[1] > 0.5 { a[0] + t * (a[1] + t * (b[0] + t * (b[1] + t * c[0]))) } else { 0.0 }
     }
 }
 
@@ -255,6 +262,13 @@ priv fn Patch.near(p: Patch, w: aion.core.Wake, left: f64, bottom: f64) -> bool 
     let x = w.xx.sqrt() + 3.0 * d
     let z = w.zz.sqrt() + 3.0 * d
     w.x + x > left && w.x - x < left + p.cells.width.to_f64() * d && w.z + z > bottom && w.z - z < bottom + p.cells.height.to_f64() * d
+}
+
+@derive(Copy)
+priv struct Sounding {
+    priv volume: f64 = 0.0
+    priv area: f64 = 0.0
+    priv surface: f64 = 0.0
 }
 
 struct Bay {
@@ -396,8 +410,8 @@ priv fn Bay.runs(b: Bay, span: (u64, u64), y: u64, east: bool) -> Vec<(u64, u64)
     out
 }
 
-priv fn Crest.bank(crest: Crest, p: Patch, bay: Bay, east: bool, rows: (u64, u64)) -> (f64, f64) {
-    let (weight, pressure) = (0.0f64, 0.0f64)
+priv fn Crest.bank(crest: Crest, p: Patch, bay: Bay, east: bool, rows: (u64, u64)) -> Hold {
+    let sum = Hold {}
     for y in rows.0..rows.1 {
         let (first, end) = crest.extent(y)
         for x in first..end {
@@ -408,17 +422,18 @@ priv fn Crest.bank(crest: Crest, p: Patch, bay: Bay, east: bool, rows: (u64, u64
             let (w, k) = (crest.slice(y, x, false), p.ring.grid.row(y) + x)
             let shape = (w.top - w.peak * w.peak * w.curve).max(0.0)
             let deep = (p.ring.now.surface[k] - p.ring.bed[k]).to_f64().min(crest.reach)
+            let beneath = (crest.level - p.ring.bed[k].to_f64()).clamp(0.0, crest.reach)
             for (open, side) in [(low, -1.0f64), (high, 1.0)] { if !open {
-                weight += 0.5 * shape * shape * deep
-                pressure += side * shape * shape * deep * deep * crest.blow
+                sum.closed += 0.5 * shape * shape * deep
+                sum.struck += 0.5 * shape * shape * beneath
+                sum.blow += side * shape * shape * deep * beneath * crest.blow
             } }
         }
     }
-    let scale = crest.cell * crest.cell / crest.reach
-    (weight * scale, pressure * scale)
+    sum
 }
 
-priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_x: f64, low_z: f64, east: bool, after: bool, mut joined: bool) -> (f64, f64, f64) {
+priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_x: f64, low_z: f64, east: bool, after: bool, level: f64, mut joined: bool) -> Hold {
     let c = p.cells
     let d = p.ring.cell.to_f64()
     let (xx, zz) = w.axes(d)
@@ -432,10 +447,10 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
     let y0 = (origin_z - radius_z).ceil().max(bottom.to_f64()).to_u64()
     let x1 = (origin_x + radius_x + 1.0).clamp(0.0, (c.x + c.width).to_f64()).to_u64()
     let y1 = (origin_z + radius_z + 1.0).clamp(0.0, (c.y + c.height).to_f64()).to_u64()
-    if x1 <= x0 || y1 <= y0 { return (0.0, 0.0, 0.0) }
+    if x1 <= x0 || y1 <= y0 { return Hold {} }
     let split = false
     for h in p.holes {
-        if x0 >= h.x && x1 <= h.x + h.width && y0 >= h.y && y1 <= h.y + h.height { return (0.0, 0.0, 0.0) }
+        if x0 >= h.x && x1 <= h.x + h.width && y0 >= h.y && y1 <= h.y + h.height { return Hold {} }
         if x1 >= h.x && x0 <= h.x + h.width && y1 >= h.y && y0 <= h.y + h.height { split = true }
     }
     if c.x > 0 && (x0 < c.x + 2 || x1 + 2 > c.x + c.width) ||
@@ -455,10 +470,10 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
     let depth = reach.to_f64()
     let crest = Crest {
         wake: index, split, after, columns: (x0, x1), x: origin_x, z: origin_z, cell: d, lean: slant / d, narrowing: 1.0 / zz, curve, chord: 1.0 / curve
-        twist: (incline + climb * slant, climb * d), squeeze: side * stretch, blow: side * w.entry, reach: depth
+        twist: (incline + climb * slant, climb * d), squeeze: side * stretch, blow: side * w.entry, reach: depth, level
         deep: reach.max(p.ring.cell * 1.0e-5)
     }
-    let (weight, pressure) = (0.0f64, 0.0f64)
+    let sum = Hold {}
     let bay = p.bay(c.x.to_f64() + (w.pool.0 - low_x) / d - 0.5, c.y.to_f64() + (w.pool.1 - low_z) / d - 0.5, (x0.saturating_sub(1), x1 + 1), (y0.saturating_sub(1), y1 + 1))
     for y in y0..y1 { for run in bay.runs(crest.extent(y), y, east) {
         let (x, end) = run
@@ -472,58 +487,63 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
             if s.first == s.end { continue }
             if s.first < to.lines[y].first || s.end > to.lines[y].end { to.lines[y].cover(p.ring, y, east, s.first, s.end) }
             let count = s.end - s.first
-            let (heavy, hard) = if to.lines[y].least > crest.deep { crest.slice(y, s.first, true).sums(count) } else { crest.weigh(p.ring, east, y, s.first, count) }
-            weight += heavy * s.area.to_f64()
-            pressure += hard * s.area.to_f64()
+            let more = if to.lines[y].least > crest.deep {
+                let (weight, pressure) = crest.slice(y, s.first, false).sums(count)
+                Hold { weight, struck: weight, pressure, blow: 2.0 * weight * crest.blow * crest.reach }
+            } else { crest.weigh(p.ring, east, y, s.first, count) }
+            sum.join(more, s.area.to_f64())
         }
     } }
-    let (closed, held) = if after { (0.0f64, 0.0f64) } else { crest.bank(p, bay, east, (y0, y1)) }
+    if !after { sum.join(crest.bank(p, bay, east, (y0, y1)), d * d / depth) }
     to.crests.push(move crest)
-    (weight, pressure + held, closed)
+    sum
 }
 
-@inline(never)
-priv fn Patch.apply(p: Patch, y: u64, line: Line, east: bool, mut sum: [f32], mut flow: [f32], mut speed: [f32], mut carry: simd<f32, 4>) -> f32 {
+priv fn Patch.apply(p: Patch, y: u64, line: Line, east: bool, sum: [f64], mut flow: [f32], mut speed: [f32]) -> f32 {
     let r: view Ring = p.ring
     let c = p.cells
-    let n = sum.len
     let (i, j) = r.beside(y, line.first, east)
-    let (high, low) = (r.now.surface[i..i + n], r.bed[i..i + n])
-    let (beside, sill) = (r.now.surface[j..j + n], r.bed[j..j + n])
-    let zero = wide(0.0)
-    let square = r.cell * r.cell
-    let whole = wide(if !east && c.y > 0 && (y + 1 == c.y || y + 1 == c.y + c.height) { 1.5 * square } else { square })
-    let (near, far) = if east && c.x > 0 { (wide(c.x.to_f32() - 1.0), wide((c.x + c.width).to_f32() - 1.0)) } else { (wide(-1.0), wide(-1.0)) }
-    let at = std.simd.f32x4.from_array([-4.0, -3.0, -2.0, -1.0]) + line.first.to_f32()
-    let (widest, missed) = (zero, zero)
-    for lane in 0..n / 4 {
-        let k = lane * 4
-        let push = four(sum, k)
-        at += wide(4.0)
-        if !(push != zero).any() { continue }
-        let h = four(high, k) - four(low, k)
-        let next = four(beside, k) - four(sill, k)
-        let open = (h.min(next) > wide(r.cell * 1.0e-5)) & (push != zero)
-        let area = std.simd.f32x4.select((at == near) | (at == far), wide(1.5 * square), whole)
-        let before = four(flow, k)
-        let prior = four(speed, k)
-        let delta = std.simd.f32x4.select(open, push + carry / area, zero)
-        let after = before + delta
-        let gain = after - before
-        missed += (delta - gain) * area + std.simd.f32x4.select(open, zero, carry)
-        carry = zero
-        let depth = (h + next) * 0.5
-        let rise = std.simd.f32x4.select(open, gain / depth, zero)
-        widest = widest.max(after.abs())
-        put(mut flow, k, after)
-        put(mut speed, k, prior + rise)
-        put(mut sum, k, zero)
+    let widest = 0.0f32
+    let start = 0u64
+    while start < sum.len {
+        let (rest, smallest) = (0.0f64, std.f64.MAX)
+        let (first, last, end) = (start, start, start)
+        let (base, mass) = (0.0f64, 0.0f64)
+        while end < sum.len && sum[end] != 0.0 {
+            let h = r.now.surface[i + end] - r.bed[i + end]
+            let next = r.now.surface[j + end] - r.bed[j + end]
+            if h.min(next) <= r.cell * 1.0e-5 { break }
+            let edge = if east { c.x > 0 && (line.first + end + 1 == c.x || line.first + end + 1 == c.x + c.width) }
+                else { c.y > 0 && (y + 1 == c.y || y + 1 == c.y + c.height) }
+            let area = if edge { 1.5f64 } else { 1.0f64 }
+            let before = flow[end].to_f64()
+            let after = (before + sum[end]).to_f32().to_f64()
+            rest += (sum[end] - (after - before)) * area
+            let size = after.abs() * area
+            if size <= smallest {
+                if size < smallest { first = end; base = area; mass = area } else { mass = base + area }
+                last = end
+                smallest = size
+            }
+            end += 1
+        }
+        for k in start..end {
+            let h = r.now.surface[i + k] - r.bed[i + k]
+            let next = r.now.surface[j + k] - r.bed[j + k]
+            let before = flow[k].to_f64()
+            let after = (before + sum[k]).to_f32()
+            if k == first || k == last { after = (after.to_f64() + rest / mass).to_f32() }
+            let change = after.to_f64() - before
+            flow[k] = after
+            speed[k] += (change * 2.0 / (h + next).to_f64()).to_f32()
+            widest = widest.max(after.abs())
+        }
+        start = end + 1
     }
-    carry = missed
-    highest(widest)
+    widest
 }
 
-priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, mut edges: [Edge], mut sum: [f32], mut carry: simd<f32, 4>) {
+priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, mut edges: [Edge], mut sum: [f64]) {
     let first = line.first
     let (from, beside) = p.ring.beside(y, first, east)
     let link = line.head
@@ -543,12 +563,11 @@ priv fn Patch.gather(mut p: Patch, part: Side, y: u64, line: Line, east: bool, m
             if open { slice.join(crest.share, crest.strength, k, k + count, mut edges) } else { crest.drag(slice, p.ring, from + k, beside + k, k, k + count, mut edges) }
         }
     }
-    let count = line.end - first
-    trace(mut edges[..count + 1], mut sum[..count + 1])
-    let n = (count + 3) / 4 * 4
+    let n = line.end - first
+    trace(mut edges[..n + 1], mut sum[..n + 1])
     let flow = if east { std.mem.take(mut p.ring.now.qx) } else { std.mem.take(mut p.ring.now.qy) }
     let speed = if east { std.mem.take(mut p.ring.now.u) } else { std.mem.take(mut p.ring.now.v) }
-    p.flow = p.flow.max(p.apply(y, line, east, mut sum[0..n], mut flow.slice_mut(from, from + n), mut speed[from..from + n], mut carry))
+    p.flow = p.flow.max(p.apply(y, line, east, sum[0..n], mut flow.slice_mut(from, from + n), mut speed[from..from + n]))
     if east {
         p.ring.now.qx = move flow
         p.ring.now.u = move speed
@@ -583,7 +602,7 @@ fn Rings.join_impacts(mut pools: [Rings]) {
     }
 }
 
-priv fn Patch.held(p: Patch, w: aion.core.Wake, low_x: f64, low_z: f64, reach: f64, east: bool) -> (f64, f64) {
+priv fn Patch.held(p: Patch, w: aion.core.Wake, low_x: f64, low_z: f64, reach: f64, east: bool) -> Sounding {
     let (c, d, g) = (p.cells, p.ring.cell.to_f64(), p.ring.grid)
     let (xx, zz) = w.axes(d)
     let inverse = 1.0 / (xx * zz - w.xz * w.xz)
@@ -592,9 +611,9 @@ priv fn Patch.held(p: Patch, w: aion.core.Wake, low_x: f64, low_z: f64, reach: f
     let (first, last) = (c.x.to_f64(), (c.x + c.width).to_f64())
     let (left, right) = ((x - xx.sqrt() / d).clamp(first, last).to_u64(), (x + xx.sqrt() / d + 1.0).clamp(first, last).to_u64())
     let (south, north) = ((z - zz.sqrt() / d).clamp(low, high).to_u64(), (z + zz.sqrt() / d + 1.0).clamp(low, high).to_u64())
-    if left >= right || south >= north { return (0.0, 0.0) }
+    if left >= right || south >= north { return Sounding {} }
     let bay = p.bay(c.x.to_f64() + (w.pool.0 - low_x) / d - 0.5, c.y.to_f64() + (w.pool.1 - low_z) / d - 0.5, (left, right + 1), (south, north + 1))
-    let (volume, moment) = (0.0f64, 0.0f64)
+    let sum = Sounding {}
     for b in south..north {
         let v = (b.to_f64() - z) * d
         for a in left..right {
@@ -604,27 +623,37 @@ priv fn Patch.held(p: Patch, w: aion.core.Wake, low_x: f64, low_z: f64, reach: f
             let shape = (1.0 - (u * u * zz - 2.0 * u * v * w.xz + v * v * xx) * inverse).max(0.0)
             let (k, next) = p.ring.beside(b, a, east)
             let depth = (p.ring.now.surface[k] - p.ring.bed[k]).min(p.ring.now.surface[next] - p.ring.bed[next]).to_f64().clamp(0.0, reach)
-            volume += shape * shape * depth * d * d
-            moment += shape * shape * depth * depth * d * d
+            if depth == 0.0 { continue }
+            let part = shape * shape * d * d
+            sum.volume += part * depth
+            sum.area += part
+            sum.surface += part * p.ring.now.surface[k].max(p.ring.now.surface[next]).to_f64()
         }
     }
-    (volume, moment)
+    sum
 }
 
 priv fn Rings.carries(s: Rings, w: aion.core.Wake, x: f64, z: f64) -> bool { s.bears(w, x, z, true) && s.bears(w, x, z, false) }
 
-priv fn Rings.bears(s: Rings, w: aion.core.Wake, x: f64, z: f64, east: bool) -> bool {
+priv fn Rings.sounded(s: Rings, w: aion.core.Wake, x: f64, z: f64, east: bool) -> Sounding {
     let reach = w.reach(s.levels[s.levels.len() - 1][0].ring.cell.to_f64()).to_f64()
-    let (volume, moment) = (0.0f64, 0.0f64)
+    let sum = Sounding {}
     for l in 0..s.levels.len() { for n in 0..s.levels[l].len() {
         let (left, bottom) = s.corner(l, n, x, z)
-        let (more, deep) = s.levels[l][n].held(w, left, bottom, reach, east)
-        volume += more
-        moment += deep
+        let more = s.levels[l][n].held(w, left, bottom, reach, east)
+        sum.volume += more.volume
+        sum.area += more.area
+        sum.surface += more.surface
     } }
+    sum
+}
+
+priv fn Rings.bears(s: Rings, w: aion.core.Wake, x: f64, z: f64, east: bool) -> bool {
+    let reach = w.reach(s.levels[s.levels.len() - 1][0].ring.cell.to_f64()).to_f64()
+    let sum = s.sounded(w, x, z, east)
     let (push, stress) = if east { (w.impulse.0.abs(), w.stress_xx) } else { (w.impulse.2.abs(), w.stress_zz) }
-    let squeeze = stress + (if volume > 0.0 { w.entry * moment / volume } else { w.entry * reach })
-    volume * aion.core.shaders.water.DENSITY.to_f64() * (w.pace + (G.to_f64() * reach).sqrt()) >= push + 3.0 * squeeze / w.xx.min(w.zz).sqrt()
+    let squeeze = stress + (if sum.area > 0.0 { w.entry * sum.volume / sum.area } else { w.entry * reach })
+    sum.volume * aion.core.shaders.water.DENSITY.to_f64() * (w.pace + (G.to_f64() * reach).sqrt()) >= push + 3.0 * squeeze / w.xx.min(w.zz).sqrt()
 }
 
 priv fn Rings.fits(s: Rings, wake: aion.core.Wake, trial: aion.core.Wake, arrived: [aion.core.Wake], x: f64, z: f64) -> bool {
@@ -670,7 +699,13 @@ fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
         let cell = s.levels[0][0].ring.cell.to_f64()
         for side in 0u64..2 {
             if !wake.pushes() { break }
-            let (weight, pressure, closed) = (0.0f64, 0.0f64, 0.0f64)
+            let surface = 0.0f64
+            if wake.entry != 0.0 {
+                let met = s.sounded(wake, x, z, side == 0)
+                if met.area == 0.0 { continue }
+                surface = met.surface / met.area
+            }
+            let sum = Hold {}
             let part = 0u64
             for level in s.levels {
                 for p in level {
@@ -678,26 +713,26 @@ fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
                     let low = patches[part].bottom
                     if p.near(wake, to, low) {
                         for after in [false, true] {
-                            let (a, b, c) = patches[part].sides[side].collect(wake, index, p, to, low, side == 0, after, mut joined)
-                            if a > 0.0 { cell = cell.min(p.ring.cell.to_f64()) }
-                            weight += a
-                            pressure += b
-                            closed += c
+                            let more = patches[part].sides[side].collect(wake, index, p, to, low, side == 0, after, surface, mut joined)
+                            if more.weight > 0.0 { cell = cell.min(p.ring.cell.to_f64()) }
+                            sum.join(more, 1.0)
                         }
                     }
                     part += 1
                 }
             }
-            if weight == 0.0 { continue }
-            let strength = 1.0 / ((weight + closed) * density)
+            if sum.weight == 0.0 { continue }
+            let strength = 1.0 / ((sum.weight + sum.closed) * density)
+            let blown = if sum.struck > 0.0 { (sum.weight + sum.closed) / sum.struck } else { 0.0 }
             let impulse = if side == 0 { wake.impulse.0 } else { wake.impulse.2 }
-            let share = (impulse / density - pressure * strength) / weight
+            let share = (impulse / density - (sum.pressure + blown * sum.blow) * strength) / sum.weight
             for to in mut patches {
                 let last = to.sides[side].crests.len()
                 while last > 0 && to.sides[side].crests[last - 1].wake == index {
                     last -= 1
                     to.sides[side].crests[last].share = share
                     to.sides[side].crests[last].strength = strength
+                    to.sides[side].crests[last].blow *= blown
                 }
             }
         }
@@ -711,9 +746,8 @@ fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
     }
     let changed = false
     let course = 0.0f32
-    let sum: Vec<f32> = Vec.filled(widest + 8, 0.0)
+    let sum: Vec<f64> = Vec.filled(widest + 1, 0.0)
     let edges: Vec<Edge> = Vec.filled(widest + 1, Edge { low: std.simd.f64x2.splat(0.0), middle: std.simd.f64x2.splat(0.0), high: std.simd.f64x2.splat(0.0) })
-    let carry = [wide(0.0); 2]
     let part = 0u64
     for level in mut s.levels {
         for p in mut level {
@@ -724,7 +758,7 @@ fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
                     let line = patches[part].sides[side].lines[y]
                     if line.first == line.end { continue }
                     touched = true
-                    p.gather(patches[part].sides[side], y, line, side == 0, mut edges, mut sum, mut carry[side])
+                    p.gather(patches[part].sides[side], y, line, side == 0, mut edges, mut sum)
                 }
                 if touched {
                     p.wake(y)
