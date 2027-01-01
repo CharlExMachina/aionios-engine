@@ -20,24 +20,31 @@ priv fn Cell.value(c: Cell, field: [f32]) -> f64 {
     (1.0 - c.v) * north + c.v * south
 }
 
-priv fn Grid.shore(
-    g: Grid, corners: [u64; 4], index: u64, surface: [f32], bed: [f32], prior: History, blend: f32,
-) -> Option<f64> {
-    let stride = g.width + 8
-    let k = corners[index]
-    let lowest = std.f64.MAX
-    for j in 0u64..4 {
-        if j == index { continue }
-        let near = corners[j]
+priv fn Grid.holds(g: Grid, k: i64) -> bool {
+    let stride = (g.width + 8).to_i64()
+    k >= 0 && k / stride < g.height.to_i64() && k % stride >= 4 && k % stride < g.width.to_i64() + 4
+}
+
+priv fn Grid.bank_level(g: Grid, k: u64, around: [(i64, i64)], surface: [f32], bed: [f32], prior: History, blend: f32, walled: bool) -> f32 {
+    let own = between(prior.surface, surface, k, blend).max(bed[k])
+    let (level, weight) = (0.0f32, 0.0f32)
+    for (side, up) in around {
+        let (next, beyond) = (k.to_i64() + side + up, k.to_i64() + 2 * (side + up))
+        if !g.holds(next) || walled && bed[(k.to_i64() + side).to_u64()].min(bed[(k.to_i64() + up).to_u64()]) > own { continue }
+        let near = next.to_u64()
         let height = between(prior.surface, surface, near, blend)
-        if height <= bed[near] || bed[near] > bed[k] || 2 * near < k { continue }
-        let far = 2 * near - k
-        if far / stride >= g.height || far % stride < 4 || far % stride >= g.width + 4 { continue }
-        let other = between(prior.surface, surface, far, blend)
-        if other <= bed[far] || bed[far] >= height { continue }
-        lowest = lowest.min(2.0 * height.to_f64() - other.to_f64())
+        if height <= bed[near] || bed[near] >= bed[k] { continue }
+        let carried = height
+        if g.holds(beyond) {
+            let far = beyond.to_u64()
+            let other = between(prior.surface, surface, far, blend)
+            if other > bed[far] && bed[far] < height { carried += (height - other).min(other - bed[far]) }
+        }
+        let deep = height - bed[near]
+        level += deep * own.min(carried.max(own + 2.0 * (bed[near] - bed[k])))
+        weight += deep
     }
-    if lowest == std.f64.MAX { .None } else { .Some(lowest.min(bed[k].to_f64())) }
+    if weight > 0.0 { level / weight } else { own }
 }
 
 fn Grid.point(
@@ -56,30 +63,28 @@ fn Grid.point(
     let weight_x = 0.0f64
     let weight_z = 0.0f64
     let corners = [c.nw, c.nw + 1, c.sw, c.sw + 1]
-    let dry = [0.0f64; 4]
+    let (dry, stride) = (0u64, (g.width + 8).to_i64())
     let (sheet, sheet_x, sheet_z) = (0.0f64, 0.0f64, 0.0f64)
     for i in 0..4 {
         let j = corners[i]
-        let height = between(prior.surface, surface, j, blend)
         let a = if i % 2 == 0 { 1.0 - c.u } else { c.u }
         let b = if i < 2 { 1.0 - c.v } else { c.v }
-        let y = height.to_f64()
         let dx = if i % 2 == 0 { -b } else { b }
         let dz = if i < 2 { -a } else { a }
-        let ground = bed[j].to_f64()
-        let wet = height > bed[j]
-        if !wet && !inside.is_empty() && !inside[j] { continue }
-        if g.shore(corners, i, surface, bed, prior, blend) is .Some(at) {
-            if wet && at < ground {
-                sheet += a * b * (y - ground)
-                sheet_x += dx * (y - ground) / cell
-                sheet_z += dz * (y - ground) / cell
-            }
-            if !wet || at < ground { y = at }
-        } else if !wet {
-            dry[i] = a * b
-            continue
+        let height = between(prior.surface, surface, j, blend).max(bed[j])
+        if height <= bed[j] {
+            dry += 1
+            if !inside.is_empty() && !inside[j] { continue }
         }
+        let (side, up) = (if i % 2 == 0 { 1i64 } else { -1 }, if i < 2 { stride } else { -stride })
+        let lake = g.bank_level(j, [(1, 0), (-1, 0), (0, stride), (0, -stride), (1, stride), (-1, stride), (1, -stride), (-1, -stride)], surface, bed, prior, blend, true).max(bed[j])
+        let pool = lake - bed[j]
+        let part = height.min(lake + pool)
+        let y = part.min(g.bank_level(j, [(side, 0), (0, up), (side, up)], surface, bed, prior, blend, false) + 4.0 * pool).to_f64()
+        let over = (height - part).to_f64()
+        sheet += a * b * over
+        sheet_x += dx * over / cell
+        sheet_z += dz * over / cell
         total += a * b
         h += a * b * y
         slope_x += dx * y
@@ -87,13 +92,12 @@ fn Grid.point(
         weight_x += dx
         weight_z += dz
     }
-    if total == 0.0 {
-        for i in 0..4 { if dry[i] > 0.0 && bed[corners[i]].to_f64() < base.y { return (base, false) } }
-        return (base, base.edge >= 0.0 && base.y > base.floor)
-    }
+    if dry == 4 || total == 0.0 { return (base, base.edge >= 0.0 && base.y > base.floor && !corners.any({ k => (inside.is_empty() || inside[k]) && bed[k].to_f64() < base.y })) }
     h /= total
-    let dx = (slope_x - h * weight_x) / (cell * total)
-    let dz = (slope_z - h * weight_z) / (cell * total)
+    let least_corner_weight = 0.25f64
+    let run = cell * total.max(least_corner_weight)
+    let dx = (slope_x - h * weight_x) / run
+    let dz = (slope_z - h * weight_z) / run
     let ex = g.at(u - 0.5, v)
     let ez = g.at(u, v - 0.5)
     let vx = ex.value(east)
@@ -102,11 +106,9 @@ fn Grid.point(
         vx = (1.0 - blend.to_f64()) * ex.value(prior.east) + blend.to_f64() * vx
         vz = (1.0 - blend.to_f64()) * ez.value(prior.north) + blend.to_f64() * vz
     }
-    let floor = base.floor
-    for i in 0..4 { floor += dry[i] * (h - bed[corners[i]].to_f64()).max(0.0) }
     if sheet > 0.0 {
-        if h < floor {
-            h = floor
+        if h < base.floor {
+            h = base.floor
             dx = base.rise[0]
             dz = base.rise[1]
         }
@@ -114,7 +116,7 @@ fn Grid.point(
         dx += sheet_x
         dz += sheet_z
     }
-    (aion.core.Surface { y: h, dx, dz, vx, vz, floor, ..base }, base.edge >= 0.0 && h > floor)
+    (aion.core.Surface { y: h, dx, dz, vx, vz, ..base }, base.edge >= 0.0 && h > base.floor)
 }
 
 @derive(Copy)
