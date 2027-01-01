@@ -3,6 +3,7 @@ namespace aion.core.engine.water
 priv struct Crest {
     priv wake: u64
     priv split: bool
+    priv after: bool
     priv columns: (u64, u64)
     priv x: f64
     priv z: f64
@@ -133,15 +134,18 @@ priv fn Crest.weigh(crest: Crest, r: Ring, east: bool, y: u64, x: u64, count: u6
     let w = crest.slice(y, x, false)
     let (i, j) = r.beside(y, x, east)
     let t = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
-    let (weight, pressure) = (wide(0.0), wide(0.0))
+    let (weight, pressure, reach) = (wide(0.0), wide(0.0), wide(crest.reach.to_f32()))
+    let own = if crest.after { j } else { i }
     for lane in 0..(count + 3) / 4 {
         let (h, next) = depths(r, i + lane * 4, j + lane * 4)
         let least = h.min(next)
-        let open = std.simd.f32x4.select(least > wide(r.cell * 1.0e-5), w.shape(t, count.to_f32()), wide(0.0))
-        let deep = least.min(wide(crest.reach.to_f32()))
-        let part = open * deep / crest.reach.to_f32()
+        let level = four(r.now.surface, i + lane * 4).min(four(r.now.surface, j + lane * 4)) - four(r.bed, own + lane * 4)
+        let shape = w.shape(t, count.to_f32())
+        let open = std.simd.f32x4.select(least > wide(r.cell * 1.0e-5), shape, wide(0.0))
+        let part = open * least.min(reach) / reach
+        let held = shape * least.max(level).min(reach)
         weight += open * part
-        pressure += part * (open * (deep * crest.blow.to_f32() + w.push.to_f32()) + ramp(w.twist, t))
+        pressure += part * (open * w.push.to_f32() + ramp(w.twist, t)) + held * held * (crest.blow / crest.reach).to_f32()
         t += wide(4.0)
     }
     (0.5 * total(weight), total(pressure))
@@ -282,12 +286,17 @@ fn Patch.bay(p: Patch, x: f64, y: f64, columns: (u64, u64), rows: (u64, u64)) ->
     let bay = Bay { columns, rows }
     let wide = columns.1 - columns.0
     let (wet, top): (Vec<bool>, f32) = ([], -std.f32.MAX)
-    for b in rows.0..rows.1 { for k in p.ring.grid.row(b) + columns.0..p.ring.grid.row(b) + columns.1 {
-        wet.push(p.ring.now.surface[k] > p.ring.bed[k])
+    let (width, height) = if p.closed() { (p.ring.grid.width, p.ring.grid.height) } else { (columns.1, rows.1) }
+    for b in rows.0..rows.1 { for a in columns.0..columns.1 {
+        let k = p.ring.grid.row(b) + a
+        wet.push(a < width && b < height && p.ring.now.surface[k] > p.ring.bed[k])
         if wet[wet.len() - 1] { top = top.max(p.ring.now.surface[k]) }
     } }
     let open = wet.clone()
-    for k in 0..open.len() { open[k] = wet[k] || p.ring.bed[p.ring.grid.row(rows.0 + k / wide) + columns.0 + k % wide] < top.min(p.ring.still) }
+    for k in 0..open.len() {
+        let (a, b) = (columns.0 + k % wide, rows.0 + k / wide)
+        open[k] = wet[k] || a < width && b < height && p.ring.bed[p.ring.grid.row(b) + a] < top.min(p.ring.still)
+    }
     let shore = bay.closest(open, x, y)
     bay.nearest = [(columns.0 + k % wide, rows.0 + k / wide) for k in shore]
     let walls = p.partitions(columns, rows)
@@ -379,7 +388,29 @@ priv fn Bay.runs(b: Bay, span: (u64, u64), y: u64, east: bool) -> Vec<(u64, u64)
     out
 }
 
-priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_x: f64, low_z: f64, east: bool, after: bool, mut joined: bool) -> (f64, f64) {
+priv fn Crest.bank(crest: Crest, p: Patch, bay: Bay, east: bool, rows: (u64, u64)) -> (f64, f64) {
+    let (weight, pressure) = (0.0f64, 0.0f64)
+    for y in rows.0..rows.1 {
+        let (first, end) = crest.extent(y)
+        for x in first..end {
+            if !bay.holds(x, y) || p.holes.any({ h => h.holds(x, y) }) { continue }
+            let low = if (if east { x } else { y }) == 0 { !p.closed() } else if east { bay.holds(x - 1, y) } else { bay.holds(x, y - 1) }
+            let high = if east { bay.holds(x + 1, y) } else { bay.holds(x, y + 1) }
+            if low && high { continue }
+            let (w, k) = (crest.slice(y, x, false), p.ring.grid.row(y) + x)
+            let shape = (w.top - w.peak * w.peak * w.curve).max(0.0)
+            let deep = (p.ring.now.surface[k] - p.ring.bed[k]).to_f64().min(crest.reach)
+            for (open, side) in [(low, -1.0f64), (high, 1.0)] { if !open {
+                weight += 0.5 * shape * shape * deep
+                pressure += side * shape * shape * deep * deep * crest.blow
+            } }
+        }
+    }
+    let scale = crest.cell * crest.cell / crest.reach
+    (weight * scale, pressure * scale)
+}
+
+priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_x: f64, low_z: f64, east: bool, after: bool, mut joined: bool) -> (f64, f64, f64) {
     let c = p.cells
     let d = p.ring.cell.to_f64()
     let (xx, zz) = w.axes(d)
@@ -393,10 +424,10 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
     let y0 = (origin_z - radius_z).ceil().max(bottom.to_f64()).to_u64()
     let x1 = (origin_x + radius_x + 1.0).clamp(0.0, (c.x + c.width).to_f64()).to_u64()
     let y1 = (origin_z + radius_z + 1.0).clamp(0.0, (c.y + c.height).to_f64()).to_u64()
-    if x1 <= x0 || y1 <= y0 { return (0.0, 0.0) }
+    if x1 <= x0 || y1 <= y0 { return (0.0, 0.0, 0.0) }
     let split = false
     for h in p.holes {
-        if x0 >= h.x && x1 <= h.x + h.width && y0 >= h.y && y1 <= h.y + h.height { return (0.0, 0.0) }
+        if x0 >= h.x && x1 <= h.x + h.width && y0 >= h.y && y1 <= h.y + h.height { return (0.0, 0.0, 0.0) }
         if x1 >= h.x && x0 <= h.x + h.width && y1 >= h.y && y0 <= h.y + h.height { split = true }
     }
     if c.x > 0 && (x0 < c.x + 2 || x1 + 2 > c.x + c.width) ||
@@ -415,12 +446,12 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
     let reach = w.reach(d)
     let depth = reach.to_f64()
     let crest = Crest {
-        wake: index, split, columns: (x0, x1), x: origin_x, z: origin_z, cell: d, lean: slant / d, narrowing: 1.0 / zz, curve, chord: 1.0 / curve
+        wake: index, split, after, columns: (x0, x1), x: origin_x, z: origin_z, cell: d, lean: slant / d, narrowing: 1.0 / zz, curve, chord: 1.0 / curve
         twist: (incline + climb * slant, climb * d), squeeze: side * stretch, blow: side * w.entry, reach: depth
         deep: reach.max(p.ring.cell * 1.0e-5)
     }
     let (weight, pressure) = (0.0f64, 0.0f64)
-    let bay = p.bay(c.x.to_f64() + (w.pool.0 - low_x) / d - 0.5, c.y.to_f64() + (w.pool.1 - low_z) / d - 0.5, (x0, x1 + 1), (y0, y1 + 1))
+    let bay = p.bay(c.x.to_f64() + (w.pool.0 - low_x) / d - 0.5, c.y.to_f64() + (w.pool.1 - low_z) / d - 0.5, (x0.saturating_sub(1), x1 + 1), (y0.saturating_sub(1), y1 + 1))
     for y in y0..y1 { for run in bay.runs(crest.extent(y), y, east) {
         let (x, end) = run
         let link = to.links.len()
@@ -438,8 +469,9 @@ priv fn Side.collect(mut to: Side, w: aion.core.Wake, index: u64, p: Patch, low_
             pressure += hard * s.area.to_f64()
         }
     } }
+    let (closed, held) = if after { (0.0f64, 0.0f64) } else { crest.bank(p, bay, east, (y0, y1)) }
     to.crests.push(move crest)
-    (weight, pressure)
+    (weight, pressure + held, closed)
 }
 
 @inline(never)
@@ -627,7 +659,7 @@ fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
         let cell = s.levels[0][0].ring.cell.to_f64()
         for side in 0u64..2 {
             if !wake.pushes() { break }
-            let (weight, pressure) = (0.0f64, 0.0f64)
+            let (weight, pressure, closed) = (0.0f64, 0.0f64, 0.0f64)
             let part = 0u64
             for level in s.levels {
                 for p in level {
@@ -635,17 +667,18 @@ fn Rings.receive(mut s: Rings, arrived: [aion.core.Wake], x: f64, z: f64) {
                     let low = patches[part].bottom
                     if (basin ?? patches[part].basin) == patches[part].basin && p.near(wake, to, low) {
                         for after in [false, true] {
-                            let (a, b) = patches[part].sides[side].collect(wake, index, p, to, low, side == 0, after, mut joined)
+                            let (a, b, c) = patches[part].sides[side].collect(wake, index, p, to, low, side == 0, after, mut joined)
                             if a > 0.0 { cell = cell.min(p.ring.cell.to_f64()) }
                             weight += a
                             pressure += b
+                            closed += c
                         }
                     }
                     part += 1
                 }
             }
             if weight == 0.0 { continue }
-            let strength = 1.0 / (weight * density)
+            let strength = 1.0 / ((weight + closed) * density)
             let impulse = if side == 0 { wake.impulse.0 } else { wake.impulse.2 }
             let share = (impulse / density - pressure * strength) / weight
             for to in mut patches {
