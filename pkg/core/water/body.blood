@@ -107,12 +107,19 @@ fn Extent.widen(s: Extent, spread: f64) -> Extent { Extent { xx: s.xx + spread, 
 priv const WAVE_DEPTH: f64 = 4.0
 
 priv fn depth_spread(below: f64, depth: f64) -> f64 {
-    let sunk = below.min(WAVE_DEPTH)
-    let part = sunk / depth.max(below).min(WAVE_DEPTH)
+    footprint(below.min(WAVE_DEPTH), depth.max(below).min(WAVE_DEPTH))
+}
+
+priv fn footprint(sunk: f64, depth: f64) -> f64 {
+    let part = sunk / depth
     21.45 * sunk * sunk / (1.0 + 2.61 * part * part * part)
 }
 
 priv struct Load {
+    priv near: f64 = 0.0
+    priv share: f64 = 1.0
+    priv close: f64 = 1.0
+    priv grain: f64 = 0.0
     priv volume: f64 = 0.0
     priv area: f64 = 0.0
     priv lift: linear.DVec3 = linear.DVec3.ZERO
@@ -130,7 +137,7 @@ priv fn BodyShape.cut(shape: BodyShape, size: linear.DVec3, h: f64, up: linear.D
 }
 
 priv fn pressure(shape: BodyShape, hull: Hull, at: linear.DVec3, turn: linear.DQuat, time: f64,
-    sample: (linear.DVec3, f64) -> WaterPlane, slope: (linear.DVec3, Extent, f64) -> linear.DVec3) -> Load {
+    sample: (linear.DVec3, f64) -> WaterPlane, slope: (linear.DVec3, Extent, f64) -> (linear.DVec3, f64, f64)) -> Load {
     let load = Load {}
     let size = hull.size
     let (long, wide) = (linear.DVec3.ZERO, linear.DVec3.ZERO)
@@ -158,6 +165,17 @@ priv fn pressure(shape: BodyShape, hull: Hull, at: linear.DVec3, turn: linear.DQ
         let center = at.add(turn.mul_vec3(arm))
         let water = sample(center, time)
         if !water.wet { continue }
+        let gradient = linear.DVec3.Y
+        let adjusted = false
+        if shape is .Ball(_) {
+            if (water.level - center.y).abs() < 0.5 * size.y {
+                let (direction, mean, grain) = slope(center, span.widen(size.y * size.y * 3.500), time)
+                gradient = direction
+                adjusted = true
+                water.level = mean
+                load.grain = grain
+            }
+        }
         let normal = back.mul_vec3(water.gradient)
         let inverse = 1.0 / normal.length()
         let up = normal.scale(inverse)
@@ -171,7 +189,17 @@ priv fn pressure(shape: BodyShape, hull: Hull, at: linear.DVec3, turn: linear.DQ
         if cut.volume == 0.0 { continue }
         let below = (water.level - center.y - turn.mul_vec3(cut.moment).y / cut.volume).max(0.0)
         let spread = if below == 0.0 { 0.0 } else { depth_spread(below, water.level - water.floor) }
-        let gradient = slope(center, span.widen(spread), time)
+        if shape is .Ball(_) {
+            let deep = below.max(size.y / 3.0)
+            spread = depth_spread(deep, water.level - water.floor)
+            let open = cut.area * inverse / (std.f64.PI * 0.25 * size.y * size.y)
+            let full = footprint(deep * (1.0 - 0.5 * open), (water.level - water.floor).max(deep))
+            let limit = 2.0 * size.y
+            load.near = full.min(footprint(limit, limit))
+            load.share = (span.xx + load.near) / (span.xx + full)
+            load.close = ((4.0 - 2.0 * deep / size.y) / 3.0).clamp(0.0, 1.0)
+        }
+        if !adjusted { gradient = slope(center, span.widen(spread), time).0 }
         let push = back.mul_vec3(gradient)
         load.volume += cut.volume
         load.area += cut.area * inverse
@@ -226,6 +254,32 @@ priv fn entrained(shape: BodyShape, hull: Hull, wet: Load) -> (f64, f64) {
     }
 }
 
+@derive(Copy)
+priv struct Course {
+    priv cover: f64
+    priv force: linear.DVec3 = linear.DVec3.ZERO
+}
+
+priv fn course_of(shape: BodyShape, hull: Hull, wet: Load, speed: linear.DVec3, inertia: f64, dt: f64) -> Course {
+    let course = Course { cover: (wet.volume / hull.volume).sqrt() }
+    let relative = speed.sub(wet.flow)
+    let flat = relative.x * relative.x + relative.z * relative.z
+    if flat == 0.0 || wet.area == 0.0 || !(shape is .Ball(_)) { return course }
+    let radius = hull.size.y * 0.5
+    let width = (wet.area / std.f64.PI).sqrt().min(radius)
+    let height = (radius * radius - width * width).sqrt()
+    let segment = (radius * radius * aion.core.libm.atan2(width, height) - width * height) / (std.f64.PI * radius * radius)
+    let shown = if wet.volume < hull.volume * 0.5 { segment } else { 1.0 - segment }
+    course.cover += (shown - course.cover) * flat / relative.length_squared()
+    let head = 0.5 * flat
+    let bow = (head / GRAVITY).min(radius - height)
+    let hold = 2.0 * WATER_DENSITY * GRAVITY * width * bow * bow / flat.sqrt()
+    let pull = -hold / (1.0 + hold * dt / inertia)
+    let suction = (1.25 - 0.5625 * width * width / (radius * radius)) * head * wet.area
+    course.force = linear.DVec3 { x: pull * relative.x, y: -WATER_DENSITY * suction.min(GRAVITY * wet.volume), z: pull * relative.z }
+    course
+}
+
 priv fn product_of(a: linear.DVec3, b: linear.DVec3) -> linear.DVec3 {
     linear.DVec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
 }
@@ -242,11 +296,10 @@ priv struct Motion {
 }
 
 priv fn Motion.advance(mut state: Motion, hull: Hull, mass: f64, force: linear.DVec3,
-    wet: Load, dt: f64, added: f64, entry: f64) -> linear.DVec3 {
+    wet: Load, course: Course, dt: f64, added: f64, entry: f64, rate: f64, live: bool) -> linear.DVec3 {
     let relative = state.speed.sub(wet.flow)
     let local = state.turn.inverse().mul_vec3(relative)
-    let cover = (wet.volume / hull.volume).sqrt()
-    let resistance = hull.resistance.scale(0.5 * WATER_DENSITY * cover)
+    let resistance = hull.resistance.scale(0.5 * WATER_DENSITY * course.cover)
     let drag = if hull.rounded {
         let cap = resistance.x * local.length()
         let cross = (local.y * local.y + local.z * local.z).sqrt()
@@ -257,6 +310,7 @@ priv fn Motion.advance(mut state: Motion, hull: Hull, mass: f64, force: linear.D
     let carried = if wet.volume > 0.0 { 1.0 + added / (wet.volume * WATER_DENSITY) } else { 1.0 }
     lift.x *= carried
     lift.z *= carried
+    lift = lift.add(course.force)
     if mass == 0.0 { return state.turn.mul_vec3(product_of(local, drag)).sub(lift).scale(dt) }
     let spring = wet.area * GRAVITY * WATER_DENSITY
     let inertia = mass + added
@@ -267,14 +321,20 @@ priv fn Motion.advance(mut state: Motion, hull: Hull, mass: f64, force: linear.D
     let local_free = state.turn.inverse().mul_vec3(relative.add(thrust))
     let loss = divided_by(product_of(drag, local_free).scale(dt), drag.scale(dt).add(linear.DVec3 { x: inertia, y: inertia, z: inertia }))
     let change = thrust.sub(state.turn.mul_vec3(loss))
-    let brake = (damping + dt * spring + entry) * dt
-    change.y -= (relative.y + change.y) * brake / (inertia + brake)
+    let brake = (damping + 0.5 * dt * spring + entry) * dt
+    if live && wet.area > 0.0 {
+        let wave = wet.area * WATER_DENSITY / inertia
+        let lost = 1.0 - aion.core.libm.exp(-(0.125 * wave * wave * wet.grain).min(60.0))
+        brake = (damping * lost + 0.5 * dt * spring - 0.5 * rate * relative.y) * dt
+    }
+    change.y -= (relative.y + 0.5 * change.y) * brake / (inertia + 0.5 * brake)
     state.speed = state.speed.add(change)
     state.place = state.place.add(state.speed.scale(dt))
+    state.place.y -= 0.5 * dt * change.y
 
     let angular = state.turn.inverse().mul_vec3(state.spin)
     let torque = wet.torque.scale(GRAVITY * WATER_DENSITY)
-    let angular_drag = damping + dt * spring + entry + resistance.length() * angular.length() * cover * hull.inertia.length().sqrt()
+    let angular_drag = damping + dt * spring + entry + resistance.length() * angular.length() * course.cover * hull.inertia.length().sqrt()
     let momentum = product_of(angular, hull.inertia).scale(inertia).add(torque.scale(dt)).div(inertia + dt * angular_drag)
     let spin = divided_by(momentum, hull.inertia)
     let half = spin.scale(dt * 0.5)
@@ -285,7 +345,7 @@ priv fn Motion.advance(mut state: Motion, hull: Hull, mass: f64, force: linear.D
 }
 
 priv fn float_bodies(hz: Hertz, mut bodies: [Body], sample: (linear.DVec3, f64) -> WaterPlane,
-    slope: (linear.DVec3, Extent, f64) -> linear.DVec3, feedback: bool, mut wakes: Vec<Wake>) fails { Halt } {
+    slope: (linear.DVec3, Extent, f64) -> (linear.DVec3, f64, f64), feedback: bool, mut wakes: Vec<Wake>) fails { Halt } {
     let duration = 1.0 / hz.to_f64()
     let surfaces: Vec<Wake> = []
     for body in mut bodies {
@@ -306,6 +366,7 @@ priv fn float_bodies(hz: Hertz, mut bodies: [Body], sample: (linear.DVec3, f64) 
         let area = 0.0f64
         let splash = 0.0f64
         let spread = 0.0f64
+        let (near, still, push) = (0.0f64, 0.0f64, 0.0f64)
         for step in 0..steps {
             let wet = pressure(body.shape, hull, state.place, state.turn, step.to_f64() * dt, sample, slope)
             let (added, rate) = entrained(body.shape, hull, wet)
@@ -315,9 +376,18 @@ priv fn float_bodies(hz: Hertz, mut bodies: [Body], sample: (linear.DVec3, f64) 
                 area = area.max(wet.area)
                 displaced += weight
                 spread += wet.spread * weight
+                near += wet.near * weight
                 transport = transport.add(state.speed.sub(wet.flow).scale(weight))
             }
-            impulse = impulse.add(state.advance(hull, mass, force, wet, dt, added, entry))
+            let before = state.speed.y
+            let course = course_of(body.shape, hull, wet, state.speed, mass + added, dt)
+            impulse = impulse.add(state.advance(hull, mass, force, wet, course, dt, added, entry, rate, feedback && (body.shape is .Ball(_))))
+            if feedback && wet.volume > 0.0 && body.shape is .Ball(_) {
+                let fall = wet.flow.y - 0.5 * (before + state.speed.y)
+                let gain = state.speed.y - before - 0.5 * rate * fall * fall.abs() * dt / (mass + added)
+                still += wet.share * wet.volume * WATER_DENSITY * GRAVITY * dt
+                push -= wet.share * (wet.close * (added + wet.area * hull.size.y / 6.0 * WATER_DENSITY) * gain - course.force.y * dt)
+            }
             splash += entry * dt * (wet.flow.y - state.speed.y).max(0.0)
         }
         if mass > 0.0 {
@@ -337,8 +407,14 @@ priv fn float_bodies(hz: Hertz, mut bodies: [Body], sample: (linear.DVec3, f64) 
             let span = extent_of(x, z)
             let drift = transport.div(displaced)
             let carried = surge(body.shape, x, z, drift, displaced, duration)
-            wakes.push(body_wake(position, span.widen(spread / displaced), impulse, carried, drift))
+            let action = body_wake(position, span.widen(spread / displaced), impulse, carried, drift)
             if splash != 0.0 { surfaces.push(surface_wake(position, span, area, splash)) }
+            if body.shape is .Ball(_) {
+                action.still = still
+                action.load = still + push
+                action.near = near / displaced - spread / displaced
+            }
+            wakes.push(move action)
         }
         body.force = Vec3.ZERO
     }

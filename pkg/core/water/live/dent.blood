@@ -1,0 +1,297 @@
+namespace aion.core.engine.water
+
+@derive(Copy, bind.Pack)
+struct Dent {
+    priv x: f64
+    priv z: f64
+    priv xx: f64
+    priv xz: f64
+    priv zz: f64
+    priv units: i64
+}
+
+priv fn Dent.key(d: Dent) -> [u64; 5] { [d.z.to_bits(), d.x.to_bits(), d.xx.to_bits(), d.xz.to_bits(), d.zz.to_bits()] }
+
+@derive(Copy)
+priv struct Change {
+    priv dent: Dent
+    priv held: bool
+}
+
+priv struct Bowl {
+    priv level: u64
+    priv index: u64
+    priv columns: (u64, u64)
+    priv rows: (u64, u64)
+    priv stride: u64
+    priv weight: Vec<f32>
+    priv middle: u64 = 0
+}
+
+priv fn Patch.bowl(p: Patch, d: Dent, left: f64, bottom: f64, level: u64, index: u64) -> Bowl {
+    let c = p.cells
+    let cell = p.ring.cell.to_f64()
+    let square = cell * cell
+    let (xx, xz, zz) = (d.xx / square + 19.0 / 12.0, d.xz / square, d.zz / square + 19.0 / 12.0)
+    let (x, y) = ((d.x - left) / cell + c.x.to_f64() - 0.5, (d.z - bottom) / cell + c.y.to_f64() - 0.5)
+    let (across, along) = (xx.sqrt(), zz.sqrt())
+    let (low, high) = (c.x.to_f64(), (c.x + c.width).to_f64())
+    let (under, over) = (c.y.to_f64(), (c.y + c.height).to_f64())
+    let columns = ((x - across).ceil().clamp(low, high).to_u64(), (x + across + 1.0).floor().clamp(low, high).to_u64())
+    let rows = ((y - along).ceil().clamp(under, over).to_u64(), (y + along + 1.0).floor().clamp(under, over).to_u64())
+    let (width, height) = (columns.1 - columns.0, rows.1 - rows.0)
+    let stride = (width + 3) / 4 * 4
+    let weight: Vec<f32> = Vec.filled(stride * height, 0.0)
+    if width == 0 || height == 0 { return Bowl { level, index, columns, rows, stride, weight } }
+    let scale = 1.0 / (xx * zz - xz * xz)
+    let (narrow, skew, wide_part) = ((zz * scale).to_f32(), (2.0 * xz * scale).to_f32(), (xx * scale).to_f32())
+    let (first, end) = ((columns.0.to_f64() - x).to_f32(), wide((columns.1.to_f64() - 0.5 - x).to_f32()))
+    let zero = wide(0.0)
+    let banked = false
+    for b in 0..height {
+        let k = p.ring.grid.row(rows.0 + b) + columns.0
+        let surface = p.ring.now.surface[k..k + stride]
+        let bed = p.ring.bed[k..k + stride]
+        let v = ((rows.0 + b).to_f64() - y).to_f32()
+        let (lean, top) = (wide(skew * v), wide(1.0 - wide_part * v * v))
+        let u = std.simd.f32x4.from_array([first, first + 1.0, first + 2.0, first + 3.0])
+        for i in 0..stride / 4 {
+            let h = top - u * (u * narrow - lean)
+            let wet = four(surface, i * 4) > four(bed, i * 4)
+            let inside = (h > zero) & (u < end)
+            banked = banked || (inside & !wet).any()
+            put(mut weight, b * stride + i * 4, std.simd.f32x4.select(inside & wet, h * h, zero))
+            u = u + wide(4.0)
+        }
+    }
+    let bowl = Bowl { level, index, columns, rows, stride, weight }
+    let start = (x.round().clamp(low, high - 1.0).to_u64(), y.round().clamp(under, over - 1.0).to_u64())
+    let k = p.ring.grid.row(start.1) + start.0
+    if banked || p.ring.now.surface[k] <= p.ring.bed[k] { p.confine(mut bowl, x, y) }
+    else {
+        let at = (start.1 - rows.0) * stride + start.0 - columns.0
+        bowl.weight[at] = bowl.weight[at].max(std.f32.EPSILON)
+    }
+    for h in p.holes { for b in std.num.max(rows.0, h.y)..std.num.max(std.num.min(rows.1, h.y + h.height), std.num.max(rows.0, h.y)) {
+        for a in std.num.max(columns.0, h.x)..std.num.max(std.num.min(columns.1, h.x + h.width), std.num.max(columns.0, h.x)) { bowl.weight[(b - rows.0) * stride + a - columns.0] = 0.0 }
+    } }
+    bowl
+}
+
+priv fn Patch.confine(p: Patch, mut bowl: Bowl, x: f64, y: f64) {
+    let (width, height) = (bowl.columns.1 - bowl.columns.0, bowl.rows.1 - bowl.rows.0)
+    let (start_x, start_y, least) = (width, height, std.f64.MAX)
+    for b in 0..height { for a in 0..width {
+        let k = p.ring.grid.row(bowl.rows.0 + b) + bowl.columns.0 + a
+        let (u, v) = ((bowl.columns.0 + a).to_f64() - x, (bowl.rows.0 + b).to_f64() - y)
+        let far = u * u + v * v
+        if far >= least || p.ring.now.surface[k] <= p.ring.bed[k] { continue }
+        start_x = a
+        start_y = b
+        least = far
+    } }
+    if start_x == width { return }
+    let start = start_y * bowl.stride + start_x
+    bowl.weight[start] = bowl.weight[start].max(std.f32.EPSILON)
+    let reached = Vec.filled(bowl.weight.len(), false)
+    reached[start] = true
+    let shore: Vec<u64> = [start]
+    let n = 0u64
+    while n < shore.len() {
+        let k = shore[n]
+        let (a, b) = (k % bowl.stride, k / bowl.stride)
+        n += 1
+        for (open, next) in [(a > 0, k.saturating_sub(1)), (a + 1 < width, k + 1), (b > 0, k.saturating_sub(bowl.stride)), (b + 1 < height, k + bowl.stride)] {
+            if !open || reached[next] || bowl.weight[next] == 0.0 { continue }
+            reached[next] = true
+            shore.push(next)
+        }
+    }
+    for k in 0..bowl.weight.len() { if !reached[k] { bowl.weight[k] = 0.0 } }
+}
+
+priv fn Patch.settle(mut p: Patch, k: u64, amount: i64) -> i64 {
+    let units = std.num.max(amount, 1 - (p.volume[k].to_i64() - p.ring.count(p.ring.bed[k])))
+    p.volume[k] += units.to_i32()
+    p.ring.now.surface[k] = p.ring.elevation(p.volume[k])
+    units
+}
+
+priv fn Patch.dent(mut p: Patch, b: Bowl, rate: f32) -> (i64, i64) {
+    let (placed, short) = (0i64, 0i64)
+    let (still, height, zero) = (wide(p.ring.still), wide(1.0 / p.ring.area), wide(0.0))
+    let peak = wide(p.peak)
+    for y in b.rows.0..b.rows.1 {
+        let first = p.ring.grid.row(y) + b.columns.0
+        let i = (y - b.rows.0) * b.stride
+        for lane in 0..b.stride / 4 {
+            let k = first + lane * 4
+            let weight = four(b.weight, i + lane * 4)
+            if !(weight > zero).any() { continue }
+            let amount = (weight * rate).to_i32()
+            let units = std.simd.i32x4.to_array(amount)
+            let (high, low) = (four(p.ring.now.surface, k), four(p.ring.bed, k))
+            let spare = (high - low) * 0.5 + amount.to_f32() * height > (high.abs() + low.abs()) * std.f32.EPSILON
+            if rate < 0.0 && ((weight > zero) & !spare).any() {
+                for n in 0..4 { if units[n] != 0 {
+                    let given = p.settle(k + n, units[n].to_i64())
+                    placed += given
+                    short += units[n].to_i64() - given
+                } }
+                continue
+            }
+            for n in units { placed += n.to_i64() }
+            let volume = std.simd.i32x4.load_slice(p.volume, k) + amount
+            std.simd.i32x4.store_slice(volume, mut p.volume, k)
+            peak = peak.max(volume.to_f32().abs())
+            put(mut p.ring.now.surface, k, std.simd.f32x4.select(weight > zero, still + volume.to_f32() * height, high))
+        }
+        p.ring.grid.wrap(mut p.ring.now.surface, p.ring.grid.row(y))
+    }
+    p.active = true
+    for n in std.simd.f32x4.to_array(peak) { p.peak = p.peak.max(n) }
+    (placed, short)
+}
+
+priv fn Patch.finish(mut p: Patch, b: Bowl, owed: i64) -> i64 {
+    let left = owed
+    for n in 0..b.weight.len() {
+        if left == 0 { return 0 }
+        let i = (b.middle + n) % b.weight.len()
+        if b.weight[i] == 0.0 { continue }
+        let row = p.ring.grid.row(b.rows.0 + i / b.stride)
+        left -= p.settle(row + b.columns.0 + i % b.stride, left)
+        p.ring.grid.wrap(mut p.ring.now.surface, row)
+    }
+    left
+}
+
+priv struct Pressing {
+    priv bowls: Vec<Bowl> = []
+    priv bearing: f64 = 0.0
+    priv most: f64 = 0.0
+    priv first: u64 = 0
+    priv peak: f64 = 0.0
+}
+
+priv fn Rings.pressing(s: Rings, d: Dent) -> Pressing {
+    let basin = s.basin(d.x, d.z)
+    let pressing = Pressing {}
+    let root = s.levels[0][0].ring.cell.to_f64()
+    for l in 0..s.levels.len() { for n in 0..s.levels[l].len() {
+        if basin is .Some(b) && s.root(l, n) != b { continue }
+        let (left, bottom) = s.corner(l, n, 0.0, 0.0)
+        let p: view Patch = s.levels[l][n]
+        let bowl = p.bowl(d, left, bottom, l, n)
+        let (weight, most) = (0.0f64, 0.0f32)
+        for i in 0..bowl.weight.len() {
+            weight += bowl.weight[i].to_f64()
+            if bowl.weight[i] > most { most = bowl.weight[i]; bowl.middle = i }
+        }
+        if weight == 0.0 { continue }
+        let part = p.ring.cell.to_f64() / root
+        pressing.bearing += weight * part * part
+        if most.to_f64() * part * part > pressing.most {
+            pressing.most = most.to_f64() * part * part
+            pressing.first = pressing.bowls.len()
+        }
+        pressing.peak = pressing.peak.max(p.peak.to_f64() / (part * part))
+        pressing.bowls.push(move bowl)
+    } }
+    pressing
+}
+
+priv fn Rings.press(mut s: Rings, d: Dent, sign: i64) -> i64 {
+    let pressing = s.pressing(d)
+    s.push(pressing, sign * d.units)
+}
+
+priv fn Rings.push(mut s: Rings, pressing: Pressing, units: i64) -> i64 {
+    if pressing.bearing == 0.0 { return 0 }
+    let root = s.levels[0][0].ring.cell.to_f64()
+    s.room(pressing.peak + (units.abs() / s.unit + 1).to_f64() * pressing.most / pressing.bearing)
+    let owed = units + s.remainder
+    let whole = (owed - ((owed % s.unit) + s.unit) % s.unit) / s.unit
+    let (left, short) = (whole, 0i64)
+    for b in pressing.bowls {
+        let part = s.levels[b.level][b.index].ring.cell.to_f64() / root
+        let (placed, missing) = s.levels[b.level][b.index].dent(b, (whole.to_f64() / pressing.bearing * part * part).to_f32())
+        left -= placed
+        short += missing
+    }
+    let rounding = left - short
+    for n in 0..pressing.bowls.len() {
+        let b: view Bowl = pressing.bowls[(pressing.first + n) % pressing.bowls.len()]
+        rounding = s.levels[b.level][b.index].finish(b, rounding)
+    }
+    left = short + rounding
+    s.remainder = owed - whole * s.unit
+    units - left * s.unit
+}
+
+priv fn Rings.trade(mut s: Rings, before: [Dent], loads: [Dent]) -> bool {
+    for d in loads { s.keep(d, s.press(d, 1)) }
+    let root: view Ring = s.levels[0][0].ring
+    let side = root.cell.to_f64() * std.num.max(root.grid.width, root.grid.height).to_f64()
+    for d in before {
+        let wider = if d.xx.max(d.zz) < side * side { Dent { xx: 4.0 * d.xx, xz: 4.0 * d.xz, zz: 4.0 * d.zz, ..d } } else { d }
+        s.keep(wider, d.units + s.press(d, -1))
+    }
+    !before.is_empty() || !loads.is_empty()
+}
+
+priv fn Rings.weigh(mut s: Rings, move changes: Vec<Change>) -> bool {
+    let pressed = false
+    changes.sort_by({ a, b => a.dent.key().cmp(b.dent.key()) })
+    for rising in [true, false] {
+        let i = 0u64
+        while i < changes.len() {
+            let d = changes[i].dent
+            let (held, wanted) = (0i64, 0i64)
+            while i < changes.len() && changes[i].dent.key() == d.key() {
+                if changes[i].held { held += changes[i].dent.units } else { wanted += changes[i].dent.units }
+                i += 1
+            }
+            if wanted > held != rising { continue }
+            let change = wanted - held
+            let pressing = if change == 0 { Pressing {} } else { s.pressing(d) }
+            let lifts = s.lifts(pressing, change)
+            s.keep(d, held + (if lifts { s.push(pressing, change) } else { 0 }))
+            pressed = pressed || lifts
+        }
+    }
+    pressed
+}
+
+priv fn Rings.lifts(s: Rings, pressing: Pressing, units: i64) -> bool {
+    pressing.most > 0.0 && units.abs().to_f64() / s.unit.to_f64() * pressing.most >= pressing.bearing
+}
+
+priv fn Rings.keep(mut s: Rings, d: Dent, units: i64) { if units != 0 { s.dents.push(Dent { units, ..d }) } }
+
+priv fn Rings.awake(s: Rings, d: Dent) -> bool { if s.basin(d.x, d.z) is .Some(b) { s.levels[0][b].active } else { s.active() } }
+
+fn Rings.sink(mut s: Rings, wakes: [aion.core.Wake], seconds: f64, x: f64, z: f64) {
+    let per_push = s.levels[0][0].ring.per_cube().to_f64() * s.unit.to_f64() / (aion.core.shaders.water.DENSITY.to_f64() * G.to_f64() * seconds)
+    let (before, loads): (Vec<Dent>, Vec<Dent>) = ([], [])
+    let changes: Vec<Change> = []
+    for dent in std.mem.take(mut s.dents) { if s.awake(dent) { before.push(dent) } else { changes.push(Change { dent, held: true }) } }
+    for w in wakes {
+        if w.still == 0.0 { continue }
+        let dent = Dent { x: w.x - x, z: w.z - z, xx: w.xx + w.near, xz: w.xz, zz: w.zz + w.near, units: (w.load * per_push).round().to_i64() }
+        let still = Dent { units: (w.still * per_push).round().to_i64(), ..dent }
+        if s.awake(dent) {
+            loads.push(dent)
+            if !s.launched { before.push(still) }
+        } else {
+            changes.push(Change { dent, held: false })
+            if !s.launched { changes.push(Change { dent: still, held: true }) }
+        }
+    }
+    s.launched = true
+    let traded = s.trade(before, loads)
+    if !s.weigh(move changes) && !traded { return }
+    s.stir()
+    s.refresh_edges = true
+    s.stage = 0
+}
