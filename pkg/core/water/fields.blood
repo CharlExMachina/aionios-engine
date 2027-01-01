@@ -64,10 +64,26 @@ priv fn span(points: [[f32; 2]]) -> ([f64; 2], [f32; 2]) {
     (centre, size)
 }
 
-fn Water.layout(w: Water) -> aion.core.engine.water.Rings {
-    let centre = [0.0f64; 2]
-    let extent = 0.0f32
-    match w.shape {
+priv fn resolution(extent: f32, depth: f32) -> (u64, u64, f32) {
+    let count = if extent > 256.0 { 3u64 } else if extent > 128.0 { 2u64 } else { 1u64 }
+    let side = if extent <= 64.0 { 128u64 } else { 256u64 }
+    let spacing = if count == 3 { 2.0f32 } else { count.to_f32() * 0.5 }
+    while spacing * side.to_f32() < extent { spacing *= 2.0 }
+    while spacing > 0.125 && spacing * side.to_f32() * 0.5 >= extent && spacing * 8.0 >= depth { spacing *= 0.5 }
+    (count, side, spacing)
+}
+
+fn Water.parts(w: Water) -> Vec<WaterShape> {
+    let .Outline(points) = w.shape else { return [] }
+    let (centre, size) = span(points)
+    let (count, side, spacing) = resolution(size[0].max(size[1]), 0.0)
+    basins(points, centre, spacing.to_f64(), side, count)
+}
+
+fn Water.layout(w: Water, part: Option<(WaterShape, f32)> = .None) -> aion.core.engine.water.Rings {
+    let (shape, depth) = part.clone() ?? (w.shape.clone(), w.options.depth)
+    let (centre, extent) = ([0.0f64; 2], 0.0f32)
+    match shape {
         .Horizon => extent = if w.span == 0 { 512.0 } else { (w.span.to_f32() + 2.0 * w.options.at[0].abs().max(w.options.at[2].abs())).max(512.0) }
         .Rect(size) => extent = size[0].max(size[1])
         .Outline(points) => {
@@ -77,22 +93,23 @@ fn Water.layout(w: Water) -> aion.core.engine.water.Rings {
         }
         .Path { .. } => {}
     }
-    let count = if extent > 256.0 { 3u64 } else if extent > 128.0 { 2u64 } else { 1u64 }
-    let side = if extent <= 64.0 { 128u64 } else { 256u64 }
-    let spacing = if count == 3 { 2.0f32 } else { count.to_f32() * 0.5 }
-    while spacing * side.to_f32() < extent { spacing *= 2.0 }
-    while spacing > 0.125 && spacing * side.to_f32() * 0.5 >= extent && spacing * 8.0 >= w.options.depth { spacing *= 0.5 }
-    let rings = aion.core.engine.water.Rings.new(side, side, count, w.options.depth, w.options.at[1], centre, spacing)
-    if w.shape is .Outline(points) {
-        let parts = basins(points, centre, spacing.to_f64(), side, count)
-        if !parts.is_empty() {
-            rings.separate(parts, count, w.options.depth)
-            return rings
-        }
-    }
-    for i in 1..count { rings.refine(i - 1, 0, side / 4, side / 4, side, side, w.options.depth) }
-    if w.shape is .Horizon { rings.incident(w.options.wind, w.options.depth) }
+    let (count, side, spacing) = resolution(extent, depth)
+    let rings = aion.core.engine.water.Rings.new(side, side, count, depth, w.options.at[1], centre, spacing)
+    if part.is_some() { return rings.fenced(shape, count, depth) }
+    for i in 1..count { rings.refine(i - 1, 0, side / 4, side / 4, side, side, depth) }
+    if shape is .Horizon { rings.incident(w.options.wind, depth) }
     rings
+}
+
+fn Water.lay(w: Water, beds: [Bed]) -> Vec<aion.core.engine.water.Rings> {
+    let pools: Vec<aion.core.engine.water.Rings> = []
+    for shape in w.parts() {
+        let depth = w.options.depth
+        for bed in beds { if w.lies_on(bed) { depth = depth.min((w.options.at[1] - bed.lowest(shape, w.options.at)).max(1.0 / 4096.0)) } }
+        pools.push(w.layout(.Some((shape.clone(), depth))))
+    }
+    if pools.is_empty() { pools.push(w.layout()) }
+    pools
 }
 
 fn Water.lies_on(w: Water, bed: Bed) -> bool { w.bed is .Some(own) && own == bed.identity() && w.span == bed.meters }
@@ -106,19 +123,21 @@ fn Water.prepare(mut w: Water, beds: [Bed], start: bool) fails { Halt } {
     if w.bound { return }
     let river = w.shape is .Path { .. }
     let initial = w.live.is_empty()
-    if initial && start && !river { w.live.push(w.layout()) }
+    if initial && start && !river { w.live = w.lay(beds) }
     for bed in beds {
-        if w.live.is_empty() || !w.lies_on(bed) { continue }
-        w.live[0].place(w.options.at, bed, w.shape, initial)
+        if !w.lies_on(bed) { continue }
+        for rings in mut w.live { rings.place(w.options.at, bed, w.shape, initial) }
         break
     }
     if river { w.bound = true; return }
     if w.live.is_empty() { return }
-    let rate = if w.shape is .Horizon { w.live[0].frequency() } else { w.live[0].enclose(w.shape, initial) }
-    if !w.bed.is_none() { w.live[0].find_ledges() }
-    if initial { w.live[0].start_at(rate) }
-    else if w.live[0].rate != rate { fail Halt { reason: "The saved water step does not match the bed" } }
-    else if !w.bed.is_none() || !(w.shape is .Horizon) { w.live[0].rebind() }
+    for rings in mut w.live {
+        let rate = if w.shape is .Horizon { rings.frequency() } else { rings.enclose(w.shape, initial) }
+        if !w.bed.is_none() { rings.find_ledges() }
+        if initial { rings.start_at(rate) }
+        else if rings.rate != rate { fail Halt { reason: "The saved water step does not match the bed" } }
+        else if !w.bed.is_none() || !(w.shape is .Horizon) { rings.rebind() }
+    }
     w.bound = true
 }
 
@@ -135,7 +154,5 @@ priv fn Water.turn(mut w: Water, hz: Hertz, mut bodies: [Body], beds: [Bed], adv
 }
 
 fn Water.propagate(mut w: Water, hz: Hertz, run: (mut [Vec<aion.core.engine.water.Patch>], aion.core.engine.water.Interval) -> ()) {
-    if w.live.is_empty() { return }
-    if !w.live[0].active() { return }
-    w.live[0].advance_at(hz, run)
+    for rings in mut w.live { rings.advance_at(hz, run) }
 }
