@@ -1,0 +1,173 @@
+namespace aion.core.engine.water
+
+struct Cut {
+    priv low: Vec<Tally> = []
+    priv high: Vec<Tally> = []
+}
+
+fn Cut.down(c: Cut, east: [f32], north: [f32], mut low_east: [f32], mut low_north: [f32]) { carry_over(c.low, east, north, mut low_east, mut low_north) }
+
+fn Cut.up(c: Cut, east: [f32], north: [f32], mut high_east: [f32], mut high_north: [f32]) { carry_over(c.high, east, north, mut high_east, mut high_north) }
+
+priv const CELLS: [f64; 8] = [0.2559522569, 0.1748496504, 0.0700465943, 0.0040884725, -0.0080293706, 0.0019094466, 0.0031943087, -0.0020113588]
+priv const FACES: [f64; 8] = [0.2654780961, 0.2219494381, 0.1223593942, 0.0316495531, -0.0077390481, -0.0059528632, 0.0026406058, 0.0023538719]
+
+priv fn Bank.behind(b: Bank, o: Bank) -> bool {
+    let (from, to) = (b.beyond(o.from), b.beyond([o.from[0] + o.along[0], o.from[1] + o.along[1]]))
+    from.max(to) > 1.0e-3 || dot(b.out, o.out) < 0.0 && from.min(to) > -1.0e-3
+}
+
+priv fn Bank.meets(b: Bank, from: [f64; 2], way: [f64; 2]) -> f64 {
+    let slope = dot(way, b.out)
+    if slope.abs() < CLOSE { return -1.0 }
+    let t = -b.beyond(from) / slope
+    let along = dot(minus([from[0] + t * way[0], from[1] + t * way[1]], b.from), b.along)
+    if along < -CLOSE || along > dot(b.along, b.along) + CLOSE { -1.0 } else { t }
+}
+
+priv fn Coast.exit(c: Coast, near: [u32], from: [f64; 2], to: [f64; 2]) -> (Vec<u32>, f64) {
+    let way = minus(to, from)
+    let (which, least): (Vec<u32>, f64) = ([], 1.0)
+    for i in near {
+        let b: view Bank = c.sides[i.to_u64()]
+        if dot(way, b.out) <= 0.0 || b.beyond(from) > CLOSE || b.beyond(to) <= 0.0 { continue }
+        let t = b.meets(from, way)
+        if t <= -CLOSE || t > least + CLOSE || t >= 1.0 { continue }
+        if t < least - CLOSE { which.clear() }
+        least = least.min(t)
+        which.push(i)
+    }
+    (which, least)
+}
+
+priv fn Coast.behind(c: Coast, at: [f64; 2]) -> Vec<u32> { [i for i in c.around(at) if c.sides[i.to_u64()].beyond(at) > CLOSE] }
+
+fn Coast.divides(c: Coast, from: [f64; 2], to: [f64; 2]) -> bool {
+    for near in [c.around(from), c.around(to)] {
+        let (which, left) = c.exit(near, from, to)
+        for past in which { if c.enters(c.around(from), past, left, from, to) || c.enters(c.around(to), past, left, from, to) { return true } }
+    }
+    false
+}
+
+priv fn Coast.enters(c: Coast, near: [u32], past: u32, left: f64, from: [f64; 2], to: [f64; 2]) -> bool {
+    let way = minus(to, from)
+    for i in near {
+        let b: view Bank = c.sides[i.to_u64()]
+        if dot(way, b.out) >= 0.0 || b.beyond(to) > CLOSE { continue }
+        if b.meets(from, way) > left - CLOSE && c.sides[past.to_u64()].behind(b) { return true }
+    }
+    false
+}
+
+struct Homes {
+    priv known: Map<u64, u64> = Map.new()
+    priv list: Vec<Vec<Image>> = []
+    priv amid: Vec<bool> = []
+}
+
+fn Homes.find(mut h: Homes, c: Coast, at: [f64; 2]) -> u64 {
+    let key = (2.0 * at[1] + 1048576.0).to_u64() << 32 | (2.0 * at[0] + 1048576.0).to_u64()
+    if h.known.lookup(key) is .Some(n) { return n }
+    let images = c.wet(at)
+    h.amid.push(c.amid(images))
+    h.list.push(images)
+    h.known.insert(key, h.list.len() - 1)
+    h.list.len() - 1
+}
+
+fn Coast.parted(c: Coast, own: [f64; 2], at: [f64; 2], mut homes: Homes) -> bool {
+    let n = homes.find(c, at)
+    if homes.list[n].is_empty() { c.divides(own, at) } else { homes.amid[n] || homes.list[n].any({ b => c.divides(own, b.at) }) }
+}
+
+fn Coast.amid(c: Coast, homes: [Image]) -> bool {
+    for n in 1..homes.len { if homes[..n].any({ b => c.divides(homes[n].at, b.at) }) { return true } }
+    false
+}
+
+priv fn Grid.spot(g: Grid, room: Grid, x: i64, y: i64) -> Option<u64> {
+    let (i, j) = ((x + 4 * room.width.to_i64()).to_u64() % room.width, (y + 4 * room.height.to_i64()).to_u64() % room.height)
+    if i >= room.width - g.before { i -= room.width - g.width } else if i >= g.width - g.before { return .None }
+    if j >= room.height - g.before { j -= room.height - g.height } else if j >= g.height - g.before { return .None }
+    .Some(j * g.width + i)
+}
+
+fn Coast.cut(c: Coast, g: Grid, next: Grid, level: u64) -> Cut {
+    let room = g.room(next)
+    let long = 2 * next.width + 16
+    let shore: Vec<Vec<Image>> = [[] for _ in 0..2 * long * (2 * next.height + 16)]
+    let rows: Vec<Vec<(u64, [f64; 4])>> = [[] for _ in 0..next.width * next.height]
+    let (some, homes) = (false, Homes {})
+    for k in 0..rows.len() {
+        let middle = c.unwrap([(k % next.width).to_f64() + 0.5, (k / next.width).to_f64() + 0.5], next)
+        let starts = c.settled(middle)
+        let amid = homes.amid[homes.find(c, middle)]
+        for at in starts {
+            let near = c.around(at)
+            let far = c.behind(at)
+            if !far.any({ i => near.any({ j => c.sides[i.to_u64()].behind(c.sides[j.to_u64()]) }) }) { continue }
+            let ends = c.wet(at)
+            for way in 0..(if level > 0 { 1u64 } else { 2 }) {
+                let ways: [[f64; 8]; 2] = if level > 0 { [CELLS, CELLS] } else if way == 0 { [FACES, CELLS] } else { [CELLS, FACES] }
+                for n in 0u64..256 {
+                    let (a, b) = ((n % 16).to_i64() - 7, (n / 16).to_i64() - 7)
+                    let off = [a.to_f64() - 0.5, b.to_f64() - 0.5]
+                    if level == 0 { off[way] += 0.5 }
+                    if off[0].max(off[1]) == 8.0 { continue }
+                    let .Some(j) = g.spot(room, 2 * (k % next.width).to_i64() + a, 2 * (k / next.width).to_i64() + b) else { continue }
+                    let spot = [middle[0] + off[0] * 0.5, middle[1] + off[1] * 0.5]
+                    let held = 2 * ((2 * (k / next.width) + n / 16) * long + 2 * (k % next.width) + n % 16) + way
+                    if shore[held].is_empty() {
+                        shore[held] = c.wet(spot)
+                        for o in mut shore[held] { o.at = minus(o.at, spot) }
+                        if shore[held].is_empty() { shore[held].push(Image { at: [0.0; 2], home: spot, turn: [1.0, 0.0, 0.0, 1.0], share: 1.0, bounces: 0 }) }
+                    }
+                    for o in shore[held] {
+                        let from = [spot[0] + o.at[0], spot[1] + o.at[1]]
+                        let (past, left) = c.exit(far, from, at)
+                        if past.is_empty() { continue }
+                        let own = [from[0] + 0.999 * left * (at[0] - from[0]), from[1] + 0.999 * left * (at[1] - from[1])]
+                        let ended = 0.0f64
+                        for b in ends { if amid || c.divides(own, b.at) { ended += b.share } }
+                        if ended == 0.0 { continue }
+                        some = true
+                        let many = if amid { [t for t in starts if !c.exit(c.behind(t), from, t).0.is_empty()].len() } else { starts.len() }
+                        let share = ways[0][off[0].abs().to_u64()] * ways[1][off[1].abs().to_u64()] * o.share * ended / (many * past.len()).to_f64()
+                        for m in past {
+                            let (moved, turn) = (c.moved(next, c.sides[m.to_u64()], own, at, mut homes), c.sides[m.to_u64()].turn())
+                            for e in way..(if level > 0 { 2u64 } else { way + 1 }) {
+                                rows[k].push((j, slot(e, if e == 0 { -share } else { 0.0 }, if e == 0 { 0.0 } else { -share })))
+                                for (n, part) in moved { rows[n].push((j, slot(e, share * part * turn[e], share * part * turn[2 + e]))) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !some { return Cut {} }
+    let (mix, ties): (Mix, Vec<Tie>) = (g.mix(), [])
+    for k in 0..rows.len() {
+        for (j, turn) in rows[k] { mix.add(j, 1.0, turn) }
+        mix.ties(k, mut ties)
+    }
+    let back = turned_back(ties, g)
+    for t in mut back { for v in mut t.turn { v *= 4.0 } }
+    Cut { low: tallied(ties, next, g), high: tallied(back, g, next) }
+}
+
+priv fn slot(way: u64, east: f64, north: f64) -> [f64; 4] { if way == 0 { [east, 0.0, north, 0.0] } else { [0.0, east, 0.0, north] } }
+
+priv fn Coast.moved(c: Coast, g: Grid, b: Bank, own: [f64; 2], at: [f64; 2], mut homes: Homes) -> Vec<(u64, f64)> {
+    let spot = b.mirror(at)
+    let ((x, u), (y, v)) = (split(spot[0] - 0.5), split(spot[1] - 0.5))
+    let sum = 0.0f64
+    let list: Vec<(u64, f64)> = []
+    for (i, j, part) in [(x, y, (1.0 - u) * (1.0 - v)), (x + 1.0, y, u * (1.0 - v)), (x, y + 1.0, (1.0 - u) * v), (x + 1.0, y + 1.0, u * v)] {
+        if part == 0.0 || c.parted(own, [i + 0.5, j + 0.5], mut homes) { continue }
+        sum += part
+        list.push((g.cell(i.to_i64(), j.to_i64()), part))
+    }
+    [(n, part / sum) for (n, part) in list]
+}

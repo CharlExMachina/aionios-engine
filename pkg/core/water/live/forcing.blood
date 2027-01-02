@@ -1,0 +1,112 @@
+namespace aion.core.engine.water
+
+fn Rings.incident(mut s: Rings, wind: [f32; 2], depth: f32) {
+    if wind == [0.0; 2] { return }
+    s.levels[0][0].ring.incident(wind, depth)
+    s.levels[0][0].active = !s.levels[0][0].ring.incoming.is_empty()
+    s.stir()
+}
+
+priv fn Ring.incident(mut r: Ring, wind: [f32; 2], depth: f32) {
+    let x = wind[0].to_f64()
+    let z = wind[1].to_f64()
+    let speed = (x * x + z * z).sqrt()
+    let (s, c) = (x / speed, z / speed)
+    let east = x.abs() > z.abs()
+    let forward = if (if east { x } else { z }) > 0.0 { 1.0 } else { -1.0 }
+    let cell = r.cell.to_f64()
+    let width = r.grid.width.to_f64() * cell
+    let turn = TAU / width
+    let modes: Vec<[f32; 4]> = []
+    let height = Wind.new(speed, 25000.0, depth.to_f64()).train(256, cell, mut modes)
+    for m in modes {
+        let kx = m[0].to_f64() * c + m[1].to_f64() * s
+        let kz = m[1].to_f64() * c - m[0].to_f64() * s
+        let along = if east { kx } else { kz }
+        let across = ((if east { kz } else { kx }) / turn).round() * turn
+        let discharge = height.to_f64() * m[3].to_f64() * along / (kx * kx + kz * kz)
+        let phase = m[2].to_f64() + along * forward * (cell - 0.5 * width) + across * 0.5 * (cell - width)
+        r.incoming.push([phase.to_f32(), m[3], (across * cell).to_f32(), (along * forward * cell).to_f32(), discharge.to_f32()])
+    }
+    r.incoming.sort_by({ a, b => a[2].cmp(b[2]) })
+    r.wind = wind
+}
+
+priv fn Ring.force(mut r: Ring, i: u64, j: u64, east: bool, aimed: f32, share: f32) {
+    let a = r.now.surface[i] - r.bed[i]
+    let b = r.now.surface[j] - r.bed[j]
+    if a <= 0.0 || b <= 0.0 { return }
+    let h = a.min(b)
+    let limit = 0.39 * h * (G * h).sqrt()
+    let before = if east { r.now.qx.view()[i] } else { r.now.qy.view()[i] }
+    let q = before + (aimed.clamp(-limit, limit) - before) * share
+    let v = q / (if q > 0.0 { a } else { b })
+    if east {
+        r.now.qx.set(i, q)
+        r.now.u[i] = v
+    } else {
+        r.now.qy.set(i, q)
+        r.now.v[i] = v
+    }
+}
+
+fn Rings.drive(mut s: Rings) {
+    let period = s.levels[0][0].period
+    if s.levels[0][0].ring.incoming.is_empty() || s.tick % period != 0 { return }
+    let time = (s.tick.to_f64() - 0.5 * period.to_f64()) / s.rate.to_f64()
+    s.levels[0][0].ring.drive(time)
+}
+
+@inline(always)
+priv fn add_wave(real: [f32], imag: [f32], sum: [f32; 2], mut out: [f32]) requires real.len == out.len && imag.len == out.len {
+    for lane in 0..out.len / 4 {
+        let v = four(out, lane * 4) + four(real, lane * 4) * sum[0] - four(imag, lane * 4) * sum[1]
+        put(mut out, lane * 4, v)
+    }
+}
+
+priv fn Ring.drive(mut r: Ring, time: f64) {
+    let east = r.wind[0].abs() > r.wind[1].abs()
+    let ahead = (if east { r.wind[0] } else { r.wind[1] }) > 0.0
+    let n = r.grid.width
+    let aimed = [0.0f32; 8192]
+    let line = [[0.0f32; 256]; 2]
+    let sums = [[0.0f32; 2]; 32]
+    for m in 0..r.incoming.len() {
+        let wave = r.incoming[m]
+        let (s, c) = aion.core.libm.sin_cos(wave[0].to_f64() - wave[1].to_f64() * time)
+        let (a, b) = (wave[4] * c.to_f32(), wave[4] * s.to_f32())
+        let (along_s, along_c) = aion.core.libm.sin_cosf(wave[3])
+        for j in 0..n / 8 {
+            sums[j][0] += a
+            sums[j][1] += b
+            let next = along_c * a - along_s * b
+            b = along_s * a + along_c * b
+            a = next
+        }
+        if m + 1 < r.incoming.len() && r.incoming[m + 1][2] == wave[2] { continue }
+        let (across_s, across_c) = aion.core.libm.sin_cosf(wave[2])
+        let (real, imag) = (1.0f32, 0.0f32)
+        for k in 0..n {
+            line[0][k] = real
+            line[1][k] = imag
+            let next = across_c * real - across_s * imag
+            imag = across_s * real + across_c * imag
+            real = next
+        }
+        for j in 0..n / 8 {
+            add_wave(line[0][..n], line[1][..n], sums[j], mut aimed[j * n..j * n + n])
+            sums[j] = [0.0; 2]
+        }
+    }
+    for j in 0..n / 8 {
+        let rise = aion.core.libm.sinf(std.f32.PI * (j.to_f32() + 0.5) * 8.0 / n.to_f32())
+        let share = 0.125 * rise * rise
+        let at = if ahead { j } else { n - 2 - j }
+        for k in 0..n {
+            let (i, next) = if east { (r.grid.row(k) + at, r.grid.row(k) + at + 1) } else { (r.grid.row(at) + k, r.grid.row(at + 1) + k) }
+            r.force(i, next, east, aimed[j * n + k], share)
+        }
+    }
+    for y in 0..n { r.now.wrap_motion(r.grid, r.grid.row(y)) }
+}

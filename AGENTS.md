@@ -1,8 +1,22 @@
 # Aionios Engine
 
-A game engine in [Blood](.agents/skills/blood/SKILL.md) that calls Vulkan and Wayland, Metal and AppKit, and WebGPU itself, and gives the same game on Linux, macOS and the web.
+[Blood](.agents/skills/blood/SKILL.md) on Vulkan/Wayland, Metal/AppKit and WebGPU. One game on Linux, macOS and the web.
 
-A change is ready when these pass and you started the real thing and looked at it:
+## Replace means remove
+
+**Never keep an API or format just for old callers or files.** Migrate every caller, sample, tool, reader and writer together. Delete replaced code, flags, tests and docs. No aliases, wrappers, duplicate types, name tables or extra readers.
+
+Keep compatibility only for a named, tested game need like player saves or a pinned engine. Get owner approval for public API breaks unless already granted.
+
+## Use Blood as designed
+
+Check the pinned guide and `blood show`. Prove a gap with a small example before building custom machinery. Prefer enum payloads, Option, Result, moves, standard collections, parsers and derives like std.Json and std.SoA.
+
+Share typed reports. Base build decisions on compiler symbols, assets and render graphs. Never guess from field names, comments or diagnostic text. Strip only proven unused features.
+
+## Checks
+
+Play and inspect the real thing. Pass all three.
 
 ```sh
 blood check
@@ -10,22 +24,13 @@ blood lint
 blood run aion.tools.check.tool.main -- . engine
 ```
 
-Run the checker with `-- --help` to list the rules. This file and the rules take precedence over the Blood guide.
+Use `-- --help` for rules. They and this file outrank the guide.
 
-[Packages](pkg/tools/check/layout.blood) separate permissions, foreign code or optional parts. Use a folder for everything else.
-
-No program sees these:
-
-- Fix a problem at its cause. Nothing hides a bug that sits elsewhere, handles a state that cannot occur or waits for a later use.
-- What a machine may lack is a `Feature` in `aion.core.present`. Without it the game still runs.
-- A game asks for a capability, and the engine chooses the path on each platform.
-- Name features for outcomes and keep each vendor in one native folder.
-- A backend's first tuning goes in `tuning.blood`. Ask once at start and keep both paths for the same picture.
-- What you replace goes in the same change, with every trace.
-- C code resizes or frees only a block that the same package took with the same C calls.
-- A clock measures and reports. It decides nothing, also where its reading arrives as an argument.
-- A test earns its place. It guards something that worked and that nobody may lose, most often because it broke once.
-- Keep only tests that fail on the break they guard and pass on good code.
-- A test plays the real thing from start to end, and you saw it fail on the break it guards. One long test beats many short ones.
-- A feature brings no test by habit. A character that learns to jump does not bring ten tests of jumping. A test that nobody would miss goes.
-- A list in `pkg/tools/check` that allows something grows only when the owner says so.
+- [Packages](pkg/tools/check/layout.blood) separate permissions, foreign code or optional parts. Otherwise use folders.
+- Fix causes. No masking bugs, impossible cases or speculative code.
+- Games request outcomes. The engine chooses paths. Use `aion.core.present.Feature` for optional capabilities. Games must run without them.
+- One native folder per vendor. Read backend `tuning.blood` once at startup. Both paths give the same picture.
+- Only the allocating package may resize or free C blocks. Match C calls.
+- Clocks only measure and report. Never decide from a reading, even indirectly.
+- Protect behavior. Prefer one end-to-end test. See each test fail on the break and pass on the fix.
+- Only the owner may approve growing a `pkg/tools/check` allowlist.

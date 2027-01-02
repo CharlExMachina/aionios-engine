@@ -1,0 +1,158 @@
+namespace aion.core
+
+@derive(Copy)
+pub struct Impact {
+    pub at: [f32; 2]
+    pub radius: f32
+    pub impulse: f32
+}
+
+pub fn Water.impacts(w: Water) -> Option<[Impact]> from { w } {
+    if w.live.is_empty() || w.live[0].impacts.is_empty() { return .None }
+    .Some(w.live[0].impacts[..])
+}
+
+@derive(Copy)
+pub struct WaterCell {
+    pub x: f64
+    pub z: f64
+    pub size: f32
+    pub area: f32
+    pub floor: f32
+    pub level: f32
+}
+
+pub fn Water.cells(w: Water, visit: (WaterCell) -> ()) {
+    for s in w.live { s.visit_cells(w.options.at, visit) }
+}
+
+pub fn Water.flights(w: Water) -> Vec<aion.core.water.Flight> {
+    let out: Vec<aion.core.water.Flight> = []
+    for s in w.live { s.flights(w.options.at, mut out) }
+    out
+}
+
+@derive(bind.Pack)
+struct Wake {
+    priv x: f64
+    priv y: f64 = 0.0
+    priv z: f64
+    priv pool: (f64, f64)
+    priv xx: f64
+    priv xz: f64
+    priv zz: f64
+    priv impulse: (f64, f64, f64)
+    priv area: f64
+    priv entry: f64
+    priv stress_xx: f64
+    priv stress_xz: f64
+    priv stress_zz: f64
+    priv still: f64 = 0.0
+    priv load: f64 = 0.0
+    priv push: f64 = 0.0
+    priv near: f64 = 0.0
+    priv pace: f64 = 0.0
+}
+
+priv fn surge(shape: BodyShape, x: linear.DVec3, z: linear.DVec3, drift: linear.DVec3, displaced: f64, duration: f64) -> f64 {
+    match shape {
+        .Ball(_) => 0.5 * displaced
+        .Capsule(_) => 0.27 * displaced
+        .Box(_) => {
+            let speed2 = drift.x * drift.x + drift.z * drift.z
+            if speed2 == 0.0 { return 0.0 }
+            let along = (x.scale(drift.x).add(z.scale(drift.z)).length_squared() / speed2).sqrt()
+            let across = (x.scale(drift.z).sub(z.scale(drift.x)).length_squared() / speed2).sqrt()
+            let draft = displaced / (WATER_DENSITY * duration * along * across)
+            plate_mass(across, draft) * duration
+        }
+    }
+}
+
+fn Wake.pushes(w: Wake) -> bool {
+    w.impulse.0 != 0.0 || w.impulse.2 != 0.0 || w.stress_xx != 0.0 || w.stress_zz != 0.0 || w.entry != 0.0
+}
+
+fn Wake.widened(w: Wake, by: f64) -> Wake { Wake { xx: by * w.xx, xz: by * w.xz, zz: by * w.zz, ..w } }
+
+fn Wake.axes(w: Wake, cell: f64) -> (f64, f64) {
+    let spread = 19.0 / 12.0 * cell * cell
+    (w.xx + spread, w.zz + spread)
+}
+
+fn Wake.combined_load(w: Wake, all: [Wake], cell: f64, connected: (Wake) -> bool) -> Wake {
+    let (xx, zz) = w.axes(cell)
+    let size = xx * zz - w.xz * w.xz
+    let sum = Wake { impulse: (0.0, 0.0, 0.0), stress_xx: 0.0, stress_xz: 0.0, stress_zz: 0.0, entry: 0.0, ..w }
+    for o in all {
+        let (x, z) = (o.x - w.x, o.z - w.z)
+        let near = 1.0 - (x * x * zz - 2.0 * x * z * w.xz + z * z * xx) / size
+        if near <= 0.0 || !o.pushes() || o.pool != w.pool && !connected(o) { continue }
+        let (a, b) = o.axes(cell)
+        let part = near * (size / (a * b - o.xz * o.xz)).sqrt().min(1.0)
+        sum.impulse = (sum.impulse.0 + part * o.impulse.0, 0.0, sum.impulse.2 + part * o.impulse.2)
+        sum.stress_xx += part * o.stress_xx
+        sum.stress_zz += part * o.stress_zz
+        sum.entry += part * o.entry
+    }
+    sum
+}
+
+fn Wake.reach(w: Wake, cell: f64) -> f32 {
+    let (xx, zz) = w.axes(cell)
+    (0.5 * ((xx * zz - w.xz * w.xz) / (xx + zz)).sqrt()).to_f32()
+}
+
+priv fn surface_wake(p: linear.DVec3, pool: linear.DVec3, span: Extent, area: f64, entry: f64, pace: f64) -> Wake {
+    Wake {
+        x: p.x, z: p.z, pool: (pool.x, pool.z), xx: span.xx, xz: span.xz, zz: span.zz
+        impulse: (0.0, 0.0, 0.0), area, entry, stress_xx: 0.0, stress_xz: 0.0, stress_zz: 0.0, pace
+    }
+}
+
+priv fn body_wake(p: linear.DVec3, pool: linear.DVec3, span: Extent, impulse: linear.DVec3, carried: f64, drift: linear.DVec3) -> Wake {
+    Wake {
+        x: p.x, y: p.y, z: p.z, pool: (pool.x, pool.z), xx: span.xx, xz: span.xz, zz: span.zz
+        impulse: (impulse.x, impulse.y, impulse.z), area: 0.0, entry: 0.0
+        stress_xx: carried * drift.x * drift.x, stress_xz: carried * drift.x * drift.z, stress_zz: carried * drift.z * drift.z
+        pace: drift.length()
+    }
+}
+
+fn Wake.order(mut wakes: Vec<Wake>) {
+    if wakes.len() < 2 { return }
+    wakes.sort_by({ a, b =>
+        a.area.to_bits().cmp(b.area.to_bits())
+            .then(a.z.to_bits().cmp(b.z.to_bits()))
+            .then(a.x.to_bits().cmp(b.x.to_bits()))
+            .then(a.y.to_bits().cmp(b.y.to_bits()))
+            .then(a.pool.0.to_bits().cmp(b.pool.0.to_bits()))
+            .then(a.pool.1.to_bits().cmp(b.pool.1.to_bits()))
+            .then(a.xx.to_bits().cmp(b.xx.to_bits()))
+            .then(a.xz.to_bits().cmp(b.xz.to_bits()))
+            .then(a.zz.to_bits().cmp(b.zz.to_bits()))
+            .then(a.impulse.0.to_bits().cmp(b.impulse.0.to_bits()))
+            .then(a.impulse.1.to_bits().cmp(b.impulse.1.to_bits()))
+            .then(a.impulse.2.to_bits().cmp(b.impulse.2.to_bits()))
+            .then(a.entry.to_bits().cmp(b.entry.to_bits()))
+            .then(a.stress_xx.to_bits().cmp(b.stress_xx.to_bits()))
+            .then(a.stress_xz.to_bits().cmp(b.stress_xz.to_bits()))
+            .then(a.stress_zz.to_bits().cmp(b.stress_zz.to_bits()))
+            .then(a.still.to_bits().cmp(b.still.to_bits()))
+            .then(a.load.to_bits().cmp(b.load.to_bits()))
+            .then(a.push.to_bits().cmp(b.push.to_bits()))
+            .then(a.near.to_bits().cmp(b.near.to_bits()))
+            .then(a.pace.to_bits().cmp(b.pace.to_bits()))
+    })
+}
+
+impl bind.Pack for Impact {
+    fn pack(i: Self, mut out: buf<u8>) { for v in [i.at[0], i.at[1], i.radius, i.impulse] { v.pack(mut out) } }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Impact fails { std.Malformed } {
+        Impact {
+            at: [bind.Pack.unpack(bytes, mut r)?, bind.Pack.unpack(bytes, mut r)?]
+            radius: bind.Pack.unpack(bytes, mut r)?
+            impulse: bind.Pack.unpack(bytes, mut r)?
+        }
+    }
+}

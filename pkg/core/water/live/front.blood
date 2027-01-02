@@ -1,0 +1,558 @@
+namespace aion.core.engine.water
+
+@inline(always)
+priv fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+priv const HERE: u64 = 2
+
+priv struct Shore {
+    priv line: [u64; 5]
+    priv deep: [f32; 4]
+    priv tangent: u64
+    priv along: u64
+    priv row: u64
+    priv size: u64
+    priv sign: f32
+    priv film: f32
+    priv dry: f32
+}
+
+@inline(always)
+priv fn past(k: u64, step: u64, size: u64) -> u64 { if k + step < size { k + step } else { k + step - size } }
+
+@inline(always)
+priv fn before(k: u64, step: u64, size: u64) -> u64 { if k >= step { k - step } else { k + size - step } }
+
+@inline(always)
+priv fn toward(k: u64, step: u64, size: u64, up: bool) -> u64 { if up { past(k, step, size) } else { before(k, step, size) } }
+
+@inline(always)
+priv fn Shore.beside(f: Shore, k: u64, right: bool) -> u64 { toward(k, f.tangent, f.size, right) }
+
+@inline(always)
+priv fn Shore.near(f: Shore, s: State, bed: [f32], side: Axis, k: u64, right: bool) -> f32 {
+    let next = f.beside(k, right)
+    water(s, bed, if side.joins(if right { k } else { next }) { next } else { k })
+}
+
+@inline(always)
+priv fn Shore.face(f: Shore, n: u64) -> u64 { if f.sign > 0.0 { f.line[n] } else { f.line[n + 1] } }
+
+@inline(always)
+priv fn water(s: State, bed: [f32], k: u64) -> f32 { larger(s.surface[k] - bed[k], 0.0) }
+
+@inline(always)
+priv fn Shore.prior(f: Shore, p: Step, s: State, bed: [f32], cover: [f32], k: u64) -> f32 {
+    let g = Grid { width: f.row - 8, height: f.size / f.row }
+    let ratio = if p.outer != p.prior && s.swift is .Some(r) && !r.around(g, (k % f.row + g.width - 4) % g.width, k / f.row) { p.outer } else { p.prior }
+    let gain = ((s.qx.view()[k - 1] - s.qx.view()[k]) + (s.qy.view()[before(k, f.row, f.size)] - s.qy.view()[k])) * ratio
+    larger(s.surface[k] - bed[k] - (if cover.is_empty() { gain } else { gain / cover[k] }), 0.0)
+}
+
+@inline(always)
+priv fn Shore.above(f: Shore, p: Step, s: State, bed: [f32], cover: [f32], n: u64, sill: f32) -> f32 {
+    let k = f.line[n]
+    larger(f.prior(p, s, bed, cover, k) - larger(sill - bed[k], 0.0), 0.0)
+}
+
+@inline(always)
+priv fn Shore.brink(f: Shore, p: Step, s: State, bed: [f32], cover: [f32], sill: f32) -> f32 {
+    edge(f.above(p, s, bed, cover, HERE - 2, sill), f.above(p, s, bed, cover, HERE - 1, sill), f.above(p, s, bed, cover, HERE, sill), f.dry)
+}
+
+@inline(always)
+priv fn inverse_root(h: f32) -> f32 {
+    let y = seed(h)
+    for _ in 0..2 { y = y * (4.0 - h * y * y * y) * (1.0 / 3.0) }
+    y
+}
+
+@inline(always)
+priv fn cube_root(h: f32) -> f32 {
+    let y = inverse_root(h)
+    h * y * y
+}
+
+@inline(always)
+priv fn drag_factor(h: f32) -> f32 {
+    let y = inverse_root(h)
+    y *= y
+    y * y
+}
+
+priv fn edge(a: f32, h: f32, r: f32, dry: f32) -> f32 {
+    if r > dry {
+        let loss = if (a - h) * (h - r) > 0.0 { (a - h) * (h - r) / (a - r) } else { 0.0 }
+        return larger(h - loss, 0.0)
+    }
+    if a <= h * (37.0 / 27.0) { return h * (4.0 / 9.0) }
+    let root = cube_root(h)
+    let scale = cube_root(a + h) - root
+    let z = larger(root - scale, 0.0)
+    3.0 * scale * z * z
+}
+
+priv fn beyond(z: f32, slope: f32) -> f32 {
+    if slope <= 0.01 { return if z > 0.0 { z * z * z } else { 0.0 } }
+    if z >= 0.5 * slope { return z * (z * z + 0.25 * slope * slope) }
+    let p = larger(z + 0.5 * slope, 0.0)
+    p * p * p * p / (4.0 * slope)
+}
+
+priv fn section(z: f32, slope: f32) -> f32 {
+    if slope <= 0.01 { return 3.0 * larger(z, 0.0) * larger(z, 0.0) }
+    if z >= 0.5 * slope { return 3.0 * z * z + 0.25 * slope * slope }
+    let p = larger(z + 0.5 * slope, 0.0)
+    p * p * p / slope
+}
+
+priv fn reach(volume: f32, slope: f32) -> f32 {
+    let a = 0.25 * slope * slope
+    if volume < slope * a { return (4.0 * slope * volume).sqrt().sqrt() - 0.5 * slope }
+    let z = cube_root(volume)
+    for _ in 0..2 { z = (2.0 * z * z * z + volume) / (3.0 * z * z + a) }
+    z
+}
+
+priv fn fit(last: f32, pair: f32, slope: f32) -> (f32, f32) {
+    let root = cube_root(last)
+    let scale = cube_root(pair) - root
+    if scale <= 0.0 { return (last, 0.0) }
+    if slope <= 0.01 { return (scale * scale * scale, root / scale - 1.0) }
+    for _ in 0..2 {
+        let inverse = 1.0 / (scale * scale * scale)
+        scale *= reach(pair * inverse, slope) - reach(last * inverse, slope)
+    }
+    let volume = scale * scale * scale
+    (volume, reach(last / volume, slope) - 1.0)
+}
+
+@inline(always)
+priv fn Shore.cross(f: Shore, across: [f32]) -> f32 {
+    let (left, right) = (across[f.beside(f.line[HERE], false)], across[f.line[HERE]])
+    if left.abs() == right.abs() { (left + right) * 0.5 } else if left.abs() > right.abs() { left } else { right }
+}
+
+@inline(always)
+priv fn Shore.direction(f: Shore, s: State, bed: [f32], side: Axis, across: [f32], fast: f32, dry: f32) -> (f32, f32, f32, f32) {
+    let i = f.line[HERE]
+    let behind = f.line[HERE - 1]
+    let cross = f.cross(across)
+    let l = f.near(s, bed, side, i, false)
+    let r = f.near(s, bed, side, i, true)
+    let h = f.deep[HERE].sqrt()
+    let b = f.deep[HERE - 1].sqrt()
+    let m = larger(l, r).sqrt()
+    let a = if l == r { (f.near(s, bed, side, behind, true).sqrt() + f.near(s, bed, side, behind, false).sqrt()) * 0.5 } else { f.near(s, bed, side, behind, r > l).sqrt() }
+    let x = (b - h) + (a - m)
+    let y = (m - h) + (a - b)
+    if l == r { y = 0.0 } else if r > l { y = -y }
+    let planar = if larger(l, r) <= dry { 0.0 } else { smaller(larger(x, 0.0) / (2.0 * h), 1.0) }
+    if planar < 1.0 {
+        let ahead = f.line[HERE + 1]
+        let sw = f.near(s, bed, side, behind, false).sqrt()
+        let nw = f.near(s, bed, side, behind, true).sqrt()
+        let se = f.near(s, bed, side, ahead, false).sqrt()
+        let ne = f.near(s, bed, side, ahead, true).sqrt()
+        let rest = (1.0 - planar) * 0.25
+        x = x * planar + ((sw + nw + 2.0 * b) - (se + ne + 2.0 * f.deep[HERE + 1].sqrt())) * rest
+        y = y * planar + ((sw + se + 2.0 * l.sqrt()) - (nw + ne + 2.0 * r.sqrt())) * rest
+    }
+    x = larger(x, 0.0)
+    let square = x * x + y * y
+    if square == 0.0 { return (1.0, 0.0, 1.0, cross) }
+    let slope = if x > 0.0 { smaller(y.abs() / x, 2.0) } else { 2.0f32 }
+    let speed = larger(fast, 0.001)
+    let drift = if y > 0.0 { cross } else { -cross }
+    let share = larger(speed / (speed + larger(drift, 0.0) * slope), 0.05)
+    ((x * x / square).sqrt(), slope, share, cross)
+}
+
+@inline(always)
+priv fn Shore.invariant(f: Shore, p: Step, s: State, bed: [f32], cover: [f32], speed: [f32], normal: f32, fast: f32, cross: f32, center: f32) -> f32 {
+    if cross == 0.0 || fast <= 0.0 { return center }
+    let up = cross <= 0.0
+    let t = cross.abs() / larger(fast, 1.0e-6)
+    let last = f.prior(p, s, bed, cover, f.beside(f.line[HERE - 1], up))
+    let here = f.prior(p, s, bed, cover, f.beside(f.line[HERE], up))
+    let u = f.sign * speed[f.beside(f.face(HERE - 1), up)]
+    let a = if u > 0.0 && last > f.dry {
+        u + 2.0 * (normal * (G * edge(f.prior(p, s, bed, cover, f.beside(f.line[HERE - 2], up)), last, here, f.dry)).sqrt())
+    } else { 0.0 }
+    if t <= 1.0 { return if a > 0.0 { center + t * (a - center) } else { center } }
+    let v = f.sign * speed[f.beside(f.face(HERE), up)]
+    if v > 0.0 && here > f.dry {
+        let b = v + 2.0 * (normal * (G * edge(last, here, f.prior(p, s, bed, cover, f.beside(f.line[HERE + 1], up)), f.dry)).sqrt())
+        return if a > 0.0 { (1.0 / t) * a + (1.0 - 1.0 / t) * b } else { b }
+    }
+    if a > 0.0 { a } else { center }
+}
+
+@inline(always)
+priv fn Shore.ebb(f: Shore, speed: [f32], normal: f32, behind: f32, up: f32, edge: f32) -> f32 {
+    if up >= 0.0 { edge } else { smaller(edge, f.sign * speed[f.face(HERE - 2)] + 2.0 * normal * (G * 0.5 * (f.deep[HERE - 2] + behind)).sqrt()) }
+}
+
+@inline(always)
+priv fn Shore.arrival(f: Shore, speed: [f32], cross: f32, center: f32) -> f32 {
+    let up = cross <= 0.0
+    let (behind, beside) = (f.sign * speed[f.beside(f.face(HERE - 1), up)], f.sign * speed[f.beside(f.face(HERE), up)])
+    let fast = larger(center, larger(behind, beside))
+    if fast <= 0.0 { return center }
+    let t = cross.abs() / fast
+    larger(center, if t <= 1.0 { center + t * (behind - center) } else { behind / t + (1.0 - 1.0 / t) * beside })
+}
+
+priv fn Shore.transport(f: Shore, p: Step, speed: [f32], flow: [f32], across: [f32], lateral: [f32], u: f32, up: f32, depth: f32, open: f32) -> f32 {
+    let (last, here, next) = (f.face(HERE - 1), f.face(HERE), f.face(HERE + 1))
+    let (below, above) = (f.beside(here, false), f.beside(here, true))
+    let (low, high) = (past(below, f.along, f.size), past(here, f.along, f.size))
+    let ahead = f.sign * speed[next]
+    let fanning = up > 0.0 && up < u && u < ahead
+    let wet = larger(depth, p.dry)
+    let half = 0.5 * f.sign
+    let inward = std.simd.f32x4.from_array([half, -half, 0.5, -0.5])
+    let flows = inward * (std.simd.f32x4.from_array([flow[last], flow[next], lateral[below], lateral[high]]) + std.simd.f32x4.from_array([flow[here], flow[here], lateral[low], lateral[here]])) / wide(open)
+    let speeds = inward * (std.simd.f32x4.from_array([speed[last], speed[next], across[below], across[high]]) + std.simd.f32x4.from_array([speed[here], speed[here], across[low], across[here]]))
+    let around = std.simd.f32x4.from_array([up, ahead, f.sign * speed[below], f.sign * speed[above]])
+    let none = wide(0.0)
+    let incoming = flows.max(none)
+    let parts = std.simd.f32x4.to_array(incoming)
+    let entering = (parts[0] + parts[1]) + (parts[2] + parts[3])
+    let whole = larger(wet, p.ratio * entering)
+    let rate = incoming / wide(whole)
+    if fanning { rate = std.simd.f32x4.select(std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0]) > none, rate, none) }
+    rate = std.simd.f32x4.select((around >= none) & (around < wide(u)), rate.min(speeds.max(none)), rate)
+    let cross = ((across[below] + across[low]) + (across[high] + across[here])) * 0.25
+    let (ends, starts) = (std.simd.f32x4.from_array([up, ahead, across[below], across[high]]), std.simd.f32x4.from_array([u, u, across[low], across[here]]))
+    let pace = steeper(ends, starts) + std.simd.f32x4.from_array([cross, cross, u, u]).abs()
+    let held = (flows + flows.abs() * pace * p.ratio) * (0.5 / wet)
+    let push = std.simd.f32x4.to_array((rate - held) * (around - wide(u)))
+    let fan = 0.0f32
+    if fanning {
+        let (rise, next_rise) = (0.5 * (u * u - up * up), 0.5 * (ahead * ahead - u * u))
+        fan = smaller(larger(0.5 * (rise + next_rise), rise - next_rise), 2.0 * rise)
+    }
+    (push[0] + push[1] - fan) + (push[2] + push[3])
+}
+
+priv fn wedge(tip: f32, behind: f32) -> f32 {
+    let r = tip / larger(behind, 1.0e-12)
+    smaller(r + (r * r + r).sqrt(), 1.0)
+}
+
+priv fn Shore.fan(f: Shore, speed: [f32], tip: u64) -> f32 {
+    let gain = f.sign * (speed[f.face(tip - 1)] - speed[f.face(tip - 2)])
+    let h = f.deep[tip - 1]
+    let behind = (0.5 * G * (f.deep[tip - 2] + h)).sqrt()
+    let ahead = (0.5 * G * (h + f.deep[tip])).sqrt()
+    if behind <= ahead || gain >= behind - ahead { return 1.0 }
+    larger(gain / (behind - ahead), 0.0)
+}
+
+priv const MANNING_WEDGE: f32 = 1.0151702
+
+@inline(always)
+priv fn front_power(x: f32, exponent: f32) -> f32 {
+    let bits = x.to_bits()
+    let shift = (bits + 0x004afb0c) >> 23
+    let m = std.f32.from_bits(bits + (127 << 23) - (shift << 23))
+    let s = (m - 1.0) / (m + 1.0)
+    let z = s * s
+    let y = ((shift.to_f32() - 127.0) + 2.8853901 * s * (1.0 + z * (1.0 / 3.0 + z * (1.0 / 5.0 + z / 7.0)))) * exponent
+    let e = y.round()
+    let r = (y - e) * 0.69314718
+    let a = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))))
+    std.f32.from_bits((127.0 + e).to_u32() << 23) * a
+}
+
+priv fn thin_edge(h: f32, film: f32, full: f32, travel: f32) -> f32 {
+    let scale = larger(h, full)
+    let past = (if h >= full { 1.0f32 } else { front_power(h / full, 0.7) }) + front_power(film / scale, 0.7) + travel - 1.0
+    if past > 0.0 { scale * front_power(past, 10.0 / 7.0) } else { 0.0 }
+}
+
+priv fn Step.tail(p: Step, u: f32) -> f32 { front_power(MANNING_WEDGE * p.drag * u * u, 3.0 / 7.0) }
+
+priv const BLUNT: f32 = 1.6918
+
+priv const FLOODED: f32 = 0.1384
+
+@derive(Copy)
+priv struct Tip {
+    priv near: u64
+    priv film: f32
+    priv share: f32
+}
+
+@inline(always)
+priv fn Step.shore(p: Step, s: State, bed: [f32], own: Axis, speed: [f32], start: u64, along: u64, size: u64, up: bool) -> Option<Tip> {
+    let (k, last) = (start, 0u64)
+    let (deep, head, leaving) = ([0.0f32; 6], [0.0f32; 6], [0.0f32; 6])
+    let pace = speed[if up { before(k, along, size) } else { k }]
+    for n in 1u64..6 {
+        let next = toward(k, along, size, up)
+        let face = if up { k } else { next }
+        if own.slope.view()[face] == SHUT && bed[k] > s.surface[next] { break }
+        head[n] = larger(smaller(s.surface[k] - larger(bed[k], bed[next]) + pace * pace / (2.0 * G), water(s, bed, k)), p.dry)
+        k = next
+        pace = speed[face]
+        leaving[n - 1] = pace
+        deep[n] = water(s, bed, k)
+        last = n
+    }
+    for near in 1..std.num.min(last, 4) + 1 {
+        let (film, most) = (deep[near], deep[near])
+        for n in near + 1..last + 1 {
+            film = smaller(film, deep[n])
+            most = larger(most, deep[n])
+        }
+        if deep[near] > p.dry + 2.0 * film { continue }
+        let flood = head[1]
+        for n in 2..near + 1 { flood = larger(flood, head[n]) }
+        let part = larger(deep[near], smaller(most, film * film / p.dry)) / (FLOODED * flood)
+        let ground = larger(film, p.dry)
+        let slowest = leaving[near].abs()
+        for n in near + 1..last { slowest = smaller(slowest, leaving[n].abs()) }
+        let running = smaller(larger(slowest * slowest / (G * ground) - 1.0, 0.0), 1.0)
+        let still = 1.0 - running * (1.0 - p.dry / ground)
+        if part < 1.0 && still > 0.0 { return .Some(Tip { near, film, share: still * (1.0 - part * part) }) }
+    }
+    .None
+}
+
+@inline(never)
+priv fn Shore.release(f: Shore, p: Step, s: State, bed: [f32], cover: [f32], side: Axis, open: f32, speed: [f32], flow: [f32], across: [f32], lateral: [f32],
+    current: f32, flux: f32, near: u64) -> (f32, f32) {
+    let (h, r, b) = (f.deep[HERE], f.deep[HERE + 1], f.deep[HERE - 1])
+    let (i, j) = (f.line[HERE], f.line[HERE + 1])
+    let sill = larger(bed[i], bed[j])
+    let up = f.sign * speed[f.face(HERE - 1)]
+    let u = f.sign * speed[f.face(HERE)]
+    let fall = -p.ratio * G * (bed[j] - bed[i])
+    let head = s.surface[i] - sill
+    if near == 1 && head <= p.dry && !(up > 0.0 && head + up * up / (2.0 * G) > 0.0) { return (0.0, 0.0) }
+    let from = f.line[HERE - 1]
+    let rise = bed[i] - bed[from]
+    let cell = p.seconds / p.ratio
+    if rise >= cell && !sloped(rise, bed[from] - bed[f.line[HERE - 2]], bed[j] - bed[i], cell) { b = larger(s.surface[from] - bed[i], 0.0) } else { rise = 0.0 }
+    let here = f.prior(p, s, bed, cover, i)
+    if near == 1 && here <= f.dry { up = f.arrival(speed, f.cross(across), up) }
+    let fast = larger(up, u)
+    let (normal, slope, share, cross) = f.direction(s, bed, side, across, fast, f.dry)
+
+    let a = 0.0f32
+    let volume = 0.0f32
+    if near == 1 {
+        if up == 0.0 && u == 0.0 && slope <= 0.01 {
+            let last = s.surface[from]
+            let top = larger(smaller(last, 2.0 * last - s.surface[f.line[HERE - 2]]) - sill, head)
+            let wave = 2.0 * normal * (G * top).sqrt()
+            let z = larger(1.0 - (1.0 - head / top) / (wave * p.ratio), 0.0)
+            let q = smaller((4.0 / 27.0) * top * wave * z * z * z, h / p.ratio)
+            return (f.sign * wave * (1.0 - z * (2.0 / 3.0)) * (head / h), f.sign * q)
+        }
+        let swift = fast > 0.0 && fast * fast > G * h
+        let depth = if swift { h } else { smaller(h, larger(head, 0.0)) }
+        if depth <= 0.0 { return (0.0, 0.0) }
+        let limit = if swift && here > f.dry && u > 0.0 && u >= up {
+            larger(u + fall, 0.0)
+        } else if swift && here <= f.dry && up > 0.0 && up * up > G * b {
+            larger(up + fall, 0.0)
+        } else {
+            let top = if swift { edge(f.prior(p, s, bed, cover, f.line[HERE - 2]), larger(f.prior(p, s, bed, cover, from) - rise, 0.0), here, f.dry) } else { f.brink(p, s, bed, cover, sill) }
+            let wave = 2.0 * normal * (G * top).sqrt()
+            larger(if swift { smaller(f.invariant(p, s, bed, cover, speed, normal, fast, cross, up + wave), 3.0 * up) + fall } else { f.ebb(speed, normal, b, up, up + wave) }, 0.0)
+        }
+        let (scale, start) = fit(depth, depth + b, slope)
+        let critical = limit * (1.0 / 3.0)
+        if swift && up > 0.0 && limit > up && start <= 0.0 && slope <= 0.01 {
+            let top = (limit - up) * (limit - up) / (4.0 * G)
+            let wet = 3.0 * depth / top
+            if wet < start + 1.0 {
+                start = wet - 1.0
+                scale = top / (3.0 * wet * wet)
+            }
+        }
+        let past = start
+        if start > 0.0 && slope <= 0.01 {
+            start = 0.0
+            scale = depth
+        }
+        a = if swift { larger(limit - 2.0 * normal * (G * scale * section(start, slope)).sqrt(), critical) } else { critical }
+        let advance = smaller(a * p.ratio, 1.0)
+        let inverse = 1.0 / (1.0 + (27.0 * G * scale).sqrt() * p.ratio * normal / share)
+        let ahead = larger(r - 2.0 * f.film, 0.0)
+        if ahead > 0.0 { start = larger(start, reach(ahead / (share * scale), slope)) }
+        let fill = start + smaller((limit - 0.5 * fall) * p.ratio / share, 1.0)
+        if past > start { fill = larger(fill, smaller(past, reach(p.dry / scale, slope))) }
+        volume = if a == critical { advance * smaller(h, a * a / G) } else { smaller(larger(share * scale * inverse * inverse * beyond(fill, slope) - ahead, 0.0), advance * h) }
+        let fan = f.fan(speed, HERE)
+        if fan < 1.0 && up > 0.0 && (u <= up || slope <= 0.01) {
+            let z = wedge(h, b)
+            let travel = smaller(up * p.ratio, 1.0)
+            let past = larger(z + smaller(travel / share, 1.0) - 1.0, 0.0)
+            a = fan * a + (1.0 - fan) * up
+            volume = fan * volume + (1.0 - fan) * smaller(share * h * past * past / (z * z), travel * h)
+        }
+        if p.drag > 0.0 && a > 0.0 {
+            let full = p.tail(a)
+            let travel = smaller(a * p.ratio, 1.0)
+            let cap = smaller(share * thin_edge(h, 0.0, full, smaller(travel / share, 1.0)), travel * h)
+            let loss = 2.0 * normal * (G * full).sqrt()
+            let vmax = larger(limit - loss, smaller(a, up))
+            a = smaller(a, vmax)
+            let weight = smaller(loss / larger(limit - up, 1.0e-12), 1.0)
+            volume += weight * (cap - volume)
+        }
+        if swift && up > 0.0 {
+            let even = (BLUNT - larger(larger(f.deep[0], b), h) / h) / (BLUNT - 1.0)
+            let upright = larger(even, 0.0) * larger(1.0 - (bed[j] - bed[i]).abs() / h, 0.0) * larger(1.0 - slope, 0.0)
+            let critical = (up + 2.0 * normal * (G * h).sqrt()) * (1.0 / 3.0)
+            let whole = if up * up > G * h { up * h } else { critical * critical * critical / G }
+            volume += upright * (smaller(whole * p.ratio, h) - volume)
+        }
+        a *= depth / h
+    } else {
+        let last = larger(f.prior(p, s, bed, cover, from) - rise, 0.0)
+        let depth = 0.5 * (h + r)
+        let loss = if p.drag > 0.0 { p.friction * u.abs() * drag_factor(depth) } else { 0.0 }
+        if u > up && head > r && (up < 0.0 || up * up < G * h * normal * normal) {
+            let wave = normal * (G * f.brink(p, s, bed, cover, sill)).sqrt()
+            let critical = (f.ebb(speed, normal, b, up, up + 2.0 * wave) + larger(fall, 0.0)) * (1.0 / 3.0)
+            if critical <= 0.0 { return (0.0, 0.0) }
+            let ahead = f.sign * speed[f.face(HERE + 1)]
+            let down = if near == 2 && s.surface[j] > bed[f.line[HERE + 2]] { larger(ahead, u) } else { ahead }
+            let wet = critical * critical / (normal * normal * G)
+            let rise = (wet-r) * normal * (0.5 * G * (wet + r)).sqrt()
+            if wet >= r && (critical-down) * (wet*r).sqrt() <= rise {
+                let exit = f.sign * critical / (1.0 + loss)
+                return (exit * (head / h), exit * smaller(critical * critical / (G * normal * normal), head))
+            }
+        }
+        let push = f.transport(p, speed, flow, across, lateral, u, up, depth, open)
+        a = f.sign * current + p.ratio * push / (1.0 + loss)
+        if a == 0.0 && sill >= larger(s.surface[i], s.surface[j]) - p.dry { return (current, flux) }
+        let old = normal * (G * edge(last, here, f.prior(p, s, bed, cover, j), f.dry)).sqrt()
+        if u > old {
+            let wave = 2.0 * normal * (G * edge(f.prior(p, s, bed, cover, f.line[HERE - 2]), last, here, f.dry)).sqrt()
+            let limit = f.invariant(p, s, bed, cover, speed, normal, fast, cross, up + wave)
+            let bound = larger(u + 2.0 * old, if up * up > G * h { smaller(limit, 3.0 * up) } else { limit }) + fall - 2.0 * normal * (G * edge(b, h, r, f.dry)).sqrt()
+            a = smaller(a, bound / (1.0 + loss))
+        }
+        if a <= 0.0 { return (current, flux) }
+        let advance = smaller(a * p.ratio, 1.0)
+        let travel = smaller(advance / share, 1.0)
+        if near == 2 {
+            let (scale, start) = fit(h + r, h + r + b, slope)
+            let inverse = 1.0 / (1.0 + (27.0 * G * scale).sqrt() * p.ratio * normal / share)
+            let down = f.sign * speed[f.face(HERE + 1)]
+            let limit = if u >= up && u > 0.0 { larger(down, u) + fall } else { a + 2.0 * normal * (G * scale * section(start,slope)).sqrt() }
+            let fill = start + smaller((limit - 0.5 * fall) * p.ratio / share, 1.0)
+            volume = smaller(share * larger(scale * inverse * inverse * beyond(fill, slope) - r, 0.0), advance * h)
+            let fan = f.fan(speed, HERE + 1)
+            if fan < 1.0 {
+                let grown = 1.0 + travel / wedge(r, h)
+                volume = fan * volume + (1.0 - fan) * smaller(share * r * (grown * grown - 1.0), advance * h)
+            }
+            if p.drag > 0.0 {
+                let tip = larger(down, u)
+                let full = p.tail(tip)
+                let cap = smaller(larger(share * thin_edge(h, r / share, full, travel) - r, 0.0), advance * h)
+                let loss = 2.0 * normal * (G * full).sqrt()
+                volume += smaller(loss / larger(tip + loss + fall - up, 1.0e-12), 1.0) * (cap - volume)
+            }
+        } else {
+            let l = b - h
+            let d = h - r
+            volume = advance * (h - (if l > 0.0 && d > 0.0 { (1.0 - travel) * l * d / (l + d) } else { 0.0 }))
+        }
+    }
+    (f.sign * a, f.sign * volume / p.ratio)
+}
+
+@inline(always)
+priv fn Grid.roomy(g: Grid, k: u64, up: bool) -> u64 {
+    let x = k % (g.width + 8)
+    if up && x >= g.width + 3 { k - g.width } else if !up && x < 5 { k + g.width } else { k }
+}
+
+@inline(always)
+priv fn standing(s: State, bed: [f32], own: Axis, k: u64, over: u64, face: u64) -> f32 { if own.slope.view()[face] == SHUT { 0.0 } else { larger(s.surface[k] - larger(bed[k], bed[over]), 0.0) } }
+
+@inline(always)
+priv fn Step.resting(p: Step, s: State, bed: [f32], own: Axis, i: u64, along: u64, size: u64, old: f32, new: f32) -> f32 {
+    let j = past(i, along, size)
+    let (l, r, behind, ahead) = (water(s, bed, i), water(s, bed, j), before(i, along, size), past(j, along, size))
+    let flood = larger(standing(s, bed, own, behind, i, behind), standing(s, bed, own, ahead, j, j))
+    let part = larger(l, r) / larger(FLOODED * flood, p.dry)
+    let most = larger(old, 0.5 * (G * smaller(l, r)).sqrt())
+    if part >= 1.0 || new <= most { return 1.0 }
+    let kept = most / new
+    kept + part * part * (1.0 - kept)
+}
+
+@inline(always)
+priv fn Step.inland(p: Step, s: State, bed: [f32], start: u64, along: u64) -> bool {
+    if start < 3 * along || start + 4 * along + 4 > s.surface.len() { return false }
+    let k = start - 3 * along
+    let (least, most) = (depth(s, bed, k), depth(s, bed, k))
+    for n in 1u64..8 {
+        let deep = depth(s, bed, k + n * along)
+        least = least.min(deep)
+        most = most.max(deep)
+    }
+    (least > (most * FLOODED).max(wide(p.dry))).all()
+}
+
+@inline(never)
+fn Step.wet_front(p: Step, g: Grid, s: State, bed: [f32], cover: [f32], own: Axis, side: Axis, start: u64, north: bool, mask: u32, velocity: simd<f32, 4>, discharge: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let stride = g.width + 8
+    let (along, tangent) = if north { (stride, 1u64) } else { (1u64, stride) }
+    if p.inland(s, bed, start, along) { return (velocity, discharge) }
+    let size = s.surface.len()
+    let (speed, flow, across, lateral) = if north { (s.v[0..], s.qy.view(), s.u[0..], s.qx.view()) } else { (s.u[0..], s.qx.view(), s.v[0..], s.qy.view()) }
+    let velocities = std.simd.f32x4.to_array(velocity)
+    let flows = std.simd.f32x4.to_array(discharge)
+    let marked = mask
+    while marked != 0 {
+        let lane = marked.trailing_zeros().to_u64()
+        marked &= marked - 1
+        let i = start + lane
+        let j = past(i, along, size)
+        let u = speed[i]
+        let (l, r) = (water(s, bed, i), water(s, bed, j))
+        if larger(l, r) <= p.dry { continue }
+        let thin = smaller(l, r)
+        let over = larger(u.abs(), flow[i].abs() / larger(larger(s.surface[i], s.surface[j]) - larger(bed[i], bed[j]), p.dry))
+        let swift = u != 0.0 && over * over >= G * thin
+        let filmed = thin <= larger(FLOODED * smaller(thin + (s.surface[i] - s.surface[j]).abs(), larger(l, r)), p.dry)
+        let positive = if u == 0.0 || thin < FLOODED * larger(l, r) { l > r } else { u > 0.0 }
+        let first = if positive { i } else { j }
+        let found: Option<Tip> = if l != r && (swift || filmed) { p.shore(s, bed, own, speed, if north { first } else { g.roomy(first, positive) }, along, size, positive) } else { .None }
+        let tip = match found {
+            .Some(tip) => tip
+            .None => {
+                let rest = p.resting(s, bed, own, i, along, size, u.abs(), velocities[lane].abs())
+                velocities[lane] *= rest
+                flows[lane] *= rest
+                continue
+            }
+        }
+        if tip.near > 1 && !swift { continue }
+        let line = [first; 5]
+        for n in 1u64..3 {
+            line[HERE + n] = toward(line[HERE + n - 1], along, size, positive)
+            line[HERE - n] = toward(line[HERE - n + 1], along, size, !positive)
+        }
+        let f = Shore { line, deep: [water(s, bed, line[0]), water(s, bed, line[1]), water(s, bed, line[2]), water(s, bed, line[3])],
+            along, tangent, row: stride, size, sign: if positive { 1.0 } else { -1.0 }, film: tip.film, dry: p.dry + 2.0 * tip.film }
+        let (a, q) = f.release(p, s, bed, cover, side, own.share(i), speed, flow, across, lateral, velocities[lane], flows[lane], tip.near)
+        velocities[lane] = tip.share * a + (1.0 - tip.share) * velocities[lane]
+        flows[lane] = tip.share * q + (1.0 - tip.share) * flows[lane]
+    }
+    (std.simd.f32x4.from_array(velocities), std.simd.f32x4.from_array(flows))
+}

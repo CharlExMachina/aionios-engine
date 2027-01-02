@@ -1,0 +1,130 @@
+namespace aion.graphics.water
+
+@derive(Copy)
+priv struct Sample {
+    priv water: simd<f32, 4>
+    priv sheet: simd<f32, 4>
+}
+
+priv fn cell(heights: [simd<u32, 4>], first: u32, records: u32, i: u32, corner: u32) -> simd<f32, 4> {
+    let bits = aion.core.shaders.relief.word(heights, first + i)
+    if bits < aion.core.shaders.water.SHORE_CELL { return shade.vec4(shade.from_bits(shade.uvec4(bits, 0, 0, 0)).lane(0), 1.0, 0.0, 1.0) }
+    let record = bits & aion.core.shaders.water.SHORE_INDEX
+    let state = if bits < aion.core.shaders.water.DRY_CELL { 1.0 } else if bits >= aion.core.shaders.water.DRAINED_CELL && bits != aion.core.shaders.water.OUTSIDE_CELL { -1.0 } else { 0.0 }
+    if record == 0 { return shade.vec4(0.0, 0.0, 0.0, state) }
+    let at = first + records + (record - 1) * aion.core.shaders.water.SHORE_WORDS
+    let lean = aion.core.shaders.relief.word(heights, at + corner)
+    let over = aion.core.shaders.relief.word(heights, at + 4)
+    let found = shade.from_bits(shade.uvec4(lean, over, 0, 0))
+    shade.vec4(found.lane(0), 1.0, found.lane(1), state)
+}
+
+priv fn lifted(heights: [simd<u32, 4>], first: u32, header: u32, local: simd<f32, 2>, rest: f32) -> Sample {
+    let area = shade.from_bits(heights[header])
+    let size = heights[header + 1]
+    let stride = size.lane(0) + 2
+    let at = (local - shade.xy(area)) / area.lane(2) + 0.5
+    let x = at.lane(0).floor()
+    let z = at.lane(1).floor()
+    let start = first * 4 + heights[header].lane(3)
+    let records = stride * (size.lane(1) + 2)
+    let i = z.to_u32() * stride + x.to_u32()
+    let a = at.lane(0) - x
+    let b = at.lane(1) - z
+    let nw = cell(heights, start, records, i, 0)
+    let ne = cell(heights, start, records, i + 1, 1)
+    let sw = cell(heights, start, records, i + stride, 2)
+    let se = cell(heights, start, records, i + stride + 1, 3)
+    let north = nw + (ne - nw) * a
+    let south = sw + (se - sw) * a
+    let h = north + (south - north) * b
+    let wet = h.lane(1)
+    if wet <= 0.0 || nw.lane(3).max(ne.lane(3)).max(sw.lane(3)).max(se.lane(3)) <= 0.0 {
+        let drained = nw.lane(3).min(ne.lane(3)).min(sw.lane(3)).min(se.lane(3)) < 0.0
+        return Sample { water: shade.vec4(0.0, 0.0, rest, if drained { 0.0 } else { 1.0 }), sheet: shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    }
+    let level = h.lane(0) / wet
+    let west = ne - nw
+    let dx = west + (se - sw - west) * b
+    let dz = south - north
+    let slope = shade.vec2(dx.lane(0) - level * dx.lane(1), dz.lane(0) - level * dz.lane(1)) / (area.lane(2) * wet.max(0.25))
+    Sample { water: shade.vec4(slope.lane(0), slope.lane(1), level, wet), sheet: shade.vec4(dx.lane(2) / area.lane(2), dz.lane(2) / area.lane(2), h.lane(2), 0.0) }
+}
+
+priv fn patch_cell(at: simd<f32, 2>, size: simd<u32, 4>) -> u32 {
+    let x = at.lane(0)
+    let z = at.lane(1)
+    if x < 0.0 || z < 0.0 || x >= size.lane(0).to_f32() || z >= size.lane(1).to_f32() { return 0 }
+    (z.to_u32() + 1) * (size.lane(0) + 2) + x.to_u32() + 1
+}
+
+priv fn current(local: simd<f32, 2>, basin: Basin, heights: [simd<u32, 4>]) -> Sample {
+    let first = basin.grid.lane(0)
+    let count = basin.grid.lane(1)
+    let rest = basin.middle.lane(1)
+    let edge = Sample { water: shade.vec4(0.0, 0.0, rest, 1.0), sheet: shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let taken = false
+    let group = 0u32
+    for patch in 0u32..count {
+        let header = first + 2 * patch
+        let area = shade.from_bits(heights[header])
+        let size = heights[header + 1]
+        let at = (local - shade.xy(area)) / area.lane(2)
+        let slot = patch_cell(at, size)
+        if size.lane(2) != group && slot > 0 {
+            group = size.lane(2)
+            let i = first * 4 + heights[header].lane(3) + slot
+            let outside = aion.core.shaders.relief.word(heights, i) == aion.core.shaders.water.OUTSIDE_CELL
+            let found = lifted(heights, first, header, local, rest)
+            if !outside { return found }
+            if !taken && found.water.lane(3) > 0.0 {
+                edge = found
+                taken = true
+            }
+        }
+    }
+    edge
+}
+
+priv fn boundary(local: simd<f32, 2>, basin: Basin, heights: [simd<u32, 4>]) -> simd<f32, 4> {
+    let count = basin.bank.lane(0).to_u32()
+    let first = basin.grid.lane(0) - count
+    let radius = basin.bank.lane(1)
+    if radius > 0.0 { return channel(local, heights, first, count, radius) }
+    let edge = basin.middle.lane(3)
+    if count > 0 {
+        edge = outline(local, heights, first, count)
+    } else if basin.half.lane(0) > 0.0 {
+        edge = (basin.half.lane(0) - local.lane(0).abs()).min(basin.half.lane(1) - local.lane(1).abs())
+    }
+    shade.vec4(0.0, 0.0, 0.0, edge)
+}
+
+fn Basin.at(basin: Basin, p: simd<f32, 2>, heights: [simd<u32, 4>], projection: shade.Mat4) -> Crest {
+    let local = p - shade.xy(basin.live)
+    let found = current(local, basin, heights)
+    let water = found.water
+    let reach = boundary(local, basin, heights)
+    let edge = reach.lane(3)
+    let bed = basin.grid.lane(2)
+    let floor = basin.middle.lane(1) - basin.middle.lane(3) + reach.lane(2)
+    if basin.bank.lane(1) > 0.0 {
+        water = shade.vec4(reach.lane(0), reach.lane(1), basin.middle.lane(1) + reach.lane(2), 1.0)
+    }
+    let rise = shade.vec2(0.0, 0.0)
+    if bed > 0 {
+        let face = aion.core.shaders.relief.face(heights, bed - 1, p.lane(0), p.lane(1))
+        floor = face.lane(1)
+        rise = shade.xz(face)
+    }
+    if found.sheet.lane(2) > 0.0 {
+        if water.lane(2) < floor {
+            water = shade.vec4(rise.lane(0), rise.lane(1), floor, water.lane(3))
+        }
+        water += shade.vec4(found.sheet.lane(0), found.sheet.lane(1), found.sheet.lane(2), 0.0)
+    }
+    let depth = water.lane(2) - floor
+    let wet = if water.lane(3) > 0.0 { depth.min(edge) } else { -depth.abs() }
+    let place = shade.with_w(shade.vec3(p.lane(0), water.lane(2), p.lane(1)) * basin.time.lane(0), 1.0)
+    Crest { position: projection.apply(place), place, surface: shade.vec4(water.lane(0), water.lane(1), depth, wet) }
+}

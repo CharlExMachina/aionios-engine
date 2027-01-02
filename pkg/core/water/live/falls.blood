@@ -1,0 +1,945 @@
+namespace aion.core.engine.water
+
+@derive(bind.Pack)
+struct Cargo {
+    priv flight: aion.core.water.Flight
+    priv units: i64
+}
+
+@derive(Copy, std.Eq)
+struct DropCell {
+    priv level: u64
+    priv index: u64
+    priv k: u64
+}
+
+@derive(Copy)
+struct Splash {
+    priv cell: DropCell
+    priv point: [f32; 3]
+    priv until: f32
+}
+
+struct Landing {
+    priv point: [f32; 3]
+    priv cell: DropCell
+    priv amount: f64
+    priv momentum: [f64; 3]
+}
+
+struct Ledge {
+    priv face: DropCell
+    priv source: DropCell
+    priv below: DropCell
+    priv x: f32
+    priv z: f32
+    priv north: bool
+    priv forward: bool
+}
+
+priv fn tiled(a: f64, origin: f64, span: f64) -> f64 {
+    if a >= origin && a < origin + span { return a }
+    a - ((a - origin) / span).floor() * span
+}
+
+priv fn Rings.tile(s: Rings, x: f64, z: f64) -> (f64, f64) {
+    let root: view Patch = s.levels[0][0]
+    if !root.inside.is_empty() { return (x, z) }
+    let line = s.corner(0, 0, 0.0, 0.0)
+    let cell = root.ring.cell.to_f64()
+    (tiled(x, line.0, cell * root.cells.width.to_f64()), tiled(z, line.1, cell * root.cells.height.to_f64()))
+}
+
+priv fn Rings.at_point(s: Rings, px: f64, pz: f64) -> DropCell {
+    let (x, z) = s.tile(px, pz)
+    let n = s.levels.len()
+    loop {
+        n -= 1
+        for i in 0..s.levels[n].len() {
+            let p: view Patch = s.levels[n][i]
+            let (left, bottom) = s.corner(n, i, 0.0, 0.0)
+            let c = p.cells
+            let u = (x - left) / p.ring.cell.to_f64()
+            let v = (z - bottom) / p.ring.cell.to_f64()
+            if n > 0 && (u < 0.0 || v < 0.0 || u >= c.width.to_f64() || v >= c.height.to_f64()) { continue }
+            let col = c.x + u.clamp(0.0, (c.width - 1).to_f64()).to_u64()
+            let row = c.y + v.clamp(0.0, (c.height - 1).to_f64()).to_u64()
+            return DropCell { level: n, index: i, k: p.ring.grid.row(row) + col }
+        }
+    }
+}
+
+@inline(always)
+priv fn sloped(step: f32, before: f32, after: f32, cell: f32) -> bool { step.abs() < 2.0 * cell && (step - before).abs().min((step - after).abs()) < cell }
+
+priv fn Rings.inspect_drop(s: Rings, face: DropCell, x: f64, z: f64, north: bool, mut edges: Vec<Ledge>) {
+    let p: view Patch = s.levels[face.level][face.index]
+    let k = face.k
+    let next = p.ring.grid.onward(k, 1, north)
+    let d = p.ring.cell
+    if (p.ring.bed[k] - p.ring.bed[next]).abs() < d || (if north { p.closed_y } else { p.closed_x }).any({ n => n == k }) { return }
+    let (dx, dz) = if north { (0.0f64, 0.5 * d.to_f64()) } else { (0.5 * d.to_f64(), 0.0f64) }
+    let a = s.at_point(x - dx, z - dz)
+    let b = s.at_point(x + dx, z + dz)
+    if a.level > face.level || b.level > face.level { return }
+    let drop = s.levels[a.level][a.index].ring.bed[a.k] - s.levels[b.level][b.index].ring.bed[b.k]
+    if drop.abs() < d { return }
+    let left = s.at_point(x - 3.0 * dx, z - 3.0 * dz)
+    let right = s.at_point(x + 3.0 * dx, z + 3.0 * dz)
+    let before = s.levels[left.level][left.index].ring.bed[left.k] - s.levels[a.level][a.index].ring.bed[a.k]
+    let after = s.levels[b.level][b.index].ring.bed[b.k] - s.levels[right.level][right.index].ring.bed[right.k]
+    if sloped(drop, before, after, d) || p.sills.any({ c => c.face == k && c.north == north }) { return }
+    let forward = drop > 0.0
+    let (source, below) = if forward { (a, b) } else { (b, a) }
+    edges.push(Ledge { face, source, below, x: x.to_f32(), z: z.to_f32(), north, forward })
+}
+
+fn Rings.find_ledges(mut s: Rings) {
+    for n in 0..s.levels.len() {
+        for i in 0..s.levels[n].len() {
+            let edges = std.mem.take(mut s.levels[n][i].ledges)
+            edges.clear()
+            let p: view Patch = s.levels[n][i]
+            let (left, bottom) = s.corner(n, i, 0.0, 0.0)
+            let c = p.cells
+            let d = p.ring.cell.to_f64()
+            let open = n == 0 && p.inside.is_empty()
+            for y in 0..c.height {
+                let row = p.ring.grid.row(c.y + y)
+                let v = bottom + (y.to_f64() + 0.5) * d
+                for x in 0..c.width {
+                    let face = DropCell { level: n, index: i, k: row + c.x + x }
+                    let u = left + (x.to_f64() + 0.5) * d
+                    if x + 1 < c.width || c.x > 0 || open { s.inspect_drop(face, u + 0.5 * d, v, false, mut edges) }
+                    if y + 1 < c.height || c.y > 0 || open { s.inspect_drop(face, u, v + 0.5 * d, true, mut edges) }
+                    if x == 0 && c.x > 0 { s.inspect_drop(DropCell { k: face.k - 1, ..face }, u - 0.5 * d, v, false, mut edges) }
+                    if y == 0 && c.y > 0 { s.inspect_drop(DropCell { k: face.k - p.ring.grid.width - 8, ..face }, u, v - 0.5 * d, true, mut edges) }
+                }
+            }
+            edges.sort_by({ a, b => a.face.k.cmp(b.face.k) })
+            s.levels[n][i].lips = [s.levels[n][i].lip(edge.face.k, edge.north, edge.forward) for edge in edges]
+            s.levels[n][i].sill_lips()
+            s.levels[n][i].ledges = move edges
+            s.levels[n][i].feet()
+            s.levels[n][i].brinks()
+        }
+    }
+}
+
+@derive(Copy)
+struct Sill {
+    priv face: u64
+    priv north: bool
+    priv height: f32
+    priv share: f32
+}
+
+fn Sill.order(s: Sill) -> u64 { 2 * s.face + (if s.north { 1u64 } else { 0 }) }
+
+fn Patch.sort_sills(mut p: Patch) { p.sills.sort_by({ a, b => a.order().cmp(b.order()) }) }
+
+fn Patch.sills_from(p: Patch, order: u64) -> u64 {
+    let (first, end) = (0u64, p.sills.len())
+    while first < end {
+        let middle = (first + end) / 2
+        if p.sills[middle].order() < order { first = middle + 1 } else { end = middle }
+    }
+    first
+}
+
+priv fn Patch.sill_lips(mut p: Patch) {
+    let (c, long) = (p.cells, p.ring.grid.width + 8)
+    for sill in p.sills {
+        let (x, y) = (sill.face % long - 4, sill.face / long)
+        let (left, low) = (if sill.north { 0u64 } else { std.num.min(c.x, 1) }, if sill.north { std.num.min(c.y, 1) } else { 0 })
+        if x + left < c.x || y + low < c.y || x >= c.x + c.width || y >= c.y + c.height { continue }
+        if !(if sill.north { p.ring.north.passes(sill.face) } else { p.ring.east.passes(sill.face) }) { continue }
+        p.lips.push(Lip { sill: .Some(sill), ..p.lip(sill.face, sill.north, true) })
+    }
+}
+
+@derive(Copy)
+struct Lip {
+    priv sill: Option<Sill>
+    priv face: u32
+    priv from: u32
+    priv to: u32
+    priv behind: u32
+    priv ahead: u32
+    priv rim: bool
+    priv north: bool
+    priv sign: f32
+}
+
+@derive(Copy)
+struct Pour {
+    priv lip: u64
+    priv speed: f32
+    priv flow: f32
+    priv open: f32 = 1.0
+}
+
+@derive(Copy)
+struct Foot {
+    priv x: u64
+    priv north: bool
+}
+
+priv const EASTWARD: u8 = 1
+priv const WESTWARD: u8 = 2
+priv const NORTHWARD: u8 = 4
+priv const SOUTHWARD: u8 = 8
+priv const EAST_BRINK: u8 = 16
+priv const WEST_BRINK: u8 = 32
+priv const NORTH_BRINK: u8 = 64
+priv const SOUTH_BRINK: u8 = 128
+
+@derive(Copy)
+struct Throat {
+    priv lip: u64
+    priv root: f32
+}
+
+@derive(Copy)
+struct Arrival {
+    priv edge: u64
+    priv water: f64
+    priv push: f64
+}
+
+struct Pours {
+    priv arrivals: Vec<Arrival> = []
+    priv list: Vec<Pour> = []
+    priv throats: Vec<Throat> = []
+    priv feet: Vec<Foot> = []
+    priv rows: Vec<u64> = []
+    priv falls: Vec<u8> = []
+    priv active: bool = false
+}
+
+priv fn Patch.feet(mut p: Patch) {
+    let g = p.ring.grid
+    let wide = g.width + 8
+    let keys: Vec<u64> = []
+    for lip in p.lips {
+        for cell in [lip.to.to_u64(), lip.from.to_u64()] {
+            let (x, y) = ((cell % wide + g.width - 4) % g.width, cell / wide)
+            let (left, under) = ((x + g.width - 1) % g.width, g.line(y + g.height - 1))
+            for key in [2 * (y * wide + x), 2 * (y * wide + left), 2 * (y * wide + x) + 1, 2 * (under * wide + x) + 1] { keys.push(key) }
+        }
+    }
+    keys.sort()
+    keys.dedup()
+    let pours = Pours { falls: Vec.filled(if keys.is_empty() { 0 } else { p.ring.bed.len() }, 0u8) }
+    for key in keys {
+        while pours.rows.len() * 2 * wide <= key { pours.rows.push(pours.feet.len()) }
+        pours.feet.push(Foot { x: key / 2 % wide, north: key % 2 == 1 })
+    }
+    while pours.rows.len() <= g.height { pours.rows.push(pours.feet.len()) }
+    p.ring.pours = move pours
+}
+
+priv fn Patch.lip(p: Patch, k: u64, north: bool, forward: bool) -> Lip {
+    let g = p.ring.grid
+    let (next, last) = (g.onward(k, 1, north), g.onward(k, (if north { g.height } else { g.width }) - 1, north))
+    let (from, to, behind, ahead) = if forward { (k, next, last, next) } else { (next, k, next, last) }
+    Lip { sill: .None, face: k.to_u32(), from: from.to_u32(), to: to.to_u32(), behind: behind.to_u32(), ahead: ahead.to_u32(), rim: p.ring.grid.rims(k), north, sign: if forward { 1.0 } else { -1.0 } }
+}
+
+priv fn Patch.spill(p: Patch, i: u64, mut list: Vec<Pour>) {
+    let lip = p.lips[i]
+    if lip.sill is .Some(sill) {
+        let (speed, flow) = p.top(lip, sill)
+        list.push(Pour { lip: i, speed, flow })
+        return
+    }
+    let from = lip.from.to_u64()
+    let floor = p.ring.bed[from]
+    let depth = p.ring.now.surface[from] - floor
+    let below = p.ring.now.surface[lip.to.to_u64()] - floor
+    if depth <= 0.0 && below <= 0.0 {
+        list.push(Pour { lip: i, speed: 0.0, flow: 0.0 })
+        return
+    }
+    if depth <= below {
+        if p.uphill(lip, depth.max(0.0), below) is .Some((speed, flow)) { list.push(Pour { lip: i, speed, flow }) }
+        return
+    }
+    let (k, wave) = (lip.behind.to_u64(), (G * depth).sqrt())
+    let (pace, inflow) = if lip.north { (p.ring.now.v[k], p.ring.now.qy.view()[k]) } else { (p.ring.now.u[k], p.ring.now.qx.view()[k]) }
+    let near = (lip.sign * pace).max((lip.sign * inflow / depth).min(wave))
+    let speed = if near >= wave { near } else { ((near + 2.0 * wave) * (1.0 / 3.0)).max(0.0) }
+    let height = depth.min(speed * speed / G)
+    let open = 1.0f32
+    if below > 0.0 {
+        if below >= height { return }
+        let wet = below / height
+        let swept = speed * p.seconds() / p.ring.cell
+        if swept < wet { open = swept * (1.0 - wet) / (wet * (1.0 - swept)) }
+    }
+    list.push(Pour { lip: i, speed: lip.sign * speed, flow: lip.sign * speed * height, open })
+}
+
+@inline(always)
+priv fn Patch.sunken(p: Patch, lip: Lip) -> bool { p.ring.still - p.ring.bed[lip.from.to_u64()] >= p.column() }
+
+@inline
+priv fn Patch.spill_height(p: Patch, lip: Lip) -> f32 {
+    let floor = p.ring.bed[lip.from.to_u64()]
+    if lip.sill is .Some(sill) { sill.height.max(floor).max(p.ring.bed[lip.to.to_u64()]) } else { floor }
+}
+
+fn Patch.still(p: Patch, lip: Lip) -> bool {
+    let sill = p.spill_height(lip)
+    p.ring.now.surface[lip.from.to_u64()] <= sill && p.ring.now.surface[lip.to.to_u64()] <= sill
+}
+
+fn Patch.drowned(p: Patch, lip: Lip) -> bool {
+    if !lip.sill.is_none() || p.broken(lip) { return false }
+    let from = lip.from.to_u64()
+    let floor = p.ring.bed[from]
+    let depth = (p.ring.now.surface[from] - floor).max(0.0)
+    let below = p.ring.now.surface[lip.to.to_u64()] - floor
+    depth > below || p.uphill(lip, depth, below).is_none()
+}
+
+fn Patch.covered(p: Patch, lip: Lip) -> f32 {
+    let from = lip.from.to_u64()
+    let floor = p.ring.bed[from]
+    let below = p.ring.now.surface[lip.to.to_u64()] - floor
+    if below <= 0.0 { return 0.0 }
+    let depth = p.ring.now.surface[from] - floor
+    if below >= depth { return 1.0 }
+    below / depth
+}
+
+fn Patch.broken(p: Patch, lip: Lip) -> bool { p.ring.now.surface[lip.to.to_u64()] <= p.ring.bed[lip.from.to_u64()] }
+
+priv fn Patch.top(p: Patch, lip: Lip, sill: Sill) -> (f32, f32) {
+    let (own, carried) = p.motion(lip)
+    let (here, there) = (p.ring.now.surface[lip.from.to_u64()], p.ring.now.surface[lip.to.to_u64()])
+    let sign = if own > 0.0 || own == 0.0 && here > there { sill.share } else { -sill.share }
+    let (from, to, behind, beyond) = if sign > 0.0 { (lip.from.to_u64(), lip.to.to_u64(), lip.behind.to_u64(), lip.ahead.to_u64()) } else { (lip.to.to_u64(), lip.from.to_u64(), lip.ahead.to_u64(), lip.behind.to_u64()) }
+    let crest = p.spill_height(lip)
+    let (over, back) = (p.ring.now.surface[from] - crest, p.ring.now.surface[to] - crest)
+    if over.max(back) <= 0.0 { return (0.0, 0.0) }
+    let flow = if lip.north { p.ring.now.qy.view() } else { p.ring.now.qx.view() }
+    let (depth, far) = (p.ring.now.surface[from] - p.ring.bed[from], p.ring.now.surface[to] - p.ring.bed[to])
+    let head = 0.0f32
+    if over > 0.0 {
+        let g = p.ring.grid
+        let (pace, cross, last) = if lip.north { (p.ring.now.v[behind], p.ring.now.u[..], g.width - 1) } else { (p.ring.now.u[behind], p.ring.now.v[..], g.height - 1) }
+        let along = if sign > 0.0 { own.max(pace) } else { -own.min(pace) }
+        let across = cross[from].abs().max(cross[g.onward(from, last, !lip.north)].abs())
+        let near = ((flow[behind] + carried) * 0.5 / (sign * depth)).clamp(0.0, (along * along + across * across).sqrt())
+        head = over + near * near * (0.5 / G)
+    }
+    let away = (flow[beyond] + carried) * 0.5 / (sign * far.max(1.0e-9))
+    let low = head * (2.0 / 3.0)
+    let rest = if away * away < G * far { back + away * away * (0.5 / G) } else { low }
+    let size = head.max(back)
+    let reach = size * sill.share * 0.5 * p.ring.cell * (narrowing(depth, size) + (if rest > low { narrowing(far, size) } else { 0.0 }))
+    let most = (G * low).sqrt()
+    let speed = (own.abs() / sill.share + p.seconds() / reach * G * (head - rest.max(low))).min(most)
+    if speed <= 0.0 {
+        let (speed, depth) = (speed.max(-(G * back.max(0.0) * (2.0 / 3.0)).sqrt()), back.max(0.0))
+        return (sign * speed, sign * speed * depth)
+    }
+    let pace = if speed == most && rest <= low { (2.0 * G * (head - back.min(low))).sqrt() } else { speed }
+    (sign * pace, sign * speed * (head - speed * speed * (0.5 / G)).min(depth))
+}
+
+priv fn narrowing(wide: f32, throat: f32) -> f32 {
+    let ratio = wide / throat - 1.0
+    if ratio < 0.001 { 1.0 / throat } else { aion.core.libm.ln((1.0 + ratio).to_f64()).to_f32() / (ratio * throat) }
+}
+
+priv fn entrance(step: f32, head: f32) -> f32 { 0.4 * step / (step + 0.6 * head) }
+
+priv fn Patch.uphill(p: Patch, lip: Lip, depth: f32, below: f32) -> Option<(f32, f32)> {
+    let floor = p.ring.bed[lip.from.to_u64()]
+    let to = lip.to.to_u64()
+    let stream = p.ring.now.surface[to] - p.ring.bed[to]
+    let flow = if lip.north { p.ring.now.qy.view() } else { p.ring.now.qx.view() }
+    let climb = -lip.sign * (flow[lip.ahead.to_u64()] + flow[lip.face.to_u64()]) * 0.5
+    let spare = G * (1.5 * depth - below)
+    if spare > 0.0 && spare * spare * stream > 4.0 * G * climb * climb && 2.0 * spare * stream * stream > climb * climb { return .None }
+    let approach = climb / stream
+    let slope = G * (floor - p.ring.bed[to])
+    let still = (G * stream).sqrt() + 0.5 * approach
+    let (u, wave) = (0.0f32, 0.0f32)
+    if still <= 0.0 || still * still <= slope { return if depth <= 0.0 { .Some((0.0, 0.0)) } else { .None } }
+    let factor = 1.5 + 0.5 * entrance(floor - p.ring.bed[to], below)
+    if depth * G * factor > still * still - slope { return .None }
+    for _ in 0..6 {
+        let c = still - 0.5 * u
+        let h = ((c * c - slope + 0.5 * u * u) / factor).max(0.0)
+        wave = h.sqrt()
+        u += (wave * h - u * c * c) / ((c + (1.5 / factor) * wave) * (c - u).max(1.0e-6))
+    }
+    if depth * G > wave * wave { return .None }
+    .Some((-lip.sign * wave, -lip.sign * wave * (wave * wave / G)))
+}
+
+fn Patch.brinks(mut p: Patch) {
+    p.ring.fence()
+    if p.lips.is_empty() {
+        p.ring.east.divisions.clear()
+        p.ring.north.divisions.clear()
+        return
+    }
+    p.ring.east.brinks(p.ring.bed.len())
+    p.ring.north.brinks(p.ring.bed.len())
+    if p.ring.near.is_empty() { p.ring.near = Vec.filled(p.ring.bed.len() / 4, 0) }
+    p.gate_lips()
+}
+
+fn Patch.gate_lips(mut p: Patch) {
+    if !p.ring.pours.falls.is_empty() { for lip in p.lips { p.ring.grid.mark(mut p.ring.pours.falls, lip.face.to_u64(), 0) } }
+    for lip in p.lips { p.ring.gate(lip.face.to_u64(), lip.north, p.still(lip)) }
+}
+
+priv fn Ring.gate(mut r: Ring, k: u64, north: bool, still: bool) {
+    let axis = if north { r.north.gates.view_of() } else { r.east.gates.view_of() }
+    let (g, value) = (r.grid, if still { 0.0f32 } else if axis.is_empty() { 1.0 } else { axis[k] })
+    if (if north { r.north.divisions[k] } else { r.east.divisions[k] }) == value { return }
+    if north { g.mark(mut r.north.divisions, k, value) } else { g.mark(mut r.east.divisions, k, value) }
+    let (long, lanes) = (g.width + 8, g.width / 4)
+    for y in k / long + g.height - 1..k / long + g.height + 2 { for lane in k % long / 4 + 2 * lanes - 2..k % long / 4 + 2 * lanes + 1 {
+        r.near[g.row(y) / 4 + lane % lanes] = g.closed(y % g.height, lane % lanes, r.east.divisions, r.north.divisions)
+    } }
+}
+
+fn Patch.meter(mut p: Patch) {
+    let list = std.mem.take(mut p.ring.pours.list)
+    list.clear()
+    for i in 0..p.lips.len() { p.spill(i, mut list) }
+    p.ring.pours.list = move list
+}
+
+fn Patch.pass_lips(mut p: Patch) {
+    let g = p.ring.grid
+    for t in p.ring.pours.throats {
+        let (k, north) = (p.lips[t.lip].face.to_u64(), p.lips[t.lip].north)
+        let force = t.root * (if north { p.ring.north.force[k] } else { p.ring.east.force[k] })
+        if north { g.mark(mut p.ring.north.force, k, force) } else { g.mark(mut p.ring.east.force, k, force) }
+    }
+}
+
+fn Patch.shut_lips(mut p: Patch) {
+    for i in 0..p.ring.pours.list.len() {
+        if p.ring.pours.list[i].open < 1.0 { continue }
+        let lip = p.lips[p.ring.pours.list[i].lip]
+        p.ring.shut(lip.face.to_u64(), lip.north, SHUT)
+    }
+}
+
+fn Patch.part_lips(mut p: Patch) {
+    let pours = std.mem.replace(mut p.ring.pours, Pours {})
+    let g = p.ring.grid
+    pours.active = false
+    pours.throats.clear()
+    let next = 0u64
+    for i in 0..p.lips.len() {
+        let lip = p.lips[i]
+        let spill: Option<Pour> = .None
+        let through = 1.0f32
+        if next < pours.list.len() && pours.list[next].lip == i {
+            let q = pours.list[next]
+            next += 1
+            if q.open == 1.0 { spill = .Some(q) } else { through -= q.open }
+        } else if p.sunken(lip) { continue }
+        let k = lip.face.to_u64()
+        let way = if lip.north { if lip.sign > 0.0 { NORTHWARD } else { SOUTHWARD } } else if lip.sign > 0.0 { EASTWARD } else { WESTWARD }
+        let brink = if lip.north { if lip.sign > 0.0 { NORTH_BRINK } else { SOUTH_BRINK } } else if lip.sign > 0.0 { EAST_BRINK } else { WEST_BRINK }
+        if spill is .Some(q) {
+            let flow = q.flow
+            p.ring.shut(k, lip.north, 0.0)
+            let bits = 0u8
+            if lip.sill is .Some(_) && lip.sign * flow < 0.0 { bits |= if lip.north { SOUTH_BRINK } else { WEST_BRINK } }
+            else if lip.sill.is_none() && flow != 0.0 && (lip.sign * flow < 0.0 || p.ring.now.surface[lip.to.to_u64()] < p.ring.bed[lip.from.to_u64()]) { bits |= way }
+            if flow != 0.0 && lip.sign * flow > 0.0 { bits |= brink }
+            if bits != 0 {
+                let ways = pours.falls[k] | bits
+                g.mark(mut pours.falls, k, ways)
+                pours.active = true
+            }
+        } else {
+            let root = through.sqrt() * (if p.sunken(lip) { 1.0 } else { p.throat(lip) })
+            p.ring.shut(k, lip.north, root * (if lip.north { p.ring.north.slope.view()[k] } else { p.ring.east.slope.view()[k] }))
+            pours.throats.push(Throat { lip: i, root })
+            let cur = if lip.north { p.ring.now.qy.view()[k] } else { p.ring.now.qx.view()[k] }
+            if cur != 0.0 {
+                let ways = pours.falls[k] | (if lip.sign * cur < 0.0 { way } else if lip.north { NORTH_BRINK | SOUTH_BRINK } else { EAST_BRINK | WEST_BRINK })
+                g.mark(mut pours.falls, k, ways)
+                pours.active = true
+            }
+        }
+    }
+    for sill in p.sills { p.ring.shut(sill.face, sill.north, 0.0) }
+    p.ring.pours = move pours
+}
+
+priv fn Ring.shut(mut r: Ring, k: u64, north: bool, slope: f32) {
+    if r.smooth[k / 4] > 0.0 { r.smooth[k / 4] = -1.0 }
+    let g = r.grid
+    if north { g.mark(mut r.north.slope.edit(), k, slope) } else { g.mark(mut r.east.slope.edit(), k, slope) }
+}
+
+@inline(always)
+priv fn Grid.start(g: Grid, k: u64) -> u64 { k / (g.width + 8) * (g.width + 8) + 4 }
+
+@inline(always)
+priv fn Grid.rims(g: Grid, k: u64) -> bool { k % (g.width + 8) < 8 || k % (g.width + 8) >= g.width }
+
+@inline(always)
+priv fn Patch.lip_depths(p: Patch, lip: Lip) -> (f32, f32) {
+    let (from, to) = (lip.from.to_u64(), lip.to.to_u64())
+    ((p.ring.now.surface[from] - p.ring.bed[from]).max(0.0), (p.ring.now.surface[to] - p.ring.bed[to]).max(0.0))
+}
+
+@inline(always)
+priv fn Patch.motion(p: Patch, lip: Lip) -> (f32, f32) {
+    let k = lip.face.to_u64()
+    if lip.north { (p.ring.now.v[k], p.ring.now.qy.view()[k]) } else { (p.ring.now.u[k], p.ring.now.qx.view()[k]) }
+}
+
+@inline(always)
+priv fn Patch.throat(p: Patch, lip: Lip) -> f32 {
+    let (head, stream) = p.lip_depths(lip)
+    let (a, b) = (head.min(p.column()), stream.min(p.column()))
+    if a + b > 0.0 { 2.0 * (a * b).sqrt() / (a + b) } else { 0.0 }
+}
+
+@inline(always)
+priv fn Patch.expand(p: Patch, lip: Lip, ratio: f32) -> (f32, f32) {
+    let (speed, flow) = p.motion(lip)
+    let (head, stream) = p.lip_depths(lip)
+    if speed == 0.0 || head == 0.0 || stream == 0.0 { return (0.0, 0.0) }
+    let (a, b) = (head.min(p.column()), stream.min(p.column()))
+    let jump = (stream - head) / (stream + head)
+    let keep = 1.0 / (1.0 + 8.0 * ratio * (a / (a + b)) * (b / (a + b)) * jump * jump * ((flow / speed).abs() / head) * (flow.abs() / stream))
+    (speed * keep, flow * keep)
+}
+
+fn Patch.submerge(mut p: Patch) {
+    for i in 0..p.lips.len() {
+        let lip = p.lips[i]
+        let (speed, flow) = p.motion(lip)
+        let (head, stream) = p.lip_depths(lip)
+        if 2.0 * flow.abs() < speed.abs() * (head + stream) && p.drowned(lip) { p.send(lip, 2.0 * flow / (head + stream), flow) }
+    }
+}
+
+@inline(always)
+priv fn Patch.send(mut p: Patch, lip: Lip, speed: f32, flow: f32) {
+    let (g, k) = (p.ring.grid, lip.face.to_u64())
+    if lip.north {
+        p.ring.now.v[k] = speed
+        p.ring.now.qy.set(k, flow)
+    } else {
+        p.ring.now.u[k] = speed
+        p.ring.now.qx.set(k, flow)
+    }
+    if lip.rim { p.ring.now.wrap_motion(g, g.start(k)) }
+}
+
+fn Patch.pour(mut p: Patch) {
+    let next = 0u64
+    let ratio = p.seconds() / p.ring.cell
+    for i in 0..p.lips.len() {
+        let lip = p.lips[i]
+        if next < p.ring.pours.list.len() && p.ring.pours.list[next].lip == i {
+            let q = p.ring.pours.list[next]
+            next += 1
+            if q.open == 1.0 { p.send(lip, q.speed, q.flow); continue }
+            let (speed, flow) = if p.sunken(lip) { p.motion(lip) } else { p.expand(lip, ratio) }
+            p.send(lip, speed + q.open * (q.speed - speed), flow + q.open * (q.flow - flow))
+        } else if !p.sunken(lip) {
+            let (speed, flow) = p.expand(lip, ratio)
+            p.send(lip, speed, flow)
+        }
+    }
+}
+
+@inline(always)
+priv fn seen(field: [f32], k: u64) -> [f32; 6] { [field[k - 1], field[k], field[k + 1], 0.0, 0.0, 0.0] }
+
+@inline(always)
+priv fn lone(falls: u8) -> u8 { if falls & (EAST_BRINK | WEST_BRINK) == EAST_BRINK | WEST_BRINK || falls & (NORTH_BRINK | SOUTH_BRINK) == NORTH_BRINK | SOUTH_BRINK { 0 } else { falls } }
+
+@inline(always)
+priv fn close(mut speeds: [f32; 6], mut flows: [f32; 6], n: u64, falls: u8, depth: f32) {
+    if falls == 0 { return }
+    let low = falls & 15
+    let flow = flows[n]
+    if low != 0 {
+        let inward = if low & (EASTWARD | NORTHWARD) == 0 { flow } else { -flow }
+        if depth <= 0.0 || inward <= 0.0 {
+            speeds[n] = 0.0
+            flows[n] = 0.0
+            return
+        }
+    } else if falls & (if flow > 0.0 { EAST_BRINK | NORTH_BRINK } else { WEST_BRINK | SOUTH_BRINK }) == 0 {
+        return
+    }
+    if flow.abs() < depth * speeds[n].abs() { speeds[n] = flow / depth }
+}
+
+@inline(always)
+priv fn put_one(v: simd<f32, 4>, n: u64, from: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    a[n] = std.simd.f32x4.to_array(from)[0]
+    std.simd.f32x4.from_array(a)
+}
+
+@inline(always)
+priv fn State.midway(s: State, bed: [f32], a: u64, b: u64) -> f32 { ((s.surface[a] - bed[a]) + (s.surface[b] - bed[b])) * 0.5 }
+
+@inline(never)
+fn Step.enclose(p: Step, g: Grid, s: State, bed: [f32], east: Axis, north: Axis, near: [u64], pours: Pours, y: u64, start: u64, mut lanes: [Drive]) {
+    let (here, low, high) = (g.row(y), g.row(y + g.height - 1), g.row(y + 1))
+    let falls = pours.falls.view_of()
+    let row = g.line(y)
+    for n in pours.rows[row]..pours.rows[row + 1] {
+        let foot = pours.feet[n]
+        if foot.x < start || foot.x >= start + 4 * lanes.len { continue }
+        let (k, b, t) = (here + foot.x, low + foot.x, high + foot.x)
+        let (lane, at) = ((foot.x - start) / 4, foot.x % 4)
+        if falls[k] & (if foot.north { NORTHWARD | SOUTHWARD | NORTH_BRINK | SOUTH_BRINK } else { EASTWARD | WESTWARD | EAST_BRINK | WEST_BRINK }) != 0 {
+            if foot.north { lanes[lane].shear_y = put_one(lanes[lane].shear_y, at, wide(0.0)) } else { lanes[lane].shear_x = put_one(lanes[lane].shear_x, at, wide(0.0)) }
+            continue
+        }
+        let shut = if foot.north {
+            [falls[k - 1] & (EASTWARD | WEST_BRINK | EAST_BRINK), falls[t - 1] & (EASTWARD | WEST_BRINK | EAST_BRINK), falls[k] & (WESTWARD | EAST_BRINK | WEST_BRINK), falls[t] & (WESTWARD | EAST_BRINK | WEST_BRINK), lone(falls[b] & (NORTHWARD | SOUTH_BRINK | NORTH_BRINK)), lone(falls[t] & (SOUTHWARD | NORTH_BRINK | SOUTH_BRINK))]
+        } else {
+            [falls[b] & (NORTHWARD | SOUTH_BRINK | NORTH_BRINK), falls[b + 1] & (NORTHWARD | SOUTH_BRINK | NORTH_BRINK), falls[k] & (SOUTHWARD | NORTH_BRINK | SOUTH_BRINK), falls[k + 1] & (SOUTHWARD | NORTH_BRINK | SOUTH_BRINK), lone(falls[k - 1] & (EASTWARD | WEST_BRINK | EAST_BRINK)), lone(falls[k + 1] & (WESTWARD | EAST_BRINK | WEST_BRINK))]
+        }
+        let level = if foot.north { [falls[k - 1] & (NORTH_BRINK | SOUTH_BRINK), falls[k + 1] & (NORTH_BRINK | SOUTH_BRINK)] } else { [falls[b] & (EAST_BRINK | WEST_BRINK), falls[t] & (EAST_BRINK | WEST_BRINK)] }
+        if shut[0] | shut[1] | shut[2] | shut[3] | shut[4] | shut[5] | level[0] | level[1] == 0 { continue }
+        let (u, u_low, u_high, v, v_low, v_high) = (seen(s.u, k), seen(s.u, b), seen(s.u, t), seen(s.v, k), seen(s.v, b), seen(s.v, t))
+        let (qx, qx_low, qx_high, qy, qy_low, qy_high) = (seen(s.qx.view(), k), seen(s.qx.view(), b), seen(s.qx.view(), t), seen(s.qy.view(), k), seen(s.qy.view(), b), seen(s.qy.view(), t))
+        if foot.north {
+            close(mut u, mut qx, 0, shut[0], s.surface[k] - bed[k])
+            close(mut u_high, mut qx_high, 0, shut[1], s.surface[t] - bed[t])
+            close(mut u, mut qx, 1, shut[2], s.surface[k] - bed[k])
+            close(mut u_high, mut qx_high, 1, shut[3], s.surface[t] - bed[t])
+            close(mut v_low, mut qy_low, 1, shut[4], s.surface[k] - bed[k])
+            close(mut v_high, mut qy_high, 1, shut[5], s.surface[t] - bed[t])
+            close(mut v, mut qy, 0, level[0], s.midway(bed, k - 1, t - 1))
+            close(mut v, mut qy, 2, level[1], s.midway(bed, k + 1, t + 1))
+        } else {
+            close(mut v_low, mut qy_low, 1, shut[0], s.surface[k] - bed[k])
+            close(mut v_low, mut qy_low, 2, shut[1], s.surface[k + 1] - bed[k + 1])
+            close(mut v, mut qy, 1, shut[2], s.surface[k] - bed[k])
+            close(mut v, mut qy, 2, shut[3], s.surface[k + 1] - bed[k + 1])
+            close(mut u, mut qx, 0, shut[4], s.surface[k] - bed[k])
+            close(mut u, mut qx, 2, shut[5], s.surface[k + 1] - bed[k + 1])
+            close(mut u_low, mut qx_low, 1, level[0], s.midway(bed, b, b + 1))
+            close(mut u_high, mut qx_high, 1, level[1], s.midway(bed, t, t + 1))
+        }
+        let own = [lanes[0]]
+        let (sides, turns) = ([Brink.new(wide(0.0), wide(0.0), wide(0.0), wide(0.0), wide(0.0), wide(0.0), wide(0.0))], [wide(0.0)])
+        p.carry(u, u_low, u_high, v, v_low, v_high, qx, qx_low, qx_high, qy, qy_low, qy_high, fence(near, k), Reach {}, mut sides, mut turns, mut own)
+        let before = if shut[0] | shut[1] != 0 { wide(0.0) } else if foot.north { p.curl(u, u_high, v, qx, qx_high, qy, 0) } else { p.curl(u_low, u, v_low, qx_low, qx, qy_low, 1) }
+        let after = if shut[2] | shut[3] != 0 { wide(0.0) } else { p.curl(u, u_high, v, qx, qx_high, qy, 1) }
+        if fence(near, k) is .Some(walls) {
+            before = std.simd.f32x4.select(if foot.north { walls.last[1] & walls.north & walls.west & walls.far[0] } else { walls.south & walls.next[0] & walls.low[1] & walls.east }, before, wide(0.0))
+            after = std.simd.f32x4.select(walls.north & walls.next[1] & walls.east & walls.far[1], after, wide(0.0))
+        }
+        if foot.north {
+            lanes[lane].push_y = put_one(lanes[lane].push_y, at, own[0].push_y * north.narrowed(k))
+            lanes[lane].shear_y = put_one(lanes[lane].shear_y, at, before - after)
+            lanes[lane].through_y = put_one(lanes[lane].through_y, at, own[0].through_y * north.narrowed(k))
+            lanes[lane].drag_y = put_one(lanes[lane].drag_y, at, own[0].drag_y)
+            lanes[lane].along = put_one(lanes[lane].along, at, own[0].along)
+        } else {
+            lanes[lane].push_x = put_one(lanes[lane].push_x, at, own[0].push_x * east.narrowed(k))
+            lanes[lane].shear_x = put_one(lanes[lane].shear_x, at, after - before)
+            lanes[lane].through_x = put_one(lanes[lane].through_x, at, own[0].through_x * east.narrowed(k))
+            lanes[lane].drag_x = put_one(lanes[lane].drag_x, at, own[0].drag_x)
+            lanes[lane].across = put_one(lanes[lane].across, at, own[0].across)
+        }
+    }
+}
+
+fn Ring.per_cube(r: Ring) -> f32 { r.area / (r.cell * r.cell) }
+
+priv const CLOCK: i64 = 48
+
+fn Rings.moment(s: Rings, seconds: f32) -> i64 { (seconds.to_f64() * (CLOCK * s.rate.to_i64()).to_f64()).min(1.0e15).round().to_i64() }
+
+fn Rings.elapsed(s: Rings, from: i64, now: i64) -> f32 { ((now - from).to_f64() / (CLOCK * s.rate.to_i64()).to_f64()).to_f32() }
+
+fn Rings.touches(s: Rings, born: i64, flight: aion.core.water.Flight) -> i64 {
+    born + (flight.landing().to_f64() * (CLOCK * s.rate.to_i64()).to_f64()).min(1.0e15).floor().to_i64() + 1
+}
+
+priv fn Rings.airborne(s: Rings, i: u64) -> aion.core.water.Flight {
+    aion.core.water.Flight { age: s.elapsed(s.born[i], CLOCK * s.tick.to_i64()), ..s.flying[i].flight }
+}
+
+fn Rings.aloft(s: Rings) -> Vec<Cargo> {
+    [Cargo { flight: s.airborne(i), units: s.flying[i].units } for i in 0..s.flying.len()]
+}
+
+fn Rings.flights(s: Rings, at: [f32; 3], mut out: Vec<aion.core.water.Flight>) {
+    for i in 0..s.flying.len() {
+        let f = s.airborne(i)
+        for axis in [0u64, 2] {
+            f.jet.lip[axis] += at[axis]
+            f.impact.position[axis] += at[axis]
+        }
+        out.push(f)
+    }
+}
+
+fn Rings.launch(mut s: Rings, move aloft: Vec<Cargo>) {
+    let now = CLOCK * s.tick.to_i64()
+    s.born = [now - s.moment(c.flight.age) for c in aloft]
+    s.due = [s.touches(s.born[i], aloft[i].flight) for i in 0..aloft.len()]
+    s.flying = move aloft
+}
+
+priv fn Rings.strew(s: Rings, f: aion.core.water.Flight, aside: f32, mut out: Vec<Splash>) {
+    out.clear()
+    let side = if f.jet.velocity[0] == 0.0 { 2u64 } else { 0 }
+    let (speed, level) = (f.jet.velocity[side], f.impact.position[1])
+    let (north, forward, thick) = (side == 2, speed > 0.0, f.jet.discharge / (f.jet.width * speed.abs()))
+    let way = if forward { 1.0f64 } else { -1.0 }
+    let lip = f.jet.lip[side].to_f64()
+    let at = [f.jet.lip[0].to_f64(), f.jet.lip[2].to_f64()]
+    at[1 - side / 2] += aside.to_f64()
+    at[side / 2] += way * 0.25 * f.jet.width.to_f64()
+    let (cell, done) = (s.at_point(at[0], at[1]), 0.0f32)
+    while done < 1.0 {
+        let (x, z) = s.tile(at[0], at[1])
+        let round = at[side / 2] - (if north { z } else { x })
+        let p: view Patch = s.levels[cell.level][cell.index]
+        let (left, bottom) = s.corner(cell.level, cell.index, 0.0, 0.0)
+        let long = p.ring.grid.width + 8
+        let (start, n) = if north { (bottom, cell.k / long - p.cells.y) } else { (left, cell.k % long - 4 - p.cells.x) }
+        let rim = start + (n + (if forward { 1u64 } else { 0 })).to_f64() * p.ring.cell.to_f64() + round
+        at[side / 2] = rim + way * 0.25 * p.ring.cell.to_f64()
+        let next = s.at_point(at[0], at[1])
+        let ground = p.ring.bed[cell.k].max(level)
+        let time = (rim - lip).to_f32() / speed
+        let middle = f.jet.lip[1] - 0.5 * G * time * time
+        let until = ((ground.max(s.barrier(cell, next, north, forward)) - middle) / thick + 0.5).clamp(0.0, 1.0)
+        if until > done {
+            let fall = (f.jet.lip[1] - ground - thick * (0.5 - 0.5 * (done + until))).max(0.0)
+            let reach = lip + (speed * (2.0 * fall / G).sqrt()).to_f64()
+            let point = [x.to_f32(), ground, z.to_f32()]
+            point[side] = ((if forward { reach.min(rim) } else { reach.max(rim) }) - round).to_f32()
+            out.push(Splash { cell, point, until })
+            done = until
+        }
+        cell = next
+    }
+}
+
+priv fn Rings.barrier(s: Rings, cell: DropCell, next: DropCell, north: bool, forward: bool) -> f32 {
+    let (p, q): (view Patch, view Patch) = (s.levels[cell.level][cell.index], s.levels[next.level][next.index])
+    let face = if forward { cell.k } else { p.ring.grid.onward(cell.k, (if north { p.ring.grid.height } else { p.ring.grid.width }) - 1, north) }
+    if next == cell || !q.within(next.k) || !(if north { p.ring.north.passes(face) } else { p.ring.east.passes(face) }) { return std.f32.MAX }
+    let sill = p.sills_from(2 * face + (if north { 1u64 } else { 0 }))
+    let top = q.ring.bed[next.k]
+    if sill < p.sills.len() && p.sills[sill].face == face && p.sills[sill].north == north { top.max(p.sills[sill].height) } else { top }
+}
+
+fn Rings.divert(mut s: Rings, begin: i64) {
+    let seconds = 1.0 / (s.rate * s.parts).to_f32()
+    for n in 0..s.levels.len() { for i in 0..s.levels[n].len() { for m in 0..s.levels[n][i].ledges.len() {
+        let p: view Patch = s.levels[n][i]
+        let k = p.lips[m].face.to_u64()
+        let flow = if p.lips[m].north { p.ring.now.qy.view()[k] } else { p.ring.now.qx.view()[k] }
+        if flow * p.lips[m].sign <= 0.0 { continue }
+        let edge: view Ledge = p.ledges[m]
+        let to = edge.below
+        let level = s.levels[to.level][to.index].ring.now.surface[to.k]
+        let lip = s.levels[edge.source.level][edge.source.index].ring.bed[edge.source.k]
+        if lip <= level { continue }
+        let u = if edge.north { p.ring.now.v[k] } else { p.ring.now.u[k] }
+        let speed = u + G * flow / (2.0 * u * u)
+        let units = (flow.abs() * p.discharge).to_i64()
+        if units <= 0 { continue }
+        let jet = aion.core.water.Jet {
+            lip: [edge.x, lip + 0.5 * flow / speed, edge.z], width: p.ring.cell, discharge: flow.abs() * p.ring.cell
+            velocity: if edge.north { [0.0, 0.0, speed] } else { [speed, 0.0, 0.0] }
+        }
+        let supply = units.to_f32() / p.ring.per_cube()
+        if jet.release(level, seconds, mut supply) is .Some(flight) {
+            s.levels[to.level][to.index].volume[to.k] -= units.to_i32()
+            s.flying.push(Cargo { flight, units: units * s.unit })
+            s.born.push(begin)
+            s.due.push(s.touches(begin, flight))
+        }
+    } } }
+}
+
+priv fn Rings.mix(mut s: Rings, seal: bool) {
+    for pair in s.touched {
+        s.levels[pair[0]][pair[1]].mix()
+        if seal { s.levels[pair[0]][pair[1]].seal() }
+    }
+    s.touched.clear()
+}
+
+priv fn Patch.land(mut p: Patch, k: u64, units: i64, momentum: [f64; 3]) {
+    let old = p.above_bed(k)
+    if old + units <= 0 { return }
+    p.volume[k] += units.to_i32()
+    p.peak = p.peak.max(p.volume[k].to_f32().abs())
+    p.ring.now.surface[k] = p.ring.elevation(k, p.volume[k])
+    let g = p.ring.grid
+    let water = units.to_f64() / p.ring.per_cube().to_f64()
+    let (west, south) = (g.onward(k, g.width - 1, false), g.onward(k, g.height - 1, true))
+    for (face, north) in [(k, false), (west, false), (k, true), (south, true)] {
+        if !(if north { p.ring.north.passes(face) } else { p.ring.east.passes(face) }) { continue }
+        let edge = face * 2 + (if north { 1u64 } else { 0 })
+        p.ring.pours.arrivals.push(Arrival { edge, water, push: momentum[if north { 2u64 } else { 0u64 }] })
+    }
+    let width = g.width + 8
+    let x = k % width - 4
+    if x <= 4 || x + 4 >= g.width { p.wake(k / width) }
+}
+
+priv fn Patch.mix(mut p: Patch) {
+    let arrivals = std.mem.take(mut p.ring.pours.arrivals)
+    arrivals.sort_by({ a, b => a.edge.cmp(b.edge) })
+    let g = p.ring.grid
+    let spread = 0.5 / (p.ring.cell * p.ring.cell).to_f64()
+    let cube = p.ring.per_cube().to_f64()
+    let i = 0u64
+    while i < arrivals.len() {
+        let edge = arrivals[i].edge
+        let (water, push) = (0.0f64, 0.0f64)
+        while i < arrivals.len() && arrivals[i].edge == edge {
+            water += arrivals[i].water
+            push += arrivals[i].push
+            i += 1
+        }
+        let (face, north) = (edge >> 1, edge & 1 != 0)
+        let speed = if north { p.ring.now.v[face] } else { p.ring.now.u[face] }
+        let total = (p.above_bed(face) + p.above_bed(g.onward(face, 1, north))).to_f64()
+        if total <= 0.0 { continue }
+        let held = (total - water * cube).max(0.0)
+        let next = ((speed.to_f64() * held + push * cube) / total).to_f32()
+        if north {
+            p.ring.now.v[face] = next
+            p.ring.now.qy.set(face, p.ring.now.qy.view()[face] + (push * spread).to_f32())
+        } else {
+            p.ring.now.u[face] = next
+            p.ring.now.qx.set(face, p.ring.now.qx.view()[face] + (push * spread).to_f32())
+        }
+        let x = face % (g.width + 8) - 4
+        if x < 4 || x + 4 >= g.width { p.wake(face / (g.width + 8)) }
+    }
+    arrivals.clear()
+    p.ring.pours.arrivals = move arrivals
+}
+
+priv fn Rings.land(mut s: Rings, cell: DropCell, units: i64, momentum: [f64; 3]) {
+    if !s.levels[cell.level][cell.index].active {
+        s.levels[cell.level][cell.index].active = true
+        s.stir()
+    }
+    let p = [cell.level, cell.index]
+    if !s.touched.contains(p) { s.touched.push(p) }
+    s.levels[cell.level][cell.index].land(cell.k, units, momentum)
+}
+
+priv fn Rings.arrive(mut s: Rings, f: aion.core.water.Flight, landed: i64, amount: f64, momentum: [f64; 3]) {
+    let drops = std.mem.take(mut s.drops)
+    s.strew(f, 0.0, mut drops)
+    let size = f.jet.width
+    for d in drops { size = size.min(s.levels[d.cell.level][d.cell.index].ring.cell) }
+    let parts = (f.jet.width / size).round().to_i64()
+    for n in 0..parts {
+        if parts > 1 { s.strew(f, ((n.to_f32() + 0.5) / parts.to_f32() - 0.5) * f.jet.width, mut drops) }
+        let whole = landed * (n + 1) / parts - landed * n / parts
+        let (given, before) = (0i64, 0.0f64)
+        for d in drops {
+            let (cell, until) = (d.cell, d.until.to_f64())
+            let units = (whole.to_f64() * until).to_i64() - given
+            let share = (until - before) / parts.to_f64()
+            s.room(units.to_f64() / s.unit.to_f64() + s.levels[cell.level][cell.index].volume[cell.k].to_f64().abs() + 1.0)
+            let credit = units + s.remainder
+            s.remainder = credit % s.unit
+            let push = [momentum[0] * share, momentum[1] * share, momentum[2] * share]
+            s.land(cell, credit / s.unit, push)
+            if s.contacts { s.hits.push(Landing { point: d.point, cell, amount: amount * share, momentum: push }) }
+            given += units
+            before = until
+        }
+    }
+    s.drops = move drops
+}
+
+fn Rings.falls(mut s: Rings, begin: i64) {
+    if s.flying.is_empty() { return }
+    let seconds = 1.0 / (s.rate * s.parts).to_f32()
+    let original = s.levels[0][0].ring.per_cube().to_f64() * s.unit.to_f64()
+    let end = begin + CLOCK / s.parts.to_i64()
+    let landing = std.mem.take(mut s.landing)
+    while landing.len() < s.flying.len() { landing.push(0) }
+    let n = 0u64
+    for i in 0..s.due.len() {
+        landing[n] = i
+        n += if s.due[i] <= end { 1u64 } else { 0 }
+    }
+    while n > 0 {
+        n -= 1
+        let i = landing[n]
+        let previous = s.flying[i].units
+        let f = s.flying[i].flight
+        f.age = s.elapsed(s.born[i], begin)
+        let amount = 0.0f64
+        let momentum = [0.0f64; 3]
+        f.advance(seconds, mut amount, mut momentum)
+        let units = previous
+        if amount > 0.0 {
+            units = std.num.min(units, ((f.volume.to_f64() + f.spray.to_f64()) * original).to_i64())
+            let landed = previous - units
+            if landed > 0 { s.arrive(f, landed, landed.to_f64() / original, momentum) }
+        }
+        s.flying[i].units = units
+        if units > 0 {
+            s.flying[i].flight.volume = f.volume
+            s.flying[i].flight.spray = f.spray
+            s.due[i] = s.touches(s.born[i], f)
+        }
+    }
+    let kept = 0u64
+    for i in 0..s.flying.len() {
+        if s.flying[i].units == 0 { continue }
+        if kept < i {
+            s.flying[kept] = Cargo { flight: s.flying[i].flight, units: s.flying[i].units }
+            s.born[kept] = s.born[i]
+            s.due[kept] = s.due[i]
+        }
+        kept += 1
+    }
+    s.flying.truncate(kept)
+    s.born.truncate(kept)
+    s.due.truncate(kept)
+    s.landing = move landing
+    s.mix(false)
+}
+
+fn Rings.strikes(mut s: Rings, mut bodies: [aion.core.Body], origin: [f32; 3]) fails { aion.core.Halt } {
+    if s.hits.is_empty() { return }
+    let hits = std.mem.take(mut s.hits)
+    for hit in hits {
+        let p = hit.point
+        let point = [p[0].to_f64() + origin[0].to_f64(), p[1].to_f64(), p[2].to_f64() + origin[2].to_f64()]
+        let remaining = hit.momentum
+        aion.core.Body.strike(mut bodies, point, hit.amount, mut remaining)?
+        if remaining == hit.momentum { continue }
+        let c = hit.cell
+        s.land(c, 0, [remaining[0] - hit.momentum[0], 0.0, remaining[2] - hit.momentum[2]])
+    }
+    hits.clear()
+    s.hits = move hits
+    s.mix(true)
+}

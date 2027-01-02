@@ -1,0 +1,252 @@
+namespace aion.core.engine.water
+
+priv const BANK_REACH: u64 = 3
+
+fn Rings.checkpoint(s: Rings, mut out: buf<u8>) {
+    let start = out.len()
+    s.active().pack(mut out)
+    s.levels[0][0].ring.area.pack(mut out)
+    s.levels[0][0].ring.still.pack(mut out)
+    s.unit.pack(mut out)
+    s.remainder.pack(mut out)
+    s.pending.pack(mut out)
+    s.waited.pack(mut out)
+    s.dents.pack(mut out)
+    s.eased.pack(mut out)
+    s.launched.pack(mut out)
+    s.impacts.pack(mut out)
+    s.aloft().pack(mut out)
+    s.tick.pack(mut out)
+    s.rate.pack(mut out)
+    s.whole.pack(mut out)
+    s.phase.pack(mut out)
+    s.parts.pack(mut out)
+    s.previous_parts.pack(mut out)
+    let current = !s.before[0].is_empty()
+    current.pack(mut out)
+    if current {
+        let g = s.levels[0][0].ring.grid
+        let tmp = Vec.zeroed_u8((g.width + (g.width + 31) / 32) * g.height * 4)
+        for field in s.before { save_plane(g, g.whole(), field, mut tmp, mut out) }
+    }
+    let split = s.partial()
+    split.pack(mut out)
+    for level in s.levels {
+        for p in level {
+            let g = p.ring.grid
+            p.footprint.x.pack(mut out)
+            p.footprint.y.pack(mut out)
+            if split { p.ring.now.swift.pack(mut out) }
+            p.used_parts.pack(mut out)
+            p.peak.pack(mut out)
+            p.flow.pack(mut out)
+            let history = s.phase != 0
+            history.pack(mut out)
+            let window = p.cells.border()
+            let around = p.cells.border(BANK_REACH)
+            let tmp = Vec.zeroed_u8((around.width + (around.width + 31) / 32) * around.height * 4)
+            save_plane(g, window, p.ring.now.surface, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.u, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.v, mut tmp, mut out)
+            save_plane(g, window, p.ring.now.qx.view(), mut tmp, mut out)
+            save_plane(g, window, p.ring.now.qy.view(), mut tmp, mut out)
+            save_plane(g, window, p.ring.now.age, mut tmp, mut out)
+            if history {
+                save_plane(g, around, p.prior.surface, mut tmp, mut out)
+                save_plane(g, window, p.prior.east, mut tmp, mut out)
+                save_plane(g, window, p.prior.north, mut tmp, mut out)
+            }
+            let c = p.cells
+            for y in c.y..c.y + c.height {
+                let i = g.row(y) + c.x
+                for k in i..i + c.width { p.volume[k].pack(mut out) }
+            }
+        }
+    }
+    let digest = aion.core.replay.Digest.of(out.view_of()[start..])
+    digest.pack(mut out)
+}
+
+priv fn Patch.read_fields(mut p: Patch, bytes: [u8], split: bool, mut cursor: bind.Reader) fails { std.Malformed } {
+    p.footprint.x = bind.Pack.unpack(bytes, mut cursor)?
+    p.footprint.y = bind.Pack.unpack(bytes, mut cursor)?
+    p.ring.now.swift = if split { bind.Pack.unpack(bytes, mut cursor)? } else { .None }
+    p.used_parts = bind.Pack.unpack(bytes, mut cursor)?
+    p.uses_parts = p.used_parts
+    p.peak = bind.Pack.unpack(bytes, mut cursor)?
+    p.flow = bind.Pack.unpack(bytes, mut cursor)?
+    let g = p.ring.grid
+    if p.ring.now.swift is .Some(r) && (p.period != 1 || r.x >= g.width || r.y >= g.height || r.width > g.width || r.height > g.height) { fail std.Malformed { at: cursor.at } }
+    if p.period == 1 && !p.used_parts { fail std.Malformed { at: cursor.at } }
+    if !(p.peak >= 0.0 && p.peak.is_finite() && p.flow >= 0.0 && p.flow.is_finite()) { fail std.Malformed { at: cursor.at } }
+    let history: bool = bind.Pack.unpack(bytes, mut cursor)?
+    let window = p.cells.border()
+    let plane = window.width * window.height * 4
+    let around = p.cells.border(BANK_REACH)
+    let size = plane * 6 + (if history { plane * 2 + around.width * around.height * 4 } else { 0 })
+    bind.enter_record(mut cursor, size)?
+    read_plane(g, window, mut p.ring.now.surface, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.u, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.v, bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.qx.edit(), bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.qy.edit(), bytes, mut cursor)?
+    read_plane(g, window, mut p.ring.now.age, bytes, mut cursor)?
+    p.prior = History {}
+    if history {
+        p.prior = History { surface: g.field(), east: g.field(), north: g.field() }
+        read_plane(g, around, mut p.prior.surface, bytes, mut cursor)?
+        read_plane(g, window, mut p.prior.east, bytes, mut cursor)?
+        read_plane(g, window, mut p.prior.north, bytes, mut cursor)?
+    }
+    bind.leave(mut cursor)
+    p.volume = Vec.filled(p.ring.bed.len(), 0)
+    let c = p.cells
+    for y in c.y..c.y + c.height {
+        let i = g.row(y) + c.x
+        for k in i..i + c.width { p.volume[k] = bind.Pack.unpack(bytes, mut cursor)? }
+    }
+    p.holes.clear()
+}
+
+priv fn Patch.attach(mut p: Patch, mut parent: Patch, at: u64) fails { std.Malformed } {
+    let h = p.footprint
+    let g = parent.ring.grid
+    let c = p.cells
+    let bounds = parent.cells
+    let (left, right) = (std.num.max(8u64, p.room(0, false) / 2), std.num.max(8u64, p.room(1, false) / 2))
+    let (bottom, top) = if c.y == 0 { (0u64, 0u64) } else { (std.num.max(8u64, p.room(0, true) / 2), std.num.max(8u64, p.room(1, true) / 2)) }
+    if h.x < bounds.x || h.y < bounds.y || h.x > bounds.x + bounds.width - h.width || h.y > bounds.y + bounds.height - h.height ||
+        h.x < left || h.y < bottom || h.x + h.width + right > g.width || h.y + h.height + top > g.height {
+        fail std.Malformed { at }
+    }
+    for r in parent.holes {
+        if h.x < r.x + r.width && h.x + h.width > r.x && h.y < r.y + r.height && h.y + h.height > r.y { fail std.Malformed { at } }
+    }
+    parent.holes.push(h)
+    for y in 0..p.ring.grid.height {
+        let row = p.ring.grid.row(y)
+        let base = g.row(h.y - c.y / 2 + y / 2) + h.x - c.x / 2
+        for x in 0..p.ring.grid.width { p.ring.bed[row + x] = parent.ring.bed[base + x / 2] }
+        p.ring.grid.wrap(mut p.ring.bed, row)
+    }
+}
+
+fn Rings.restore(mut s: Rings, bytes: [u8], mut cursor: bind.Reader, deferred: bool = false) fails { std.Malformed } {
+    let start = cursor.at
+    let awake: bool = bind.Pack.unpack(bytes, mut cursor)?
+    for level in mut s.levels { for p in mut level { p.active = awake } }
+    let area: f32 = bind.Pack.unpack(bytes, mut cursor)?
+    let plane: f32 = bind.Pack.unpack(bytes, mut cursor)?
+    s.unit = bind.Pack.unpack(bytes, mut cursor)?
+    s.remainder = bind.Pack.unpack(bytes, mut cursor)?
+    if !(plane.abs() <= std.f32.MAX) || !(area > 0.0 && area <= QUANTA) || area.to_bits() & 0x007fffff != 0 ||
+        s.unit < 1 || (s.unit & (s.unit - 1)) != 0 || s.remainder < 0 || s.remainder / s.unit >= 4 { fail std.Malformed { at: start } }
+    s.pending = bind.Pack.unpack(bytes, mut cursor)?
+    s.waited = bind.Pack.unpack(bytes, mut cursor)?
+    s.dents = bind.Pack.unpack(bytes, mut cursor)?
+    s.eased = bind.Pack.unpack(bytes, mut cursor)?
+    s.launched = bind.Pack.unpack(bytes, mut cursor)?
+    s.impacts = bind.Pack.unpack(bytes, mut cursor)?
+    let aloft: Vec<Cargo> = bind.Pack.unpack(bytes, mut cursor)?
+    s.tick = bind.Pack.unpack(bytes, mut cursor)?
+    let rate: u64 = bind.Pack.unpack(bytes, mut cursor)?
+    s.whole = bind.Pack.unpack(bytes, mut cursor)?
+    s.phase = bind.Pack.unpack(bytes, mut cursor)?
+    s.parts = bind.Pack.unpack(bytes, mut cursor)?
+    s.previous_parts = bind.Pack.unpack(bytes, mut cursor)?
+    let current: bool = bind.Pack.unpack(bytes, mut cursor)?
+    let grid = s.levels[0][0].ring.grid
+    for field in mut s.before {
+        if current {
+            field = grid.field()
+            read_plane(grid, grid.whole(), mut field, bytes, mut cursor)?
+        } else { field = [] }
+    }
+    let split: bool = bind.Pack.unpack(bytes, mut cursor)?
+    s.rate = rate
+    if rate == 0 || rate > 2000000 || rate % 30 != 0 || s.whole > FINEST || s.phase >= s.whole || !divides(s.parts) || !divides(s.previous_parts) { fail std.Malformed { at: start } }
+    s.stage = 0
+    s.launch(move aloft)
+    for level in mut s.levels {
+        for p in mut level {
+            p.waterline(plane)
+            p.rate = s.rate.to_f32()
+            p.ring.area = area
+            p.ring.align_bed()
+            p.parts = s.parts.to_f32()
+            p.portion()
+            p.read_fields(bytes, split, mut cursor)?
+            if s.phase != 0 && p.prior.surface.is_empty() { fail std.Malformed { at: start } }
+        }
+        area *= 0.25
+    }
+    let digest = aion.core.replay.Digest.of(bytes[start..cursor.at])
+    let saved: aion.core.replay.Digest = bind.Pack.unpack(bytes, mut cursor)?
+    if digest != saved || split != s.partial() { fail std.Malformed { at: start } }
+    for level in 1..s.levels.len() {
+        let children = std.mem.take(mut s.levels[level])
+        for p in mut children {
+            let parent = p.parent
+            p.attach(mut s.levels[level - 1][parent], start)?
+        }
+        s.levels[level] = move children
+    }
+    for level in mut s.levels {
+        for p in mut level {
+            p.ring.refresh()
+            p.seal()
+        }
+    }
+    if deferred { return }
+    s.boundaries()
+    s.fit()
+    if current && s.before[0].is_empty() { fail std.Malformed { at: start } }
+}
+
+priv fn Rings.partial(s: Rings) -> bool {
+    for level in s.levels { for p in level { if p.ring.now.swift is .Some(_) { return true } } }
+    false
+}
+
+fn Rings.digest(s: Rings) -> aion.core.replay.Digest {
+    let bytes: buf<u8> = std.buf.new()
+    s.active().pack(mut bytes)
+    s.levels[0][0].ring.area.pack(mut bytes)
+    s.levels[0][0].ring.still.pack(mut bytes)
+    s.unit.pack(mut bytes)
+    s.remainder.pack(mut bytes)
+    s.pending.pack(mut bytes)
+    s.waited.pack(mut bytes)
+    s.dents.pack(mut bytes)
+    s.eased.pack(mut bytes)
+    s.launched.pack(mut bytes)
+    if !s.flying.is_empty() { s.aloft().pack(mut bytes) }
+    s.tick.pack(mut bytes)
+    s.rate.pack(mut bytes)
+    s.whole.pack(mut bytes)
+    s.phase.pack(mut bytes)
+    s.parts.pack(mut bytes)
+    s.previous_parts.pack(mut bytes)
+    for field in s.before { field.pack(mut bytes) }
+    for level in s.levels {
+        for p in level {
+            p.footprint.x.pack(mut bytes)
+            p.footprint.y.pack(mut bytes)
+            p.used_parts.pack(mut bytes)
+            p.ring.summary.digest.pack(mut bytes)
+            if p.ring.now.swift is .Some(r) { r.pack(mut bytes) }
+        }
+    }
+    aion.core.replay.Digest.of(bytes.view_of())
+}
+
+fn Rings.cells(s: Rings) -> u64 {
+    let count = 0u64
+    for level in s.levels {
+        for p in level {
+            count += p.cells.width * p.cells.height
+            for h in p.holes { count -= h.width * h.height }
+        }
+    }
+    count
+}

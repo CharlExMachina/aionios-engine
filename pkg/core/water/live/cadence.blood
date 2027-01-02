@@ -1,0 +1,426 @@
+namespace aion.core.engine.water
+
+struct History {
+    priv surface: Vec<f32> = []
+    priv east: Vec<f32> = []
+    priv north: Vec<f32> = []
+}
+
+priv fn remember(mut dst: Vec<f32>, field: [f32]) {
+    if dst.is_empty() { dst = Vec.filled(field.len, 0.0) }
+    dst.items.copy_from_slice(0, field, 0, field.len)
+}
+
+fn Field.repeat(mut f: Field, from: Field) {
+    remember(mut f.cells, from.cells)
+    f.lead = from.lead
+}
+
+fn State.repeat(mut s: State, from: State) {
+    remember(mut s.surface, from.surface)
+    remember(mut s.u, from.u)
+    remember(mut s.v, from.v)
+    s.qx.repeat(from.qx)
+    s.qy.repeat(from.qy)
+    remember(mut s.age, from.age)
+}
+
+@derive(Copy)
+pub struct Interval {
+    priv previous_parts: u64
+    priv tick: u64
+    priv first: u64
+    priv end: u64
+    priv blend: bool
+    priv opens: bool
+    priv closes: bool
+    priv aloft: bool = false
+}
+
+pub fn Interval.run(part: Interval, mut levels: [Vec<Patch>], width: u64,
+        bands: (Step, Ring, [Span], mut Vec<Motion>) -> (),
+        pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    for patches in mut levels { for p in mut patches { part.patch(mut p, width, bands, pressure) } }
+}
+
+pub fn Interval.patch(part: Interval, mut p: Patch, width: u64,
+        bands: (Step, Ring, [Span], mut Vec<Motion>) -> (),
+        pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    if !p.active {
+        if part.first < 4 && part.end == 4 && part.blend { p.keep() }
+        return
+    }
+    if part.first == 4 {
+        let due = part.closes && (part.tick + 1) % p.period == 0
+        p.drift(due)
+        if part.closes && p.uses_parts { p.course = p.course.max(p.crossing()) }
+        if p.uses_parts || due { p.submerge() }
+        if !part.closes { return }
+        p.used_parts = p.uses_parts
+        p.ring.now.swift = p.rapid
+        if !part.aloft { p.seal() }
+        return
+    }
+    if part.first == 5 {
+        p.seal()
+        return
+    }
+    let lift = part.begins(p)
+    let due = lift || p.uses_parts
+    let g = p.ring.grid
+    if due && part.first == 0 {
+        if p.cells.x != 0 { for y in 0..g.height { g.wrap(mut p.ring.now.surface, g.row(y)) } }
+        p.flood()
+        p.gate_lips()
+        p.meter()
+        let whole = if p.closed() { p.awash() } else { g.whole() }
+        let cells = if p.closed() { whole } else { p.cells }
+        if lift && p.closed() { remember(mut p.ring.previous.surface, p.ring.now.surface) }
+        if p.rapid is .Some(rapid) {
+            if part.opens {
+                p.incline(cells, whole, whole, 1.0 / p.rate)
+                std.mem.swap(mut p.ring.previous.surface, mut p.ring.previous.age)
+            }
+            p.incline(p.grown(rapid, 5), rapid, rapid.faces(g, !p.closed()), p.seconds())
+        } else { p.incline(cells, whole, whole, p.seconds()) }
+        p.part_lips()
+        if lift && p.waves.count > 0 {
+            p.ring.east.trim(g)
+            p.ring.north.trim(g)
+            if p.basins.parted() { p.sift(width, pressure) } else { p.send_east(width, pressure) }
+        }
+    }
+    if lift && due && part.first < 2 && part.end >= 2 && p.waves.count > 0 {
+        if !p.basins.parted() { p.send_north(width, pressure) }
+        p.ring.east.restore(g)
+        p.ring.north.restore(g)
+        p.match_pressure()
+        p.bare()
+        p.pass_lips()
+    }
+    if due && part.first < 3 && part.end >= 3 {
+        p.shut_lips()
+        p.momentum(width, bands, part)
+    }
+    if part.end == 4 {
+        if part.blend { p.keep() }
+        if due { p.publish(part.opens) }
+    }
+}
+
+fn Patch.send_east(mut p: Patch, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> (), part: [u8] = [], water: u64 = 0) {
+    let g = p.ring.grid
+    if p.ring.filter.varying {
+        let level = if p.rapid is .None { p.ring.previous.surface.view_of() } else { p.ring.previous.age.view_of() }
+        let own = if water == 0 { [] } else { p.ring.isolate(level, part, water) }
+        p.ring.filter.follow(g, if water == 0 { level } else { own.view_of() }, p.ring.bed, p.ring.still, p.waves.count)
+    }
+    if p.ring.filter.walls.is_empty() { p.waves.filter(g, mut p.ring.filter, mut p.ring.east, p.pressed(), p.holes, width, pressure, p.push, .East) }
+    else { p.reflect(width, pressure) }
+}
+
+fn Patch.send_north(mut p: Patch, width: u64, pressure: (Projection, [f32], [Rectangle], mut Vec<f32>) -> ()) {
+    if p.ring.filter.walls.is_empty() { p.waves.filter(p.ring.grid, mut p.ring.filter, mut p.ring.north, p.pressed(), p.holes, width, pressure, p.push, .North) }
+    else { p.pass() }
+    p.waves.correct(mut p.ring, p.awash(), p.holes)
+}
+
+priv fn Patch.keep(mut p: Patch) {
+    remember(mut p.prior.surface, p.ring.now.surface)
+    remember(mut p.prior.east, p.ring.now.u)
+    remember(mut p.prior.north, p.ring.now.v)
+}
+
+fn Interval.begins(part: Interval, p: Patch) -> bool { part.opens && part.tick % p.period == 0 }
+
+pub fn sequential(mut levels: [Vec<Patch>], part: Interval) {
+    part.run(mut levels, 1, serial, whole)
+}
+
+fn Rings.finish(mut s: Rings, end: u64, run: (mut [Vec<Patch>], Interval) -> ()) {
+    if s.stage == end { return }
+    if end < 4 { s.open(); s.part(end, 0, run); return }
+    s.drive()
+    s.open()
+    if s.strain.grid.width > 0 && (s.levels[0][0].uses_parts || s.tick % s.levels[0][0].period == 0) {
+        let ring: view Ring = s.levels[0][0].ring
+        remember(mut s.before[0], ring.now.qx.view())
+        remember(mut s.before[1], ring.now.qy.view())
+        for field in mut s.before { for y in 0..ring.grid.height { ring.grid.wrap(mut field, ring.grid.row(y)) } }
+    }
+    for n in 0..s.parts { s.part(4, n, run) }
+    s.tick += 1
+    if s.refit { s.fit() } else { s.strain() }
+    s.refit = false
+    s.pace()
+}
+
+priv fn Rings.open(mut s: Rings) {
+    if s.stage != 0 { return }
+    if s.refresh_edges { s.boundaries() }
+    s.sound()
+    let course = 0.0f32
+    for patches in mut s.levels { for p in mut patches { if p.active { course = course.max(p.subdivide(s.tick)) } } }
+    s.split(std.num.max(s.parts, s.pieces(course)))
+    for patches in mut s.levels { for p in mut patches { if p.active { p.part_rapids() } } }
+}
+
+priv fn Patch.subdivide(mut p: Patch, tick: u64) -> f32 {
+    if p.period == 1 { return 0.0 }
+    p.uses_parts = p.used_parts
+    if tick % p.period != 0 { return 0.0 }
+    let course = p.crossing()
+    p.uses_parts = course * p.period.to_f32() > p.rate
+    if p.uses_parts { course } else { 0.0 }
+}
+
+priv fn Rings.part(mut s: Rings, end: u64, n: u64, run: (mut [Vec<Patch>], Interval) -> ()) {
+    if s.refresh_edges { s.boundaries() }
+    let part = Interval { tick: s.tick, previous_parts: s.previous_parts, first: s.stage, end, blend: n == 0 && s.phase != 0, opens: n == 0, closes: n + 1 == s.parts }
+    run(mut s.levels[0..], part)
+    s.stage = end
+    if end < 4 { return }
+    s.room()
+    s.balance()
+    let begin = CLOCK * s.tick.to_i64() + CLOCK * n.to_i64() / s.parts.to_i64()
+    s.divert(begin)
+    let aloft = !s.flying.is_empty()
+    run(mut s.levels[0..], Interval { first: 4, aloft, ..part })
+    s.falls(begin)
+    if part.closes && aloft { run(mut s.levels[0..], Interval { first: 5, ..part }) }
+    s.previous_parts = s.parts
+    s.stage = 0
+    s.boundaries()
+}
+
+priv fn divides(parts: u64) -> bool { parts > 0 && parts <= 16 && CLOCK % parts.to_i64() == 0 }
+
+fn Rings.pace(mut s: Rings) {
+    let course = 0.0f32
+    for patches in s.levels { for p in patches { if p.active { course = course.max(p.course) } } }
+    s.split(s.pieces(course))
+}
+
+fn Rings.pieces(s: Rings, course: f32) -> u64 {
+    let parts = (course / s.rate.to_f32()).ceil().clamp(1.0, 16.0).to_u64()
+    while !divides(parts) { parts += 1 }
+    parts
+}
+
+fn Rings.split(mut s: Rings, parts: u64) {
+    if parts == s.parts { return }
+    s.parts = parts
+    for patches in mut s.levels { for p in mut patches {
+        p.parts = parts.to_f32()
+        p.portion()
+    } }
+}
+
+priv fn stretched(low: u64, high: u64, by: u64, first: u64, count: u64, open: bool) -> (u64, u64) {
+    if open {
+        if high - low + by * 2 >= count { return (0, count) }
+        return ((low + count - by) % count, high - low + by * 2)
+    }
+    let start = std.num.max(low.saturating_sub(by), first)
+    (start, std.num.min(high + by, first + count) - start)
+}
+
+priv fn Patch.grown(p: Patch, r: Rectangle, by: u64) -> Rectangle {
+    let c = p.cells
+    let (x, width) = stretched(r.x, r.x + r.width, by, c.x, c.width, c.x == 0 && !p.closed())
+    let (y, height) = stretched(r.y, r.y + r.height, by, c.y, c.height, c.y == 0 && !p.closed())
+    Rectangle { x, y, width, height }
+}
+
+priv fn Patch.part_rapids(mut p: Patch) {
+    p.rapid = .None
+    if p.period != 1 || p.parts == 1.0 { return }
+    let rapid = p.rapids()
+    if rapid.width == 0 { return }
+    rapid = p.grown(rapid, MARGIN)
+    if 4 * rapid.width * rapid.height >= 3 * p.cells.width * p.cells.height { return }
+    p.rapid = .Some(rapid)
+}
+
+fn Patch.incline(mut p: Patch, cells: Rectangle, faces: Rectangle, rim: Rectangle, seconds: f32) {
+    let g = p.ring.grid
+    if cells.width != g.width || cells.height != g.height || !p.holes.is_empty() || !p.reach.is_empty() {
+        for c in (if cells.width < faces.width || cells.height < faces.height { faces } else { cells }).pieces(g) {
+            if c.width == 0 || c.height == 0 { continue }
+            let (first, end) = if c.x < 4 || c.x + c.width + 4 > g.width { (0u64, g.width) } else { (c.x, c.x + c.width) }
+            for y in 0..std.num.min(c.height + 8, g.height) {
+                let k = g.row(c.y + g.height - std.num.min(4, g.height) + y) + first - 4
+                p.ring.previous.surface.items.copy_from_slice(k, p.ring.now.surface, k, end - first + 8)
+            }
+        }
+    }
+    for c in cells.pieces(g) {
+        if c.width > 0 && c.height > 0 { travelling(c, p.holes, p.reach, p.ring.now, p.ring.bed, p.ring.near, g, seconds / p.ring.cell, mut p.ring.previous.surface) }
+    }
+    let stride = g.width + 8
+    for q in p.ring.pours.list {
+        if q.open < 1.0 { continue }
+        let lip = p.lips[q.lip]
+        if p.still(lip) { continue }
+        let (a, b) = (lip.from.to_u64(), lip.to.to_u64())
+        p.ring.previous.surface[a] = p.ring.now.surface[a]
+        p.ring.previous.surface[b] = p.ring.now.surface[b]
+        if lip.rim {
+            g.wrap(mut p.ring.previous.surface, a / stride * stride + 4)
+            g.wrap(mut p.ring.previous.surface, b / stride * stride + 4)
+        }
+    }
+    std.mem.swap(mut p.ring.now.surface, mut p.ring.previous.surface)
+    for f in rim.pieces(g) {
+        if f.width > 0 && f.height > 0 { slopes(f, rim, faces, g, p.ring.now, p.ring.cell, p.ring.still, p.ring.bed, p.ring.filter.rest, p.column(), seconds, [p.ring.east.swell, p.ring.north.swell], p.ring.near, mut p.ring.east.slope.edit(), mut p.ring.north.slope.edit(), mut p.ring.smooth) }
+    }
+    std.mem.swap(mut p.ring.now.surface, mut p.ring.previous.surface)
+}
+
+fn Patch.portion(mut p: Patch) { p.discharge = (p.ring.area / p.ring.cell) / (p.rate * p.parts) }
+
+fn Patch.seconds(p: Patch) -> f32 { if p.uses_parts { 1.0 / (p.rate * p.parts) } else { p.period.to_f32() / p.rate } }
+
+priv const MARGIN: u64 = 8
+
+priv const FINEST: u64 = 1u64 << 62
+
+priv fn divisor(a: u64, b: u64) -> u64 { if b == 0 { a } else { divisor(b, a % b) } }
+
+priv fn rescaled(part: u64, whole: u64, fine: u64) -> u64 {
+    let (scaled, rest) = (0u64, 0u64)
+    for n in 0u64..64 {
+        rest = rest * 2 + (if fine >> (63 - n) & 1 == 1 { part } else { 0u64 })
+        scaled = scaled * 2 + rest / whole
+        rest %= whole
+    }
+    scaled
+}
+
+fn Rings.after(s: Rings, hz: aion.core.Hertz) -> (u64, u64, u64) {
+    let each = hz.to_u64()
+    let phase = s.phase
+    let whole = if phase == 0 { each } else { s.whole }
+    if whole % each != 0 {
+        let shared = divisor(whole, phase)
+        phase /= shared
+        whole /= shared
+        let more = each / divisor(whole, each)
+        if more <= FINEST / whole {
+            phase *= more
+            whole *= more
+        } else {
+            let fine = FINEST / each * each
+            phase = std.num.max(rescaled(phase, whole, fine), 1)
+            whole = fine
+        }
+    }
+    let end = phase + s.rate % each * (whole / each)
+    let begun = if phase == 0 { 0u64 } else { 1u64 }
+    (s.rate / each + (end + whole - 1) / whole - begun, end % whole, whole)
+}
+
+fn Rings.steps(s: Rings, hz: aion.core.Hertz) -> u64 { s.after(hz).0 }
+
+fn Rings.prepared(s: Rings, hz: aion.core.Hertz) -> u64 {
+    let each = hz.to_u64()
+    let end = if s.phase == 0 { s.whole } else { s.phase }
+    let ready = (end - divisor(divisor(s.whole, s.rate % each * (s.whole / each)), s.phase)) * 4 / s.whole
+    if s.levels[0][0].ring.incoming.is_empty() || s.tick % s.levels[0][0].period != 0 { ready } else { 0u64 }
+}
+
+fn Rings.advance_at(mut s: Rings, hz: aion.core.Hertz, run: (mut [Vec<Patch>], Interval) -> ()) {
+    let (steps, phase, whole) = s.after(hz)
+    s.phase = phase
+    s.whole = whole
+    if !s.active() {
+        s.tick += steps
+        if phase != 0 { for patches in mut s.levels { for p in mut patches { if p.prior.surface.is_empty() { p.keep() } } } }
+        return
+    }
+    for _ in 0..steps { s.finish(4, run) }
+    s.ease(run)
+    if s.pending.is_empty() { s.finish(s.prepared(hz), run) }
+}
+
+fn Rings.blend(s: Rings) -> f32 {
+    if s.phase == 0 { return 1.0 }
+    s.phase.to_f32() / s.whole.to_f32()
+}
+
+@inline
+priv fn between(older: [f32], newer: [f32], k: u64, t: f32) -> f32 {
+    if t == 1.0 { return newer[k] }
+    older[k] + (newer[k] - older[k]) * t
+}
+
+priv fn travelling(c: Rectangle, holes: [Rectangle], reach: [[u64; 2]], s: State, bed: [f32], near: [u64], g: Grid, r: f32, mut out: [f32]) {
+    for y in c.y..c.y+c.height {
+        let i = g.row(y)
+        let b = g.row(y + g.height - 1)
+        let t = g.row(y + 1)
+        let wet = c.clip(reach, y)
+        let (at, kept) = (wet.x, c.x)
+        while at < wet.x + wet.width {
+            let (first, end) = wet.span(holes, y, at)
+            at = end
+            let x = (first + 3) / 4 * 4
+            if end < x + 4 { continue }
+            let n = (end - x) / 4 * 4
+            let (k, low, high) = (i + x, b + x, t + x)
+            stream_row(s.u[k-1..][..n+1], s.v[k..][..n], s.v[low..][..n], around(s.surface, k, n), around(s.surface, low, n), around(s.surface, high, n), bed[k..][..n], .None, r, mut out[k..k+n])
+            if !near.is_empty() { beside(s, bed, near, [low, k, high], r, mut out[k..k + n]) }
+            for lane in (kept + 3) / 4..x / 4 { put(mut out, i + 4 * lane, four(s.surface, i + 4 * lane)) }
+            kept = x + n
+        }
+        for lane in (kept + 3) / 4..(c.x + c.width) / 4 { put(mut out, i + 4 * lane, four(s.surface, i + 4 * lane)) }
+        g.wrap(mut out, i)
+    }
+}
+
+@inline(never)
+priv fn beside(s: State, bed: [f32], near: [u64], rows: [u64; 3], r: f32, mut out: [f32]) {
+    let marks = near[rows[1] / 4..][..out.len / 4]
+    for lane in 0..out.len / 4 {
+        if marks[lane] == 0 { continue }
+        let x = 4 * lane
+        let (b, k, t) = (rows[0] + x, rows[1] + x, rows[2] + x)
+        stream_row(s.u[k-1..][..5], s.v[k..][..4], s.v[b..][..4], around(s.surface, k, 4), around(s.surface, b, 4), around(s.surface, t, 4), bed[k..][..4], .Some(sides(marks[lane])), r, mut out[x..x + 4])
+    }
+}
+
+@inline(always)
+priv fn stream_row(u: [f32], v: [f32], under: [f32], row: [f32], back: [f32], ahead: [f32], bed: [f32], fences: Option<Sides>, r: f32, mut out: [f32]) {
+    for lane in 0..out.len / 4 {
+        let x = lane * 4
+        let k = x + 1
+        let a = (four(u, x) + four(u, k)) * (0.5 * r)
+        let b = (four(under, x) + four(v, x)) * (0.5 * r)
+        let z = four(row, k)
+        let (west, next, below, above) = (four(row, x), four(row, k + 1), four(back, k), four(ahead, k))
+        let (nw, ne, se, sw) = (four(ahead, x), four(ahead, k + 1), four(back, k + 1), four(back, x))
+        if fences is .Some(s) {
+            west = std.simd.f32x4.select(s.west, west, z)
+            next = std.simd.f32x4.select(s.east, next, z)
+            below = std.simd.f32x4.select(s.south, below, z)
+            above = std.simd.f32x4.select(s.north, above, z)
+            nw = std.simd.f32x4.select(s.north, std.simd.f32x4.select(s.far[0], nw, above), std.simd.f32x4.select(s.west & s.last[1], nw, west))
+            ne = std.simd.f32x4.select(s.north, std.simd.f32x4.select(s.far[1], ne, above), std.simd.f32x4.select(s.east & s.next[1], ne, next))
+            se = std.simd.f32x4.select(s.south, std.simd.f32x4.select(s.low[1], se, below), std.simd.f32x4.select(s.east & s.next[0], se, next))
+            sw = std.simd.f32x4.select(s.south, std.simd.f32x4.select(s.low[0], sw, below), std.simd.f32x4.select(s.west & s.last[0], sw, west))
+        }
+        let (left, right, south, north) = (z - west, next - z, z - below, above - z)
+        let sum = a.abs() + b.abs()
+        let dx = a.abs() * sum * (right - left) - a * (right + left)
+        let dy = b.abs() * sum * (north - south) - b * (north + south)
+        let product = a * b
+        let parallel = product >= wide(0.0)
+        let over = std.simd.f32x4.select(parallel, nw, ne) - z
+        let low = std.simd.f32x4.select(parallel, se, sw) - z
+        let change = ((dx + dy) - product.abs() * (over + low)) * 0.5
+        let jump = longer(longer(left.abs(), right.abs()), longer(north.abs(), south.abs()))
+        let depth = z - four(bed, x)
+        let share = ((depth - jump) / jump.max(wide(1.0e-6))).max(wide(0.0)).min(wide(1.0))
+        put(mut out, x, z + share * change)
+    }
+}

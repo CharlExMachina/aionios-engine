@@ -1,0 +1,959 @@
+namespace aion.core
+
+priv fn at_height(y: f64) -> Vec3 { Vec3 { x: Fx.ZERO, y: Fx.new(y), z: Fx.ZERO } }
+
+priv fn swell(p: linear.DVec3, time: f64) -> WaterPlane {
+    let speed = (9.81f64 * 0.5).sqrt()
+    let (s, c) = aion.core.libm.sin_cos(0.5 * p.x - speed * time)
+    WaterPlane {
+        place: p, floor: -20.0
+        level: 0.2 * c
+        gradient: linear.DVec3 { x: 0.1 * s, y: 1.0, z: 0.0 }
+        flow: linear.DVec3 { x: 0.2 * speed * c, y: 0.2 * speed * s, z: 0.0 }
+    }
+}
+
+priv fn current(r: aion.core.engine.water.Ring) -> linear.DVec3 {
+    let x = 0.0f64
+    let z = 0.0f64
+    for row in 0..r.grid.height {
+        let i = r.grid.row(row)
+        for k in i..i + r.grid.width {
+            x += r.now.qx.view()[k].to_f64()
+            z += r.now.qy.view()[k].to_f64()
+        }
+    }
+    linear.DVec3 { x, y: 0.0, z }.scale(WATER_DENSITY * r.cell.to_f64() * r.cell.to_f64())
+}
+
+priv fn horizontal(bodies: [Body]) -> linear.DVec3 {
+    let sum = linear.DVec3.ZERO
+    for body in bodies { sum = sum.add(body_vector(body.speed).scale(body.mass.to_f64())) }
+    sum.y = 0.0
+    sum
+}
+
+priv fn live_pool() -> Water fails { Error } {
+    let water = Water.new(.Horizon, depth: 2.0)?
+    let rings = aion.core.engine.water.Rings.new(64, 16, 1, 2.0)
+    rings.start()
+    water.live.push(move rings)
+    water
+}
+
+priv fn entry_wave() fails { Halt, Error } {
+    let pool = live_pool()?
+    let initial = pool.live[0].volume()
+    let ball = Body { shape: .Ball(Fx.new(0.32)), mass: Fx.from_int(80), place: at_height(1.0) }
+    let balls = [ball]
+    let crest = 0.0f32
+    let last = 0.0f32
+    let impact = 0.0f32
+    for tick in 0..1200 {
+        pool.animate(60, mut balls)?
+        if pool.impacts() is .Some(hits) { impact = impact.max(hits[0].impulse) }
+        assert pool.live[0].volume() == initial
+        let ring: view aion.core.engine.water.Ring = pool.live[0].levels[0][0].ring
+        let height = ring.now.surface[ring.grid.row(ring.grid.height / 2) + 34].abs()
+        if tick < 120 { crest = crest.max(height) }
+        if tick >= 1080 { last = last.max(height) }
+    }
+    assert impact > 1.0
+    assert crest > 0.001
+    assert last < crest * 0.2
+}
+
+priv fn reaction(wake: Wake) -> linear.DVec3 {
+    linear.DVec3 { x: wake.impulse.0, y: wake.impulse.1, z: wake.impulse.2 }
+}
+
+priv fn carried(w: Water) -> linear.DVec3 {
+    let sum = current(w.live[0].levels[0][0].ring)
+    for wake in w.live[0].pending { sum = sum.add(reaction(wake)) }
+    sum.y = 0.0
+    sum
+}
+
+priv fn trade_momentum() fails { Halt, Error, std.Malformed } {
+    let pool = Water.new(.Rect([60.0, 60.0]), depth: 2.8)?
+    pool.prepare([], true)?
+    let other = pool.clone()
+    let beam = Body {
+        shape: .Box([Fx.from_int(4), Fx.ONE, Fx.new(1.5)]), mass: Fx.from_int(2500)
+        place: Vec3 { x: Fx.new(15.8), y: Fx.ZERO, z: Fx.ZERO }
+        speed: Vec3 { x: Fx.from_int(-2), y: Fx.ZERO, z: Fx.HALF }
+    }
+    let swimmer = Body {
+        shape: .Capsule([Fx.new(0.16), Fx.new(1.65)]), mass: Fx.from_int(90)
+        speed: Vec3 { x: Fx.ONE, y: Fx.ZERO, z: Fx.from_int(2) }
+    }
+    let ball = Body { shape: .Ball(Fx.new(0.25)), mass: Fx.from_int(32), speed: Vec3 { x: Fx.from_int(-3), y: Fx.ZERO, z: Fx.HALF } }
+    let bodies = [swimmer.clone(), beam.clone(), ball.clone()]
+    let backwards = [ball, beam, swimmer]
+    for tick in 0..60 {
+        let before = horizontal(bodies).add(carried(pool))
+        pool.couple(60, mut bodies)?
+        let after = horizontal(bodies).add(carried(pool))
+        assert after.sub(before).length() < 0.0001
+        if tick == 0 { assert carried(pool).length() > 1.0 }
+        assert pool.live[0].pending.is_empty() == (tick % 2 == 0)
+        aion.core.engine.serial_water(mut pool, 60)
+        other.animate(60, mut backwards)?
+        if tick == 1 {
+            let bytes: buf<u8> = std.buf.new()
+            other.pack(mut bytes)
+            let reader = aion.core.engine.sim.reader(bytes.view_of())
+            other = bind.Pack.unpack(bytes.view_of(), mut reader)?
+            other.prepare([], true)?
+        }
+        assert aion.core.engine.sim.fingerprint(pool) == aion.core.engine.sim.fingerprint(other)
+        assert bodies[0] == backwards[2] && bodies[1] == backwards[1] && bodies[2] == backwards[0]
+    }
+}
+
+priv fn crossing_momentum(water: aion.core.engine.water.Rings) -> f64 {
+    let patch: view aion.core.engine.water.Patch = water.levels[1][0]
+    let r: view aion.core.engine.water.Ring = patch.ring
+    let c = patch.cells
+    let edges = 0.0f64
+    for y in c.y..c.y + c.height {
+        let left = r.grid.row(y) + c.x - 1
+        edges += r.now.qx.view()[left].to_f64() + r.now.qx.view()[left + c.width].to_f64()
+    }
+    let area = r.cell.to_f64() * r.cell.to_f64()
+    current(water.levels[0][0].ring).x + current(r).x + 0.5 * edges * WATER_DENSITY * area
+}
+
+priv fn inland(_: u64, _: linear.DVec3, places: [linear.DVec3]) -> Vec<Surface> { Vec.filled(places.len, Surface { edge: std.f64.MAX }) }
+
+priv fn whole(_: u64, places: [linear.DVec3], _: f64) -> Vec<u64> { Vec.filled(places.len, 0u64) }
+
+priv fn crossing(gate_width: Fx) fails { Halt, Error } {
+    let pool = live_pool()?
+    let water = aion.core.engine.water.Rings.new(64, 8, 2, 2.0)
+    water.refine(0, 0, 16, 0, 64, 16, 2.0)
+    water.start()
+    let initial = water.volume()
+    let gate = Body {
+        shape: .Box([gate_width, Fx.from_int(2), Fx.from_int(3)])
+        speed: Vec3 { x: Fx.from_int(2), y: Fx.ZERO, z: Fx.ZERO }
+    }
+    let gates = [gate]
+    let gate_volume = gate_width.to_f64() * 2.0 * 3.0
+    let per_cube = pool.live[0].levels[0][0].ring.per_cube().to_f64() * pool.live[0].unit.to_f64()
+    let amount = pool.live[0].volume() - (0.5 * gate_volume * per_cube).round().to_i64()
+    let wakes: Vec<Vec<Wake>> = [[]]
+    for i in 0..60 {
+        gates[0].place.x = Fx.new(14.0 + i.to_f64() / 15.0)
+        wakes[0].clear()
+        float_bodies(30, mut gates, { _, p, _, _ => [WaterPlane { place: p, floor: -2.0 }] }, { _, _, _, _ => (linear.DVec3.Y, 0.0, 0.0) }, whole, inland, true, mut wakes[..])?
+        let before = crossing_momentum(water)
+        water.receive(wakes[0], 0.0, 0.0)
+        let after = crossing_momentum(water)
+        assert (after - before - wakes[0][0].impulse.0).abs() < 0.0001
+        water.step()
+        assert water.volume() == initial
+        pool.animate(30, mut gates)?
+        assert pool.live[0].volume() == amount
+    }
+    assert current(water.levels[0][0].ring).length() > 0.1
+    assert current(water.levels[1][0].ring).length() > 0.1
+}
+
+priv fn tow_across_join() fails { Halt, Error } {
+    let pool = Water.new(.Horizon, depth: 4.0)?
+    let s = aion.core.engine.water.Rings.new(64, 8, 2, 4.0)
+    s.refine(0, 0, 16, 0, 64, 16, 4.0)
+    s.start()
+    pool.live.push(move s)
+    let tug = [Body {
+        shape: .Box([Fx.new(4.1), Fx.new(0.95), Fx.new(1.65)])
+        mass: Fx.from_int(2460)
+        place: Vec3 { x: Fx.from_int(-4), y: Fx.new(0.111364), z: Fx.ZERO }
+        speed: Vec3 { x: Fx.new(2.2197), y: Fx.ZERO, z: Fx.ZERO }
+        turn: Rotation { z: Fx.new(0.0087265355), w: Fx.new(0.999961923) }
+    }]
+    for tick in 0..840 {
+        tug[0].push(Vec3 { x: Fx.new(2508.58), y: Fx.ZERO, z: Fx.ZERO })?
+        pool.animate(60, mut tug)?
+        if tick >= 660 {
+            assert tug[0].turn.z.to_f64().abs() < 0.01
+            assert (tug[0].place.y.to_f64() - 0.111364).abs() < 0.035
+        }
+    }
+    assert tug[0].place.x > Fx.from_int(20)
+}
+
+priv fn highest(mut water: Water, mut bodies: [Body], ticks: u64) -> f64 fails { Halt } {
+    let high = 0.0f64
+    for _ in 0..ticks {
+        water.animate(30, mut bodies)?
+        for i in 0i32..4096 {
+            high = high.max(water.sample(Fx.from_int(2 * (i % 64) - 64), Fx.from_int(2 * (i / 64) - 64)).level.to_f64().abs())
+        }
+    }
+    high
+}
+
+priv fn holds_its_line() fails { Halt, Error } {
+    let sea = Water.new(.Horizon, depth: 80.0)?
+    let line = Fx.new(0.125)
+    let buoy = [Body {
+        shape: .Ball(Fx.new(0.74)), mass: Fx.from_int(810)
+        place: Vec3 { x: Fx.ZERO, y: Fx.new(0.2), z: line }
+        speed: Vec3 { x: Fx.new(1.5), y: Fx.ZERO, z: Fx.ZERO }
+    }]
+    for tick in 0..780 {
+        if tick % 120 == 0 {
+            let force = if tick / 360 % 2 == 0 { 48600.0 } else { -48600.0 }
+            buoy[0].push(Vec3 { x: Fx.new(force), y: Fx.new(-12150.0), z: Fx.ZERO })?
+        }
+        sea.animate(60, mut buoy)?
+        assert (buoy[0].place.z.to_f64() - 0.125).abs() < 0.003
+    }
+}
+
+priv fn deep_and_fast() fails { Halt, Error } {
+    let sea = Water.new(.Horizon, depth: 8.0)?
+    let skipping = [Body {
+        shape: .Ball(Fx.new(1.5)), mass: Fx.from_int(9000)
+        place: Vec3 { x: Fx.from_int(-20), y: Fx.HALF, z: Fx.ZERO }
+        speed: Vec3 { x: Fx.from_int(25), y: Fx.ZERO, z: Fx.ZERO }
+    }]
+    assert highest(mut sea, mut skipping, 120)? < 1.5
+    let ocean = Water.new(.Horizon, depth: 80.0)?
+    let tossed = [Body {
+        shape: .Ball(Fx.new(0.74)), mass: Fx.from_int(810), place: at_height(3.2)
+        speed: Vec3 { x: Fx.new(1.5), y: Fx.ZERO, z: Fx.ZERO }
+    }]
+    for _ in 0..180 { ocean.animate(60, mut tossed)? }
+    assert tossed[0].speed.x > Fx.ZERO && tossed[0].place.x > Fx.from_int(2)
+    assert tossed[0].place.z.to_f64().abs() < 0.001
+    let still = Water.new(.Horizon, depth: 80.0)?
+    let shapes = [
+        Body { shape: .Ball(Fx.ONE), mass: Fx.from_int(4200), place: at_height(-6.0), speed: Vec3 { x: Fx.from_int(5), y: Fx.ZERO, z: Fx.ZERO } },
+        Body { shape: .Ball(Fx.ONE), mass: Fx.from_int(4200), place: at_height(-6.0), speed: Vec3 { x: Fx.from_int(3), y: Fx.ZERO, z: Fx.from_int(4) } },
+        Body { shape: .Capsule([Fx.ONE, Fx.from_int(4)]), mass: Fx.from_int(10000), place: at_height(-6.0), speed: Vec3 { x: Fx.ZERO, y: Fx.ZERO, z: Fx.from_int(5) } },
+        Body { shape: .Capsule([Fx.ONE, Fx.from_int(4)]), mass: Fx.from_int(10000), place: at_height(-6.0), speed: Vec3 { x: Fx.ZERO, y: Fx.ZERO, z: Fx.from_int(5) },
+            turn: Rotation { x: Fx.new(0.38268343236509), w: Fx.new(0.923879532511287) } },
+    ]
+    for _ in 0..60 { still.couple(60, mut shapes)? }
+    let speed = shapes[0].speed.x.to_f64()
+    assert (shapes[1].speed.x.to_f64() - speed * 0.6).abs() < 0.000001
+    assert (shapes[1].speed.z.to_f64() - speed * 0.8).abs() < 0.000001
+    assert (shapes[2].speed.z.to_f64() - shapes[3].speed.z.to_f64()).abs() < 0.000001
+    let calm = Water.new(.Horizon, depth: 8.0)?
+    let submarine = [Body {
+        shape: .Ball(Fx.ONE), mass: Fx.new(4293.5), place: at_height(-6.0)
+        speed: Vec3 { x: Fx.from_int(6), y: Fx.ZERO, z: Fx.ZERO }
+    }]
+    assert highest(mut calm, mut submarine, 45)? < 0.02
+    let lagoon = Water.new(.Horizon, depth: 4.0)?
+    let sinking = [Body { shape: .Ball(Fx.from_int(2)), mass: Fx.from_int(60000), place: at_height(12.0) }]
+    assert highest(mut lagoon, mut sinking, 180)? < 4.5
+    let pool = Water.new(.Rect([16.0, 16.0]), depth: 4.0)?
+    let dropped = [Body {
+        shape: .Ball(Fx.new(0.74)), mass: Fx.from_int(810)
+        place: Vec3 { x: Fx.new(-1.5), y: Fx.new(3.2), z: Fx.ZERO }
+        speed: Vec3 { x: Fx.new(1.5), y: Fx.ZERO, z: Fx.ZERO }
+    }]
+    assert highest(mut pool, mut dropped, 120)? < 1.0
+    let pond = Water.new(.Horizon, depth: 4.0)?
+    let buried = [Body { shape: .Ball(Fx.ONE), mass: Fx.from_int(5000), place: at_height(-8.0) }]
+    for _ in 0..30 { pond.animate(30, mut buried)? }
+    assert (buried[0].speed.y.to_f64() + GRAVITY).abs() < 0.001
+}
+
+test "a dropped ball sends out waves of the measured height" {
+    let measured = [(0.02916f64, [0.00085f64, 0.00264, 0.00665]), (0.08918, [0.00251, 0.00785, 0.02375]), (0.15005, [0.00327, 0.01108, 0.03411])]
+    for (height, waves) in measured {
+        let tank = Water.new(.Rect([13.0, 8.44]), depth: 0.9)?
+        let ball = [Body { shape: .Ball(Fx.new(0.15)), mass: Fx.new(7.056), place: at_height(height) }]
+        let (high, low) = ([0.0f64; 3], [0.0f64; 3])
+        for _ in 0..120 {
+            tank.animate(60, mut ball)?
+            for i in 0u64..3 {
+                let level = tank.sample(Fx.ZERO, Fx.new(1.8 - 0.6 * i.to_f64())).level.to_f64()
+                high[i] = high[i].max(level)
+                low[i] = low[i].min(level)
+            }
+        }
+        for i in 0..3 {
+            assert high[i] - low[i] > 0.5 * waves[i]
+            assert high[i] - low[i] < 2.0 * waves[i]
+        }
+    }
+}
+
+test "a ball that bobs deep in the water makes no more waves than its drop can give" {
+    let pool = Water.new(.Rect([24.0, 24.0]), depth: 4.0)?
+    let ball = [Body { shape: .Ball(Fx.HALF), mass: Fx.from_int(420), place: at_height(0.03) }]
+    for _ in 0..360 { pool.animate(60, mut ball)? }
+    let waves = 0.0f64
+    for _ in 0..16 {
+        for _ in 0..6 { pool.animate(60, mut ball)? }
+        for i in 0u64..4096 {
+            let level = pool.sample(Fx.new((i % 64).to_f64() * 0.375 - 11.8125), Fx.new((i / 64).to_f64() * 0.375 - 11.8125)).level.to_f64()
+            waves += WATER_DENSITY * GRAVITY * level * level * 0.140625 / 16.0
+        }
+    }
+    assert waves > 60.0
+    assert waves < 220.0
+}
+
+test "a light ball never leaps from the water and comes to rest in a narrow well" {
+    let pool = Water.new(.Rect([16.0, 16.0]), depth: 2.0)?
+    let feather = [Body { shape: .Ball(Fx.new(0.4)), mass: Fx.from_int(2), place: at_height(0.2) }]
+    for _ in 0..720 {
+        pool.animate(60, mut feather)?
+        assert feather[0].place.y < Fx.HALF
+    }
+    let well = Water.new(.Rect([1.5, 1.5]), depth: 2.0)?
+    let float = [Body { shape: .Ball(Fx.new(0.4)), mass: Fx.from_int(40), place: at_height(0.2) }]
+    for _ in 0..750 { well.animate(30, mut float)? }
+    let (low, high) = (1.0f64, -1.0f64)
+    for _ in 0..150 {
+        well.animate(30, mut float)?
+        low = low.min(float[0].place.y.to_f64())
+        high = high.max(float[0].place.y.to_f64())
+    }
+    assert high - low < 0.01
+}
+
+test "a floating ball on a line moves at the measured speeds" {
+    for (force, froude) in [(0.47f64, 0.71f64), (1.15, 0.97), (1.7, 1.11), (4.15, 2.3)] {
+        let channel = Water.new(.Rect([10.0, 1.0]), depth: 0.6)?
+        let ball = [Body { shape: .Ball(Fx.new(0.05)), mass: Fx.new(std.f64.PI / 12.0), place: Vec3 { x: Fx.new(1.5), y: Fx.ZERO, z: Fx.ZERO } }]
+        let ticks = 0u64
+        for _ in 0..720 {
+            if ball[0].place.x >= Fx.new(4.5) { break }
+            if ball[0].place.x > Fx.from_int(3) { ticks += 1 }
+            ball[0].push(Vec3 { x: Fx.new(force), y: Fx.ZERO, z: Fx.ZERO })?
+            channel.animate(60, mut ball)?
+        }
+        assert ball[0].place.x >= Fx.new(4.5) && ticks > 0
+        assert (90.0 / ticks.to_f64() / (froude * (GRAVITY * 0.05).sqrt()) - 1.0).abs() < 0.15
+    }
+}
+
+test "a sunken ball at rest leaves the water asleep and wakes it by moving" {
+    let pool = Water.new(.Rect([24.0, 24.0]), depth: 8.0)?
+    let sunk = Vec3 { x: Fx.from_int(4), y: Fx.from_int(-3), z: Fx.ZERO }
+    let ball = [Body { shape: .Ball(Fx.HALF), place: at_height(-3.0) }, Body { shape: .Ball(Fx.HALF), mass: Fx.from_int(1000), place: sunk }]
+    for _ in 0..60 {
+        pool.animate(60, mut ball)?
+        ball[1].place = sunk
+        ball[1].speed = Vec3.ZERO
+    }
+    assert !pool.live[0].active()
+    let still = pool.live[0].volume()
+    for i in 0..60 {
+        ball[0].place.y = Fx.new(0.02 * i.to_f64() - 2.98)
+        pool.animate(60, mut ball)?
+        assert pool.live[0].volume() == still
+    }
+    assert pool.live[0].active()
+    assert pool.sample(Fx.ZERO, Fx.ZERO).level.to_f64().abs() > 0.001
+}
+
+test "a wave carries a swimmer and the fleet settles with the right trim, period and momentum" {
+    let beam = Body {
+        shape: .Box([Fx.ONE, Fx.ONE, Fx.from_int(6)])
+        mass: Fx.from_int(3000)
+        turn: Rotation { z: Fx.new(0.08715574275), w: Fx.new(0.99619469809) }
+    }
+    let ball = Body { shape: .Ball(Fx.HALF), mass: Fx.new(1000.0 * std.f64.PI / 12.0), place: at_height(0.005) }
+    let ship = Body { shape: .Box([Fx.new(40.0), Fx.new(5.0), Fx.new(8.0)]), mass: Fx.from_int(600000), place: at_height(3.0) }
+    let small = Body { shape: .Ball(Fx.new(0.02)), mass: Fx.new(0.003), place: at_height(0.52) }
+    let water = Water.new(.Horizon, depth: 10.0)?
+    let bodies = [beam, ball, ship, small]
+    let crossings: Vec<u64> = []
+    for tick in 0u64..7200 {
+        let before = bodies[1].place.y
+        water.couple(60, mut bodies)?
+        if crossings.len() < 3 && before > Fx.ZERO && bodies[1].place.y <= Fx.ZERO { crossings.push(tick) }
+        assert bodies[3].place.y.to_f64().abs() < 0.53
+        assert bodies[2].place.y.to_f64().abs() < 3.1
+    }
+    assert crossings.len() >= 3
+    let measured = (crossings[2] - crossings[0]).to_f64() / 120.0
+    assert (measured - std.f64.TAU * (0.5f64 / 9.81).sqrt()).abs() < 0.02
+    assert (bodies[0].turn.z.to_f64() - 0.382683432).abs() < 0.0002
+    assert bodies[0].place.y.to_f64().abs() < 0.0001
+    assert (bodies[2].place.y.to_f64() - 0.625).abs() < 0.001
+    assert (bodies[3].place.y.to_f64() - 0.01262156).abs() < 0.00001
+
+    let swimmer = Body { shape: .Capsule([Fx.new(0.16), Fx.new(1.65)]), mass: Fx.from_int(95) }
+    let gate = Body { shape: .Box([Fx.new(0.2), Fx.new(2.0), Fx.new(1.0)]), place: at_height(-0.4), speed: Vec3 { x: Fx.ONE, y: Fx.ZERO, z: Fx.ZERO } }
+    let pair = [swimmer.clone(), swimmer.clone(), gate.clone()]
+    let reverse = [gate.clone(), swimmer.clone(), swimmer.clone()]
+    let crest = Fx.ZERO
+    let wakes: Vec<Vec<Wake>> = [[]]
+    for tick in 0u64..360 {
+        let time = tick.to_f64() / 60.0
+        if tick % 60 < 20 {
+            let stroke = Vec3 { x: Fx.from_int(60), y: Fx.ZERO, z: Fx.ZERO }
+            pair[0].push(stroke)?
+            reverse[2].push(stroke)?
+        }
+        let before = body_vector(pair[0].speed).add(body_vector(pair[1].speed))
+        wakes[0].clear()
+        float_bodies(60, mut pair, { _, p, _, d => [swell(p, time + d)] }, { _, p, _, d => (swell(p, time + d).gradient, swell(p, time + d).level, 0.0) }, whole, inland, true, mut wakes[..])?
+        let impulse = reaction(wakes[0][0]).add(reaction(wakes[0][1]))
+        let gate_push = reaction(wakes[0][2])
+        let after = body_vector(pair[0].speed).add(body_vector(pair[1].speed))
+        let change = after.sub(before).add(linear.DVec3.Y.scale(2.0 * GRAVITY / 60.0))
+        assert impulse.add(change.scale(swimmer.mass.to_f64())).length() < 0.000001
+        float_bodies(60, mut reverse, { _, p, _, d => [swell(p, time + d)] }, { _, p, _, d => (swell(p, time + d).gradient, swell(p, time + d).level, 0.0) }, whole, inland, false, mut wakes[..])?
+        assert pair[0] == reverse[2] && pair[1] == reverse[1] && pair[2] == reverse[0]
+        assert pair[2] == gate
+        if tick == 0 { assert gate_push.x > 0.0 }
+        crest = crest.max(pair[0].place.y)
+    }
+    assert pair[0].place.x.sub(pair[1].place.x)? > Fx.ONE
+    assert crest > Fx.new(0.1)
+    let strike_pair = [swimmer.clone(), swimmer.clone()]
+    let jet = [0.0f64, -1.14, 0.0]
+    Body.strike(mut strike_pair, [0.0, 0.0, 0.0], 0.19, mut jet)?
+    assert strike_pair[0] == strike_pair[1] && strike_pair[0].speed.y == Fx.from_int(-3)
+    assert (jet[1] + 0.57).abs() < 1.0e-12
+    trade_momentum()?
+    entry_wave()?
+    tow_across_join()?
+    crossing(Fx.new(0.4))?
+    crossing(Fx.new(1.25))?
+    deep_and_fast()?
+    holds_its_line()?
+}
+
+test "heavy balls in the wash of a beach leave the water even and take nothing with them" {
+    for (floor, speed) in [(-0.05f64, -8i32), (-0.02, -15)] {
+        let shallow = [Bed.new(64, { _, _ => Fx.new(floor) })?]
+        let film = shallow[0].water(.Rect([24.0, 12.0]))?
+        let drop = [Body { shape: .Ball(Fx.HALF), mass: Fx.from_int(500), place: at_height(1.0), speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(speed), z: Fx.ZERO } }]
+        for _ in 0..60 { film.animate(60, mut drop, beds: shallow)? }
+        for i in 1..20 {
+            let z = 0.25 * i.to_f64()
+            assert (film.sample(Fx.ZERO, Fx.new(z)).level.to_f64() - film.sample(Fx.ZERO, Fx.new(-z)).level.to_f64()).abs() < 0.00001
+        }
+    }
+    let beach = [Bed.new(64, { x, _ => Fx.new((0.1 * x.to_f64()).clamp(-1.0, 4.0)) })?]
+    let sea = beach[0].water(.Rect([24.0, 12.0]))?
+    let bodies: Vec<Body> = []
+    let stock = 0i64
+    for tick in 0u64..3600 {
+        if tick % 200 >= 190 { bodies.clear() } else if tick % 200 % 7 == 0 {
+            let n = tick / 7
+            let x = -1.0 + 5.0 * (n * 7919 % 1009).to_f64() / 1009.0
+            let place = Vec3 { x: Fx.new(x), y: Fx.new(0.1 * x + 0.6), z: Fx.new(-5.0 + 10.0 * (n * 6007 % 997).to_f64() / 997.0) }
+            bodies = [
+                Body { shape: .Ball(Fx.new(1.2)), mass: Fx.ZERO }
+                Body { shape: .Ball(Fx.new(0.3)), mass: Fx.from_int(400), place, speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(-15), z: Fx.ZERO } }
+            ]
+        }
+        if !bodies.is_empty() { bodies[0].place = Vec3 { x: Fx.new(-7.0 + 1.5 * aion.core.libm.sin(0.2 * tick.to_f64())), y: Fx.new(-0.2), z: Fx.ZERO } }
+        sea.animate(10, mut bodies, beds: beach)?
+        if tick == 0 { stock = sea.live[0].volume() }
+        assert sea.live[0].volume() == stock
+        assert tick % 200 != 199 || sea.live[0].dents.is_empty()
+    }
+}
+
+test "a hull let down across a channel moves the far water when its wave gets there and by what the hull takes up" {
+    let pool = Water.new(.Rect([60.0, 4.0]), depth: 1.0)?
+    let gate = [Body { shape: .Box([Fx.from_int(2), Fx.ONE, Fx.from_int(4)]), mass: Fx.ZERO, speed: Vec3 { x: Fx.ZERO, y: Fx.new(-0.1), z: Fx.ZERO } }]
+    let mean = [0.0f64; 2]
+    for tick in 0u64..360 {
+        gate[0].place = at_height(0.5 - tick.to_f64() / 600.0)
+        pool.animate(60, mut gate)?
+        for (side, x) in [(0u64, -10i32), (1, 10)] {
+            let level = 0.0f64
+            for z in [-1.5f64, -0.5, 0.5, 1.5] { level += pool.sample(Fx.from_int(x), Fx.new(z)).level.to_f64() / 4.0 }
+            if tick < 90 { assert level.abs() < 0.0005 }
+            if tick >= 210 { mean[side] += level / 150.0 }
+        }
+    }
+    let passed = 0.1 * 2.0 / (2.0 * GRAVITY.sqrt())
+    for level in mean { assert (level - passed).abs() < 0.1 * passed }
+}
+
+test "a ball floats over a sunken body as it does alone" {
+    let ball = Body { shape: .Ball(Fx.new(0.5)), mass: Fx.from_int(100), place: Vec3 { x: Fx.ZERO, y: Fx.new(0.24), z: Fx.ZERO } }
+    for shape in [BodyShape.Box([Fx.ONE, Fx.new(0.8), Fx.ONE]), .Ball(Fx.new(0.4))] {
+        let (plain, shared) = (Water.new(.Rect([12.0, 8.0]), depth: 2.0)?, Water.new(.Rect([12.0, 8.0]), depth: 2.0)?)
+        let alone = [ball.clone()]
+        let pair = [ball.clone(), Body { shape, place: Vec3 { x: Fx.new(0.3), y: Fx.new(-1.55), z: Fx.ZERO } }]
+        for _ in 0..180 {
+            plain.animate(60, mut alone)?
+            shared.animate(60, mut pair)?
+            assert body_vector(alone[0].place).sub(body_vector(pair[0].place)).length() < 0.005
+        }
+    }
+}
+
+test "a box moves the same whichever of its sides is called x, y or z" {
+    let half = 0.5f64.sqrt()
+    let tilt = linear.DQuat { x: 0.0, y: 0.0, z: aion.core.libm.sin(0.13), w: aion.core.libm.cos(0.13) }
+    for (size, mass, height, fall) in [([4.0f64, 0.5, 2.0], 2000i32, -0.1f64, 0i32), ([1.0, 1.0, 1.0], 700, 1.0, -3), ([2.0, 0.3, 2.0], 500, 1.0, -3)] {
+        let ends: Vec<[f64; 4]> = []
+        for (named, order) in [
+            (linear.DQuat.IDENTITY, [0u64, 1, 2]), (linear.DQuat { x: 0.0, y: 0.0, z: half, w: half }, [1, 0, 2])
+            (linear.DQuat { x: half, y: 0.0, z: 0.0, w: half }, [0, 2, 1]), (linear.DQuat { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }, [1, 2, 0])
+        ] {
+            let pool = Water.new(.Rect([24.0, 24.0]), depth: 3.0)?
+            let turn = tilt.mul(named)
+            let box = [Body {
+                shape: .Box([Fx.new(size[order[0]]), Fx.new(size[order[1]]), Fx.new(size[order[2]])]), mass: Fx.from_int(mass)
+                place: Vec3 { x: Fx.ZERO, y: Fx.new(height), z: Fx.ZERO }, speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(fall), z: Fx.ZERO }
+                turn: Rotation { x: Fx.new(turn.x), y: Fx.new(turn.y), z: Fx.new(turn.z), w: Fx.new(turn.w) }
+            }]
+            for _ in 0..60 {
+                box[0].push(Vec3 { x: Fx.from_int(mass), y: Fx.ZERO, z: Fx.from_int(mass / 2) })?
+                pool.animate(60, mut box)?
+            }
+            let (place, up) = (body_vector(box[0].place), body_basis(box[0].turn)?.mul(named.inverse()).mul_vec3(linear.DVec3.Y))
+            ends.push([place.x, place.y, place.z, up.x])
+        }
+        for end in ends { for k in 0u64..4 { assert (end[k] - ends[0][k]).abs() < 0.0001 } }
+    }
+}
+
+test "a hull over a bank or beside a thin wall pushes each pool it dips into and no other" {
+    let ridge = [Bed.new(64, { x, _ => Fx.new(if x == Fx.ZERO { 0.3 } else { -0.5 }) })?]
+    for (shape, x, y, tilted) in [
+        (BodyShape.Box([Fx.new(2.4), Fx.new(0.4), Fx.ONE]), -0.05f64, 0.55f64, true), (.Box([Fx.new(2.4), Fx.new(0.4), Fx.ONE]), -0.05, 0.25, false)
+        (.Ball(Fx.ONE), 0.06, 0.95, false), (.Ball(Fx.ONE), -0.06, 0.95, false)
+    ] {
+        let pools = ridge[0].water(.Rect([12.0, 8.0]))?
+        let turn = if tilted { Rotation { z: Fx.new(-0.17365), w: Fx.new(0.98481) } } else { Rotation {} }
+        let hull = [Body { shape, mass: Fx.ZERO, turn, speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(-1), z: Fx.ZERO } }]
+        let (east, west) = (0.0f64, 0.0f64)
+        for tick in 0u64..30 {
+            hull[0].place = Vec3 { x: Fx.new(x), y: Fx.new(y - tick.to_f64() / 120.0), z: Fx.ZERO }
+            pools.animate(60, mut hull, beds: ridge)?
+            for i in 3..20 {
+                east = east.max(pools.sample(Fx.new(0.25 * i.to_f64()), Fx.ZERO).level.to_f64().abs())
+                west = west.max(pools.sample(Fx.new(-0.25 * i.to_f64()), Fx.ZERO).level.to_f64().abs())
+            }
+        }
+        let least = if shape is .Ball(_) { 0.001f64 } else { 0.01 }
+        assert east > least
+        assert if tilted { west < 0.0001 } else { west > least }
+    }
+    for (x, both) in [(0.0f64, true), (0.2, true), (0.6, false)] {
+        let pools = Water.new(.Outline([[-6.0, -4.0], [-0.005, -4.0], [-0.005, -3.0], [0.005, -3.0], [0.005, -4.0], [6.0, -4.0], [6.0, 4.0], [0.005, 4.0], [0.005, -2.995], [-0.005, -2.995], [-0.005, 4.0], [-6.0, 4.0]]), depth: 0.5)?
+        let ball = [Body { shape: .Ball(Fx.HALF), mass: Fx.ZERO, speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(-1), z: Fx.ZERO } }]
+        let (east, west) = (0.0f64, 0.0f64)
+        for tick in 0u64..30 {
+            ball[0].place = Vec3 { x: Fx.new(x), y: Fx.new(0.25 - tick.to_f64() / 120.0), z: Fx.ZERO }
+            pools.animate(60, mut ball)?
+            for i in 3..20 {
+                east = east.max(pools.sample(Fx.new(0.25 * i.to_f64()), Fx.ZERO).level.to_f64().abs())
+                west = west.max(pools.sample(Fx.new(-0.25 * i.to_f64()), Fx.ZERO).level.to_f64().abs())
+            }
+        }
+        assert east > 0.02
+        assert if both { west > 0.005 } else { west < 0.0001 }
+        assert x != 0.0 || (east - west).abs() < 0.0001
+    }
+}
+
+test "a dropped raft goes as deep wherever it is when a tick meets the water" {
+    let (least, most) = (9.0f64, -9.0f64)
+    for height in [1.0f64, 1.02, 1.04] {
+        let pool = Water.new(.Rect([24.0, 24.0]), depth: 6.0)?
+        let raft = [Body { shape: .Box([Fx.from_int(2), Fx.HALF, Fx.from_int(2)]), mass: Fx.from_int(1000), place: Vec3 { x: Fx.ZERO, y: Fx.new(height), z: Fx.ZERO } }]
+        let low = 9.0f64
+        for _ in 0..72 {
+            pool.animate(60, mut raft)?
+            low = low.min(raft[0].place.y.to_f64())
+        }
+        least = least.min(low)
+        most = most.max(low)
+    }
+    assert most - least < 0.08
+}
+
+test "a box over a crest makes the same waves on either side and a short move changes them little" {
+    let ridge = [Bed.new(64, { x, _ => Fx.new(if x == Fx.ZERO { 0.3 } else { -0.5 }) })?]
+    let waves: Vec<(f64, f64)> = []
+    for (size, x) in [(2.4f64, -0.03f64), (2.4, 0.03), (0.6, 0.08), (0.6, 0.1)] {
+        let pools = ridge[0].water(.Rect([12.0, 8.0]))?
+        let box = [Body { shape: .Box([Fx.new(size), Fx.new(size), Fx.ONE]), mass: Fx.ZERO, speed: Vec3 { x: Fx.ZERO, y: Fx.new(-0.5), z: Fx.ZERO } }]
+        let (east, west) = (0.0f64, 0.0f64)
+        for tick in 0u64..30 {
+            box[0].place = Vec3 { x: Fx.new(x), y: Fx.new(0.5 * size - 0.05 - tick.to_f64() / 120.0), z: Fx.ZERO }
+            pools.animate(60, mut box, beds: ridge)?
+            for i in 3..20 {
+                east = east.max(pools.sample(Fx.new(0.25 * i.to_f64()), Fx.ZERO).level.to_f64().abs())
+                west = west.max(pools.sample(Fx.new(-0.25 * i.to_f64()), Fx.ZERO).level.to_f64().abs())
+            }
+        }
+        waves.push((east, west))
+    }
+    assert waves[0].0 > 0.1 && waves[0].1 > 0.1
+    assert (waves[0].0 - waves[1].1).abs() < 0.001 && (waves[0].1 - waves[1].0).abs() < 0.001
+    assert (waves[2].0 - waves[3].0).abs() < 0.005
+}
+
+priv fn beside_wall(mut hull: [Body], wall: f64, pools: [(f64, f64, linear.DVec3); 2]) -> Vec<Vec<Wake>> fails { Halt } {
+    let wakes: Vec<Vec<Wake>> = [[], []]
+    float_bodies(60, mut hull, { k, p, body, _ =>
+        let side = if k == 0 { -1.0f64 } else { 1.0 }
+        let edge = (p.x - wall) * side
+        if edge <= -body.reach { [] } else {
+            let (level, current, _) = pools[k]
+            [WaterPlane { place: p, level, floor: -20.0, edge, toward: linear.DVec3.X.scale(side), flow: linear.DVec3 { x: 0.0, y: 0.0, z: current } }]
+        }
+    }, { k, _, _, _ => (pools[k].2, pools[k].0, 0.0) }, whole, { k, _, places =>
+        let side = if k == 0 { -1.0f64 } else { 1.0 }
+        [Surface { edge: (q.x - wall) * side, bank: [side, 0.0] } for q in places]
+    }, true, mut wakes[..])?
+    wakes
+}
+
+priv fn divided() needs { std.test.Asserts } fails { Halt, Error } {
+    let raft = Body { shape: .Box([Fx.from_int(4), Fx.HALF, Fx.from_int(2)]), mass: Fx.from_int(2000), place: Vec3 { x: Fx.from_int(6), y: Fx.from_int(3), z: Fx.ZERO } }
+    let boulder = Body { shape: .Ball(Fx.new(0.8)), mass: Fx.from_int(1200), place: Vec3 { x: Fx.from_int(6), y: Fx.ONE, z: Fx.ZERO } }
+    let stone = Body { mass: Fx.from_int(600), place: Vec3 { x: Fx.from_int(3), y: Fx.ONE, z: Fx.new(5.5) }, ..boulder.clone() }
+    let plank = Body { shape: .Box([Fx.from_int(2), Fx.HALF, Fx.ONE]), mass: Fx.from_int(800), place: Vec3 { x: Fx.from_int(3), y: Fx.ONE, z: Fx.new(5.7) }, ..raft.clone() }
+    let astride = Body { mass: Fx.from_int(200), place: Vec3 { x: Fx.new(3.1), y: Fx.HALF, z: Fx.from_int(2) }, ..boulder.clone() }
+    let bridge = Body { shape: .Box([Fx.from_int(3), Fx.HALF, Fx.new(1.5)]), mass: Fx.from_int(600), place: Vec3 { x: Fx.new(3.3), y: Fx.HALF, z: Fx.from_int(2) }, ..raft.clone() }
+    for (body, wide, long, wall, most, ticks) in [(raft, 12.0f32, 20.0f32, 0.0f32, 0.001f64, 90u64), (boulder, 12.0, 20.0, 0.0, 0.001, 90), (stone, 6.0, 12.0, 0.0, 0.002, 45), (plank, 6.0, 12.0, 0.0, 0.002, 60), (astride, 6.0, 12.0, 0.5, 0.002, 45), (bridge, 6.0, 12.0, 0.5, 0.002, 45)] {
+        let (room, half, left, right) = (wide - wall, 0.5 * long, 0.5 * wide - wall, 0.5 * wide + wall)
+        let halves = [Water.new(.Rect([room, long]), at: [-0.5 * wall, 0.0, 0.0], depth: 2.0)?, Water.new(.Rect([room, long]), at: [wide + 0.5 * wall, 0.0, 0.0], depth: 2.0)?]
+        let joined: WaterShape = .Outline([[-0.5 * wide, -half], [1.5 * wide, -half], [1.5 * wide, half], [right, half], [right, 0.5 - half], [left, 0.5 - half], [left, half], [-0.5 * wide, half]])
+        let whole = if wall > 0.0 { Water.new(joined, depth: 2.0)? } else { Water.new(.Rect([2.0 * wide, long]), at: [0.5 * wide, 0.0, 0.0], depth: 2.0)? }
+        for w in mut halves { w.prepare([], true)? }
+        let (split, single) = ([body.clone()], [body.clone()])
+        for _ in 0..ticks {
+            float_among(mut halves[..], [0u64, 1], 60, mut split, [])?
+            for w in mut halves { aion.core.engine.serial_water(mut w, 60) }
+            whole.animate(60, mut single)?
+        }
+        assert body_vector(split[0].place).sub(body_vector(single[0].place)).length() < most
+        for x in [0.25f64, 1.0 / 3.0, 5.0 / 12.0] {
+            let (near, full) = (halves[0].sample(Fx.new(x * wide.to_f64()), Fx.ZERO).level, whole.sample(Fx.new(x * wide.to_f64()), Fx.ZERO).level)
+            assert (near.to_f64() - full.to_f64()).abs() < most
+        }
+    }
+}
+
+test "a wall under a hull adds no force and the water on one side leaves the other side alone" {
+    divided()?
+    let tilted = Rotation { z: Fx.new(0.17365), w: Fx.new(0.98481) }
+    let skewed = Rotation { x: Fx.new(0.1), y: Fx.new(0.3), w: Fx.new(0.95) }
+    let along = linear.DVec3 { x: 0.0, y: 1.0, z: 0.2 }
+    for (shape, height, turn) in [(BodyShape.Ball(Fx.ONE), 0.8f64, Rotation {}), (.Box([Fx.from_int(2), Fx.ONE, Fx.ONE]), 0.3, skewed), (.Capsule([Fx.HALF, Fx.from_int(2)]), 0.3, skewed), (.Box([Fx.from_int(2), Fx.ONE, Fx.ONE]), 0.4, Rotation {}), (.Box([Fx.from_int(2), Fx.ONE, Fx.ONE]), 0.25, tilted), (.Capsule([Fx.HALF, Fx.from_int(2)]), 0.3, tilted)] {
+        for mass in [0u64, 300] {
+            let pushes: Vec<[f64; 6]> = []
+            let speeds: Vec<Vec3> = []
+            for (wall, west) in [(9.0f64, (0.0f64, 1.0f64)), (0.13, (0.0, 1.0)), (0.13, (-0.15, 1.0)), (0.13, (0.0, -1.0))] {
+                let hull = [Body { shape, turn, mass: Fx.from_int(mass.to_i32()), place: Vec3 { x: Fx.ZERO, y: Fx.new(height), z: Fx.ZERO }, speed: Vec3 { x: Fx.HALF, y: Fx.from_int(-1), z: Fx.ZERO } }]
+                for side in beside_wall(mut hull, wall, [(west.0, west.1, along), (0.0, 1.0, along)])? {
+                    let sum = [0.0f64; 6]
+                    for w in side {
+                        sum[0] += w.impulse.0
+                        sum[1] += w.impulse.1
+                        sum[2] += w.impulse.2
+                        sum[3] += w.entry
+                        sum[4] += w.load
+                        sum[5] += w.stress_xz
+                    }
+                    pushes.push(sum)
+                }
+                speeds.push(hull[0].speed)
+            }
+            assert pushes[0][2].abs() > 0.1
+            for i in 0u64..6 {
+                assert (pushes[2][i] + pushes[3][i] - pushes[0][i]).abs() < 1.0e-9 * (1.0 + pushes[0][i].abs())
+                assert mass > 0 || (pushes[5][i] - pushes[3][i]).abs() < 1.0e-9 && (pushes[7][i] - pushes[3][i]).abs() < 1.0e-9
+            }
+            assert body_vector(speeds[1]).sub(body_vector(speeds[0])).length() < 1.0e-9
+        }
+    }
+    for (shape, turn) in [(BodyShape.Ball(Fx.ONE), Rotation {}), (.Box([Fx.ONE; 3]), Rotation { y: Fx.new(0.38268), w: Fx.new(0.92388) })] {
+        let hull = [Body { shape, turn, mass: Fx.from_int(300), place: Vec3 { x: Fx.ZERO, y: Fx.new(-2.0), z: Fx.ZERO } }]
+        beside_wall(mut hull, 0.2, [(0.0, 0.0, linear.DVec3 { x: -0.1, y: 1.0, z: -0.1 }), (0.0, 0.0, linear.DVec3 { x: 0.1, y: 1.0, z: 0.1 })])?
+        let speed = body_vector(hull[0].speed)
+        assert speed.z < -0.001 && (speed.x - speed.z).abs() < 0.00001
+    }
+    for (shape, half, x, turn, shelf, gap) in [
+        (BodyShape.Box([Fx.new(1.6), Fx.new(1.6), Fx.ONE]), 0.8f64, 1.5f64, 0.0f64, 0.5f64, [-3.0f64, -2.995]), (.Ball(Fx.new(0.6)), 0.6, 1.5, 0.0, 0.5, [-3.0, -2.995])
+        (.Box([Fx.new(1.2), Fx.new(1.2), Fx.ONE]), 0.6, 0.0, 0.0, 0.5, [-3.0, -2.995]), (.Box([Fx.new(1.2), Fx.new(1.2), Fx.ONE]), 0.6, 0.0, 1.1, 0.5, [-3.0, -2.995])
+        (.Box([Fx.new(1.6), Fx.new(1.6), Fx.ONE]), 0.8, 1.5, 0.0, -1.5, [-3.0, -2.995]), (.Box([Fx.new(1.6), Fx.new(1.6), Fx.ONE]), 0.8, 1.5, 1.1, -0.1, [-3.0, -2.995]), (.Ball(Fx.new(0.6)), 0.6, 1.5, 0.0, 3.0, [-3.42, -3.37])
+    ] {
+        let (c, s) = (aion.core.libm.cos(turn), aion.core.libm.sin(turn))
+        let corners: Vec<[f64; 2]> = [[-6.0, -4.0], [-0.05, -4.0], [-0.05, gap[0]], [0.05, gap[0]], [0.05, -4.0], [6.0, -4.0], [6.0, 4.0], [0.05, 4.0], [0.05, gap[1]], [-0.05, gap[1]], [-0.05, 4.0], [-6.0, 4.0]]
+        let pools: Vec<Water> = []
+        let floors = [Bed.new(64, { u, v => Fx.new(if u.to_f64() * c + v.to_f64() * s < -2.5 { -west } else { -0.5 }) })? for west in [0.5f64, shelf]]
+        for floor in floors { pools.push(floor.water(.Outline([[(p[0] * c - p[1] * s).to_f32(), (p[0] * s + p[1] * c).to_f32()] for p in corners]))?) }
+        let both: Vec<Body> = [Body { shape: .Ball(Fx.new(b.0)), mass: Fx.from_int(b.1), place: Vec3 { x: Fx.new(b.2 * c), y: Fx.new(0.3), z: Fx.new(b.2 * s) } } for b in [(0.1f64, 5i32, 4.0f64), (0.1, 5, -4.0), (0.3, 216, -2.0)]]
+        let alone: Vec<Body> = [both[0].clone()]
+        let (highest, heard) = (0.0f64, [0.0f32; 2])
+        for tick in 0u64..60 {
+            let low = (0.1 - tick.to_f64() / 30.0).max(-0.45)
+            let hull = Body { shape, mass: Fx.ZERO, speed: Vec3 { x: Fx.ZERO, y: if low > -0.45 { Fx.from_int(-2) } else { Fx.ZERO }, z: Fx.ZERO }, place: Vec3 { x: Fx.new(x * c), y: Fx.new(low + half), z: Fx.new(x * s) } }
+            alone.push(hull.clone())
+            both.push(hull)
+            pools[0].animate(60, mut alone, beds: floors)?
+            pools[1].animate(60, mut both, beds: floors)?
+            alone.truncate(1)
+            both.truncate(3)
+            assert alone[0] == both[0]
+            let bytes = aion.core.engine.sim.packed(pools[1])
+            let reader = aion.core.engine.sim.reader(bytes.view_of())
+            pools[1] = bind.Pack.unpack(bytes.view_of(), mut reader)?
+            if pools[1].impacts() is .Some(hits) { for hit in hits { heard[if hit.at[0].to_f64() * c + hit.at[1].to_f64() * s < 0.0 { 0 } else { 1 }] += hit.impulse } }
+            for i in 1..24 {
+                let (u, v) = (Fx.new(0.25 * i.to_f64() * c), Fx.new(0.25 * i.to_f64() * s))
+                let level = pools[0].sample(u, v).level
+                assert level == pools[1].sample(u, v).level
+                highest = highest.max(level.to_f64())
+            }
+        }
+        assert highest > 0.1 && heard[0] > 0.0 && heard[1] > 0.0
+    }
+    let risen: Vec<f64> = []
+    for (crest, level) in [(-0.1f64, -0.3f64), (-0.1, 0.0), (-0.05, 0.0)] {
+        let coast = [Bed.new(64, { x, z => Fx.new(if z.to_f64() == 15.0 { 1.0 } else if z.to_f64() > 15.0 { -2.0 } else { (crest - 1.5 * x.to_f64().abs()).max(-2.0) }) })?]
+        let pool = coast[0].water(.Rect([60.0, 60.0]))?
+        let bodies: Vec<Body> = []
+        pool.animate(60, mut bodies, beds: coast[..])?
+        pool.live[0].ebb(level.to_f32(), 90)
+        bodies.push(Body { shape: .Ball(Fx.new(0.6)), mass: Fx.from_int(450), place: Vec3 { x: Fx.new(-0.75), y: Fx.new(level), z: Fx.ZERO } })
+        let most = 0.0f64
+        for _ in 0..90 {
+            pool.animate(60, mut bodies, beds: coast[..])?
+            for z in -4i32..5 { most = most.max((pool.sample(Fx.ONE, Fx.from_int(z)).level.to_f64() - level).abs()) }
+        }
+        risen.push(most)
+    }
+    assert risen[0] < 0.1 * risen[1] && risen[2] < risen[1]
+}
+
+test "a ball moved by the rules pushes the water like a very heavy one, on a bank and in the open" {
+    let ridge = [Bed.new(64, { x, _ => Fx.new(if x == Fx.ZERO { 0.3 } else { -0.5 }) })?]
+    for (radius, x, y, speed) in [(1.0f64, 0.06f64, 0.92f64, 20.0f64), (1.0, 0.8, 0.65, 10.0), (0.5, 1.5, 0.35, 5.0)] {
+        let highest = [0.0f64, 0.0]
+        for (i, mass) in [(0u64, 0.0f64), (1, 1000000.0)] {
+            let pools = ridge[0].water(.Rect([12.0, 8.0]))?
+            let bodies: Vec<Body> = []
+            pools.animate(60, mut bodies, beds: ridge)?
+            bodies.push(Body {
+                shape: .Ball(Fx.new(radius)), mass: Fx.new(mass), place: Vec3 { x: Fx.new(x), y: Fx.new(y), z: Fx.ZERO }
+                speed: Vec3 { x: Fx.ZERO, y: Fx.new(-speed), z: Fx.ZERO }, force: Vec3 { x: Fx.ZERO, y: Fx.new(mass * GRAVITY), z: Fx.ZERO }
+            })
+            for _ in 0..30 {
+                pools.animate(60, mut bodies, beds: ridge)?
+                bodies.clear()
+                for p in pools.live[0].levels[0] { for k in 0..p.ring.bed.len() { highest[i] = highest[i].max((p.ring.now.surface[k] - p.ring.bed[k].max(0.0)).to_f64()) } }
+            }
+        }
+        assert (highest[0] - highest[1]).abs() < 0.1 * highest[1] + 0.001
+    }
+}
+
+test "fast balls against the edges of a shallow pool never throw the water faster than they fly, also through a save" {
+    let most = 0u64
+    for depth in [0.3f64, 0.1, 0.05] {
+        let floor = [Bed.new(64, { _, _ => Fx.new(-depth) })?]
+        let pool = floor[0].water(.Rect([24.0, 12.0]))?
+        let balls: Vec<Body> = []
+        let (stock, saved) = (0i64, 0u64)
+        for tick in 0u64..900 {
+            if tick % 15 == 0 {
+                balls.clear()
+                for i in 0u64..4 {
+                    let n = tick / 15 * 4 + i
+                    let (a, r) = ((n * 7919 % 1009).to_f64() / 1009.0, 0.15 + 0.45 * (n * 6007 % 997).to_f64() / 997.0)
+                    let side = if i % 2 == 0 { 1.0f64 } else { -1.0 }
+                    let (x, z, u, w): (f64, f64, f64, f64) = if i < 2 { (11.1 * side, 10.0 * a - 5.0, 40.0 * side, 0.0) } else { (20.0 * a - 10.0, 5.1 * side, 0.0, 40.0 * side) }
+                    balls.push(Body {
+                        shape: .Ball(Fx.new(r)), mass: Fx.new(4000.0 * r * r * r * (1.0 + 2.0 * a))
+                        place: Vec3 { x: Fx.new(x), y: Fx.new(0.3), z: Fx.new(z) }, speed: Vec3 { x: Fx.new(u), y: Fx.from_int(if tick < 600 { -16 } else { -120 }), z: Fx.new(w) }
+                    })
+                }
+            }
+            pool.animate(30, mut balls, beds: floor)?
+            if tick == 0 { stock = pool.live[0].volume() }
+            assert pool.live[0].volume() == stock && std.num.max(pool.live[0].parts, pool.live[0].previous_parts) < 16
+            for p in pool.live[0].levels[0] {
+                for u in p.ring.now.u { assert u.abs() < 43.0 }
+                for v in p.ring.now.v { assert v.abs() < 43.0 }
+            }
+            if pool.live[0].parts <= saved { continue }
+            let bytes: buf<u8> = std.buf.new()
+            pool.live[0].checkpoint(mut bytes)
+            let reader = aion.core.engine.sim.reader(bytes.view_of())
+            let (kept, again) = (pool.clone(), floor[0].water(.Rect([24.0, 12.0]))?)
+            again.prepare(floor, true)?
+            assert (try again.live[0].restore(bytes.view_of(), mut reader)) is .Ok
+            let (before, after) = (balls.clone(), balls.clone())
+            for _ in 0..6 {
+                kept.animate(30, mut before, beds: floor)?
+                again.animate(30, mut after, beds: floor)?
+                assert before == after
+            }
+            assert aion.core.engine.sim.packed(kept).view_of() == aion.core.engine.sim.packed(again).view_of()
+            saved = pool.live[0].parts
+        }
+        assert saved > 1
+        most = std.num.max(most, saved)
+    }
+    assert most > 4
+}
+
+test "a ball that lands in the first tick finds the same water as one that lands a tick later, and one that starts in the water counts for what it holds there" {
+    for (mass, speed) in [(1000i32, -25i32), (0, -45)] {
+        let fresh = Water.new(.Rect([16.0, 16.0]), depth: 2.0)?
+        fresh.prepare([], true)?
+        let (early, late, start) = (fresh.clone(), fresh.clone(), fresh.live[0].volume())
+        let none: Vec<Body> = []
+        late.animate(60, mut none)?
+        let ball = Body { shape: .Ball(Fx.HALF), mass: Fx.from_int(mass), place: Vec3 { x: Fx.ZERO, y: Fx.new(0.6), z: Fx.ZERO }, speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(speed), z: Fx.ZERO } }
+        let (first, second) = ([ball.clone()], [ball.clone()])
+        for _ in 0..10 {
+            early.animate(60, mut first)?
+            late.animate(60, mut second)?
+            assert early.live[0].volume() == start && late.live[0].volume() == start
+            assert first == second && early.live[0].levels[0][0].ring.now.surface == late.live[0].levels[0][0].ring.now.surface
+        }
+        let (moving, held) = (fresh.clone(), fresh.clone())
+        let (falls, rests) = ([Body { place: Vec3.ZERO, ..ball.clone() }], [Body { place: Vec3.ZERO, speed: Vec3.ZERO, mass: Fx.ZERO, ..ball }])
+        moving.animate(60, mut falls)?
+        held.animate(60, mut rests)?
+        assert held.live[0].volume() < start && moving.live[0].volume() == held.live[0].volume()
+    }
+}
+
+priv fn felt(pool: Water, beds: [Bed], shape: BodyShape, turn: Rotation, x: f64, y: f64, z: f64 = 0.0) -> f64 fails { Halt } {
+    let water = pool.clone()
+    let bodies = [Body { shape, turn, mass: Fx.from_int(1000000), place: Vec3 { x: Fx.new(x), y: Fx.new(y), z: Fx.new(z) } }]
+    water.animate(60, mut bodies, beds: beds)?
+    bodies[0].speed.y.to_f64() * 60.0 + GRAVITY
+}
+
+priv fn skim(mass: i32) needs { std.test.Asserts } fails { Halt, Error } {
+    let pool = Water.new(.Rect([24.0, 20.0]), depth: 2.0)?
+    let alone = pool.clone()
+    let splash = Body { shape: .Ball(Fx.HALF), mass: Fx.from_int(500), place: Vec3 { x: Fx.ZERO, y: Fx.new(0.4), z: Fx.new(0.9) }, speed: Vec3 { x: Fx.ZERO, y: Fx.from_int(-5), z: Fx.ZERO } }
+    let single = [splash.clone()]
+    for _ in 0..2 { alone.animate(60, mut single)? }
+    for n in 0u64..120 {
+        let turn = Rotation { y: Fx.new(aion.core.libm.sin(0.02 * n.to_f64())), w: Fx.new(aion.core.libm.cos(0.02 * n.to_f64())) }
+        let log = Body { shape: .Capsule([Fx.new(0.3), Fx.new(2.4)]), turn, mass: Fx.from_int(mass), place: Vec3 { x: Fx.ZERO, y: Fx.new(0.3), z: Fx.ZERO } }
+        let (water, bodies) = (pool.clone(), [log, splash.clone()])
+        for _ in 0..2 { water.animate(60, mut bodies)? }
+        for x in [0.0f64, 0.5, 1.0] {
+            assert (water.sample(Fx.new(x), Fx.new(0.9)).level.to_f64() - alone.sample(Fx.new(x), Fx.new(0.9)).level.to_f64()).abs() < 0.0001
+        }
+    }
+    assert alone.sample(Fx.ZERO, Fx.new(0.9)).level.to_f64().abs() > 0.002
+}
+
+test "a body on a bank, in the ground or at a wall feels only the water that touches it" {
+    for mass in [200i32, 0] { skim(mass)? }
+    let beds = [Bed.new(64, { x, _ => Fx.new((x.to_f64() - 4.0).max(-12.0)) })?]
+    let pool = beds[0].water(.Rect([60.0, 60.0]))?
+    let log: BodyShape = .Capsule([Fx.new(0.3), Fx.new(2.4)])
+    let sloping = Rotation { z: Fx.new(0.3826834), w: Fx.new(0.9238795) }
+    let whole = felt(pool, beds, log, sloping, -20.0, -4.0)?
+    assert (felt(pool, beds, log, sloping, -2.0, -5.56)? / whole - 1.0).abs() < 0.01
+    assert (felt(pool, beds, log, sloping, -2.0, -6.44)? / whole).abs() < 0.01
+    assert felt(pool, beds, .Ball(Fx.HALF), Rotation {}, 4.0, -0.2)? > 0.05 * whole
+    assert felt(pool, beds, .Ball(Fx.HALF), Rotation {}, 4.0, 0.0, 30.1)? > 0.01 * whole
+    assert felt(pool, beds, log, Rotation { z: Fx.new(0.7071068), w: Fx.new(0.7071068) }, 4.0, -0.25)? > 0.01 * whole
+    for shape in [log, .Ball(Fx.HALF)] {
+        assert (felt(pool, beds, shape, Rotation {}, -30.0, -4.0)? / felt(pool, beds, shape, Rotation {}, -20.0, -4.0)? - 0.5).abs() < 0.01
+    }
+    assert (felt(pool, beds, log, Rotation {}, -29.25, -4.0)? / felt(pool, beds, log, Rotation {}, -20.0, -4.0)? - 0.841).abs() < 0.01
+    let river = Water.new(.Path { points: [[-12.0, 0.0, -3.0], [3.0, 0.0, -3.0], [3.0, 0.0, 12.0]], width: 6.0 }, depth: 6.0)?
+    assert (felt(river, [], .Ball(Fx.HALF), Rotation {}, 0.0, -4.0)? / felt(river, [], .Ball(Fx.HALF), Rotation {}, 3.0, -4.0)? - 0.75).abs() < 0.01
+    let canals = Water.new(.Outline([[-0.85, -9.0], [0.85, -9.0], [0.85, 9.0], [0.25, 9.0], [0.25, -8.99], [-0.25, -8.99], [-0.25, 9.0], [-0.85, 9.0]]), depth: 4.0)?
+    for x in [-0.55f64, 0.55] { assert (felt(canals, [], .Ball(Fx.HALF), Rotation {}, x, -2.0)? / felt(river, [], .Ball(Fx.HALF), Rotation {}, 3.0, -4.0)? - 0.792).abs() < 0.01 }
+    let basin = Water.new(.Outline([[-3.5, 9.0], [3.5, 9.0], [3.5, -9.0], [-3.5, -9.0]]), depth: 8.0)?
+    let crate: BodyShape = .Box([Fx.from_int(2), Fx.ONE, Fx.ONE])
+    assert (felt(basin, [], crate, Rotation {}, -1.4, -4.0, 9.0)? / felt(basin, [], crate, Rotation {}, 1.4, -4.0, 9.0)? - 1.0).abs() < 0.01
+    let post: BodyShape = .Capsule([Fx.new(0.25), Fx.from_int(2)])
+    assert (felt(basin, [], post, Rotation {}, -4.25, -4.0)? / felt(basin, [], post, Rotation {}, 4.25, -4.0)? - 1.0).abs() < 0.01
+    let wedge = Water.new(.Outline([[0.0, 0.0], [12.0, 0.0], [6.0, 10.4]]), depth: 8.0)?
+    assert felt(wedge, [], .Ball(Fx.HALF), Rotation {}, -0.02, -4.0, -0.15)? > 0.01 * felt(wedge, [], .Ball(Fx.HALF), Rotation {}, 6.0, -4.0, 4.0)?
+}
+
+test "a ball in one lake can disturb the next only when water spills over the ridge at the edge of finer water" {
+    for (ridge, side, z, lower, depth, crest, spills) in [
+        (64i32, 1i32, 0i32, 0.2f32, 12.0f64, -0.1f64, false),
+        (0, 1, -64, 0.2, 12.0, -0.1, false),
+        (-64, -1, 0, 0.0, 12.0, -0.1, false),
+        (62, -1, 0, 0.0, 2.0, 0.0, false),
+        (62, -1, 0, 0.0, 2.0, -0.1, true)
+    ] {
+        let beds = [Bed.new(184, { x, _ => Fx.new((crest - 0.75 * depth * (x.to_f64() - ridge.to_f64()).abs()).max(-depth)) })?]
+        let pool = beds[0].water(.Rect([180.0, 180.0]))?
+        let bodies: Vec<Body> = []
+        pool.animate(60, mut bodies, beds: beds[..])?
+        pool.live[0].lakes(ridge.to_f64(), -0.3, -0.3 - lower)
+        let (own, other) = (-0.3 - lower.to_f64(), -0.3f64)
+        bodies.push(Body { shape: .Ball(Fx.new(0.6)), mass: Fx.from_int(450), place: Vec3 { x: Fx.new(ridge.to_f64() + 0.75 * side.to_f64()), y: Fx.new(own), z: Fx.from_int(z) } })
+        let (near, far) = (0.0f64, 0.0f64)
+        let over = false
+        let lip = Fx.new(ridge.to_f64() + 0.25 * side.to_f64())
+        for _ in 0..30 {
+            pool.animate(60, mut bodies, beds: beds[..])?
+            if pool.sample(lip, Fx.from_int(z)).level.to_f64() > crest { over = true }
+            for x in 1i32..5 { for y in -4i32..5 {
+                near = near.max((pool.sample(Fx.from_int(ridge + side * (x + 1)), Fx.from_int(z + y)).level.to_f64() - own).abs())
+                far = far.max((pool.sample(Fx.from_int(ridge - side * x), Fx.from_int(z + y)).level.to_f64() - other).abs())
+            } }
+            if !over { assert far < 0.000001 }
+        }
+        assert near > 0.01 && over == spills
+        if spills { assert far > 0.0001 && far < near }
+    }
+}
+
+test "a ball between close walls bobs straight up and down and a light one settles in the middle" {
+    for side in [0.85f32, 1.2] {
+        let well = Water.new(.Rect([side, side]), depth: 2.0)?
+        well.prepare([], true)?
+        let radius = Fx.new(0.4)
+        let ball = [Body { shape: .Ball(radius), mass: Fx.from_int(180), place: at_height(0.2) }]
+        let cap = radius.to_f64() - ball[0].place.y.to_f64()
+        let displaced = std.f64.PI * cap * cap * (radius.to_f64() - cap / 3.0)
+        let per_cube = well.live[0].levels[0][0].ring.per_cube().to_f64() * well.live[0].unit.to_f64()
+        let amount = well.live[0].volume() - (displaced * per_cube).round().to_i64()
+        let released = ball[0].place.y
+        for _ in 0..360 {
+            well.animate(60, mut ball)?
+            assert ball[0].place.y <= released
+            assert ball[0].speed.x == Fx.ZERO && ball[0].speed.z == Fx.ZERO
+        }
+        assert well.live[0].volume() == amount
+    }
+    for mass in [40i32, 110] {
+        let well = Water.new(.Rect([0.85, 0.85]), depth: 2.0)?
+        let ball = [Body { shape: .Ball(Fx.new(0.4)), mass: Fx.from_int(mass), place: at_height(0.2) }]
+        let (low, high) = (1.0f64, -1.0f64)
+        for tick in 0..2700 {
+            well.animate(30, mut ball)?
+            if tick < 2550 { continue }
+            low = low.min(ball[0].place.y.to_f64())
+            high = high.max(ball[0].place.y.to_f64())
+        }
+        assert high - low < 0.03
+        assert ball[0].place.x.to_f64().abs().max(ball[0].place.z.to_f64().abs()) < 0.025
+    }
+}
+
+test "a ball beside a wall moves the same in a long pool and in one pinched off from a pond" {
+    let start = Body { shape: .Ball(Fx.new(0.4)), mass: Fx.from_int(110), place: Vec3 { x: Fx.from_int(20), y: Fx.new(0.2), z: Fx.new(7.5) } }
+    let plain = Water.new(.Rect([140.0, 16.0]), depth: 2.0)?
+    let pinched = Water.new(.Outline([[-70.0, -8.0], [70.0, -8.0], [70.0, 8.0], [0.01, 8.0], [0.01, 9.0], [5.0, 9.0], [5.0, 15.0], [-5.0, 15.0], [-5.0, 9.0], [-0.01, 9.0], [-0.01, 8.0], [-70.0, 8.0]]), depth: 2.0)?
+    let (one, other) = ([start.clone()], [start])
+    for _ in 0..60 {
+        plain.animate(60, mut one)?
+        pinched.animate(60, mut other)?
+        assert body_vector(one[0].place).sub(body_vector(other[0].place)).length() < 0.0001
+    }
+}

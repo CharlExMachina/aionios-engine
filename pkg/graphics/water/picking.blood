@@ -1,0 +1,126 @@
+namespace aion.graphics
+
+@derive(Copy)
+priv struct WaterRay { priv eye: [f32; 3], priv way: [f32; 3] }
+
+fn World.pick_water(w: World, view: aion.core.Viewport, pixel: [f32; 2]) -> Option<(u64, [f32; 2])> {
+    let (width, height) = (view.width.to_f32(), view.height.to_f32())
+    if !(pixel[0] >= 0.0 && pixel[0] < width && pixel[1] >= 0.0 && pixel[1] < height && w.units_per_meter > 0.0 && view.zoom > 0.0) { return .None }
+    let way = Gaze.of(w, view).through([2.0 * pixel[0] / width - 1.0, 1.0 - 2.0 * pixel[1] / height])
+    let ray = WaterRay { eye: sum([0.0; 3], w.eye, 1.0 / w.units_per_meter), way }
+    let nearest = std.f32.MAX
+    let picked: Option<(u64, [f32; 2])> = .None
+    for i in 0..view.water.len {
+        let .Some(t) = ray.crossing(view.water[i], view.terrain, nearest) else { continue }
+        if t >= nearest { continue }
+        nearest = t
+        let p = ray.point(t)
+        picked = .Some((i, [p[0], p[2]]))
+    }
+    if picked is .Some((i, _)) && view.water[i].bed() is .Some(id) {
+        for bed in view.terrain.beds {
+            if bed.identity() == id && ray.blocked(bed, nearest) { return .None }
+        }
+    }
+    picked
+}
+
+priv fn WaterRay.point(r: WaterRay, t: f32) -> [f32; 3] { sum(r.eye, r.way, t) }
+
+priv fn WaterRay.clip(r: WaterRay, low: [f32; 2], high: [f32; 2], limit: f32) -> (f32, f32) {
+    let far = limit
+    let first = NEAREST
+    for k in 0u64..2 {
+        let (a, b) = (low[k] - r.eye[2 * k], high[k] - r.eye[2 * k])
+        let d = r.way[2 * k]
+        if d == 0.0 {
+            if a > 0.0 || b < 0.0 { return (first, 0.0) }
+        } else {
+            first = first.max((a / d).min(b / d))
+            far = far.min((a / d).max(b / d))
+        }
+    }
+    (first, far)
+}
+
+priv fn WaterRay.sample(r: WaterRay, water: aion.core.Water, terrain: aion.core.WaterTerrain, t: f32) -> Option<(f32, bool)> {
+    let p = r.point(t)
+    if ![p[0], p[2]].all({ x => x >= -2147483648.0 && x < 2147483648.0 }) { return .None }
+    let probe = water.inspect(aion.core.Fx.new(p[0].to_f64()), aion.core.Fx.new(p[2].to_f64()), terrain) catch { aion.core.Halt { .. } => return .None }
+    .Some((p[1] - probe.level.to_f64().to_f32(), probe.wet))
+}
+
+priv fn WaterRay.crossing(r: WaterRay, water: aion.core.Water, terrain: aion.core.WaterTerrain, limit: f32) -> Option<f32> {
+    let far = limit
+    let (low, high, finest) = aion.core.engine.water.probe_window(water)
+    let result: Option<f32> = .None
+    if water.shape() is .Horizon && r.way[1] != 0.0 {
+        let t = (water.options().at[1] - r.eye[1]) / r.way[1]
+        if t >= NEAREST && t < far {
+            let p = r.point(t)
+            let outside = p[0] < low[0] || p[0] > high[0] || p[2] < low[1] || p[2] > high[1]
+            if outside && r.sample(water, terrain, t) is .Some((_, true)) {
+                far = t
+                result = .Some(t)
+            }
+        }
+    }
+    let (first, last) = r.clip(low, high, far)
+    if first > last { return result }
+    let .Some((gap, wet)) = r.sample(water, terrain, first) else { return result }
+    if gap == 0.0 && wet && r.way[1] != 0.0 { return .Some(first) }
+    let speed = r.way[0].abs().max(r.way[2].abs())
+    if speed == 0.0 {
+        if r.way[1] == 0.0 || !wet { return .None }
+        let t = first - gap / r.way[1]
+        return if t >= first && t <= last { .Some(t) } else { .None }
+    }
+    let step = 0.25 * finest / speed
+    let a = first
+    while a < last {
+        let b = (a + step).min(last)
+        if b <= a { break }
+        let .Some((next, damp)) = r.sample(water, terrain, b) else { break }
+        if gap != 0.0 && next == 0.0 && damp { return .Some(b) }
+        if gap != 0.0 && next != 0.0 && (gap < 0.0) != (next < 0.0) {
+            let (left, right) = (a, b)
+            let mid = a + (b - a) * (gap / (gap - next))
+            loop {
+                let .Some((value, inside)) = r.sample(water, terrain, mid) else { break }
+                let rounding = 0.00000024 * (r.eye[1].abs() + (mid * r.way[1]).abs())
+                if inside && value.abs() <= rounding.max(0.00001) { return .Some(mid) }
+                if (value < 0.0) == (gap < 0.0) { left = mid } else { right = mid }
+                mid = (left + right) * 0.5
+                if !(mid > left && mid < right) { break }
+            }
+        }
+        gap = next
+        a = b
+    }
+    result
+}
+
+priv fn WaterRay.blocked(r: WaterRay, bed: aion.core.Bed, far: f32) -> bool {
+    let (width, cells, _, _) = aion.graphics.engine.extent(aion.core.engine.heights(bed))
+    let half = width.to_f32() * 0.5
+    let (first, last) = r.clip([-half; 2], [half; 2], far)
+    if first > last { return false }
+    let scale = cells.to_f32() / width.to_f32()
+    let p = r.point(first)
+    let q = r.point(last)
+    if below_bed(bed, p) || below_bed(bed, q) { return true }
+    for (start, end) in [(p[0] + half, q[0] + half), (p[2] + half, q[2] + half), (p[0] - p[2], q[0] - q[2])] {
+        let a = start * scale
+        let b = end * scale
+        let line = a.min(b).floor() + 1.0
+        while line < a.max(b) {
+            if below_bed(bed, r.point(first + (last - first) * ((line - a) / (b - a)))) { return true }
+            line += 1.0
+        }
+    }
+    false
+}
+
+priv fn below_bed(bed: aion.core.Bed, p: [f32; 3]) -> bool {
+    bed.height(aion.core.Fx.new(p[0].to_f64()), aion.core.Fx.new(p[2].to_f64())).to_f64() > p[1].to_f64()
+}

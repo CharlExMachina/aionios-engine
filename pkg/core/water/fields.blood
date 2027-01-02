@@ -1,0 +1,133 @@
+namespace aion.core
+
+fn SceneObjects.run(mut world: SceneObjects, hz: Hertz, beds: [Bed], advance: (mut Water, Hertz) -> ()) fails { Halt } {
+    if world.water.is_empty() { return float_among(mut world.water[..], [], hz, mut world.bodies[..], [])? }
+    for water in mut world.water { water.prepare(beds, true)? }
+    if world.water.len() == 1 { return world.water[0].turn(hz, mut world.bodies[..], beds, advance)? }
+    let order = [i for i in 0..world.water.len()]
+    order.sort_by({ i, j => world.water[i].identity.bytes.cmp(world.water[j].identity.bytes) })
+    float_among(mut world.water[..], order, hz, mut world.bodies[..], beds)?
+    for i in order {
+        advance(mut world.water[i], hz)
+        world.water[i].strikes(mut world.bodies[..])?
+    }
+}
+
+priv fn span(points: [[f32; 2]]) -> ([f64; 2], [f32; 2]) {
+    let (centre, size) = ([0.0f64; 2], [0.0f32; 2])
+    for k in 0u64..2 {
+        let low = points[0][k]
+        let high = low
+        for p in points {
+            low = low.min(p[k])
+            high = high.max(p[k])
+        }
+        centre[k] = (low.to_f64() + high.to_f64()) * 0.5
+        size[k] = high - low
+    }
+    (centre, size)
+}
+
+fn Water.parts(w: Water) -> Vec<WaterShape> {
+    let .Outline(points) = w.shape else { return [] }
+    let (centre, size) = span(points)
+    let (count, side, spacing) = aion.core.engine.water.resolution(size[0].max(size[1]))
+    basins(points, centre, spacing.to_f64(), side, count)
+}
+
+fn Water.horizon_extent(w: Water) -> f32 {
+    if w.span == 0 { 512.0 } else { (w.span.to_f32() + 2.0 * w.options.at[0].abs().max(w.options.at[2].abs())).max(512.0) }
+}
+
+fn Water.layout(w: Water, part: Option<(WaterShape, f32)> = .None) -> aion.core.engine.water.Rings {
+    let (shape, depth) = part.clone() ?? (w.shape.clone(), w.options.depth)
+    let (centre, extent) = ([0.0f64; 2], 0.0f32)
+    match shape {
+        .Horizon => extent = w.horizon_extent()
+        .Rect(size) => extent = size[0].max(size[1])
+        .Outline(points) => {
+            let (middle, size) = span(points)
+            centre = middle
+            extent = size[0].max(size[1])
+        }
+        .Path { .. } => {}
+    }
+    let (count, side, spacing) = aion.core.engine.water.resolution(extent)
+    let rings = aion.core.engine.water.Rings.new(side, side, count, depth, w.options.at[1], centre, spacing)
+    if part.is_some() { return rings.fenced(shape, count, depth) }
+    for i in 1..count { rings.refine(i - 1, 0, side / 4, side / 4, side, side, depth) }
+    if shape is .Horizon { rings.incident(w.options.wind, depth) }
+    rings
+}
+
+fn Water.lay(w: Water, beds: [Bed]) -> Vec<aion.core.engine.water.Rings> {
+    let pools: Vec<aion.core.engine.water.Rings> = []
+    for shape in w.parts() {
+        let depth = w.options.depth
+        for bed in beds { if w.lies_on(bed) { depth = depth.min((w.options.at[1] - bed.lowest(shape, w.options.at)).max(1.0 / 4096.0)) } }
+        pools.push(w.layout(.Some((shape.clone(), depth))))
+    }
+    if pools.is_empty() { pools.push(w.layout()) }
+    pools
+}
+
+fn Water.lies_on(w: Water, bed: Bed) -> bool { w.bed is .Some(own) && own == bed.identity() && w.span == bed.meters }
+
+fn Water.require_bed(w: Water, beds: [Bed]) fails { Halt } {
+    if w.bed is .Some(_) && !beds.any({ bed => w.lies_on(bed) }) { fail Halt { reason: "The game has no matching bed for the water in this scene" } }
+}
+
+fn Water.prepare(mut w: Water, beds: [Bed], start: bool) fails { Halt } {
+    w.prepare_from(beds, start, { mut _ => })?
+}
+
+pub fn Water.fill(mut w: Water, terrain: WaterTerrain = WaterTerrain {}, level: (Fx, Fx) -> Fx) fails { Error } {
+    let beds = terrain.beds
+    if w.bound || !w.live.is_empty() { fail Error { reason: "Set the initial water level before the first step" } }
+    if w.shape is .Horizon | .Path { .. } { fail Error { reason: "Fill a closed rectangle or outline" } }
+    let at = w.options.at
+    w.prepare_from(beds, true, { mut s => s.fill(at, level) }) catch { e => fail Error { reason: e.reason } }
+}
+
+priv fn Water.prepare_from(mut w: Water, beds: [Bed], start: bool, fill: (mut aion.core.engine.water.Rings) -> ()) fails { Halt } {
+    w.require_bed(beds)?
+    if w.bound { return }
+    let river = w.shape is .Path { .. }
+    let initial = w.live.is_empty()
+    if initial && start && !river { w.live = w.lay(beds) }
+    for bed in beds {
+        if !w.lies_on(bed) { continue }
+        for rings in mut w.live { rings.place(w.options.at, bed, w.shape, initial) }
+        break
+    }
+    if river { w.bound = true; return }
+    if w.live.is_empty() { return }
+    for rings in mut w.live {
+        let rate = if w.shape is .Horizon { rings.frequency() } else { rings.enclose(w.shape, initial) }
+        if !w.bed.is_none() { rings.find_ledges() }
+        if initial {
+            fill(mut rings)
+            rings.start_at(rate)
+        }
+        else if rings.rate != rate { fail Halt { reason: "The saved water step does not match the bed" } }
+        else if (!w.bed.is_none() || !(w.shape is .Horizon)) && !rings.rebind() { fail Halt { reason: "The saved current does not match the bed" } }
+    }
+    w.bound = true
+}
+
+pub fn Water.animate(mut w: Water, hz: Hertz, mut bodies: [Body], terrain: WaterTerrain = WaterTerrain {}) fails { Halt } {
+    let beds = terrain.beds
+    w.prepare(beds, true)?
+    w.turn(hz, mut bodies, beds, aion.core.engine.serial_water)?
+}
+
+@inline
+priv fn Water.turn(mut w: Water, hz: Hertz, mut bodies: [Body], beds: [Bed], advance: (mut Water, Hertz) -> ()) fails { Halt } {
+    w.couple(hz, mut bodies, beds)?
+    advance(mut w, hz)
+    w.strikes(mut bodies)?
+}
+
+fn Water.propagate(mut w: Water, hz: Hertz, run: (mut [Vec<aion.core.engine.water.Patch>], aion.core.engine.water.Interval) -> ()) {
+    for rings in mut w.live { rings.advance_at(hz, run) }
+}

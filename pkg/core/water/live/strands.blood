@@ -1,0 +1,175 @@
+namespace aion.core.engine.water
+
+priv const WAYS: [u8; 4] = [1, 2, 4, 8]
+priv const HEADINGS: [[f64; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+
+@derive(Copy)
+priv struct Riser {
+    priv from: [f64; 2]
+    priv way: u64
+    priv long: f64
+}
+
+fn Patch.within(p: Patch, k: u64) -> bool { p.inside.is_empty() || p.inside[k] }
+
+priv fn Patch.arid(p: Patch, k: u64) -> bool { p.ring.bed[k] >= p.ring.still && p.within(k) }
+
+priv fn Patch.dam(mut p: Patch) {
+    p.dams = []
+    for sill in p.sills {
+        if sill.height < p.ring.still { continue }
+        if p.dams.is_empty() { p.dams = Vec.filled(p.ring.bed.len(), 0u8) }
+        let (next, sides) = if sill.north { (sill.face + p.ring.grid.width + 8, [12u8, 3]) } else { (sill.face + 1, [10u8, 5]) }
+        if p.within(sill.face) { p.dams[sill.face] |= sides[0] }
+        if p.within(next) { p.dams[next] |= sides[1] }
+    }
+}
+
+priv fn Patch.landed(p: Patch, k: u64) -> u8 { if p.arid(k) { 15 } else if p.dams.is_empty() { 0 } else { p.dams[k] } }
+
+priv fn Patch.dry(p: Patch) -> Vec<u32> {
+    let (g, out): (Grid, Vec<u32>) = (p.ring.grid, [])
+    for y in 0..g.height {
+        let (row, i) = (p.ring.bed[g.row(y)..][..g.width], g.row(y))
+        for lane in 0..g.width / 4 {
+            if p.dams.is_empty() && (four(row, 4 * lane) < p.ring.still).all() { continue }
+            for k in i + 4 * lane..i + 4 * lane + 4 { if p.landed(k) != 0 { out.push(k.to_u32()) } }
+        }
+    }
+    out
+}
+
+fn Patch.soak(mut p: Patch, mut finer: [Patch], index: u64) {
+    let g = p.ring.grid
+    p.dam()
+    let land = p.dry()
+    let shared = !land.is_empty() || finer.any({ c => c.parent == index && !c.strands.is_empty() })
+    p.strands = if shared { p.trace(finer, index) } else { [] }
+    if !shared && p.inside.is_empty() { p.wetness = []; return }
+    p.wetness = Vec.filled(p.ring.bed.len(), 1.0)
+    for k in 0..p.inside.len() { if !p.inside[k] { p.wetness[k] = 0.0 } }
+    for k in land { if p.within(k.to_u64()) { p.wetness[k.to_u64()] = 1.0 - 0.25 * p.landed(k.to_u64()).popcount().to_f32() } }
+    for c in finer {
+        if c.parent != index { continue }
+        let h = c.footprint
+        for y in 0..h.height { for x in 0..h.width {
+            let sum = 0.0f32
+            for k in c.under(x, y) { sum += if c.wetness.is_empty() { 1.0 } else { c.wetness[k] } }
+            p.wetness[g.row(h.y + y) + h.x + x] = sum * 0.25
+        } }
+    }
+}
+
+priv fn Patch.kind(p: Patch, k: u64, x: u64, y: u64, unit: u64) -> u8 { if !p.within(k) { 0 } else if p.landed(k).to_u64() >> (2 * (2 * y / unit) + 2 * x / unit) & 1 != 0 { 1 } else { 2 } }
+
+priv fn seamed(at: u64, long: u64, cyclic: bool) -> u64 { if cyclic { (at + 3 * long - 3) % long + 3 } else { at } }
+
+priv fn Patch.trace(p: Patch, finer: [Patch], index: u64) -> Vec<Vec<[f64; 2]>> {
+    let step = if !p.dams.is_empty() || finer.any({ c => c.parent == index && !c.dams.is_empty() }) { 2u64 } else { 1 }
+    let (g, unit) = (p.ring.grid, if finer.any({ c => c.parent == index }) { 2 * step } else { step })
+    let (long, tall) = (g.width * unit, g.height * unit)
+    let (wide, high, cyclic) = (long + 6, tall + 6, p.cyclic())
+    let kinds = Vec.filled(wide * high, 0u8)
+    for y in 0..g.height * unit { for x in 0..g.width * unit { kinds[(y + 3) * wide + x + 3] = p.kind(g.row(y / unit) + x / unit, x % unit, y % unit, unit) } }
+    for c in finer {
+        if c.parent != index { continue }
+        let h = c.footprint
+        for y in 0..unit * h.height { for x in 0..unit * h.width { kinds[(unit * h.y + y + 3) * wide + unit * h.x + x + 3] = c.kind(c.ring.grid.row(c.cells.y + y / step) + c.cells.x + x / step, x % step, y % step, step) } }
+    }
+    for y in 3..high - 3 { for x in 3..wide - 3 {
+        if kinds[y * wide + x] != 1 { continue }
+        for j in y - 2..y + 3 { for i in x - 2..x + 3 {
+            let k = seamed(j, tall, cyclic[1]) * wide + seamed(i, long, cyclic[0])
+            if kinds[k] == 0 { kinds[k] = 3 }
+        } }
+    } }
+    for y in 1..high - 1 { for x in 1..wide - 1 { kinds[y * wide + x] = kinds[seamed(y, tall, cyclic[1]) * wide + seamed(x, long, cyclic[0])] } }
+    let edges = Vec.filled(wide * high, 0u8)
+    for y in 1..high - 1 { for x in 1..wide - 1 {
+        let k = y * wide + x
+        if kinds[k] % 2 == 0 { continue }
+        for (beyond, from, way) in [(k - wide, k, 0u64), (k + 1, k + 1, 1), (k + wide, k + wide + 1, 2), (k - 1, k + wide, 3)] { if kinds[beyond] % 2 == 0 { edges[from] |= WAYS[way] } }
+    } }
+    let (out, part): (Vec<Vec<[f64; 2]>>, f64) = ([], 1.0 / step.to_f64())
+    for start in wide..high * wide {
+        while edges[start] != 0 {
+            let (line, k, way): (Vec<Riser>, u64, u64) = ([], start, 4)
+            while edges[k] != 0 {
+                let next = if way == 4 { 0u64 } else { (way + 3) % 4 }
+                while edges[k] & WAYS[next] == 0 { next = (next + 1) % 4 }
+                edges[k] ^= WAYS[next]
+                if next != way { line.push(Riser { from: [((k % wide).to_f64() - 3.0) * part, ((k / wide).to_f64() - 3.0) * part], way: next, long: 0.0 }) }
+                way = next
+                line[line.len() - 1].long += part
+                k = [k + 1, k + wide, k - 1, k - wide][way]
+            }
+            let scale = step.to_f64() / unit.to_f64()
+            out.push([[q[0] * scale, q[1] * scale] for q in faired(line)])
+        }
+    }
+    out
+}
+
+priv fn clipped(lines: [[f64; 2]], x: f64, y: f64, above: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0..lines.len {
+        let (a, b) = (lines[i], lines[(i + 1) % lines.len])
+        let (here, next) = ((y - a[0] * x - a[1]) * above, (y - b[0] * x - b[1]) * above)
+        if here >= 0.0 { out.push(a) }
+        if (here >= 0.0) != (next >= 0.0) { out.push([a[0] + (b[0] - a[0]) * here / (here - next), a[1] + (b[1] - a[1]) * here / (here - next)]) }
+    }
+    out
+}
+
+priv fn room(lines: [[f64; 2]]) -> f64 {
+    let twice = 0.0f64
+    for i in 0..lines.len { twice += turned(lines[i], lines[(i + 1) % lines.len]) }
+    twice.abs()
+}
+
+priv fn Riser.narrow(e: Riser, start: [f64; 2], way: u64, lines: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let (ahead, along, out) = (HEADINGS[way], HEADINGS[e.way], lines.to_vec())
+    let at = minus(e.from, start)
+    for (far, side) in [(0.5f64, 0.5f64), (0.5, -0.5), (e.long - 0.5, 0.5), (e.long - 0.5, -0.5)] {
+        let q = [at[0] + far * along[0] - side * along[1], at[1] + far * along[1] + side * along[0]]
+        out = clipped(out, dot(q, ahead), turned(ahead, q), if side > 0.0 { 1.0 } else { -1.0 })
+    }
+    out
+}
+
+priv fn faired(line: [Riser]) -> Vec<[f64; 2]> {
+    let n = line.len
+    let sharp = [line[(i + n - 1) % n].long > 1.0 && line[i].long > 1.0 || line[(i + n - 1) % n].way == (line[(i + 1) % n].way + 2) % 4 || line[(i + n - 2) % n].way == (line[i].way + 2) % 4 for i in 0..n]
+    let first = sharp.find_index({ v => v }) ?? 0
+    let runs: Vec<([f64; 2], [f64; 2], [f64; 2])> = []
+    let i = 0u64
+    while i < n {
+        let start = line[(first + i) % n].from
+        let best = (start, HEADINGS[0])
+        let fits: Vec<Vec<[f64; 2]>> = [[[-1.0, -2.0], [1.0, -2.0], [1.0, 2.0], [-1.0, 2.0]] for _ in 0u64..4]
+        let from = i
+        while i < n && (i == from || !sharp[(first + i) % n]) {
+            let next = [line[(first + i) % n].narrow(start, way, fits[way]) for way in 0u64..4]
+            let which = 0u64
+            for way in 1u64..4 { if room(next[way]) > room(next[which]) { which = way } }
+            if room(next[which]) < CLOSE { break }
+            let mean = [0.0f64; 2]
+            for v in next[which] { mean = [mean[0] + v[0] / next[which].len().to_f64(), mean[1] + v[1] / next[which].len().to_f64()] }
+            let (ahead, slope, rise) = (HEADINGS[which], (mean[0] * 1.0e9).round() * 1.0e-9, (mean[1] * 1.0e9).round() * 1.0e-9)
+            best = ([start[0] - rise * ahead[1], start[1] + rise * ahead[0]], [ahead[0] - slope * ahead[1], ahead[1] + slope * ahead[0]])
+            fits = move next
+            i += 1
+        }
+        runs.push((start, best.0, best.1))
+    }
+    let out: Vec<[f64; 2]> = []
+    for i in 0..runs.len() {
+        let (a, b) = (runs[(i + runs.len() - 1) % runs.len()], runs[i])
+        let lean = turned(a.2, b.2)
+        let t = turned(minus(b.1, a.1), b.2) / (if lean == 0.0 { 1.0e-9 } else { lean })
+        let meet = [a.1[0] + t * a.2[0], a.1[1] + t * a.2[1]]
+        let off = minus(meet, b.0)
+        out.push(if dot(off, off) <= 1.0 { meet } else { b.0 })
+    }
+    out
+}

@@ -1,0 +1,584 @@
+namespace aion.core.engine.water
+
+@derive(Copy)
+priv struct Cell {
+    priv nw: u64
+    priv sw: u64
+    priv u: f64
+    priv v: f64
+}
+
+priv fn Grid.at(g: Grid, x: f64, z: f64) -> Cell {
+    let i = std.num.min(x.to_u64(), g.width - 2)
+    let j = std.num.min(z.to_u64(), std.num.max(g.height, 2u64) - 2)
+    Cell { nw: g.row(j) + i, sw: g.row(j + 1) + i, u: (x - i.to_f64()).clamp(0.0, 1.0), v: (z - j.to_f64()).clamp(0.0, 1.0) }
+}
+
+priv fn Cell.value(c: Cell, field: [f32]) -> f64 {
+    let north = (1.0 - c.u) * field[c.nw].to_f64() + c.u * field[c.nw + 1].to_f64()
+    let south = (1.0 - c.u) * field[c.sw].to_f64() + c.u * field[c.sw + 1].to_f64()
+    (1.0 - c.v) * north + c.v * south
+}
+
+priv fn Cell.flow(c: Cell, field: [f32], step: u64, inside: [bool]) -> f64 {
+    if inside.is_empty() { return c.value(field) }
+    let (sum, held) = (0.0f64, 0.0f64)
+    for (k, part) in [(c.nw, (1.0 - c.u) * (1.0 - c.v)), (c.nw + 1, c.u * (1.0 - c.v)), (c.sw, (1.0 - c.u) * c.v), (c.sw + 1, c.u * c.v)] {
+        if !inside[k] && !inside[k + step] { continue }
+        sum += part * field[k].to_f64()
+        held += part
+    }
+    if held > 0.0 { sum / held } else { 0.0 }
+}
+
+priv fn Grid.holds(g: Grid, k: i64) -> bool {
+    let stride = (g.width + 8).to_i64()
+    k >= 0 && k / stride < g.height.to_i64() && k % stride >= 4 && k % stride < g.width.to_i64() + 4
+}
+
+priv fn Grid.bank_level(g: Grid, k: u64, around: [(i64, i64)], surface: [f32], bed: [f32], prior: History, blend: f32, walled: bool) -> f32 {
+    let own = between(prior.surface, surface, k, blend).max(bed[k])
+    let (level, weight) = (0.0f32, 0.0f32)
+    let (x, y) = (k % (g.width + 8), k / (g.width + 8))
+    let inner = x >= 6 && x < g.width + 2 && y >= 2 && y + 2 < g.height
+    for (side, up) in around {
+        let (next, beyond) = (k.to_i64() + side + up, k.to_i64() + 2 * (side + up))
+        if !(inner || g.holds(next)) || walled && bed[(k.to_i64() + side).to_u64()].min(bed[(k.to_i64() + up).to_u64()]) > own { continue }
+        let near = next.to_u64()
+        let height = between(prior.surface, surface, near, blend)
+        if height <= bed[near] || bed[near] >= bed[k] { continue }
+        let carried = height
+        if inner || g.holds(beyond) {
+            let far = beyond.to_u64()
+            let other = between(prior.surface, surface, far, blend)
+            if other > bed[far] && bed[far] < height { carried += (height - other).min(other - bed[far]) }
+        }
+        let deep = height - bed[near]
+        level += deep * own.min(carried.max(own + 2.0 * (bed[near] - bed[k])))
+        weight += deep
+    }
+    if weight > 0.0 { level / weight } else { own }
+}
+
+fn Grid.held(g: Grid, k: u64, height: f32, surface: [f32], bed: [f32], prior: History, blend: f32) -> (f32, f32) {
+    let stride = (g.width + 8).to_i64()
+    let lake = g.bank_level(k, [(1, 0), (-1, 0), (0, stride), (0, -stride), (1, stride), (-1, stride), (1, -stride), (-1, -stride)], surface, bed, prior, blend, true).max(bed[k])
+    let pool = lake - bed[k]
+    (height.min(lake + pool), pool)
+}
+
+fn Grid.leant(g: Grid, k: u64, side: i64, up: i64, part: f32, pool: f32, surface: [f32], bed: [f32], prior: History, blend: f32) -> f32 {
+    part.min(g.bank_level(k, [(side, 0), (0, up), (side, up)], surface, bed, prior, blend, false) + 4.0 * pool)
+}
+
+fn Grid.point(
+    g: Grid, spacing: f32, surface: [f32], east: [f32], north: [f32], bed: [f32],
+    x: f64, z: f64, base: aion.core.Surface, prior: History = History {}, blend: f32 = 1.0, inside: [bool] = [],
+) -> (aion.core.Surface, bool) {
+    let cell = spacing.to_f64()
+    let u = x / cell + (g.width - 1).to_f64() * 0.5
+    let v = z / cell + (g.height - 1).to_f64() * 0.5
+    if u < -0.5 || v < -0.5 || u > g.width.to_f64() - 0.5 || v > g.height.to_f64() - 0.5 { return (base, base.edge >= 0.0 && base.y > base.floor) }
+    let c = g.at(u, v)
+    let h = 0.0f64
+    let slope_x = 0.0f64
+    let slope_z = 0.0f64
+    let total = 0.0f64
+    let weight_x = 0.0f64
+    let weight_z = 0.0f64
+    let corners = [c.nw, c.nw + 1, c.sw, c.sw + 1]
+    let (dry, stride) = (0u64, (g.width + 8).to_i64())
+    let (sheet, sheet_x, sheet_z) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..4 {
+        let j = corners[i]
+        let a = if i % 2 == 0 { 1.0 - c.u } else { c.u }
+        let b = if i < 2 { 1.0 - c.v } else { c.v }
+        let dx = if i % 2 == 0 { -b } else { b }
+        let dz = if i < 2 { -a } else { a }
+        let height = between(prior.surface, surface, j, blend).max(bed[j])
+        if height <= bed[j] {
+            dry += 1
+            if !inside.is_empty() && !inside[j] { continue }
+        }
+        let (side, up) = (if i % 2 == 0 { 1i64 } else { -1 }, if i < 2 { stride } else { -stride })
+        let (part, pool) = g.held(j, height, surface, bed, prior, blend)
+        let y = g.leant(j, side, up, part, pool, surface, bed, prior, blend).to_f64()
+        let over = (height - part).to_f64()
+        sheet += a * b * over
+        sheet_x += dx * over / cell
+        sheet_z += dz * over / cell
+        total += a * b
+        h += a * b * y
+        slope_x += dx * y
+        slope_z += dz * y
+        weight_x += dx
+        weight_z += dz
+    }
+    if dry == 4 || total == 0.0 { return (base, base.edge >= 0.0 && base.y > base.floor && !corners.any({ k => (inside.is_empty() || inside[k]) && bed[k].to_f64() < base.y })) }
+    h /= total
+    let least_corner_weight = 0.25f64
+    let run = cell * total.max(least_corner_weight)
+    let dx = (slope_x - h * weight_x) / run
+    let dz = (slope_z - h * weight_z) / run
+    let ex = g.at(u - 0.5, v)
+    let ez = g.at(u, v - 0.5)
+    let vx = ex.flow(east, 1, inside)
+    let vz = ez.flow(north, g.width + 8, inside)
+    if blend != 1.0 {
+        vx = (1.0 - blend.to_f64()) * ex.flow(prior.east, 1, inside) + blend.to_f64() * vx
+        vz = (1.0 - blend.to_f64()) * ez.flow(prior.north, g.width + 8, inside) + blend.to_f64() * vz
+    }
+    if sheet > 0.0 {
+        if h < base.floor {
+            h = base.floor
+            dx = base.rise[0]
+            dz = base.rise[1]
+        }
+        h += sheet
+        dx += sheet_x
+        dz += sheet_z
+    }
+    (aion.core.Surface { y: h, dx, dz, vx, vz, ..base }, base.edge >= 0.0 && h > base.floor)
+}
+
+@derive(Copy)
+priv struct Spot {
+    priv level: u64
+    priv patch: u64
+    priv x: f64
+    priv z: f64
+}
+
+priv fn Rings.spot(s: Rings, x: f64, z: f64) -> Option<Spot> {
+    let level = s.levels.len()
+    while level > 0 {
+        level -= 1
+        for i in 0..s.levels[level].len() {
+            let (left, bottom) = s.corner(level, i, 0.0, 0.0)
+            let p: view Patch = s.levels[level][i]
+            let (c, g, cell) = (p.cells, p.ring.grid, p.ring.cell.to_f64())
+            if x < left || z < bottom || x >= left + c.width.to_f64() * cell || z >= bottom + c.height.to_f64() * cell { continue }
+            return .Some(Spot { level, patch: i, x: x - left - (0.5 * g.width.to_f64() - c.x.to_f64()) * cell, z: z - bottom - (0.5 * g.height.to_f64() - c.y.to_f64()) * cell })
+        }
+    }
+    .None
+}
+
+fn Rings.cell_at(s: Rings, x: f64, z: f64) -> Option<(bool, f64, f64, f64, f32)> {
+    let .Some(at) = s.spot(x, z) else { return .None }
+    let r: view Ring = s.levels[at.level][at.patch].ring
+    let (cell, g) = (r.cell.to_f64(), r.grid)
+    let (u, v) = (at.x / cell + 0.5 * g.width.to_f64(), at.z / cell + 0.5 * g.height.to_f64())
+    let k = g.row(v.floor().to_u64()) + u.floor().to_u64()
+    .Some((r.now.surface[k] <= r.bed[k], cell, (u.floor() + 0.5 - u) * cell, (v.floor() + 0.5 - v) * cell, r.bed[k]))
+}
+
+fn Rings.point(s: Rings, x: f64, z: f64, base: aion.core.Surface) -> (aion.core.Surface, bool) {
+    if s.spot(x, z) is .Some(at) {
+        let p: view Patch = s.levels[at.level][at.patch]
+        let r: view Ring = p.ring
+        return r.grid.point(r.cell, r.now.surface, r.now.u, r.now.v, r.bed, at.x, at.z, aion.core.Surface { spacing: r.cell.to_f64(), ..base }, p.prior, s.blend(), p.inside)
+    }
+    (base, base.edge >= 0.0 && base.y > base.floor)
+}
+
+fn Rings.slope(s: Rings, x: f64, z: f64, span: aion.core.Extent, ahead: f64) -> Option<(f64, f64, f64, f64)> {
+    let .Some(at) = s.beneath(x, z, span) else { return .None }
+    s.levels[at.level][at.patch].slope(at.x, at.z, span, s.blend(), ahead.to_f32())
+}
+
+priv fn Rings.beneath(s: Rings, x: f64, z: f64, span: aion.core.Extent) -> Option<Spot> {
+    let .Some(at) = s.spot(x, z) else { return .None }
+    while true {
+        let p: view Patch = s.levels[at.level][at.patch]
+        let (left, bottom) = s.corner(at.level, at.patch, 0.0, 0.0)
+        at.x = x - left
+        at.z = z - bottom
+        if at.level == 0 || span.xx.min(span.zz) <= 64.0 * p.ring.cell.to_f64() * p.ring.cell.to_f64() && p.covers(at.x + span.x, at.z + span.z, span) { return .Some(at) }
+        at.patch = p.parent
+        at.level -= 1
+    }
+    .None
+}
+
+struct Answer {
+    pub near: f64 = 0.0
+    pub wide: f64 = 0.0
+    pub open: f64 = 1.0
+    pub around: Around = Around {}
+    pub sway: [f64; 2] = [0.0; 2]
+    pub period: f64 = 0.0
+    pub sunk: f64 = 0.0
+    pub lean: [f64; 2] = [0.0; 2]
+    pub fresh: bool = false
+}
+
+fn Rings.answer(s: Rings, x: f64, z: f64, body: (f64, f64, f64), span: aion.core.Extent, press: f64, wide: f64) -> Answer {
+    let answer = if s.beneath(x, z, span.widen(wide)) is .Some(at) { s.levels[at.level][at.patch].answer(at.x, at.z, [Dent { x: at.x + d.x - x, z: at.z + d.z - z, pool: (at.x + d.pool.0 - x, at.z + d.pool.1 - z), ..d } for d in s.dents if (d.x - body.0) * (d.x - body.0) + (d.y - body.1) * (d.y - body.1) + (d.z - body.2) * (d.z - body.2) < 0.25 * press], span.xx, press, wide, s.blend()) } else { Answer {} }
+    answer.period = 1.0 / s.rate.to_f64()
+    let volume = 1.0 / (s.levels[0][0].ring.per_cube().to_f64() * s.unit.to_f64())
+    answer.sunk *= volume
+    for n in 0u64..2 { answer.lean[n] *= volume }
+    answer.fresh = !s.launched
+    answer
+}
+
+priv fn Patch.answer(p: Patch, x: f64, z: f64, own: [Dent], across: f64, press: f64, wide: f64, blend: f32) -> Answer {
+    let (c, d) = (p.cells, p.ring.cell.to_f64())
+    let (u, v) = (x / d + c.x.to_f64() - 0.5, z / d + c.y.to_f64() - 0.5)
+    let size = d * d
+    let grain = 19.0 / 12.0 * size
+    let (near, far) = (size / (across + press + grain * (grain / across).min(1.0)), size / (across + wide.max(grain)))
+    let reach = 1.0 / far.sqrt()
+    let (west, east) = ((u - reach).ceil().max(c.x.to_f64()).to_u64(), (u + reach + 1.0).min((c.x + c.width).to_f64()).to_u64())
+    let (south, north) = ((v - reach).ceil().max(c.y.to_f64()).to_u64(), (v + reach + 1.0).min((c.y + c.height).to_f64()).to_u64())
+    let bay = p.bay(u, v, (west, east), (south, north))
+    let window = Window.new((u, v), (reach, reach))
+    let weights = window.weights((u, v), (far, 0.0, far))
+    let m = p.mirror(window, weights, blend, bay)
+    let aside = [[window.cell(n).0.to_f64() - u, window.cell(n).1.to_f64() - v] for n in 0..weights.len()]
+    let given = Vec.filled(weights.len(), [0.0f64; 3])
+    for n in 0..weights.len() {
+        let w = (1.0 - (aside[n][0] * aside[n][0] + aside[n][1] * aside[n][1]) * near).max(0.0)
+        for (i, j) in m.sources(n) { for (q, value) in [(0u64, w * w), (1, w * aside[n][0]), (2, w * aside[n][1])] { given[window.index(i, j)][q] += value / m.count(n).to_f64() } }
+    }
+    let (inside, area) = (0.0f64, 0.0f64)
+    let around = Around { cell: d, rings: Vec.filled(reach.to_u64() + 3, [0.0f64; 6]) }
+    let (pressed, lifted, alone, shared) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let (push, weight, gain, shed) = ([0.0f64; 2], [0.0f64; 2], [0.0f64; 2], [0.0f64; 2])
+    for n in 0..weights.len() {
+        let (a, h) = (aside[n], weights[n])
+        let (i, j) = window.cell(n)
+        let r = a[0] * a[0] + a[1] * a[1]
+        let wet = m.count(n) > 0 && m.cells[m.first[n]] == (i, j)
+        if p.closed() || p.beyond(i, j) || (i >= west.to_i64() && i < east.to_i64() && j >= south.to_i64() && j < north.to_i64()) {
+            area += h
+            if h > 0.0 { around.add(a, r.sqrt(), if wet { p.extent(i, j) } else { 0.0 }) }
+        }
+        if m.count(n) == 0 { continue }
+        let w = (1.0 - r * near).max(0.0)
+        let (room, here) = (m.mean(n, { i, j => p.extent(i, j) }), m.mean(n, { i, j => p.extent(i, j) * given[window.index(i, j)][0] }))
+        if wet { inside += h }
+        lifted += h * room
+        shared += h * here
+        pressed += w * w * room
+        alone += w * w * here
+        for (way, held, next) in [(0u64, (n + 1) % window.wide != 0, n + 1), (1, n + window.wide < weights.len(), n + window.wide)] {
+            push[way] += w * a[way] * room
+            if !held || m.count(next) == 0 { continue }
+            let other = (1.0 - (r + 2.0 * a[way] + 1.0) * near).max(0.0)
+            let share = w * w + other * other
+            weight[way] += share
+            gain[way] += share * (m.mean(next, { i, j => given[window.index(i, j)][way + 1] }) - m.mean(n, { i, j => given[window.index(i, j)][way + 1] }))
+            shed[way] += share * (m.mean(next, { i, j => given[window.index(i, j)][0] }) - m.mean(n, { i, j => given[window.index(i, j)][0] }))
+        }
+    }
+    if pressed == 0.0 { return Answer {} }
+    let answer = Answer { near: alone / (pressed * pressed * size), wide: shared / (lifted * pressed * size), open: inside / area, around: move around }
+    for n in 0u64..2 { if weight[n] > 0.0 { answer.sway[n] = (4.0 * near * (gain[n] - shed[n] * push[n] / pressed) / (weight[n] * pressed * size * size)).max(0.0) } }
+    for dent in own {
+        if !bay.cells.is_empty() && !p.bay(dent.pool.0 / d + c.x.to_f64() - 0.5, dent.pool.1 / d + c.y.to_f64() - 0.5, (west, east), (south, north)).nearest.any({ n => bay.holds(n.0, n.1) }) { continue }
+        answer.sunk += dent.units.to_f64()
+        answer.lean[0] += dent.units.to_f64() * (x - dent.x)
+        answer.lean[1] += dent.units.to_f64() * (z - dent.z)
+    }
+    answer
+}
+
+struct Around {
+    pub cell: f64 = 0.0
+    pub rings: Vec<[f64; 6]> = []
+}
+
+priv fn Around.add(mut a: Around, away: [f64; 2], r: f64, open: f64) {
+    let k = (r + 0.5).floor()
+    let (f, toward) = (r - k, if r > 0.0 { [away[0] / r, away[1] / r] } else { [0.0f64; 2] })
+    for (at, part, turn) in [(k - 1.0, 0.5 * (0.5 - f) * (0.5 - f), 0.5 - f), (k, 0.75 - f * f, 2.0 * f), (k + 1.0, 0.5 * (0.5 + f) * (0.5 + f), -0.5 - f)] {
+        let (ring, values) = (at.abs().to_u64(), [part, turn * toward[0], turn * toward[1]])
+        for n in 0u64..3 {
+            a.rings[ring][n] += values[n]
+            a.rings[ring][n + 3] += open * values[n]
+        }
+    }
+}
+
+priv const TUBE: f64 = 1.9925
+
+fn Around.tight(waters: [Around], radius: f64) -> (f64, [f64; 2]) {
+    let (cell, count) = (0.0f64, std.u64.MAX)
+    for a in waters { cell = cell.max(a.cell) }
+    for a in waters { count = std.num.min(count, ((a.rings.len() - 3).to_f64() * a.cell / cell).to_u64()) }
+    let edge = radius / cell
+    let (whole, free, last, fall) = (0.0f64, 0.0f64, 1.0f64, [0.0f64; 2])
+    let (tight, slope) = (0.0f64, [0.0f64; 2])
+    for k in 0..count + 1 {
+        let (near, far) = (k.to_f64().max(edge), k.to_f64() + 1.0)
+        let part = 1.0 / (near * near * near)
+        if k < count {
+            let (open, turn) = (0.0f64, [0.0f64; 2])
+            for a in waters {
+                let ring = a.rings[((k.to_f64() + 0.5) * cell / a.cell).to_u64()]
+                open += ring[3] / ring[0]
+                for n in 0u64..2 { turn[n] += (ring[n + 4] - ring[3] / ring[0] * ring[n + 1]) * cell / (ring[0] * a.cell) }
+            }
+            let area = if k == 0 { 0.203125 } else { k.to_f64() }
+            if k == 0 || far <= edge || open >= 1.0 {
+                open = 1.0
+                turn = [0.0f64; 2]
+            }
+            whole += area
+            free += area * open
+            last = open
+            for n in 0u64..2 { fall[n] += area * turn[n] }
+            part -= 1.0 / (far * far * far)
+        }
+        if far <= edge { continue }
+        let root = aion.core.libm.cbrt(whole / free)
+        let closed = root * root
+        if k == count { closed *= 1.0 + 0.8 * (1.0 - last * whole / free).max(0.0) }
+        tight += TUBE * (closed - 1.0) * part
+        for n in 0u64..2 { slope[n] -= TUBE * 2.0 / 3.0 * closed * fall[n] / free * part }
+    }
+    let cube = cell * cell * cell
+    (tight / cube, [slope[0] / (cube * cell), slope[1] / (cube * cell)])
+}
+
+priv fn Patch.covers(p: Patch, x: f64, z: f64, span: aion.core.Extent) -> bool {
+    let (c, d) = (p.cells, p.ring.cell.to_f64())
+    let around = span.widen(19.0 / 12.0 * d * d)
+    let w = Window.new((x / d + c.x.to_f64() - 0.5, z / d + c.y.to_f64() - 0.5), (around.xx.sqrt() / d, around.zz.sqrt() / d))
+    if !p.overhangs(w) { return true }
+    for n in 0..w.wide * w.tall {
+        let (i, j) = w.cell(n)
+        if (i < c.x.to_i64() || j < c.y.to_i64() || i >= (c.x + c.width).to_i64() || j >= (c.y + c.height).to_i64()) && !p.beyond(i, j) { return false }
+    }
+    true
+}
+
+priv fn Patch.slope(p: Patch, x: f64, z: f64, span: aion.core.Extent, blend: f32, ahead: f32) -> Option<(f64, f64, f64, f64)> {
+    let c = p.cells
+    let d = p.ring.cell.to_f64()
+    let around = span.widen(19.0 / 12.0 * d * d)
+    let scale = d * d / (around.xx * around.zz - around.xz * around.xz)
+    let (narrow, turned, tall) = (around.zz * scale, around.xz * scale, around.xx * scale)
+    let (near, by) = (x / d + c.x.to_f64() - 0.5, z / d + c.y.to_f64() - 0.5)
+    let (u, v) = (near + span.x / d, by + span.z / d)
+    let (across, along) = (around.xx.sqrt() / d, around.zz.sqrt() / d)
+    let left = (u - across).floor().clamp(c.x.to_f64(), (c.x + c.width - 1).to_f64()).to_u64()
+    let right = (u + across + 1.0).clamp(c.x.to_f64(), (c.x + c.width - 1).to_f64()).to_u64()
+    let south = (v - along).floor().clamp(c.y.to_f64(), (c.y + c.height - 1).to_f64()).to_u64()
+    let north = (v + along + 1.0).clamp(c.y.to_f64(), (c.y + c.height - 1).to_f64()).to_u64()
+    let bay = p.bay(near, by, (left, right + 1), (south, north + 1))
+    let out = u - across < c.x.to_f64() || u + across > (c.x + c.width - 1).to_f64() || v - along < c.y.to_f64() || v + along > (c.y + c.height - 1).to_f64()
+    if out || !bay.cells.is_empty() { return p.folded((u, v), (across, along), (narrow, turned, tall), blend, ahead, bay) }
+    let dx = left.to_f64() - u
+    let count = right + 1 - left
+    let (east, rise, up, climb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let (weight, surface) = (wide(0.0), wide(0.0))
+    for j in south..north + 1 {
+        let dz = j.to_f64() - v
+        let top = (1.0 - narrow * dx * dx + 2.0 * turned * dx * dz - tall * dz * dz).to_f32()
+        let steep = (2.0 * (turned * dz - narrow * dx)).to_f32()
+        let lift = (2.0 * turned * dx - tall * (2.0 * dz + 1.0)).to_f32()
+        let (bend, twist) = (-narrow.to_f32(), (2.0 * turned).to_f32())
+        let k = p.ring.grid.row(j) + left
+        let l = if j < north { p.ring.grid.row(j + 1) + left } else { k }
+        let below = p.ring.grid.row(j + p.ring.grid.height - 1) + left
+        let t = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+        let (a, b, e, f) = (wide(0.0), wide(0.0), wide(0.0), wide(0.0))
+        for lane in 0..(count + 3) / 4 {
+            let at = lane * 4
+            let h = (t * bend + steep) * t + top
+            let w = square(h)
+            let (here, wet) = p.lane(k + at, below + at, blend, ahead, bay, left + at, j)
+            let (beside, open) = p.lane(k + at + 1, below + at + 1, blend, ahead, bay, left + at + 1, j)
+            let (above, clear) = p.lane(l + at, if j < north { k + at } else { below + at }, blend, ahead, bay, left + at, j + 1)
+            let m = std.simd.f32x4.select(wet & open & (t < wide((count - 1).to_f32())), w + square(h + t * (2.0 * bend) + (steep + bend)), wide(0.0))
+            let n = std.simd.f32x4.select(wet & clear & (t < wide(count.to_f32())), w + square(h + t * twist + lift), wide(0.0))
+            let sample = std.simd.f32x4.select(wet & (t < wide(count.to_f32())), w, wide(0.0))
+            weight += sample
+            surface += sample * (here - wide(p.ring.still))
+            a += m
+            b += m * (beside - here)
+            e += n
+            f += n * (above - here)
+            t += wide(4.0)
+        }
+        east += total(a)
+        rise += total(b)
+        if j < north {
+            up += total(e)
+            climb += total(f)
+        }
+    }
+    let take = total(weight)
+    if take == 0.0 { return .None }
+    .Some((if east > 0.0 { rise / (east * d) } else { 0.0 }, if up > 0.0 { climb / (up * d) } else { 0.0 }, p.ring.still.to_f64() + total(surface) / take, 19.0 / 12.0 * d * d))
+}
+
+priv fn Patch.level(p: Patch, i: i64, j: i64, blend: f32, ahead: f32) -> f64 {
+    let (g, x, y) = (p.ring.grid, i.to_u64(), j.to_u64())
+    let (k, below) = (g.row(y) + x, g.row(y + g.height - 1) + x)
+    let level = between(p.prior.surface, p.ring.now.surface, k, blend)
+    if ahead == 0.0 { return level.to_f64() }
+    let (across, along) = (p.ring.now.qx.view(), p.ring.now.qy.view())
+    let gain = (across[k - 1] - across[k] + (along[below] - along[k])) * (ahead / p.ring.cell)
+    if !p.ring.room.is_empty() { gain = gain / p.ring.room[k] }
+    (level + gain).max(p.ring.bed[k]).to_f64()
+}
+
+priv fn Patch.seen(p: Patch, i: i64, j: i64, blend: f32, bay: Bay) -> (bool, bool) {
+    let c = p.cells
+    if i < c.x.to_i64() || j < c.y.to_i64() || i >= (c.x + c.width).to_i64() || j >= (c.y + c.height).to_i64() { return (p.beyond(i, j), false) }
+    let k = p.ring.grid.row(j.to_u64()) + i.to_u64()
+    if !p.within(k) { return (true, false) }
+    if between(p.prior.surface, p.ring.now.surface, k, blend) <= p.ring.bed[k] { return (false, false) }
+    let held = bay.holds(i.to_u64(), j.to_u64())
+    (!held, held)
+}
+
+priv fn step_of(x: i64) -> i64 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+@derive(Copy)
+struct Window {
+    priv left: i64
+    priv south: i64
+    priv wide: u64
+    priv tall: u64
+}
+
+fn Window.new(at: (f64, f64), reach: (f64, f64)) -> Window {
+    let (left, south) = ((at.0 - reach.0).floor().to_i64(), (at.1 - reach.1).floor().to_i64())
+    Window { left, south, wide: ((at.0 + reach.0).ceil().to_i64() - left + 1).to_u64(), tall: ((at.1 + reach.1).ceil().to_i64() - south + 1).to_u64() }
+}
+
+fn Window.cell(w: Window, n: u64) -> (i64, i64) { (w.left + (n % w.wide).to_i64(), w.south + (n / w.wide).to_i64()) }
+
+fn Window.holds(w: Window, i: i64, j: i64) -> bool { i >= w.left && j >= w.south && i < w.left + w.wide.to_i64() && j < w.south + w.tall.to_i64() }
+
+fn Window.index(w: Window, i: i64, j: i64) -> u64 { (j - w.south).to_u64() * w.wide + (i - w.left).to_u64() }
+
+fn Window.weights(w: Window, at: (f64, f64), form: (f64, f64, f64)) -> Vec<f64> {
+    let weights: Vec<f64> = []
+    for n in 0..w.wide * w.tall {
+        let (x, z) = (w.cell(n).0.to_f64() - at.0, w.cell(n).1.to_f64() - at.1)
+        let h = (1.0 - form.0 * x * x + 2.0 * form.1 * x * z - form.2 * z * z).max(0.0)
+        weights.push(h * h)
+    }
+    weights
+}
+
+fn Patch.overhangs(p: Patch, w: Window) -> bool {
+    let c = p.cells
+    w.left < c.x.to_i64() || w.south < c.y.to_i64() || w.left + w.wide.to_i64() > (c.x + c.width).to_i64() || w.south + w.tall.to_i64() > (c.y + c.height).to_i64()
+}
+
+priv fn Patch.beyond(p: Patch, i: i64, j: i64) -> bool {
+    let (c, g) = (p.cells, p.ring.grid)
+    let (across, along) = (i < c.x.to_i64() || i >= (c.x + c.width).to_i64(), j < c.y.to_i64() || j >= (c.y + c.height).to_i64())
+    if p.inside.is_empty() || !across && !along { return false }
+    if across && c.width == g.width || along && c.height == g.height { return true }
+    !p.inside[g.row(std.num.max(0i64, std.num.min(j, g.height.to_i64() - 1)).to_u64()) + std.num.max(0i64, std.num.min(i, g.width.to_i64() - 1)).to_u64()]
+}
+
+struct Mirror {
+    priv first: Vec<u64> = [0]
+    priv cells: Vec<(i64, i64)> = []
+}
+
+fn Mirror.sources(m: Mirror, n: u64) -> [(i64, i64)] from { m } { m.cells[m.first[n]..m.first[n + 1]] }
+
+fn Mirror.count(m: Mirror, n: u64) -> u64 { m.first[n + 1] - m.first[n] }
+
+priv fn Mirror.mean(m: Mirror, n: u64, value: (i64, i64) -> f64) -> f64 {
+    let sum = 0.0f64
+    for (i, j) in m.sources(n) { sum += value(i, j) }
+    sum / m.count(n).to_f64()
+}
+
+fn Patch.mirror(p: Patch, w: Window, weights: [f64], blend: f32, bay: Bay) -> Mirror {
+    let (left, south, wide, tall) = (w.left, w.south, w.wide, w.tall)
+    let around = [p.seen(left - 1 + (n % (wide + 2)).to_i64(), south - 1 + (n / (wide + 2)).to_i64(), blend, bay) for n in 0..(wide + 2) * (tall + 2)]
+    let walled = around.any({ cell => cell.0 })
+    let (rim, rows): (Vec<i64>, Vec<u64>) = ([], [0])
+    for n in 0..wide * tall {
+        let k = (n / wide + 1) * (wide + 2) + n % wide + 1
+        if walled && around[k].1 && [k - wide - 3, k - wide - 2, k - wide - 1, k - 1, k + 1, k + wide + 1, k + wide + 2, k + wide + 3].any({ m => around[m].0 }) { rim.push(left + (n % wide).to_i64()) }
+        if n % wide + 1 == wide { rows.push(rim.len()) }
+    }
+    let m = Mirror {}
+    for n in 0..wide * tall {
+        let (column, row) = (n % wide, n / wide)
+        let (i, j) = (left + column.to_i64(), south + row.to_i64())
+        let (wall, wet) = around[(row + 1) * (wide + 2) + column + 1]
+        let begin = m.cells.len()
+        if wet { m.cells.push((i, j)) }
+        let near = std.i64.MAX
+        if !wall || weights[n] == 0.0 && (column == 0 || weights[n - 1] == 0.0) && (column + 1 == wide || weights[n + 1] == 0.0) && (row == 0 || weights[n - wide] == 0.0) && (row + 1 == tall || weights[n + wide] == 0.0) { near = -1 }
+        let far = 0u64
+        while far < tall && (far * far).to_i64() <= near {
+            for (held, line) in [(row >= far, row.saturating_sub(far)), (far > 0 && row + far < tall, row + far)] {
+                if !held { continue }
+                let b = south + line.to_i64()
+                let z = j - b
+                for r in rows[line]..rows[line + 1] {
+                    let (a, x) = (rim[r], i - rim[r])
+                    if x * x + z * z > near { continue }
+                    if x * x + z * z < near { m.cells.truncate(begin) }
+                    near = x * x + z * z
+                    let (e, f) = (step_of(x), step_of(z))
+                    if p.seen(a + e, b + f, blend, bay).0 && w.holds(a - x + e, b - z + f) && p.seen(a - x + e, b - z + f, blend, bay).1 { m.cells.push((a - x + e, b - z + f)) }
+                }
+            }
+            far += 1
+        }
+        m.first.push(m.cells.len())
+    }
+    m
+}
+
+priv fn Patch.extent(p: Patch, i: i64, j: i64) -> f64 { if p.ring.room.is_empty() { 1.0 } else { p.ring.room[p.ring.grid.row(j.to_u64()) + i.to_u64()].to_f64() } }
+
+priv fn Patch.folded(p: Patch, at: (f64, f64), reach: (f64, f64), form: (f64, f64, f64), blend: f32, ahead: f32, bay: Bay) -> Option<(f64, f64, f64, f64)> {
+    let (d, window) = (p.ring.cell.to_f64(), Window.new(at, reach))
+    let weights = window.weights(at, form)
+    let m = p.mirror(window, weights, blend, bay)
+    let levels = [if m.count(n) == 0 { 0.0 } else { m.mean(n, { i, j => p.level(i, j, blend, ahead) }) } for n in 0..weights.len()]
+    let (weight, surface, runs, rises) = (0.0f64, 0.0f64, [0.0f64; 2], [0.0f64; 2])
+    for n in 0..weights.len() {
+        if m.count(n) == 0 { continue }
+        weight += weights[n] * m.mean(n, { i, j => p.extent(i, j) })
+        surface += weights[n] * m.mean(n, { i, j => p.extent(i, j) * (p.level(i, j, blend, ahead) - p.ring.still.to_f64()) })
+        for (way, held, next) in [(0u64, (n + 1) % window.wide != 0, n + 1), (1, n + window.wide < weights.len(), n + window.wide)] {
+            if !held || m.count(next) == 0 { continue }
+            runs[way] += weights[n] + weights[next]
+            rises[way] += (weights[n] + weights[next]) * (levels[next] - levels[n])
+        }
+    }
+    if weight == 0.0 { return .None }
+    .Some((if runs[0] > 0.0 { rises[0] / (runs[0] * d) } else { 0.0 }, if runs[1] > 0.0 { rises[1] / (runs[1] * d) } else { 0.0 }, p.ring.still.to_f64() + surface / weight, 19.0 / 12.0 * d * d))
+}
+
+@inline(always)
+priv fn square(h: simd<f32, 4>) -> simd<f32, 4> {
+    let v = h.max(wide(0.0))
+    v * v
+}
+
+@inline(always)
+priv fn Patch.lane(p: Patch, k: u64, below: u64, blend: f32, ahead: f32, bay: Bay, x: u64, y: u64) -> (simd<f32, 4>, simd<bool, 4>) {
+    let level = four(p.ring.now.surface, k)
+    if blend != 1.0 {
+        let old = four(p.prior.surface, k)
+        level = old + (level - old) * blend
+    }
+    let bed = four(p.ring.bed, k)
+    let wet = level > bed
+    if ahead != 0.0 {
+        let (across, along) = (p.ring.now.qx.view(), p.ring.now.qy.view())
+        let gain = (four(across, k - 1) - four(across, k) + (four(along, below) - four(along, k))) * (ahead / p.ring.cell)
+        if !p.ring.room.is_empty() { gain = gain / four(p.ring.room, k) }
+        level = std.simd.f32x4.select(wet, (level + gain).max(bed), level)
+    }
+    (level, wet & std.simd.boolx4.from_array([bay.holds(x, y), bay.holds(x + 1, y), bay.holds(x + 2, y), bay.holds(x + 3, y)]))
+}

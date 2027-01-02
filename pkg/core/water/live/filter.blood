@@ -1,0 +1,224 @@
+namespace aion.core.engine.water
+
+struct Axis {
+    priv slope: Field
+    priv force: Vec<f32>
+    priv deep: Vec<f32> = []
+    priv gates: Vec<f32> = []
+    priv divisions: Vec<f32> = []
+    priv swell: Vec<f32> = []
+    priv slant: Vec<f32> = []
+    priv shelves: Vec<Shelf> = []
+}
+
+@derive(Copy)
+struct Shelf {
+    priv face: u64
+    priv share: f32
+    priv held: f32 = 0.0
+}
+
+fn Axis.trim(mut a: Axis, g: Grid) {
+    let slope = a.slope.edit()
+    for t in mut a.shelves {
+        t.held = slope[t.face]
+        g.mark(mut slope, t.face, t.held * t.share)
+    }
+}
+
+fn Axis.restore(mut a: Axis, g: Grid) {
+    let slope = a.slope.edit()
+    for t in a.shelves {
+        g.mark(mut slope, t.face, t.held)
+        let force = a.force[t.face] * t.share
+        g.mark(mut a.force, t.face, force)
+    }
+}
+
+@inline(always)
+fn Axis.open(a: Axis, k: u64) -> simd<bool, 4> { if a.gates.is_empty() { std.simd.boolx4.splat(true) } else { std.simd.f32x4.load_slice(a.gates, k) > std.simd.f32x4.splat(0.0) } }
+
+fn Axis.share(a: Axis, k: u64) -> f32 { if a.passes(k) && !a.gates.is_empty() { a.gates[k] } else { 1.0 } }
+
+fn Axis.widen(mut a: Axis, extra: [f32], part: [f32]) {
+    a.slant = Vec.filled(a.gates.len(), 1.0)
+    for k in 0..a.gates.len() {
+        if a.gates[k] == 0.0 { continue }
+        let seen = (a.gates[k] + (a.swell[k] * a.swell[k] - a.gates[k]) * part[k] + extra[k]).max(0.25)
+        a.slant[k] = a.gates[k] / seen
+        a.gates[k] = seen
+    }
+}
+
+fn Axis.passes(a: Axis, k: u64) -> bool { a.gates.is_empty() || a.gates[k] > 0.0 }
+
+fn Axis.joins(a: Axis, k: u64) -> bool { if a.divisions.is_empty() { a.passes(k) } else { a.divisions[k] > 0.0 } }
+
+fn Axis.brinks(mut a: Axis, size: u64) {
+    a.divisions = if a.gates.is_empty() { Vec.filled(size, 1.0) } else { a.gates.clone() }
+}
+
+fn Axis.close(mut a: Axis, g: Grid, faces: [u64], inside: [bool]) {
+    a.gates = [if own { 1.0f32 } else { 0.0 } for own in inside]
+    for k in faces { a.gates[k] = 0.0 }
+    a.slant = []
+    for y in 0..g.height { g.wrap(mut a.gates, g.row(y)) }
+}
+
+fn Ring.fence(mut r: Ring) {
+    if r.east.gates.is_empty() {
+        r.near.clear()
+        return
+    }
+    let g = r.grid
+    r.near = Vec.filled(r.bed.len() / 4, 0)
+    for y in 0..g.height { for lane in 0..g.width / 4 { r.near[g.row(y) / 4 + lane] = g.closed(y, lane, r.east.gates, r.north.gates) } }
+}
+
+fn Grid.closed(g: Grid, y: u64, lane: u64, e: [f32], n: [f32]) -> u64 {
+    let x = lane * 4
+    let (b, k, t) = (g.row(y + g.height - 1) + x, g.row(y) + x, g.row(y + 1) + x)
+    let faces = [four(e, k), four(e, k - 1), four(n, k), four(n, b), four(n, b + 1), four(n, k + 1), four(n, b - 1), four(n, k - 1), four(e, b - 1), four(e, b), four(e, t - 1), four(e, t)]
+    let bits = 0u64
+    for i in 0..faces.len {
+        bits |= std.simd.boolx4.bitmask(faces[i] == wide(0.0)).to_u64() << (4 * i)
+        if ((faces[i] > wide(0.0)) & (faces[i] < wide(1.0))).any() { bits |= 1 << (4 * faces.len + 4) }
+    }
+    bits
+}
+
+fn Axis.new(g: Grid, place: u64) -> Axis { Axis { slope: g.offset(place), force: g.field() } }
+
+struct Filter {
+    priv varying: bool = false
+    priv curve: [Vec<f32>; 2] = [[], []]
+    priv rest: [Field; 2]
+    priv gain: [Field; 2]
+    priv levels: Vec<Layer>
+    priv row: Vec<f32>
+    priv rim: Vec<f32>
+    priv walls: Vec<Fold> = []
+    priv beside: Vec<Vec<f32>> = []
+}
+
+struct Layer {
+    priv grid: Grid
+    priv weight: Vec<f32>
+    priv gain: Vec<f32>
+    priv wide_weight: Vec<f32>
+    priv wide_gain: Vec<f32>
+    priv swell: Vec<f32>
+    priv least: Vec<f32> = []
+    priv value: Vec<f32>
+    priv share: Vec<f32> = []
+    priv held: [Vec<f32>; 2] = [[], []]
+}
+
+fn Layer.sent(l: Layer, way: u64, field: [f32]) -> [f32] from { l, field } { if l.share.is_empty() { field } else { l.held[way].view_of() } }
+
+fn Layer.lend(mut l: Layer, way: u64, field: [f32]) {
+    let held = std.mem.take(mut l.held[way])
+    for lane in 0..l.share.len() / 4 { put(mut held, 4 * lane, four(field, 4 * lane) * four(l.share, 4 * lane)) }
+    l.held[way] = move held
+}
+
+fn Layer.join(l: Layer, way: u64, mut more: [f32]) {
+    for lane in 0..l.share.len() / 4 { put(mut more, 4 * lane, four(l.held[way], 4 * lane) + four(more, 4 * lane) * four(l.share, 4 * lane)) }
+}
+
+fn Grid.coarse(g: Grid) -> Grid {
+    Grid { width: std.num.max(g.width / 2, 4), height: std.num.max(g.height / 2, 1) }
+}
+
+fn Filter.new(grid: Grid) -> Filter {
+    let g = grid
+    let levels: Vec<Layer> = []
+    for _ in 0u64..5 {
+        g = g.coarse()
+        levels.push(Layer { grid: g, value: g.field(), weight: g.field(), swell: g.field(), gain: g.field(), wide_weight: g.field(), wide_gain: g.field() })
+    }
+    Filter { rest: [grid.offset(3), grid.offset(4)], gain: [grid.offset(5), grid.offset(6)], levels, row: Vec.filled(2 * grid.room(grid.coarse()).width + 32, 0.0), rim: Vec.filled(grid.width, 0.0) }
+}
+
+fn Filter.quiet(mut f: Filter) {
+    for layer in mut f.levels { for v in mut layer.value { v = 0.0 } }
+}
+
+fn Filter.follow(mut f: Filter, grid: Grid, surface: [f32], bed: [f32], level: f32, count: u64) {
+    let fine = grid
+    for l in 0..count {
+        let next = f.levels[l].grid
+        let swell = std.mem.take(mut f.levels[l].swell)
+        let least: [f32] = f.levels[l].least
+        if l == 0 { fine.rise(next, least, mut swell, { k => four(surface, k) - four(bed, k).max(wide(level)) }) } else {
+            let last: [f32] = f.levels[l - 1].swell
+            fine.rise(next, least, mut swell, { k => four(last, k) })
+        }
+        f.levels[l].swell = move swell
+        fine = next
+    }
+}
+
+@inline(always)
+priv fn shallower(width: u64, below: [f32], above: [f32], mut out: [f32])
+        requires out.len() == width && below.len() == 2 * width && above.len() == 2 * width {
+    for lane in 0..width / 4 {
+        let k = lane * 4
+        let j = 2 * k
+        let (l, r) = halves(four(below, j) + four(above, j), four(below, j + 4) + four(above, j + 4))
+        put(mut out, k, (l + r) * 0.25)
+    }
+    for k in width / 4 * 4..width {
+        let j = 2 * k
+        out[k] = (below[j] + above[j] + (below[j + 1] + above[j + 1])) * 0.25
+    }
+}
+
+fn Grid.pool(g: Grid, next: Grid, field: [f32], mut out: [f32]) {
+    let coarse = g.coarse()
+    for y in 0..coarse.height {
+        let i = next.row(y)
+        shallower(coarse.width, field[g.row(2 * y)..][..2 * coarse.width], field[g.row(2 * y + 1)..][..2 * coarse.width], mut out[i..i + coarse.width])
+    }
+    g.frame(next, mut out)
+}
+
+@inline(always)
+priv fn Grid.rise(g: Grid, next: Grid, least: [f32], mut out: [f32], own: (u64) -> simd<f32, 4>) {
+    let coarse = g.coarse()
+    for y in 0..coarse.height { for lane in 0..(coarse.width + 3) / 4 {
+        let (a, b) = (g.row(2 * y) + 8 * lane, g.row(2 * y + 1) + 8 * lane)
+        let part = [own(k).max(four(least, k)) for k in [a, b, a + 4, b + 4]]
+        let (l, r) = halves(part[0] + part[1], part[2] + part[3])
+        put(mut out, next.row(y) + 4 * lane, (l + r) * 0.25)
+    } }
+    g.frame(next, mut out)
+}
+
+priv fn Grid.frame(g: Grid, next: Grid, mut out: [f32]) {
+    let coarse = g.coarse()
+    for y in 0..coarse.height {
+        let i = next.row(y)
+        for x in i + coarse.width..i + next.width { out[x] = 0.0 }
+        next.wrap(mut out, i)
+    }
+    for i in coarse.height * (next.width + 8)..out.len { out[i] = 0.0 }
+}
+
+priv fn shade(weight: [f32], gain: [f32], wider: [f32], rise: [f32], swell: [f32], mut value: [f32]) {
+    let n = value.len()
+    let (still, slope, whole, steep, height) = (weight[..n], gain[..n], wider[..n], rise[..n], swell[..n])
+    for lane in 0..n / 4 {
+        let i = 4 * lane
+        let e = four(height, i)
+        let v = four(value, i) * (four(still, i) + four(slope, i) * e).min(four(whole, i) + four(steep, i) * e).max(wide(0.0))
+        put(mut value, i, v)
+    }
+}
+
+@inline(always)
+priv fn halves(a: simd<f32, 4>, b: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let l = std.simd.f32x4.to_array(a)
+    let r = std.simd.f32x4.to_array(b)
+    (std.simd.f32x4.from_array([l[0], l[2], r[0], r[2]]), std.simd.f32x4.from_array([l[1], l[3], r[1], r[3]]))
+}

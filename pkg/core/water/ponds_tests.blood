@@ -1,0 +1,470 @@
+namespace aion.core
+
+@derive(Copy, bind.Pack)
+priv struct Keeper { priv spacing: f32 = 16.0 }
+
+@derive(Copy, bind.Pack, std.Json, aion.core.SavedGame)
+priv struct Ponds {
+    priv heard: f64
+}
+
+impl Game<Ponds, u8, u8> for Keeper {
+    fn rules_version(_g: Self) -> str { "ponds/1" }
+    fn step(_g: Self, mut _p: Ponds, commands: [u8], mut events: Vec<u8>) fails { Halt } {
+        for c in commands { events.push(c) }
+    }
+    fn interact(g: Self, mut p: Ponds, mut scene: SceneObjects, mut events: Vec<u8>) fails { Halt } {
+        for w in scene.water {
+            if w.impacts() is .Some(hits) { for hit in hits { p.heard += hit.impulse.to_f64() } }
+        }
+        for c in events {
+            if c == 0 {
+                let _ = scene.water.pop() catch { _ => fail Halt { reason: "no pond" } }
+            } else {
+                let water = pond(g.spacing * c.to_f32()) catch { e => fail Halt { reason: e.reason } }
+                scene.water.push(move water)
+            }
+        }
+    }
+}
+
+priv fn pond(x: f32) -> Water fails { Error } { Water.new(.Rect([12.0, 12.0]), at: [x, 0.0, 0.0], depth: 2.0)? }
+
+priv fn ball(x: f64, y: f64, speed: f64 = 0.0) -> Body {
+    Body {
+        shape: .Ball(Fx.HALF), mass: Fx.from_int(200)
+        place: Vec3 { x: Fx.new(x), y: Fx.new(y), z: Fx.ZERO }
+        speed: Vec3 { x: Fx.new(speed), y: Fx.ZERO, z: Fx.ZERO }
+    }
+}
+
+priv fn sail(move water: Vec<Water>, move bodies: Vec<Body>, commands: Vec<(u64, u8)> = []) -> aion.core.engine.Snapshot<Ponds> needs { std.test.Asserts, std.tasks.Tasks } fails { Error, aion.core.replay.Error, Halt } {
+    let ticks = 90u64
+    let scene = Scene.new<Keeper, Ponds, u8, u8>("water", "ponds", Keeper {})?
+    let initial = Ponds { heard: 0.0 }
+    for w in move water { scene.place_water(move w) }
+    for b in move bodies { scene.body(move b) }
+    let tape = aion.core.replay.Tape.of<u8>(ticks, commands)?
+    let live = aion.core.replay.Runtime.new<Keeper, Ponds, u8>(scene.clone(), initial)
+    let spare: Vec<u8> = []
+    let changes: Vec<(u64, aion.core.replay.Digest)> = []
+    let pools = live.water().len
+    let mark = 40u64
+    for tick in 1..=ticks {
+        let speed = live.bodies()[0].speed.y.to_f64()
+        let batch = tape.at(tick)
+        if !batch.is_empty() { changes.push((tick - 1, aion.core.engine.sim.fingerprint(live.snapshot()))) }
+        for command in batch {
+            if command == 0 { pools -= 1 } else { pools += 1 }
+        }
+        let calls = 0u64
+        live.step_copy(batch, mut spare) { mut w, hz =>
+            calls += 1
+            w.propagate(hz, aion.core.engine.water.pooled)
+        }?
+        assert live.water().len == pools
+        assert calls == pools
+        assert live.brief().is_empty() == (pools == 0)
+        if !batch.is_empty() { changes.push((tick, aion.core.engine.sim.fingerprint(live.snapshot()))) }
+        if live.water().is_empty() {
+            assert (live.bodies()[0].speed.y.to_f64() - speed + GRAVITY / 60.0).abs() < 0.00001
+        }
+        if tick > 40 && tick < 60 && live.snapshot().objects.water.any({ w => w.impacts().is_some() }) { mark = tick }
+    }
+    let recording = aion.core.replay.record<Keeper, Ponds, u8, u8>(scene.clone(), initial, move tape, mark)?
+    for (tick, expected) in changes {
+        let at = recording.seek(scene.clone(), tick)?
+        assert aion.core.engine.sim.fingerprint(at.runtime().snapshot()) == expected
+    }
+    let resumed = recording.seek(scene, mark)?
+    while recording.advance(mut resumed)? {}
+    let end = live.snapshot().to_owned()
+    assert aion.core.engine.sim.fingerprint(end) == aion.core.engine.sim.fingerprint(resumed.runtime().snapshot())
+    end
+}
+
+priv fn same(a: Water, b: Water) -> bool { a.identity == b.identity && a.live[0].digest() == b.live[0].digest() }
+
+priv fn trade_across() needs { std.test.Asserts } fails { Halt, Error } {
+    let waters = [pond(0.0)?, pond(12.0)?]
+    for w in mut waters { w.prepare([], true)? }
+    let barge = [Body {
+        shape: .Box([Fx.from_int(4), Fx.ONE, Fx.from_int(2)]), mass: Fx.from_int(3000)
+        place: Vec3 { x: Fx.new(4.9), y: Fx.ZERO, z: Fx.ZERO }, speed: Vec3 { x: Fx.from_int(2), y: Fx.ZERO, z: Fx.ONE }
+    }]
+    for tick in 0..20 {
+        let before = horizontal(barge).add(carried(waters[0])).add(carried(waters[1]))
+        float_among(mut waters[..], [0u64, 1], 30, mut barge, [])?
+        let after = horizontal(barge).add(carried(waters[0])).add(carried(waters[1]))
+        assert after.sub(before).length() < 0.001
+        if tick == 0 { assert (carried(waters[0]).x / carried(waters[1]).x - 3.0).abs() < 0.5 }
+        for w in mut waters { aion.core.engine.serial_water(mut w, 30) }
+    }
+    for w in waters { assert carried(w).length() > 1.0 }
+}
+
+priv fn ashore() needs { std.test.Asserts } fails { Halt, Error } {
+    for side in [1.0f32, -1.0] {
+        let waters = [pond(0.0)?, Water.new(.Rect([12.0, 12.0]), at: [12.0 * side, 4.0, 0.0], depth: 2.0)?]
+        for w in mut waters { w.prepare([], true)? }
+        let caught = [ball(5.9 * side.to_f64(), 3.5)]
+        float_among(mut waters[..], [0u64, 1], 30, mut caught, [])?
+        assert caught[0].speed.y.to_f64() > -0.9 * GRAVITY / 30.0
+        assert waters[1].live[0].active() && !waters[0].live[0].active()
+    }
+}
+
+test "bodies fall once, float in the water under them and stir only that water in any order" {
+    provide { std.tasks.PoolTasks } {
+        let falling: Vec<Body> = [ball(-40.0, 3.0), ball(-60.0, 5.0)]
+        let free = sail([pond(0.0)?], falling.clone())?.objects
+        assert (free.bodies[0].speed.y.to_f64() + GRAVITY * 1.5).abs() < 0.001
+        assert sail([], falling.clone())?.objects.bodies == free.bodies
+        assert sail([pond(0.0)?, pond(16.0)?], falling.clone())?.objects.bodies == free.bodies
+
+        let fleet: Vec<Body> = [
+            ball(1.0, 1.0, -1.0)
+            Body { mass: Fx.from_int(1200), ..ball(-2.0, 0.5) }
+            Body { shape: .Box([Fx.from_int(2), Fx.HALF, Fx.ONE]), mass: Fx.from_int(400), turn: Rotation { z: Fx.new(0.2), w: Fx.new(0.98) }, ..ball(3.0, 0.4) }
+            Body { shape: .Box([Fx.from_int(3), Fx.ONE, Fx.ONE]), mass: Fx.from_int(900), ..ball(-5.75, 0.0) }
+        ]
+        let visitor = ball(15.0, 0.5, 2.0)
+        let west = sail([pond(0.0)?], fleet.clone())?.objects
+        let east = sail([pond(16.0)?], [visitor.clone()])?.objects
+        let crowd = fleet.clone()
+        crowd.push(visitor.clone())
+        let queue: Vec<Body> = [visitor.clone()]
+        for body in fleet { queue.push(body.clone()) }
+        let both = sail([pond(0.0)?, pond(16.0)?], crowd.clone())?.objects
+        let turned = sail([pond(16.0)?, pond(0.0)?], move queue)?.objects
+        assert west.water[0].live[0].active() && east.water[0].live[0].active()
+        assert west.bodies[1].place.y < Fx.new(-1.0) && west.bodies[0].place.y > Fx.new(-0.5)
+        assert both.bodies[..4] == west.bodies[..] && both.bodies[4] == east.bodies[0]
+        assert same(both.water[0], west.water[0]) && same(both.water[1], east.water[0])
+        assert turned.bodies[1..] == west.bodies[..] && turned.bodies[0] == east.bodies[0]
+        assert same(turned.water[1], west.water[0]) && same(turned.water[0], east.water[0])
+
+        let drained = sail([pond(0.0)?, pond(16.0)?], move crowd, [(45, 0)])?.objects
+        assert drained.water.len() == 1 && same(drained.water[0], west.water[0]) && drained.bodies[..4] == west.bodies[..]
+        assert drained.bodies[4].speed.y.to_f64() < -0.7 * GRAVITY
+
+        let raft = Body {
+            shape: .Box([Fx.from_int(4), Fx.HALF, Fx.from_int(2)]), mass: Fx.from_int(2000)
+            place: Vec3 { x: Fx.from_int(6), y: Fx.new(0.2), z: Fx.ZERO }
+        }
+        let joined = sail([pond(0.0)?, pond(12.0)?], [raft.clone()])?.objects
+        let across = sail([pond(12.0)?, pond(0.0)?], [raft.clone()])?.objects
+        let whole = sail([Water.new(.Rect([24.0, 12.0]), at: [6.0, 0.0, 0.0], depth: 2.0)?], [raft])?.objects
+        assert joined.bodies == across.bodies && same(joined.water[0], across.water[1]) && same(joined.water[1], across.water[0])
+        assert joined.water.all({ w => w.live[0].active() })
+        assert (joined.bodies[0].place.y.to_f64() - whole.bodies[0].place.y.to_f64()).abs() < 0.01
+        assert joined.bodies[0].turn.z.to_f64().abs() < 0.001
+
+        let shared = sail([pond(0.0)?, pond(10.0)?], [ball(5.0, 0.5, 1.0)])?.objects
+        let traded = sail([pond(10.0)?, pond(0.0)?], [ball(5.0, 0.5, 1.0)])?.objects
+        assert shared.bodies == traded.bodies && same(shared.water[0], traded.water[1]) && same(shared.water[1], traded.water[0])
+
+        let border = sail([pond(0.0)?, pond(12.0)?], [ball(6.0, 0.0)])?.objects
+        let open = sail([Water.new(.Rect([24.0, 12.0]), at: [6.0, 0.0, 0.0], depth: 2.0)?], [ball(6.0, 0.0)])?.objects
+        assert (border.bodies[0].place.y.to_f64() - open.bodies[0].place.y.to_f64()).abs() < 0.02
+
+        let moved = sail([pond(0.0)?, pond(12.0)?], [ball(4.0, 0.0, 6.0)])?.objects
+        assert moved.bodies[0].place.x > Fx.from_int(6)
+        assert moved.water.all({ w => w.live[0].active() })
+
+        let tarn = Water.new(.Rect([12.0, 12.0]), at: [0.0, 10.0, 0.0], depth: 2.0)?
+        let sea = Water.new(.Horizon, depth: 20.0)?
+        let pair: Vec<Body> = [ball(0.0, 10.0), ball(1.0, 0.0)]
+        let above = sail([sea.clone(), tarn.clone()], pair.clone())?.objects
+        let below = sail([tarn, sea], pair.clone())?.objects
+        assert above.bodies == below.bodies && same(above.water[0], below.water[1]) && same(above.water[1], below.water[0])
+        assert (above.bodies[0].place.y.to_f64() - 10.0).abs() < 0.5 && above.bodies[1].place.y.to_f64().abs() < 0.5
+
+        let filled = sail([], [Body { shape: .Ball(Fx.new(0.05)), mass: Fx.ONE, ..ball(16.0, 3.0) }], [(20, 1), (60, 2), (80, 0), (80, 0), (85, 1)])?
+        assert filled.objects.water.len() == 1 && filled.data.heard > 0.0
+        trade_across()?
+        ashore()?
+    }
+}
+
+priv fn circle(r: f64, sides: u64) -> WaterShape {
+    let turn = 2.0 * std.f64.PI / sides.to_f64()
+    .Outline([[(r * aion.core.libm.cos(i.to_f64() * turn)).to_f32(), (r * aion.core.libm.sin(i.to_f64() * turn)).to_f32()] for i in 0..sides])
+}
+
+priv fn round(r: f64, sides: u64) -> Water fails { Error } { Water.new(circle(r, sides), depth: 2.0)? }
+
+priv fn beach() -> Bed fails { Error } {
+    Bed.new(192, { x, z => Fx.new((0.1 * ((x.to_f64() * x.to_f64() + z.to_f64() * z.to_f64()).sqrt() - 70.0)).clamp(-2.0, 3.0)) })?
+}
+
+priv fn overlapping_boulders(first: f64) -> Vec<Body> {
+    let turns = [first + 1.5708 * i.to_f64() for i in 0u64..5]
+    [Body {
+        shape: .Ball(Fx.from_int(3)), mass: Fx.from_int(100000)
+        place: Vec3 { x: Fx.new(64.0 * aion.core.libm.cos(turn)), y: Fx.new(2.5), z: Fx.new(64.0 * aion.core.libm.sin(turn)) }
+        speed: Vec3 { x: Fx.new(6.0 * aion.core.libm.cos(turn)), y: Fx.from_int(-12), z: Fx.new(6.0 * aion.core.libm.sin(turn)) }
+    } for turn in turns]
+}
+
+priv fn play_on(shore: [Bed], move shape: WaterShape, rates: [u32], cast: (u64) -> Vec<Body>) needs { std.test.Asserts } fails { Error, Halt, std.Malformed } {
+    let water = shore[0].water(shape)?
+    let saved = water.clone()
+    let (stones, others): (Vec<Body>, Vec<Body>) = ([], [])
+    for tick in 0u64..60 {
+        let rate = Hertz(rates[tick % rates.len])
+        let drop = if tick % 15 == 0 { cast(tick / 15) } else { [] }
+        if !drop.is_empty() {
+            stones = move drop
+            others = stones.clone()
+        }
+        if tick % 5 == 0 {
+            let bytes = aion.core.engine.sim.packed<Water>(saved)
+            let reader = aion.core.engine.sim.reader(bytes.view_of())
+            saved = bind.Pack.unpack(bytes.view_of(), mut reader)?
+        }
+        water.animate(rate, mut stones, beds: shore)?
+        saved.animate(rate, mut others, beds: shore)?
+        assert stones == others && aion.core.engine.sim.fingerprint(water) == aion.core.engine.sim.fingerprint(saved)
+    }
+}
+
+test "waves that run up the shore of a lake play on as they were saved" {
+    let shore = [beach()?]
+    for shape in [WaterShape.Rect([160.0, 160.0]), circle(80.0, 24)] {
+        play_on(shore, shape.clone(), [30], { turn => overlapping_boulders(0.46 + turn.to_f64() / 10.0) })?
+    }
+    let ridges = Bed.new(16, { x, z =>
+        Fx.new(0.4 * aion.core.libm.sin(2.0 * x.to_f64() + z.to_f64()) + 0.3 * aion.core.libm.cos(2.0 * z.to_f64()) - 0.3)
+    })?
+    let cove = WaterShape.Outline([[-7.8, -6.4], [6.7, -7.5], [7.4, 7.2], [-1.8, 7.5], [-7.2, 3.5]])
+    play_on([ridges], move cove, [30], { turn =>
+        if turn > 0 { return [] }
+        let stone = Body { shape: .Ball(Fx.new(0.85)), mass: Fx.from_int(1900), ..ball(-2.0, 0.85) }
+        stone.speed.y = Fx.from_int(-6)
+        [stone]
+    })?
+}
+
+test "storms at uneven rates play on as they were saved" {
+    let shore = [beach()?]
+    for start in [1.05f64, 1.43] {
+        play_on(shore, circle(80.0, 24), [60, 24, 50, 30, 90, 10, 144, 17, 75, 25], { turn =>
+            let stones = overlapping_boulders(start + 0.1 * turn.to_f64())
+            for stone in mut stones { stone.speed.z = Fx.ZERO }
+            stones
+        })?
+    }
+}
+
+test "overlapping impacts on a shore stay stable through uneven ticks" {
+    let shore = [beach()?]
+    for (shape, start, radial) in [(circle(80.0, 24), 0.1f64, true), (.Rect([160.0, 160.0]), 4.789, false)] {
+        let water = shore[0].water(shape.clone())?
+        let uneven: [u32; 10] = [60, 30, 144, 25, 50, 10, 75, 24, 90, 17]
+        let (time, turn, stones): (f64, u64, Vec<Body>) = (0.0, 9, [])
+        for tick in 0u64..90 {
+            let hz = uneven[tick * 7 % 10]
+            let half = (time * 2.0).floor().to_u64()
+            if half != turn {
+                stones = overlapping_boulders(start + 0.1 * half.to_f64())
+                if !radial { for stone in mut stones { stone.speed.z = Fx.ZERO } }
+            }
+            turn = half
+            water.animate(Hertz(hz), mut stones, beds: shore)?
+            time += 1.0 / hz.to_f64()
+            for level in water.live[0].levels { for p in level { for k in 0..p.ring.now.u.len() {
+                assert p.ring.now.u[k].abs().max(p.ring.now.v[k].abs()) < 100.0
+            } } }
+        }
+    }
+}
+
+test "a splash in a round pond resumes as it was saved and dies down where the bank crosses finer water" {
+    provide { std.tasks.PoolTasks } { let _ = sail([round(8.0, 48)?], [Body { shape: .Ball(Fx.new(1.5)), mass: Fx.from_int(6000), ..ball(0.0, 1.0, 4.0) }])? }
+    let water = round(80.0, 24)?
+    let ball = [Body { shape: .Ball(Fx.new(1.5)), mass: Fx.from_int(6000), place: Vec3 { x: Fx.from_int(-52), y: Fx.from_int(8), z: Fx.from_int(-40) } }]
+    water.animate(30, mut ball)?
+    let volume = water.live[0].volume()
+    for _ in 0..900 { water.animate(30, mut ball)? }
+    let fastest = 0.0f32
+    for _ in 0..450 {
+        water.animate(30, mut ball)?
+        for p in water.live[0].levels[1] {
+            for u in p.ring.now.u { fastest = fastest.max(u.abs()) }
+            for v in p.ring.now.v { fastest = fastest.max(v.abs()) }
+        }
+    }
+    for level in water.live[0].levels { for p in level { for u in p.ring.now.u { fastest = fastest.max(u.abs()) } } }
+    assert fastest < 0.15
+    assert water.live[0].volume() == volume
+}
+
+priv fn splash(flip: [f64; 2]) -> Vec<f64> fails { Halt, Error } {
+    let star: Vec<[f64; 2]> = [[if i % 2 == 0 { 30.0f64 } else { 14.1 }, i.to_f64() * 0.6283185307179586] for i in 0u64..10]
+    let water = Water.new(.Outline([[(p[0] * flip[0] * aion.core.libm.cos(p[1])).to_f32(), (p[0] * flip[1] * aion.core.libm.sin(p[1])).to_f32()] for p in star]), depth: 2.0)?
+    let ball = [Body { shape: .Ball(Fx.new(1.5)), mass: Fx.from_int(6000), place: Vec3 { x: Fx.new(-17.0 * flip[0]), y: Fx.ZERO, z: Fx.new(-12.0 * flip[1]) } }]
+    for _ in 0..120 { water.animate(30, mut ball)? }
+    [water.sample(Fx.new(((i % 60).to_f64() - 29.5) * flip[0]), Fx.new(((i / 60).to_f64() - 29.5) * flip[1])).level.to_f64() for i in 0u64..3600]
+}
+
+priv fn thrown(shape: WaterShape, step: [Bed], x: f64, turned: bool = false) -> Vec<f64> fails { Halt, Error } {
+    let water = step[0].water(shape.clone())?
+    let stone = [Body { mass: Fx.from_int(1500), place: Vec3 { x: Fx.new(if turned { 4.8 } else { x }), y: Fx.new(0.2), z: Fx.new(if turned { x } else { 4.8 }) }, ..ball(0.0, 0.0) }]
+    for _ in 0..24 { water.animate(30, mut stone, beds: step)? }
+    let side: f64 = if x < 0.0 { -1.0 } else { 1.0 }
+    let spots = [(Fx.new(((i % 32).to_f64() - 15.5) * 0.25 * side), Fx.new((i / 32).to_f64() - 11.5)) for i in 0u64..768]
+    [(if turned { water.sample(p.1, p.0) } else { water.sample(p.0, p.1) }).level.to_f64() for p in spots]
+}
+
+test "a stone thrown at the left bank of a canal makes the mirror image of one thrown at the right, and a turned canal turns the waves" {
+    provide { std.tasks.PoolTasks } {
+        let pair: Vec<[f32; 2]> = [[-3.75, -12.0], [3.75, -12.0], [3.75, 12.0], [0.25, 12.0], [0.25, -11.99], [-0.25, -11.99], [-0.25, 12.0], [-3.75, 12.0]]
+        let odd: Vec<[f32; 2]> = [[-2.0, -12.0], [2.0, -12.0], [2.0, 12.0], [0.25, 12.0], [0.25, -11.99], [-0.25, -11.99], [-0.25, 12.0], [-2.0, 12.0]]
+        for (shape, deep, x, ledge, apart) in [(WaterShape.Rect([1.75, 24.0]), 1.5f64, 0.35f64, 0.875f64, 0.0001f64), (WaterShape.Outline(pair), 4.0f64, 2.0f64, 0.875f64, 0.0001f64), (WaterShape.Outline(odd), 4.0f64, 1.125f64, 0.4375f64, 0.012f64)] {
+            let step = [Bed.new(64, { u, _ => Fx.new(if u.to_f64().abs() > ledge { -0.5 } else { -deep }) })?]
+            let (left, right) = (thrown(shape, step, -x)?, thrown(shape, step, x)?)
+            for i in 0..left.len() { assert (left[i] - right[i]).abs() < apart }
+        }
+        let flat = [Bed.new(64, { _, _ => Fx.from_int(-4) })?]
+        let (upright, turned) = (thrown(.Rect([0.6, 24.0]), flat, 0.12)?, thrown(.Rect([24.0, 0.6]), flat, 0.12, true)?)
+        for i in 0..upright.len() { assert (upright[i] - turned[i]).abs() < 0.0001 }
+    }
+}
+
+test "a pond and its mirror image carry the same waves" {
+    let water = splash([1.0, 1.0])?
+    for flip in [[-1.0f64, 1.0], [1.0, -1.0]] {
+        let mirror = splash(flip)?
+        let (apart, sum) = (0.0f64, 0.0f64)
+        for i in 0..water.len() {
+            apart += (water[i] - mirror[i]) * (water[i] - mirror[i])
+            sum += water[i] * water[i]
+        }
+        assert apart < 0.0025 * sum
+    }
+}
+
+priv fn banked(move outline: Vec<[f32; 2]>, depth: f32, most: f64) needs { std.test.Asserts, std.tasks.Tasks } fails { Error, aion.core.replay.Error, Halt } {
+    let water = Water.new(.Outline(move outline), depth: depth)?
+    let away = sail([water.clone()], [ball(4.0, -0.1)])?.objects
+    let both = sail([move water], [ball(4.0, -0.1), Body { mass: Fx.from_int(1200), ..ball(-2.5, 1.0) }])?.objects
+    let level = 0.0f64
+    for z in 0i32..=8 { level = level.max((both.water[0].sample(Fx.from_int(2), Fx.from_int(z)).level.to_f64() - away.water[0].sample(Fx.from_int(2), Fx.from_int(z)).level.to_f64()).abs()) }
+    assert level < most
+}
+
+priv fn check_depth() fails { Error, Halt } {
+    let bed = [Bed.new(32, { x, z => Fx.from_int(if x == Fx.ZERO && z == Fx.ZERO { -4 } else { -1 }) })?]
+    let corner: WaterShape = .Outline([[0.0, 1.0], [1.0, 0.0], [10.0, 0.0], [10.0, 6.0], [6.0, 6.0], [6.0, 0.01], [4.0, 0.01], [4.0, 6.0], [0.0, 6.0]])
+    let pools = bed[0].water(move corner)?
+    let pieces = pools.parts()
+    assert pieces.len() == 2
+    let (low, high) = (bed[0].lowest(pieces[0], pools.options.at), bed[0].lowest(pieces[1], pools.options.at))
+    assert low.min(high) == -2.5 && low.max(high) == -1.0
+    let stone = [Body { mass: Fx.from_int(1200), ..ball(2.5, 1.0) }]
+    for _ in 0..90 { pools.animate(30, mut stone, beds: bed)? }
+    assert pools.sample(Fx.from_int(8), Fx.from_int(2)).level == Fx.ZERO
+}
+
+test "a splash beside a narrow bank leaves the water behind the bank alone" {
+    check_depth()?
+    provide { std.tasks.PoolTasks } {
+        banked([[-14.0, -12.0], [14.0, -12.0], [14.0, 12.0], [0.1, 12.0], [0.1, -11.99], [-0.1, -11.99], [-0.1, 12.0], [-14.0, 12.0]], 4.0, 0.00001)?
+        banked([[-14.0, -12.0], [14.0, -12.0], [14.0, 12.0], [0.5, 12.0], [0.5, -8.0], [-0.5, -8.0], [-0.5, 12.0], [-14.0, 12.0]], 4.0, 0.0005)?
+        banked([[-14.0, -12.0], [14.0, -12.0], [14.0, 12.0], [0.01, 12.0], [0.01, -8.0], [-0.01, -8.0], [-0.01, 12.0], [-14.0, 12.0]], 2.0, 0.00001)?
+        banked([[-14.0, -12.0], [14.0, -12.0], [14.0, 12.0], [0.5, 12.0], [0.5, -8.0], [-0.5, -8.0], [-0.5, 12.0], [-14.0, 12.0]], 2.0, 0.00001)?
+        let step = [Bed.new(512, { x, _ => Fx.from_int(if x < Fx.ZERO { -16 } else { -4 }) })?]
+        let pools = step[0].water(.Outline([[-14.0, -12.0], [14.0, -12.0], [14.0, 12.0], [0.5, 12.0], [0.5, -11.99], [-0.5, -11.99], [-0.5, 12.0], [-14.0, 12.0]]))?
+        let stone = [Body { mass: Fx.from_int(1200), ..ball(-2.5, 1.0) }]
+        for _ in 0..90 { pools.animate(30, mut stone, beds: step)? }
+        for rings in pools.live { for level in rings.levels { for p in level { for y in 0..p.ring.grid.height {
+            let row = p.ring.grid.row(y)
+            for i in row..row + p.ring.grid.width { assert p.inside[i] || p.ring.now.surface[i] == p.ring.bed[i] }
+        } } } }
+    }
+}
+
+test "a splash in a narrow pool spreads and keeps the water whichever way the pool lies" {
+    provide { std.tasks.PoolTasks } {
+        let pair: Vec<[f32; 2]> = [[-2.1, -125.0], [2.1, -125.0], [2.1, 125.0], [0.1, 125.0], [0.1, -124.99], [-0.1, -124.99], [-0.1, 125.0], [-2.1, 125.0]]
+        let ditch: Vec<[f32; 2]> = [[-1.0, -500.0], [1.0, -500.0], [1.0, 500.0], [-1.0, 500.0]]
+        let well: Vec<[f32; 2]> = [[-2.1, -2.0], [2.1, -2.0], [2.1, 2.0], [-2.1, 2.0]]
+        for (line, depth) in [(pair, 9.8f32), (ditch, 0.4f32), (well, 40.0f32)] { for turned in [false, true] {
+            let aside = if depth > 1.0 { -1.1 } else { 0.0 }
+            let (x, z) = if turned { (Fx.ZERO, Fx.new(aside)) } else { (Fx.new(aside), Fx.ZERO) }
+            let water = Water.new(.Outline([if turned { [p[1], p[0]] } else { p } for p in line]), depth: depth)?
+            let stone = [Body { mass: Fx.from_int(1500), place: Vec3 { x, y: Fx.new(0.2), z }, ..ball(0.0, 0.0) }]
+            water.animate(30, mut stone)?
+            let whole = [rings.volume() for rings in water.live]
+            for _ in 0..30 { water.animate(30, mut stone)? }
+            for n in 0..whole.len() {
+                for drop in water.live[n].flying { whole[n] -= drop.units }
+                assert water.live[n].volume() == whole[n]
+            }
+            assert water.sample(x, z).level != Fx.ZERO
+        } }
+    }
+}
+
+test "a failed interaction preserves the previous tick and its water" {
+    let scene = Scene.new<Keeper, Ponds, u8, u8>("water", "ponds", Keeper {})?
+    scene.place_water(pond(0.0)?)
+    let live = aion.core.replay.Runtime.new<Keeper, Ponds, u8>(move scene, Ponds { heard: 0.0 })
+    let spare: Vec<u8> = []
+    live.step_copy([1u8], mut spare, aion.core.engine.serial_water)?
+    let before = aion.core.engine.sim.fingerprint(live.snapshot())
+    assert (try live.step_copy([0u8, 0, 0], mut spare, aion.core.engine.serial_water)) is .Err(_)
+    assert live.tick() == 1 && live.events() == [1]
+    assert aion.core.engine.sim.fingerprint(live.snapshot()) == before
+    live.step_copy([0u8], mut spare, aion.core.engine.serial_water)?
+    assert live.tick() == 2 && live.water().len == 1
+}
+
+test "loading a save checks the scene's water independently of game code" {
+    let plain = Scene.new<Keeper, Ponds, u8, u8>("water", "ponds", Keeper {})?
+    let harbor = plain.clone()
+    harbor.place_water(pond(0.0)?)
+    let live = aion.core.replay.Runtime.new<Keeper, Ponds, u8>(harbor.clone(), Ponds { heard: 0.0 })
+    let first = aion.core.engine.sim.packed(live.snapshot())
+    let words: Vec<(u64, str)> = []
+    let _ = live.step([1u8])?
+    let save = aion.core.engine.sim.snapshot(harbor.identity(), 1, live.snapshot(), words)
+    let file = aion.core.engine.sim.seal_save(save)?
+    let envelope = aion.core.engine.sim.Envelope.open(file)?
+    let revised = Scene.new<Keeper, Ponds, u8, u8>("water", "ponds", Keeper { spacing: 20.0 })?
+    revised.place_water(pond(0.0)?)
+    assert revised.identity().gameplay != harbor.identity().gameplay
+    let same = aion.core.engine.sim.restore<aion.core.engine.Snapshot<Ponds>>(revised.identity(), envelope, first.view_of(), mut words)?
+    assert same.objects.water.len() == 2
+    let shifted = plain.clone()
+    shifted.place_water(pond(16.0)?)
+    for scene in [plain, shifted] {
+        assert (try aion.core.engine.sim.restore<aion.core.engine.Snapshot<Ponds>>(scene.identity(), envelope, first.view_of(), mut words)) is .Err(.Incompatible { .. })
+    }
+}
+
+test "a manual checkpoint resumes live bodies and dynamically created water" {
+    let harbor = Scene.new<Keeper, Ponds, u8, u8>("water", "ponds", Keeper {})?
+    harbor.place_water(pond(0.0)?)
+    harbor.body(ball(0.0, 1.0))
+    let live = aion.core.replay.Runtime.new<Keeper, Ponds, u8>(move harbor, Ponds { heard: 0.0 })
+    let _ = live.step([1u8])?
+    let expected = aion.core.engine.sim.fingerprint(live.snapshot())
+    let (scene, tick, state) = live.into_checkpoint()
+    let resumed = aion.core.replay.Runtime.from_checkpoint<Keeper, Ponds, u8>(move scene, tick, state)
+    assert resumed.tick() == 1 && resumed.water().len == 2
+    assert aion.core.engine.sim.fingerprint(resumed.snapshot()) == expected
+    let _ = resumed.step([0u8])?
+    assert resumed.tick() == 2 && resumed.water().len == 1
+}
+
+test "the catalog rejects terrain missing from a placed water surface before opening it" {
+    let scenes = Scenes.new<Keeper>("water")?
+    let scene = Scene.new<Keeper, Ponds, u8, u8>("water", "harbor", Keeper {})?
+    let bottom = Bed.new(8, { _, _ => Fx.new(-2.0) })?
+    scene.place_water(bottom.water(.Rect([6.0, 6.0]))?)
+    let first = Ponds { heard: 0.0 }
+    assert (try scenes.add_scene(move scene, "Port", first)) is .Err(_)
+    scenes.add("harbor", "Port", Keeper {}, first) { scene => scene.water() }?
+}

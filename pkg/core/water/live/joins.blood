@@ -1,0 +1,589 @@
+namespace aion.core.engine.water
+
+@derive(Copy, bind.Pack)
+pub struct Rectangle {
+    priv x: u64
+    priv y: u64
+    priv width: u64
+    priv height: u64
+}
+
+pub struct Patch {
+    priv traction: Vec<f32> = []
+    priv line: Vec<f32> = []
+    priv ring: Ring
+    priv cells: Rectangle
+    priv parent: u64
+    priv centre: [f64; 2] = [0.0; 2]
+    priv footprint: Rectangle
+    priv holes: Vec<Rectangle>
+    priv period: u64
+    priv discharge: f32
+    priv volume: Vec<i32>
+    priv waves: Bands
+    priv deep: Deep = Deep {}
+    priv active: bool = false
+    priv peak: f32 = 0.0
+    priv flow: f32 = 0.0
+    priv inside: Vec<bool> = []
+    priv wetness: Vec<f32> = []
+    priv reach: Vec<[u64; 2]> = []
+    priv bank: Vec<[f64; 2]> = []
+    priv strands: Vec<Vec<[f64; 2]>> = []
+    priv wet: Rectangle = Rectangle { x: 0, y: 0, width: 0, height: 0 }
+    priv flooded: Option<Rectangle> = .None
+    priv ledges: Vec<Ledge> = []
+    priv lips: Vec<Lip> = []
+    priv sills: Vec<Sill> = []
+    priv dams: Vec<u8> = []
+    priv land: [Vec<[u64; 2]>; 2] = [[], []]
+    priv closed_x: Vec<u64> = []
+    priv closed_y: Vec<u64> = []
+    priv steps: Vec<Stair> = []
+    priv prior: History = History {}
+    priv rate: f32 = 30.0
+    priv roughness: f32 = 0.012
+    priv parts: f32 = 1.0
+    priv course: f32 = 0.0
+    priv rapid: Option<Rectangle> = .None
+    priv uses_parts: bool
+    priv used_parts: bool
+    priv push: Thrust = Thrust {}
+    priv basins: Basins = Basins {}
+}
+
+struct Rings {
+    priv flying: Vec<Cargo> = []
+    priv born: Vec<i64> = []
+    priv due: Vec<i64> = []
+    priv hits: Vec<Landing> = []
+    priv touched: Vec<[u64; 2]> = []
+    priv landing: Vec<u64> = []
+    priv drops: Vec<Splash> = []
+    priv contacts: bool = false
+    priv unit: i64 = 1
+    priv remainder: i64 = 0
+    priv pending: Vec<aion.core.Wake> = []
+    priv waited: f64 = 0.0
+    priv dents: Vec<Dent> = []
+    priv eased: Vec<Dent> = []
+    priv launched: bool = false
+    priv impacts: Vec<aion.core.Impact> = []
+    priv bounds: Option<aion.core.WaterShape> = .None
+    priv depth: f32 = 0.0
+    priv levels: Vec<Vec<Patch>>
+    priv deep: Deep = Deep {}
+    priv severed: bool = false
+    priv strain: Strain = Strain {}
+    priv before: [Vec<f32>; 2] = [[], []]
+    priv tick: u64 = 0
+    priv phase: u64 = 0
+    priv whole: u64 = 30
+    priv stage: u64 = 0
+    priv refresh_edges: bool = false
+    priv refit: bool = false
+    priv rate: u64 = 30
+    priv parts: u64 = 1
+    priv previous_parts: u64 = 1
+}
+
+priv fn halo(period: u64, depth: f32, cell: f32) -> u64 {
+    let halo = if depth > 0.0 { 32u64 } else { 8u64 }
+    while halo.to_f32() * cell < 4.0 * depth.min(deepest(period, cell)) { halo += 32 }
+    halo
+}
+
+fn Patch.new(width: u64, height: u64, period: u64, depth: f32, level: f32, cell: f32, parent: u64 = 0, cover: Rectangle = Rectangle { x: 0, y: 0, width: 0, height: 0 }, wraps_y: bool = false, shore: [[bool; 2]; 2] = [[false; 2]; 2]) -> Patch {
+    let halo = halo(period, depth, cell)
+    let (x, right) = if cover.width == 0 { (0u64, 0u64) } else { (if shore[0][0] { 8u64 } else { halo }, if shore[0][1] { 8u64 } else { halo }) }
+    let (y, top) = if cover.height == 0 || wraps_y { (0u64, 0u64) } else { (if shore[1][0] { 8u64 } else { halo }, if shore[1][1] { 8u64 } else { halo }) }
+    let grid = Grid { width: x + width + right, height: y + height + top }
+    let ring = Ring.empty(grid, cell, level, Vec.filled<f32>(grid.width * grid.height, level - depth))
+    let waves = Bands.new(period, depth, cell, mut ring.filter)
+    let p = Patch {
+        cells: Rectangle { x, y, width, height }, parent, footprint: cover, holes: [], period,
+        discharge: 0.0,
+        volume: [], ring, waves, uses_parts: period == 1, used_parts: period == 1
+    }
+    if x > 0 { p.tractions((depth * nominal(period) / cell).min(DEEPEST), halo) }
+    p
+}
+
+fn Rings.new(width: u64, height: u64, period: u64, depth: f32, level: f32 = 0.0, centre: [f64; 2] = [0.0; 2], spacing: f32 = 0.0) -> Rings {
+    let cell = if spacing > 0.0 { spacing } else { nominal(period) }
+    let s = Rings { levels: [[Patch.new(width, height, period, depth, level, cell)]] }
+    s.levels[0][0].centre = centre
+    s
+}
+
+fn Rings.berth(side: u64, fine: u64, wet: [i64; 2]) -> (i64, u64) {
+    let (least, spare, step) = if fine == 1 { (std.num.max(side / 4, 32), 4i64, 1i64) } else { (128u64, 16i64, 4i64) }
+    let unit = fine.to_i64()
+    let (low, high) = (wet[0] / unit, (wet[1] + unit - 1) / unit)
+    let size = side
+    while size > least && high - low + spare <= (size / 2).to_i64() { size /= 2 }
+    (if size < side { (low + high - size.to_i64()) / 2 / step * step } else { 0 }, size)
+}
+
+fn Rings.fenced(s: Rings, shape: aion.core.WaterShape, count: u64, depth: f32) -> Rings {
+    let whole: view Patch = s.levels[0][0]
+    let side = whole.cells.width.to_i64()
+    let cell = whole.ring.cell.to_f64()
+    let fine = (1u64 << (count - 1)).to_i64()
+    let wet = [[std.i64.MAX, std.i64.MIN]; 2]
+    if shape is .Outline(points) {
+        for p in points { for k in 0u64..2 {
+            let spot = ((p[k].to_f64() - whole.centre[k]) / cell + 0.5 * side.to_f64()) * fine.to_f64()
+            wet[k] = [std.num.min(wet[k][0], spot.floor().to_i64()), std.num.max(wet[k][1], spot.ceil().to_i64())]
+        } }
+    }
+    let (size, left, centre) = ([0i64; 2], [0i64; 2], whole.centre)
+    let edge = [[0i64; 2]; 2]
+    for k in 0u64..2 {
+        let (low, long) = Rings.berth(side.to_u64(), fine.to_u64(), wet[k])
+        left[k] = low
+        size[k] = long.to_i64()
+        centre[k] += (low.to_f64() + 0.5 * (size[k] - side).to_f64()) * cell
+        edge[k] = [low * fine, (low + size[k]) * fine]
+    }
+    let p = Patch.new(size[0].to_u64(), size[1].to_u64(), whole.period, depth, whole.ring.summary.level, whole.ring.cell)
+    p.centre = centre
+    let from = [(wet[k][0] / fine - left[k]).to_u64() for k in 0u64..2]
+    let to = [((wet[k][1] + fine - 1) / fine - left[k]).to_u64() for k in 0u64..2]
+    p.wet = Rectangle { x: from[0], y: from[1], width: to[0] - from[0], height: to[1] - from[1] }
+    p.pad([to[0], to[1]], [true, true])
+    let pool = Rings { levels: [[move p]], bounds: .Some(shape.clone()), depth }
+    let corner = [edge[0][0], edge[1][0]]
+    for l in 1..count {
+        let unit = (1u64 << (count - l)).to_i64()
+        let (first, last) = (side * (2 * fine - unit) / 4, side * (2 * fine + unit) / 4)
+        if wet.any({ w => w[1] <= first || w[0] >= last }) { break }
+        let halo = halo(whole.period - l, depth, whole.ring.cell / (1u64 << l).to_f32()).to_i64() * unit / 2
+        let (shore, start, long) = ([[false; 2]; 2], [0u64; 2], [0u64; 2])
+        for k in 0u64..2 {
+            let (from, to) = (std.num.min(first, wet[k][1] - halo), std.num.max(last, wet[k][0] + halo))
+            shore[k] = [wet[k][0] > from || from - halo < edge[k][0], wet[k][1] < to || to + halo > edge[k][1]]
+            let low = (if shore[k][0] { wet[k][0] } else { from }) / (4 * unit) * 4 * unit
+            let high = ((if shore[k][1] { wet[k][1] } else { to }) + 4 * unit - 1) / (4 * unit) * 4 * unit
+            start[k] = ((low - corner[k]) / unit).to_u64()
+            long[k] = ((high - low) / unit * 2).to_u64()
+            corner[k] = low
+            edge[k] = [low - (if shore[k][0] { 4 * unit } else { halo }), high + (if shore[k][1] { 4 * unit } else { halo })]
+        }
+        pool.refine(l - 1, 0, start[0], start[1], long[0], long[1], depth, shore)
+    }
+    pool
+}
+
+fn Rings.shore(s: Rings, shape: aion.core.WaterShape, x: f64, z: f64) -> aion.core.Surface { if s.bounds is .Some(own) { own.shore(x, z) } else { shape.shore(x, z) } }
+
+fn Rings.rim(s: Rings, shape: aion.core.WaterShape) -> Vec<[f64; 2]> { if s.bounds is .Some(own) { own.rim() } else { shape.rim() } }
+
+fn Rings.edge(s: Rings, x: f64, z: f64) -> f64 { if s.bounds is .Some(shape) { shape.edge(x, z) } else { 0.0 } }
+
+fn Rings.active(s: Rings) -> bool { s.levels[0][0].active }
+
+fn Rings.stir(mut s: Rings) {
+    let active = s.levels.any({ level => level.any({ p => p.active }) })
+    for level in mut s.levels { for p in mut level { p.active = active } }
+}
+
+fn Rings.refine(mut s: Rings, level: u64, parent: u64, x: u64, y: u64, width: u64, height: u64, depth: f32, shore: [[bool; 2]; 2] = [[false; 2]; 2]) {
+    let rect = s.levels[level][parent].cells
+    let period = s.levels[level][parent].period - 1
+    let cover = Rectangle { x: rect.x + x, y: rect.y + y, width: width / 2, height: height / 2 }
+    let patch = Patch.new(width, height, period, depth, s.levels[level][parent].ring.summary.level, s.levels[level][parent].ring.cell * 0.5, parent, cover, height / 2 == rect.height, shore)
+    s.levels[level][parent].holes.push(cover)
+    if level + 1 == s.levels.len() { s.levels.push([]) }
+    if shore != [[false; 2]; 2] { patch.pad([patch.ring.grid.width, patch.ring.grid.height], [shore[0][0] || shore[0][1], shore[1][0] || shore[1][1]]) }
+    s.levels[level + 1].push(move patch)
+}
+
+fn Rings.frequency(s: Rings, incoming: f32 = 0.0) -> u64 {
+    let parts = 1u64
+    for level in s.levels {
+        for p in level {
+            parts = std.num.max(parts, p.required_steps(incoming))
+        }
+    }
+    30 * parts
+}
+
+fn Rings.start(mut s: Rings, incoming: f32 = 0.0) {
+    let rate = s.frequency(incoming)
+    s.start_at(rate)
+}
+
+fn Rings.start_at(mut s: Rings, rate: u64) {
+    let reach = 0.0f64
+    let stock = 0.0f64
+    let energy = 0.0f64
+    s.remainder = 0
+    s.unit = 1
+    for level in s.levels {
+        for p in level {
+            let (motion, ground, water) = p.ring.energy()
+            let cell = p.ring.cell.to_f64()
+            energy += motion * cell * cell
+            reach = reach.max(ground * cell * cell)
+            stock += water * cell * cell
+        }
+    }
+    let side = s.levels[0][0].ring.cell.to_f64()
+    let area = precision((reach + energy.sqrt() * side) / (side * side), stock / (side * side))
+    s.rate = rate
+    let (lowest, highest) = (std.f32.MAX, std.f32.MIN)
+    for level in s.levels { for p in level {
+        let c = p.cells
+        for y in c.y..c.y + c.height {
+            let row = p.ring.grid.row(y)
+            let at = c.x
+            while at < c.x + c.width {
+                let (first, end) = c.span(p.holes, y, at)
+                for k in row + first..row + end {
+                    if p.ring.now.surface[k] <= p.ring.bed[k] { continue }
+                    let elevation = p.ring.now.surface[k]
+                    lowest = lowest.min(elevation)
+                    highest = highest.max(elevation)
+                }
+                at = end
+            }
+        }
+    } }
+    let level = s.levels[0][0].ring.summary.level
+    let plane = if lowest <= highest { level.clamp(lowest, highest) } else { level }
+    for level in mut s.levels {
+        for p in mut level {
+            p.waterline(plane)
+            p.rate = s.rate.to_f32()
+            let (volume, moving) = p.ring.start(area)
+            p.portion()
+            p.volume = move volume
+            p.active = p.active || moving
+            let (drop, speed) = p.survey()
+            if p.period == 1 { p.course = ((2.0 * (2.5 * G * drop).sqrt())).max(speed * 1.01) / p.ring.cell }
+            p.seal()
+        }
+        area *= 0.25
+    }
+    s.stir()
+    s.boundaries()
+    s.fit()
+    s.pace()
+}
+
+@inline
+fn Rectangle.span(rect: Rectangle, holes: [Rectangle], y: u64, at: u64) -> (u64, u64) {
+    let left = at
+    let end = rect.x + rect.width
+    for h in holes {
+        if y < h.y || y >= h.y + h.height { continue }
+        if left >= h.x && left < h.x + h.width { left = h.x + h.width }
+        if left < h.x { end = std.num.min(end, h.x) }
+    }
+    (std.num.min(left, end), end)
+}
+
+fn Rectangle.clip(c: Rectangle, reach: [[u64; 2]], y: u64) -> Rectangle {
+    if reach.is_empty() { return c }
+    let x = std.num.max(c.x, reach[y][0])
+    Rectangle { x, width: std.num.min(c.x + c.width, reach[y][1]).saturating_sub(x), ..c }
+}
+
+@inline(always)
+priv fn ahead(at: u64, from: u64, size: u64) -> u64 { if at >= from { at - from } else { at + size - from } }
+
+@inline(always)
+fn Rectangle.around(c: Rectangle, g: Grid, x: u64, y: u64) -> bool {
+    ahead(x, c.x, g.width) < c.width && ahead(y, c.y, g.height) < c.height
+}
+
+fn Rectangle.faces(c: Rectangle, g: Grid, wraps: bool) -> Rectangle {
+    let left = c.x > 0 || (wraps && c.width < g.width)
+    let below = c.y > 0 || (wraps && c.height < g.height)
+    Rectangle {
+        x: if left { (c.x + g.width - 1) % g.width } else { c.x },
+        y: if below { (c.y + g.height - 1) % g.height } else { c.y },
+        width: c.width + (if left { 1u64 } else { 0 }),
+        height: c.height + (if below { 1u64 } else { 0 })
+    }
+}
+
+fn Rectangle.pieces(c: Rectangle, g: Grid) -> [Rectangle; 4] {
+    let right = (c.x + c.width).saturating_sub(g.width)
+    let top = (c.y + c.height).saturating_sub(g.height)
+    let (width, height) = (c.width - right, c.height - top)
+    [Rectangle { x: 0, y: 0, width: right, height: top }, Rectangle { x: c.x, y: 0, width, height: top },
+     Rectangle { x: 0, y: c.y, width: right, height }, Rectangle { x: c.x, y: c.y, width, height }]
+}
+
+fn Rectangle.rows(c: Rectangle, rim: Rectangle, cells: Rectangle, holes: [Rectangle], mut rows: Vec<Span>) {
+    for y in c.y..c.y + c.height {
+        let at = c.x
+        while at < c.x + c.width {
+            let (first, end) = c.span(holes, y, at)
+            if end > first {
+                let north = if rim.x != cells.x && first == rim.x { first + 1 } else { first }
+                let east = y != rim.y || rim.y == cells.y
+                if east || north < end { rows.push(Span { y, first, end, north, east }) }
+            }
+            at = end
+        }
+    }
+}
+
+@inline
+fn Patch.above_bed(p: Patch, k: u64) -> i64 { p.volume[k].to_i64() - p.ring.floor(k) }
+
+fn Rings.rest(s: Rings) -> f64 { s.levels[0][0].ring.still.to_f64() }
+
+fn Rings.volume(s: Rings) -> i64 {
+    let result = aion.core.WaterMeasure {}
+    s.inventory(mut result)
+}
+
+fn Rings.measure(s: Rings, mut result: aion.core.WaterMeasure) {
+    let stored = s.inventory(mut result)
+    let airborne = 0i64
+    for cargo in s.flying { airborne += cargo.units }
+    let scale = s.levels[0][0].ring.per_cube().to_f64() * s.unit.to_f64()
+    result.stored += stored.to_f64() / scale
+    result.airborne += airborne.to_f64() / scale
+    result.total += (stored + airborne).to_f64() / scale
+}
+
+priv fn Rings.inventory(s: Rings, mut result: aion.core.WaterMeasure) -> i64 {
+    let sum = s.remainder
+    for level in s.levels {
+        for p in level {
+            let c = p.cells
+            for y in c.y..c.y + c.height {
+                let i = p.ring.grid.row(y)
+                let at = c.x
+                while at < c.x + c.width {
+                    let (first, end) = c.span(p.holes, y, at)
+                    for k in i + first..i + end {
+                        let units = p.above_bed(k)
+                        sum += units * s.unit
+                        if !p.within(k) { continue }
+                        result.cells += 1
+                        if units <= 0 { continue }
+                        result.wet_cells += 1
+                        let cell = p.ring.cell.to_f64()
+                        let room = if p.ring.room.is_empty() { 1.0 } else { p.ring.room[k].to_f64() }
+                        result.wet_area += cell * cell * room
+                    }
+                    at = end
+                }
+            }
+        }
+    }
+    for d in s.dents { sum -= d.units }
+    sum
+}
+
+priv fn Patch.survey(mut p: Patch) -> (f32, f32) {
+    let c = p.cells
+    p.peak = 0.0
+    let low = p.ring.still
+    let speed = 0.0f32
+    for y in c.y..c.y + c.height {
+        let row = p.ring.grid.row(y)
+        let at = c.x
+        while at < c.x + c.width {
+            let (first, end) = c.span(p.holes, y, at)
+            for k in row + first..row + end {
+                p.peak = p.peak.max(p.volume[k].to_f32().abs())
+                low = low.min(p.ring.now.surface[k])
+                speed = speed.max(p.ring.now.u[k].abs() + p.ring.now.v[k].abs())
+            }
+            at = end
+        }
+    }
+    (p.ring.still - low, speed)
+}
+
+priv fn Patch.rescale(mut p: Patch, shift: i64, mut carry: [i64; 4]) {
+    let c = p.cells
+    let g = p.ring.grid
+    let level = p.ring.still
+    let old_area = p.ring.area
+    let mask = (1i64 << shift) - 1
+    p.ring.area = old_area / (1i64 << shift).to_f32()
+    p.portion()
+    for corner in 0..4 {
+        let (right, top) = (corner % 2 == 1, corner >= 2)
+        for j in 0..((c.height + if top { 0 } else { 1 }) / 2) {
+            let y = c.y + (if top { c.height - 1 - j } else { j })
+            let row = g.row(y)
+            for i in 0..((c.width + if right { 0 } else { 1 }) / 2) {
+                let x = c.x + (if right { c.width - 1 - i } else { i })
+                if p.holes.any({ h => h.holds(x, y) }) { continue }
+                let k = row + x
+                let water = p.volume[k].to_i64() - floor(p.ring.terrain(k), level, old_area * p.ring.extent(k) / p.ring.area) + carry[corner]
+                carry[corner] = water & mask
+                p.ring.lay(k)
+                p.volume[k] = (p.ring.floor(k) + (water >> shift)).to_i32()
+                p.ring.now.surface[k] = p.ring.elevation(k, p.volume[k])
+            }
+            g.wrap(mut p.ring.now.surface, row)
+        }
+    }
+    p.ring.align_bed()
+    p.survey()
+    p.seal()
+}
+
+priv const ROOM: f64 = 2147000000.0
+
+fn Rings.room(mut s: Rings, more: f64 = 0.0) { if s.coarsen(more) { s.fit() } }
+
+fn Rings.coarsen(mut s: Rings, more: f64) -> bool {
+    let root: view Patch = s.levels[0][0]
+    let (peak, flow) = (more, 0.0f32)
+    for patches in s.levels { for p in patches {
+        let parts = (root.ring.cell / p.ring.cell).to_f64()
+        peak = peak.max(p.peak.to_f64() * parts * parts)
+        flow = flow.max(p.flow)
+    } }
+    let need = peak + 4.0 * flow.to_f64() * root.discharge.to_f64()
+    if need < ROOM { return false }
+    let shift = 0i64
+    while need >= ROOM {
+        shift += 1
+        need *= 0.5
+    }
+    let carry = [0i64; 4]
+    for level in mut s.levels {
+        for p in mut level { p.rescale(shift, mut carry) }
+    }
+    for unspent in carry { s.remainder += unspent * s.unit }
+    s.unit <<= shift
+    s.boundaries()
+    true
+}
+
+fn Patch.momentum(mut p: Patch, width: u64, bands: (Step, Ring, [Span], mut Vec<Motion>) -> (), part: Interval) {
+    let begins = part.begins(p)
+    let prior = if p.used_parts || !begins { 1.0 / (p.rate * part.previous_parts.to_f32()) } else { p.period.to_f32() / p.rate }
+    let lift = if !p.uses_parts { 1.0f32 } else if begins { p.parts * p.period.to_f32() } else { 0.0f32 }
+    let outer = if part.opens && p.period == 1 { 1.0 / p.rate } else { prior }
+    let step = Step { lift, prior: prior / p.ring.cell, outer: outer / p.ring.cell, column: p.column(), ..Step.new(p.seconds(), p.ring.cell, p.roughness) }
+    let rows = std.mem.take(mut p.ring.rows)
+    let wet = p.awash()
+    let faces = if p.closed() { wet } else { wet.faces(p.ring.grid, false) }
+    rows.clear()
+    if part.opens || p.rapid is .None { p.calm() }
+    if p.rapid is .Some(rapid) {
+        if part.opens {
+            let west = if rapid.x == wet.x { wet.x - faces.x } else { 0 }
+            let south = if rapid.y == wet.y { wet.y - faces.y } else { 0 }
+            let swift = Rectangle { x: rapid.x - west, y: rapid.y - south, width: rapid.width + west, height: rapid.height + south }
+            faces.rows(faces, wet, swift.pieces(p.ring.grid), mut rows)
+            p.trim(mut rows)
+            let whole = Step { prior: step.prior, outer: step.outer, column: p.column(), ..Step.new(1.0 / p.rate, p.ring.cell, p.roughness) }
+            std.mem.swap(mut p.ring.previous.surface, mut p.ring.previous.age)
+            let most = whole.sweep(mut p.ring, rows, width, bands)
+            std.mem.swap(mut p.ring.previous.surface, mut p.ring.previous.age)
+            still(mut p.ring.previous.age)
+            p.note(most)
+        }
+        rows.clear()
+        let rim = rapid.faces(p.ring.grid, !p.closed())
+        for f in rim.pieces(p.ring.grid) { f.rows(rim, rapid, [], mut rows) }
+    } else { faces.rows(faces, wet, p.holes, mut rows) }
+    p.trim(mut rows)
+    let most = step.sweep(mut p.ring, rows, width, bands)
+    p.note(most)
+    p.ring.rows = move rows
+}
+
+priv fn Patch.calm(mut p: Patch) {
+    p.flow = 0.0
+    p.course = 0.0
+}
+
+priv fn Patch.note(mut p: Patch, most: Most) {
+    p.flow = p.flow.max(most.flow)
+    if p.uses_parts { p.course = p.course.max((most.speed * 1.01).max(most.pace) / p.ring.cell) }
+}
+
+fn Patch.publish(mut p: Patch, opens: bool) {
+    let c = p.cells
+    if opens || p.rapid is .None {
+        std.mem.swap(mut p.ring.now.qx, mut p.ring.previous.qx)
+        std.mem.swap(mut p.ring.now.qy, mut p.ring.previous.qy)
+        std.mem.swap(mut p.ring.now.u, mut p.ring.previous.u)
+        std.mem.swap(mut p.ring.now.v, mut p.ring.previous.v)
+    } else {
+        for row in p.ring.rows { p.ring.now.take(p.ring.grid, p.ring.previous, row) }
+    }
+    p.pour()
+    if p.waves.count > 0 && c.x != 0 {
+        p.absorb()
+        p.shut()
+        let g = p.ring.grid
+        for y in 0..g.height { p.ring.now.wrap_motion(g, g.row(y)) }
+    }
+}
+
+priv fn Patch.shut(mut p: Patch) {
+    for k in p.closed_x {
+        p.ring.now.qx.set(k, 0.0)
+        p.ring.now.u[k] = 0.0
+    }
+    for k in p.closed_y {
+        p.ring.now.qy.set(k, 0.0)
+        p.ring.now.v[k] = 0.0
+    }
+}
+
+fn Rings.boundaries(mut s: Rings) {
+    s.refresh_edges = false
+    let level = s.levels.len() - 1
+    while level > 0 {
+        let children = std.mem.take(mut s.levels[level])
+        for child in children {
+            child.restrict_to(mut s.levels[level - 1][child.parent])
+        }
+        s.levels[level] = move children
+        level -= 1
+    }
+    for i in 1..s.levels.len() {
+        let children = std.mem.take(mut s.levels[i])
+        for child in mut children {
+            child.fill(s.levels[i - 1][child.parent])
+        }
+        s.levels[i] = move children
+    }
+}
+
+fn Rings.balance(mut s: Rings) {
+    s.exchange(.Request)
+    for patches in mut s.levels { for p in mut patches { p.budget() } }
+    s.exchange(.Limited)
+}
+
+fn Rings.step(mut s: Rings) {
+    s.advance_at(30, sequential)
+}
+
+fn Rings.origin(s: Rings, at: u64, index: u64) -> (u64, u64) {
+    let (left, bottom, patch) = (0u64, 0u64, index)
+    for n in 0..at {
+        let p: view Patch = s.levels[at - n][patch]
+        let parent: view Patch = s.levels[at - n - 1][p.parent]
+        left += (p.footprint.x - parent.cells.x) << (n + 1)
+        bottom += (p.footprint.y - parent.cells.y) << (n + 1)
+        patch = p.parent
+    }
+    (left, bottom)
+}
+
+fn Rings.corner(s: Rings, at: u64, index: u64, x: f64, z: f64) -> (f64, f64) {
+    let root: view Patch = s.levels[0][0]
+    let (left, bottom) = s.origin(at, index)
+    let cell = s.levels[at][index].ring.cell.to_f64()
+    (x + root.centre[0] - root.cells.width.to_f64() * root.ring.cell.to_f64() * 0.5 + left.to_f64() * cell,
+     z + root.centre[1] - root.cells.height.to_f64() * root.ring.cell.to_f64() * 0.5 + bottom.to_f64() * cell)
+}

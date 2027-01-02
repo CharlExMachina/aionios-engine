@@ -1,0 +1,1392 @@
+namespace aion.core.engine.water
+
+priv fn release(north: bool) -> (f32, f32, f64) needs { std.tasks.Tasks } {
+    let s = Rings.new(128, 128, 1, 1.0)
+    s.levels[0][0].roughness = 0.0
+    s.pour({ _, _ => -1.0 }, { x, y =>
+        let at = if north { y } else { x }
+        if at >= 32 && at < 64 { 0.0 } else { -1.0 }
+    })
+    s.start()
+    let g = s.levels[0][0].ring.grid
+    let volume = s.volume()
+    let peak = 0.0f32
+    let front = 0.0f32
+    let mass = 0.0f64
+    for tick in 0..60 {
+        s.advance_at(30, pooled)
+        assert s.volume() == volume
+        let r: view Ring = s.levels[0][0].ring
+        if tick == 0 {
+            let q = if north { r.now.qy.view()[g.row(63) + 64] } else { r.now.qx.view()[g.row(64) + 63] }
+            assert (q - 8.0 * 9.81f32.sqrt() / 27.0).abs() < 0.0001
+        }
+        mass = 0.0f64
+        front = 0.0
+        for y in 0..g.height {
+            for x in 0..g.width {
+                let k = g.row(y) + x
+                let h = r.now.surface[k] - r.bed[k]
+                assert h >= 0.0
+                mass += h.to_f64()
+                let speed = if north { r.now.v[k] } else { r.now.u[k] }
+                assert speed.is_finite()
+                peak = peak.max(speed.abs())
+                let at = if north { y } else { x }
+                if h > 0.00001 && at >= 64 { front = (at.to_f32() - 63.0) * 0.5 }
+            }
+        }
+        assert (mass - 4096.0).abs() < 0.01
+    }
+    (peak, front, mass)
+}
+
+priv fn slide(drag: f32, finer: u64 = 1) -> (f32, f32) needs { std.tasks.Tasks } {
+    let cell = 0.1f32
+    let slope = 0.05f32
+    let s = Rings.new(1024, 16, 1, 1.0, 0.0, [0.0; 2], cell)
+    s.levels[0][0].roughness = drag
+    let bed = [-1.0f32 + slope * (x.to_f32() - 511.5) * cell for x in 0u64..1024]
+    s.pour({ x, _ => bed[x] }, { x, _ => bed[x] + (if x >= 256 && x < 512 { 1.0 } else { 0.0 }) })
+    s.start_at(s.frequency() * finer)
+    let volume = s.volume()
+    for _ in 0..60 {
+        s.advance_at(30, pooled)
+        assert s.volume() == volume
+    }
+    let root = 9.81f32.sqrt()
+    let exact = 4.0 * root - 2.0 * 9.81 * slope
+    let error = 0.0f32
+    let line = 0.0f32
+    let r: view Ring = s.levels[0][0].ring
+    for y in 0..r.grid.height {
+        let i = r.grid.row(y)
+        for x in 0..r.grid.width {
+            let k = i + x
+            let h = r.now.surface[k] - r.bed[k]
+            assert h >= 0.0 && h.is_finite()
+            assert r.now.surface[k] == r.now.surface[r.grid.row(0) + x]
+            assert r.now.u[k].is_finite() && r.now.v[k].is_finite()
+            assert r.now.qx.view()[k].is_finite() && r.now.qy.view()[k].is_finite()
+            assert r.now.age[k].is_finite()
+            let at = (x.to_f32() - 511.5) * cell
+            if x >= 512 && x < 768 && h > 0.00001 { line = line.max(at + 0.5 * cell) }
+            if at.abs() < 10.0 {
+                let c = ((exact - at) / (6.0 * root)).min(1.0).max(0.0)
+                error += (h - c * c).abs() * cell / r.grid.height.to_f32()
+            }
+        }
+    }
+    (line / exact - 1.0, error / 20.0)
+}
+
+priv fn flood(bank: f32, level: f32) -> Rings {
+    let s = Rings.new(256, 1, 1, 1.0, 0.0, [0.0; 2], 0.5)
+    let bed = [if bank > 0.0 { (-(((x.to_f32() - 127.5) * 0.5).abs() - 24.25).abs() * bank).max(-1.0) } else { -1.0f32 } for x in 0u64..256]
+    s.pour({ x, _ => bed[x] }, { x, _ => if x >= 79 && x < 177 { level.max(bed[x]) } else { bed[x] } })
+    s.find_ledges()
+    s
+}
+
+priv fn parting(mut lake: Rings, mut other: Rings, ticks: u64) -> f32 {
+    lake.start()
+    other.start()
+    let volume = lake.volume()
+    let row = lake.levels[0][0].ring.grid.row(0)
+    let most = 0.0f32
+    for _ in 0..ticks {
+        lake.step()
+        other.step()
+        assert lake.volume() == volume
+        for k in row..row + lake.levels[0][0].ring.grid.width { most = most.max((other.levels[0][0].ring.now.surface[k] - lake.levels[0][0].ring.now.surface[k]).abs()) }
+    }
+    most
+}
+
+test "a dam release keeps its volume, runs alike both ways and follows the dry bed solution, throws a wave back from a covered bank no sooner than measured, and a hair more water changes it by a hair" {
+    provide { std.tasks.PoolTasks } {
+        let (east_peak, east_front, east_mass) = release(false)
+        let (north_peak, north_front, north_mass) = release(true)
+        assert (east_peak - north_peak).abs() < 0.0001
+        assert east_front == 12.5 && north_front == east_front
+        assert (east_mass - north_mass).abs() < 0.001
+        let shape = aion.core.WaterShape.Rect([32.0, 32.0])
+        let channel = aion.core.Water.new(shape.clone(), depth: 2.0)?.layout()
+        let rate = channel.enclose(shape, true)
+        let grid = channel.levels[0][0].ring.grid
+        for y in 0..grid.height { for x in grid.width / 2..grid.width {
+            channel.levels[0][0].ring.now.surface[grid.row(y) + x] = -2.0
+        } }
+        channel.start_at(rate)
+        for _ in 0..60 {
+            channel.step()
+            let r: view Ring = channel.levels[0][0].ring
+            for y in 0..grid.height { for x in 0..grid.width {
+                let k = grid.row(y) + x
+                assert r.now.v[k].abs() < 0.0001
+                assert (r.now.surface[k] - r.now.surface[grid.row(0) + x]).abs() < 0.0001
+            } }
+        }
+        let (front, error) = slide(0.0)
+        assert front.abs() <= 0.05
+        assert error < 0.015
+        assert slide(0.0, 8).0.abs() <= 0.05
+        let (slower, _) = slide(0.02)
+        assert slower < front
+
+        let s = Rings.new(256, 16, 1, 1.0, 0.0, [0.0; 2], 0.25)
+        s.levels[0][0].roughness = 0.0
+        s.pour({ _, _ => -1.0 }, { x, _ => if x >= 64 && x < 128 { 0.0 } else { -1.0 } })
+        s.start()
+        let restored = s.clone()
+        s.advance_at(30, pooled)
+        let bytes: buf<u8> = std.buf.new()
+        s.checkpoint(mut bytes)
+        let reader = aion.core.engine.sim.reader(bytes.view_of())
+        assert (try restored.restore(bytes.view_of(), mut reader)) is .Ok
+        for _ in 0..59 {
+            s.advance_at(30, pooled)
+            restored.step()
+        }
+        assert restored.levels[0][0].ring.summary.digest == s.levels[0][0].ring.summary.digest
+        let fine: view Ring = s.levels[0][0].ring
+        let row = fine.grid.row(0) + 128
+        let at = 0u64
+        for x in 0..100 { if fine.now.surface[row + x] - fine.bed[row + x] > 0.00001 { at = x + 1 } }
+        assert (at.to_f32() * 0.25 - 4.0 * 9.81f32.sqrt()).abs() < 0.5
+
+        for north in [false, true] { for banked in [false, true] {
+            let shape = aion.core.WaterShape.Rect(if banked { [16.0, 16.0] } else { [14.75, 14.75] })
+            let pool = aion.core.Water.new(shape.clone(), depth: 1.0)?.layout()
+            pool.rate = pool.enclose(shape, true)
+            let g = pool.levels[0][0].ring.grid
+            for y in 0..g.height { for x in 0..g.width {
+                let (k, along, across) = (g.row(y) + x, if north { y } else { x }, if north { x } else { y })
+                if banked && (across < 36 || across >= 92) { pool.levels[0][0].ring.bed[k] = 0.5 }
+                if along >= 64 || pool.levels[0][0].ring.bed[k] > 0.0 { pool.levels[0][0].ring.now.surface[k] = pool.levels[0][0].ring.bed[k] }
+            } }
+            pool.find_ledges()
+            pool.start_at(pool.rate)
+            let (first, end) = if banked { (36u64, 92u64) } else { (5u64, 123u64) }
+            for _ in 0..24 {
+                pool.advance_at(60, pooled)
+                let r: view Ring = pool.levels[0][0].ring
+                let most = 0.0f32
+                for along in 0..g.width { for across in first..end {
+                    let (k, middle) = if north { (g.row(along) + across, g.row(along) + 64) } else { (g.row(across) + along, g.row(64) + along) }
+                    most = most.max((r.now.surface[k] - r.now.surface[middle]).abs())
+                } }
+                assert most < 0.0015
+            }
+        } }
+        for bank in [0.0f32, 0.25, 1.0] {
+            let growth = 0.0f32
+            for n in 0u64..32 {
+                let level = 0.1 + n.to_f32() / 64.0
+                let lake = flood(bank, level)
+                growth += parting(mut lake, mut flood(bank, level + 0.0001), 120) / 32.0
+                let row = lake.levels[0][0].ring.grid.row(0)
+                for x in 0u64..128 { assert lake.levels[0][0].ring.now.surface[row + x] == lake.levels[0][0].ring.now.surface[row + 255 - x] }
+            }
+            assert growth < 0.0015
+        }
+        for (bank, exact) in [(0.5f32, 0.636f32), (1.0, 0.677), (2.0, 0.711)] {
+            let field = flood(bank, 0.25)
+            field.start()
+            for _ in 0..120 { field.step() }
+            let (over, row) = (0.0f32, field.levels[0][0].ring.grid.row(0))
+            for k in row + 177..row + 256 { over += (field.levels[0][0].ring.now.surface[k] - field.levels[0][0].ring.bed[k]) * 0.5 }
+            assert (over / exact - 1.0).abs() < 0.2
+        }
+        let brook = flood(1.0, 0.1)
+        let crest = brook.levels[0][0].ring.grid.row(0) + 176
+        for k in crest..crest + 80 { brook.levels[0][0].ring.now.surface[k] = 0.0 }
+        brook.start()
+        for _ in 0..30 {
+            brook.step()
+            assert brook.levels[0][0].ring.now.surface[crest] < 0.1
+        }
+        for step in [0.0f32, 0.5] {
+            let channel = Rings.new(128, 1, 1, 1.0, 0.0, [0.0; 2], 0.25)
+            channel.pour({ x, _ => if x < 64 { -1.0 } else { -1.0 - step } }, { x, _ => if x < 64 { 0.0 } else { -0.5 } })
+            let row = channel.levels[0][0].ring.grid.row(0)
+            for x in 0u64..128 { channel.levels[0][0].ring.now.u[row + x] = 1.5 }
+            let other = channel.clone()
+            other.levels[0][0].ring.now.surface[row + 64] -= 0.00001
+            assert parting(mut channel, mut other, 6) < 0.0001
+        }
+        for (speed, pool) in [(1.2f32, -1.35f32), (1.5, -1.1)] {
+            let drop = Rings.new(128, 1, 1, 2.0, 0.0, [0.0; 2], 0.5)
+            drop.pour({ x, _ => if x < 8 || x >= 120 { 4.0 } else if x < 64 { -2.0 } else { -3.5 } },
+                { x, _ => if x < 8 || x >= 120 { 4.0 } else if x < 64 { 0.0 } else { pool } })
+            let line = drop.levels[0][0].ring.grid.row(0)
+            for x in 8u64..64 { drop.levels[0][0].ring.now.u[line + x] = speed * (2.0 * G).sqrt() * 0.5 }
+            drop.find_ledges()
+            let ripple = drop.clone()
+            for x in 20u64..110 { ripple.levels[0][0].ring.now.surface[line + x] += 0.00001 * ((x * 2 % 13).to_f32() / 6.0 - 1.0) }
+            assert parting(mut drop, mut ripple, 90) < 0.001
+        }
+        for jet in [0.0f32, 8.0] { for n in 0u64..200 {
+            let depth = 1.0 + n.to_f32() * 0.02
+            let lake = Rings.new(256, 1, 1, depth, 0.0, [0.0; 2], 0.25)
+            lake.pour({ _, _ => -depth }, { x, _ => if x >= 64 && x < 192 { 0.0 } else { -depth } })
+            let row = lake.levels[0][0].ring.grid.row(0)
+            for x in 100u64..120 { lake.levels[0][0].ring.now.u[row + x] = jet }
+            let other = lake.clone()
+            other.levels[0][0].ring.now.surface[row + 190] += 0.0001
+            assert parting(mut lake, mut other, 10) < 0.001
+        } }
+        for film in [0.0f32, 0.00000505] {
+            let sheets = [Rings.new(256, 1, 1, 0.5, 0.0, [0.0; 2], 0.5), Rings.new(256, 1, 1, 0.5, 0.0, [0.0; 2], 0.5), Rings.new(256, 1, 1, 0.5, 0.0, [0.0; 2], 0.5)]
+            for (n, wet) in [(0u64, film), (1, film), (2, 0.0000049)] {
+                sheets[n].levels[0][0].roughness = 0.012
+                sheets[n].pour({ _, _ => -0.5 }, { x, _ => if x >= 64 && x < 128 { 0.0 } else { wet - 0.5 } })
+                let row = sheets[n].levels[0][0].ring.grid.row(0)
+                for x in 64u64..128 { sheets[n].levels[0][0].ring.now.u[row + x] = 5.0 }
+            }
+            sheets[0].start()
+            sheets[0].step()
+            assert (sheets[0].height(128, 0) + 0.5 - 1.0 / 6.0).abs() < 0.0001
+            let (run, other) = (sheets[1].clone(), sheets[2].clone())
+            assert parting(mut run, mut other, 20) < 0.0001
+        }
+        let tank = Rings.new(1216, 1, 1, 0.75, 0.0, [0.0; 2], 0.0625)
+        tank.levels[0][0].roughness = 0.012
+        let away = [((x.to_f32() + 0.5) * 0.0625 - 38.0).abs() for x in 0u64..1216]
+        let bed = [(0.4 - (at - 28.5).abs() * (0.4 / 3.0)).max(0.0) for at in away]
+        tank.pour({ x, _ => bed[x] }, { x, _ => bed[x].max(if away[x] < 15.5 { 0.75 } else if away[x] > 28.5 { 0.15 } else { 0.0 }) })
+        tank.find_ledges()
+        let thrown = tank.clone()
+        thrown.start()
+        for _ in 0..234 { thrown.step() }
+        assert thrown.levels[0][0].ring.now.surface[thrown.levels[0][0].ring.grid.row(0) + 1016] < 0.45
+        let pool = Rings.new(1216, 1, 1, 0.75, 0.0, [0.0; 2], 0.0625)
+        pool.levels[0][0].roughness = 0.012
+        pool.pour({ x, _ => bed[x] }, { x, _ => bed[x].max(if away[x] < 15.5 { 0.74 } else if away[x] > 28.5 { 0.15 } else { 0.0 }) })
+        pool.find_ledges()
+        pool.start()
+        for _ in 0..600 { pool.step() }
+        for _ in 600..900 {
+            let nudged = pool.clone()
+            let row = pool.levels[0][0].ring.grid.row(0)
+            for x in 0u64..1216 { nudged.levels[0][0].ring.now.u[row + x] += 0.0001 * ((x * 2 % 13).to_f32() / 6.0 - 1.0) }
+            pool.step()
+            nudged.step()
+            for k in row + 216..row + 1000 { assert (nudged.levels[0][0].ring.now.u[k] - pool.levels[0][0].ring.now.u[k]).abs() < 0.0002 }
+        }
+        let other = tank.clone()
+        other.levels[0][0].ring.now.surface[other.levels[0][0].ring.grid.row(0) + 568] += 0.00001
+        assert parting(mut tank, mut other, 900) < 0.001
+        for cell in [0.25f32, 0.5] { for n in 0u64..24 {
+            let high = 7.0 * (1.2 + 0.02 * n.to_f32())
+            let pace = (4.905 * high * (7.0 + high) / 7.0).sqrt()
+            let held = Rings.new(128, 1, 1, 12.0, 0.0, [0.0; 2], cell)
+            held.pour({ _, _ => -12.0 }, { x, _ => if x < 64 { high - 12.0 } else { -5.0 } })
+            let row = held.levels[0][0].ring.grid.row(0)
+            for x in 0u64..128 { held.levels[0][0].ring.now.u[row + x] = if x < 64 { -pace * 7.0 / high } else { -pace } }
+            let other = held.clone()
+            other.levels[0][0].ring.now.surface[row + 64] += 0.001
+            assert parting(mut held, mut other, 6) < 0.001
+        } }
+        for n in 0u64..16 {
+            let flood = Rings.new(192, 1, 1, 1.0, 0.0, [0.0; 2], 0.125)
+            flood.pour({ x, _ => if x < 64 { 11.0 } else { -1.0 } }, { x, _ => if x < 64 { 11.0 } else { 1.0 } })
+            let row = flood.levels[0][0].ring.grid.row(0)
+            for x in 64u64..191 { flood.levels[0][0].ring.now.u[row + x] = -8.0 - 0.25 * n.to_f32() }
+            flood.find_ledges()
+            flood.start()
+            for _ in 0..180 {
+                let other = flood.clone()
+                for x in 64u64..191 { other.levels[0][0].ring.now.u[row + x] += 0.0001 * (x % 3).to_f32() }
+                flood.finish(4, sequential)
+                other.finish(4, sequential)
+                let (r, q): (view Ring, view Ring) = (flood.levels[0][0].ring, other.levels[0][0].ring)
+                for k in row + 65..row + 128 {
+                    let least = r.now.surface[k - 1].min(r.now.surface[k]).min(r.now.surface[k + 1])
+                    if least > 4.0 && r.now.u[k].abs() < 1.0 { assert (r.now.u[k] - q.now.u[k]).abs() < 0.001 }
+                }
+            }
+        }
+    }
+}
+
+test "a fast flood that meets still water rises no higher than the bores it sends both ways" {
+    let (deep, fast, ahead) = (3.5f32, 12.0f32, 1.0f32)
+    let (low, high) = (deep, 16.0f32)
+    for _ in 0..40 {
+        let depth = (low + high) * 0.5
+        let climb = (depth - deep) * (4.905 * (1.0 / depth + 1.0 / deep)).sqrt() + (depth - ahead) * (4.905 * (1.0 / depth + 1.0 / ahead)).sqrt()
+        if climb < fast { low = depth } else { high = depth }
+    }
+    for north in [false, true] {
+        let s = Rings.new(if north { 16 } else { 512 }, if north { 512 } else { 16 }, 1, ahead)
+        s.levels[0][0].roughness = 0.0
+        let g = s.levels[0][0].ring.grid
+        for y in 0..g.height { for x in 0..g.width {
+            let (k, at) = (g.row(y) + x, if north { y } else { x })
+            if at < 16 || at >= 256 { continue }
+            s.levels[0][0].ring.now.surface[k] = deep - ahead
+            if north { s.levels[0][0].ring.now.v[k] = fast } else { s.levels[0][0].ring.now.u[k] = fast }
+        } }
+        s.start()
+        let volume = s.volume()
+        let top = 0.0f32
+        for _ in 0..20 {
+            s.step()
+            assert s.volume() == volume
+            let r: view Ring = s.levels[0][0].ring
+            for y in 0..g.height { for x in 0..g.width { top = top.max(r.now.surface[g.row(y) + x] - r.bed[g.row(y) + x]) } }
+        }
+        assert top > low * 0.95 && top < low * 1.15
+    }
+}
+
+priv fn Ring.front(r: Ring, north: bool, level: f32) -> f32 {
+    let long = if north { r.grid.height } else { r.grid.width }
+    let n = long / 2
+    while n + 1 < long {
+        let (k, next) = if north { (r.grid.row(n), r.grid.row(n + 1)) } else { (r.grid.row(0) + n, r.grid.row(0) + n + 1) }
+        let (here, ahead) = (r.now.surface[k], r.now.surface[next])
+        if here >= level && ahead < level { return (n.to_f32() + (here - level) / (here - ahead)) * r.cell }
+        n += 1
+    }
+    0.0
+}
+
+test "the bore from a dam release runs as fast as the flood behind it can push, along either axis" {
+    let (high, low) = (0.75f32, 0.15f32)
+    let (least, most) = (low, high)
+    let push = 0.0f32
+    for _ in 0..40 {
+        let depth = (least + most) * 0.5
+        push = 2.0 * ((9.81 * high).sqrt() - (9.81 * depth).sqrt())
+        if push > (depth - low) * (4.905 * (1.0 / depth + 1.0 / low)).sqrt() { least = depth } else { most = depth }
+    }
+    let pace = least * push / (least - low)
+    for north in [false, true] {
+        let tank = Rings.new(if north { 16 } else { 608 }, if north { 608 } else { 16 }, 1, high, 0.0, [0.0; 2], 0.0625)
+        tank.levels[0][0].roughness = 0.0
+        let g = tank.levels[0][0].ring.grid
+        for y in 0..g.height { for x in 0..g.width {
+            let at = if north { y } else { x }
+            if at < 176 || at >= 432 { tank.levels[0][0].ring.now.surface[g.row(y) + x] = low - high }
+        } }
+        tank.start()
+        let middle = (least + low) * 0.5 - high
+        for _ in 0..45 { tank.step() }
+        let from = tank.levels[0][0].ring.front(north, middle)
+        for _ in 0..60 { tank.step() }
+        let share = (tank.levels[0][0].ring.front(north, middle) - from) / (2.0 * pace)
+        assert (share - 1.0).abs() < 0.015
+    }
+}
+
+test "a strong bore breaks and loses height and a weaker one keeps its crest, in still water and against a stream, along either axis" {
+    for north in [false, true] { for (height, stream, fine, least, most) in [(0.5f32, 0.0f32, 1u64, 0.6f32, 0.8f32), (0.5, -4.0, 1, 0.6, 0.8), (0.3, 0.0, 1, 0.58, 0.67), (0.3, -4.0, 1, 0.53, 0.63), (0.3, -3.0, 2, 0.53, 0.63), (0.3, -5.0, 1, 0.58, 0.67)] {
+        let long = 768 * fine
+        let tank = Rings.new(if north { 8 } else { long }, if north { long } else { 8 }, 1, 1.0, 0.0, [0.0; 2], 0.25 / fine.to_f32())
+        tank.levels[0][0].roughness = 0.0
+        let g = tank.levels[0][0].ring.grid
+        let push = height * (4.905 * (2.0 + height) / (1.0 + height)).sqrt()
+        for y in 0..g.height { for x in 0..g.width {
+            let (k, at) = (g.row(y) + x, if north { y } else { x })
+            let behind = at >= 64 * fine && at < 256 * fine
+            if behind { tank.levels[0][0].ring.now.surface[k] = height }
+            let speed = stream + (if behind { push } else { 0.0 })
+            if north { tank.levels[0][0].ring.now.v[k] = speed } else { tank.levels[0][0].ring.now.u[k] = speed }
+        } }
+        tank.start()
+        let volume = tank.volume()
+        for _ in 0..600 { tank.step() }
+        assert tank.volume() == volume
+        let top = 0.0f32
+        for y in 0..g.height { for x in 0..g.width { top = top.max(tank.levels[0][0].ring.now.surface[g.row(y) + x]) } }
+        assert top > least && top < most
+    } }
+}
+
+test "waves in a small pool and on the shore of a lake never gain height by themselves" {
+    for (side, deep, across, seconds) in [(0.85f32, 0.5f32, 0.0f64, 120u64), (1.0, 0.5, 1.0, 120), (16.0, 2.0, 0.0, 80)] {
+        let (shape, lake): (aion.core.WaterShape, bool) = (.Rect([side, side]), side > 2.0)
+        let s = aion.core.Water.new(shape.clone(), depth: deep)?.layout()
+        if lake {
+            let bed = aion.core.Bed.new(68, { x, z => aion.core.Fx.new(((x.to_f64() * x.to_f64() + z.to_f64() * z.to_f64()) / 45.7 - 1.0) * 2.0) })?
+            s.place([0.0; 3], bed, shape, true)
+        }
+        let rate = s.enclose(shape, true)
+        s.find_ledges()
+        let (g, cell) = (s.levels[0][0].ring.grid, s.levels[0][0].ring.cell.to_f64())
+        let (left, low) = s.corner(0, 0, 0.0, 0.0)
+        for y in 0..g.height { for x in 0..g.width {
+            let (k, a, b) = (g.row(y) + x, left + (x.to_f64() + 0.5) * cell, low + (y.to_f64() + 0.5) * cell)
+            if !s.levels[0][0].inside[k] { continue }
+            let wave = if lake { 0.1 * aion.core.libm.exp(-8.0 * ((a + 3.2) * (a + 3.2) + (b + 1.6) * (b + 1.6))) }
+                else { (0.05 + 0.05 * across) * aion.core.libm.sin(TAU * 0.5 * a / side.to_f64()) * (if across > 0.0 { aion.core.libm.sin(TAU * 0.5 * b / side.to_f64()) } else { 1.0 }) }
+            s.levels[0][0].ring.now.surface[k] = wave.to_f32().max(s.levels[0][0].ring.bed[k])
+        } }
+        s.start_at(rate)
+        let (volume, first, last) = (s.stock(), 0.0f64, 0.0f64)
+        for tick in 0..seconds * 30 {
+            s.step()
+            if tick >= 600 && tick < seconds * 30 - 600 { continue }
+            let (r, sum): (view Ring, f64) = (s.levels[0][0].ring, 0.0)
+            for y in 0..g.height { for x in 0..g.width {
+                let k = g.row(y) + x
+                let (h, land) = (r.now.surface[k].to_f64(), r.bed[k].to_f64().max(0.0))
+                if s.levels[0][0].inside[k] { sum += (h * h - land * land) * (if r.room.is_empty() { 1.0 } else { r.room[k].to_f64() }) }
+            } }
+            if tick < 600 { first += sum } else { last += sum }
+        }
+        assert s.stock() == volume
+        assert last < first * 1.05
+    }
+}
+
+test "a drained pool rocks at the pace of the water left in it" {
+    for (rest, left, bank, long) in [
+        (2.0f32, 0.5f32, 0u64, 64.0f64), (2.0, 1.0, 0, 64.0), (16.0, 8.0, 0, 64.0),
+        (16.0, 8.0, 16, 96.0), (30.0, 6.0, 0, 32.0)
+    ] {
+        let pool = Rings.new(128, 128, 1, rest, 0.0, [0.0; 2], 0.5)
+        if bank > 0 { let _ = pool.enclose(.Rect([48.0, 48.0]), true) }
+        let g = pool.levels[0][0].ring.grid
+        let wave = [aion.core.libm.cos((x.to_f64() + 0.5 - bank.to_f64()) * TAU * 0.5 / long).to_f32() for x in 0..g.width]
+        for y in 0..g.height {
+            for x in 0..g.width {
+                if std.num.min(x, y) < bank || std.num.max(x, y) + bank >= 128 { continue }
+                pool.levels[0][0].ring.now.surface[g.row(y) + x] = left - rest + 0.01 * wave[x]
+            }
+            g.wrap(mut pool.levels[0][0].ring.now.surface, g.row(y))
+        }
+        pool.start_at(pool.frequency())
+        let k = TAU / long
+        let ticks = (1.25 * TAU / (9.81 * k * aion.core.libm.tanh(k * left.to_f64())).sqrt() * 30.0).round().to_u64()
+        for _ in 0..ticks { pool.step() }
+        let height = 0.0f32
+        for x in bank..128 - bank { height += (pool.levels[0][0].ring.now.surface[g.row(64) + x] - left + rest) * wave[x] / (64 - bank).to_f32() }
+        assert height.abs() < 0.002
+    }
+}
+
+priv fn carried_energy(r: Ring) -> f64 {
+    let sum = 0.0f64
+    for y in 0..r.grid.height { for k in r.grid.row(y)..r.grid.row(y) + r.grid.width {
+        let (level, land) = (r.now.surface[k].to_f64(), r.bed[k].to_f64().max(0.0))
+        sum += level * level - land * land + (r.now.u[k] * r.now.qx.view()[k] + r.now.v[k] * r.now.qy.view()[k]).to_f64() / G.to_f64()
+    } }
+    sum
+}
+
+priv fn steepen(upright: bool, shelf: f32, lip: f32, deep: f32, tall: f64, seconds: u64, energy: (Ring) -> f64) -> f64 fails { aion.core.Error } {
+    let shape = aion.core.WaterShape.Rect(if upright { [16.0, 64.0] } else { [64.0, 16.0] })
+    let pool = aion.core.Water.new(shape.clone(), depth: deep)?.layout()
+    let g = pool.levels[0][0].ring.grid
+    let cell = pool.levels[0][0].ring.cell.to_f64()
+    for y in 0..g.height { for x in 0..g.width {
+        let i = g.row(y) + x
+        let at = if upright { y.to_f64() + 0.5 - g.height.to_f64() * 0.5 } else { x.to_f64() + 0.5 - g.width.to_f64() * 0.5 } * cell
+        if at.abs() < 10.0 { pool.levels[0][0].ring.bed[i] = -shelf } else if at.abs() < 10.0 + cell { pool.levels[0][0].ring.bed[i] = -lip }
+        let away = (at - 26.0) / 6.0
+        pool.levels[0][0].ring.now.surface[i] = (tall * aion.core.libm.exp(-away * away)).to_f32().max(pool.levels[0][0].ring.bed[i])
+    } }
+    pool.find_ledges()
+    pool.rate = pool.enclose(shape, true)
+    pool.start_at(pool.rate)
+    let first = energy(pool.levels[0][0].ring)
+    let most = 0.0f64
+    for _ in 0..30 * seconds {
+        pool.step()
+        most = most.max(energy(pool.levels[0][0].ring))
+    }
+    most / first
+}
+
+test "a swell keeps its pace over a cliff and a steep wave gains nothing from it or from a quay it tops, along either axis, and ripples along a shelf die down" {
+    for (shelf, lip, deep, tall, seconds) in [(1.0f32, 8.0f32, 8.0f32, 1.5f64, 8u64), (2.0, 11.5, 40.0, 4.0, 20), (1.0, 8.0, 8.0, 0.03, 8)] {
+        let (across, along) = (steepen(false, shelf, lip, deep, tall, seconds, { r => r.energy().0 })?, steepen(true, shelf, lip, deep, tall, seconds, { r => r.energy().0 })?)
+        assert across < 1.02
+        assert along < 1.02
+    }
+    for (shelf, deep, tall, seconds) in [(0.1f32, 10.0f32, 1.3f64, 36u64), (0.1, 16.0, 0.13, 72), (-0.5, 10.0, 2.0, 36), (-1.5, 10.0, 2.0, 36), (-0.025, 16.0, 3.5, 9), (-0.1, 16.0, 0.13, 32)] { for upright in [false, true] {
+        assert steepen(upright, shelf, deep, deep, tall, seconds, carried_energy)? < 1.02
+    } }
+    for (deep, pace, ahead) in [(16.0f32, 1.923f64, 0u64), (64.0, 1.963, 0), (14.0, 1.904, 0), (14.0, 1.913, 24)] { for upright in [false, true] {
+        let sea = Rings.new(128, 128, 1, deep, 0.0, [0.0; 2], 0.5)
+        let g = sea.levels[0][0].ring.grid
+        let wave = [aion.core.libm.cos((x.to_f64() + 0.5) * TAU / 32.0).to_f32() for x in 0..g.width]
+        for y in 0..g.height {
+            let i = g.row(y)
+            for x in 0..g.width {
+                let k = if upright { y } else { x }
+                sea.levels[0][0].ring.bed[i + x] = if deep != 16.0 { -deep * (0.6 + 0.4 * wave[k]) } else if k >= 32 && k < 96 { -4.0 } else { -16.0 }
+                sea.levels[0][0].ring.now.surface[i + x] = 0.01 * wave[(k + ahead) % g.width]
+            }
+            g.wrap(mut sea.levels[0][0].ring.bed, i)
+            g.wrap(mut sea.levels[0][0].ring.now.surface, i)
+        }
+        sea.find_ledges()
+        sea.start()
+        let period = (TAU / pace * 30.0).round().to_u64()
+        for n in [period, 2 * period] {
+            for _ in 0..n { sea.step() }
+            let height = 0.0f32
+            for k in 0..g.width { height += sea.levels[0][0].ring.now.surface[if upright { g.row(k) + 9 } else { g.row(9) + k }] * wave[(k + ahead) % g.width] / 64.0 }
+            assert height > 0.008
+        }
+    } }
+    let shape = aion.core.WaterShape.Rect([24.0, 16.0])
+    let pool = aion.core.Water.new(shape.clone(), depth: 16.0)?.layout()
+    let g = pool.levels[0][0].ring.grid
+    for y in 0..g.height { for x in 0..g.width {
+        let k = g.row(y) + x
+        if x < g.width / 2 - 12 { pool.levels[0][0].ring.bed[k] = -0.5 }
+        pool.levels[0][0].ring.now.surface[k] = 0.05 * (((x * 7919 + y * 104729) * (x + 3 * y + 17) % 1009).to_f32() / 504.0 - 1.0)
+    } }
+    pool.find_ledges()
+    pool.rate = pool.enclose(shape, true)
+    pool.start_at(pool.rate)
+    let first = carried_energy(pool.levels[0][0].ring)
+    for _ in 0..30 * 180 { pool.step() }
+    assert carried_energy(pool.levels[0][0].ring) < first * 0.5
+}
+
+test "a crest in a pool above the design level cannot gain energy from the change of level" {
+    let pool = Rings.new(128, 1, 1, 4.0, 0.0, [0.0; 2], 0.5)
+    let row = pool.levels[0][0].ring.grid.row(0)
+    let initial = 0.0f32
+    for x in 0..128 {
+        let dx = (x.to_f64() - 63.5) * 0.5
+        let crest = aion.core.libm.exp(-dx * dx).to_f32()
+        pool.levels[0][0].ring.now.surface[row + x] = 0.8 + crest
+        initial += crest * crest
+    }
+    pool.start()
+    let volume = pool.volume()
+    let bytes: buf<u8> = std.buf.new()
+    pool.checkpoint(mut bytes)
+    let resumed = Rings.new(128, 1, 1, 4.0, 0.0, [0.0; 2], 0.5)
+    resumed.start()
+    let reader = aion.core.engine.sim.reader(bytes.view_of())
+    assert (try resumed.restore(bytes.view_of(), mut reader)) is .Ok
+    for _ in 0..300 {
+        pool.step()
+        resumed.step()
+        assert pool.digest() == resumed.digest()
+    }
+    let potential = 0.0f32
+    for x in 0..128 {
+        let surface = pool.levels[0][0].ring.now.surface[row + x] - 0.8
+        potential += surface * surface
+    }
+    assert potential <= initial
+    assert pool.volume() == volume
+}
+
+test "a dam on a slope keeps the same bed and water through a precision change and restore, no cell gives more than it holds, and a lake let go over a bank plays on as it was saved, however wide or turned" {
+    for (cell, slope, drag) in [(0.5f32, 0.05f32, 0.012f32), (0.1, 0.05, 0.012), (0.1, 0.1, 0.0)] {
+        let s = Rings.new(256, 16, 1, 1.0, 0.0, [0.0; 2], cell)
+        s.levels[0][0].roughness = drag
+        let g = s.levels[0][0].ring.grid
+        for y in 0..g.height {
+            let i = g.row(y)
+            for x in 0..g.width {
+                let bottom = -1.0f32 + slope * (x.to_f32() - 127.5) * cell
+                s.levels[0][0].ring.bed[i + x] = bottom
+                s.levels[0][0].ring.now.surface[i + x] = if x >= 64 && x < 128 { bottom + 1.3 } else { bottom }
+            }
+            g.wrap(mut s.levels[0][0].ring.bed, i)
+            g.wrap(mut s.levels[0][0].ring.now.surface, i)
+        }
+        let fresh = s.clone()
+        s.start()
+        let stock = s.volume()
+        for y in 0..g.height {
+            let p: view Patch = s.levels[0][0]
+            for x in 0..g.width {
+                let k = g.row(y) + x
+                assert p.ring.now.surface[k] >= p.ring.bed[k]
+                if x < 64 || x >= 128 { assert p.volume[k].to_i64() == p.ring.count(k, p.ring.bed[k]) }
+            }
+        }
+        s.step()
+        s.step()
+        s.room(3.45e9)
+        assert s.unit > 1 && s.volume() == stock
+        let bytes: buf<u8> = std.buf.new()
+        s.checkpoint(mut bytes)
+        let reader = aion.core.engine.sim.reader(bytes.view_of())
+        assert (try fresh.restore(bytes.view_of(), mut reader)) is .Ok
+        for _ in 0..88 {
+            fresh.step()
+            s.step()
+            assert fresh.volume() == stock && s.volume() == stock
+            assert fresh.digest() == s.digest()
+            for y in 0..g.height { for k in g.row(y)..g.row(y) + g.width {
+                assert s.levels[0][0].ring.now.surface[k] >= s.levels[0][0].ring.bed[k]
+            } }
+        }
+    }
+    for (side, turn, level, lean, high, changes) in [(108.8f32, 0.3f64, -0.7f32, 0.0f64, 0.1f64, 1u64), (95.2, 0.6, 0.0, 2.5, 0.19, 0), (204.0, 0.0, -0.7, 0.8, 0.11, 0), (300.0, 0.0, -0.7, 0.4, 0.3, 6)] {
+        let (ca, sa) = (aion.core.libm.cos(lean), aion.core.libm.sin(lean))
+        let (c, d) = (aion.core.libm.cos(turn).to_f32() * side * 0.5, aion.core.libm.sin(turn).to_f32() * side * 0.5)
+        let shape: aion.core.WaterShape = if changes > 1 { .Rect([side, side]) } else { .Outline([[d - c, -d - c], [c + d, d - c], [c - d, d + c], [-c - d, c - d]]) }
+        let bed = aion.core.Bed.new(300, { x, z =>
+            let (a, b) = (ca * x.to_f64() + sa * z.to_f64(), ca * z.to_f64() - sa * x.to_f64())
+            aion.core.Fx.new((high - 0.5 * (a + 0.4 * aion.core.libm.sin(0.7 * b)).abs()).max(-1.0) + level.to_f64())
+        })?
+        let s = aion.core.Water.new(shape.clone(), at: [0.0, level, 0.0], depth: 1.0)?.layout()
+        let saved = s.clone()
+        s.place([0.0, level, 0.0], bed, shape, true)
+        let rate = s.enclose(shape, true)
+        s.find_ledges()
+        for n in 0..s.levels.len() {
+            let (left, bottom) = s.corner(n, 0, 0.0, 0.0)
+            let (own, g, cell) = (s.levels[n][0].cells, s.levels[n][0].ring.grid, s.levels[n][0].ring.cell.to_f64())
+            for y in 0..own.height { for x in 0..own.width {
+                let k = g.row(own.y + y) + own.x + x
+                if !s.levels[n][0].within(k) || (left + (x.to_f64() + 0.5) * cell) * ca + (bottom + (y.to_f64() + 0.5) * cell) * sa >= 0.0 { continue }
+                s.levels[n][0].ring.now.surface[k] = s.levels[n][0].ring.bed[k].max(level + 0.75)
+            } }
+        }
+        s.start_at(rate)
+        let stock = s.stock()
+        for _ in 0..changes { s.room(2.147e9); s.step() }
+        s.step()
+        s.step()
+        let bytes: buf<u8> = std.buf.new()
+        s.checkpoint(mut bytes)
+        let reader = aion.core.engine.sim.reader(bytes.view_of())
+        assert (try saved.restore(bytes.view_of(), mut reader, true)) is .Ok
+        saved.place([0.0, level, 0.0], bed, shape, false)
+        assert saved.enclose(shape, false) == rate
+        saved.find_ledges()
+        assert saved.rebind()
+        for _ in 0..3 {
+            s.step()
+            saved.step()
+            assert s.stock() == stock && saved.digest() == s.digest()
+        }
+    }
+}
+
+priv fn crossing_front(cell: f32, ring: Option<u64>, north: bool) -> [f32; 2] {
+    let fine = if cell < 0.5 { 2u64 } else { 1 }
+    let (long, side) = (256 * fine, if north { 128 } else { 16 * fine })
+    let s = Rings.new(if north { side } else { long }, if north { long } else { side }, if ring.is_some() { 2 } else { 1 }, 1.0, 0.0, [0.0; 2], cell)
+    if ring is .Some(from) { if north { s.refine(0, 0, 32, from, 128, 128, 1.0) } else { s.refine(0, 0, from, 0, 128, 32, 1.0) } }
+    for n in 0..s.levels.len() {
+        let c = s.levels[n][0].cells
+        let g = s.levels[n][0].ring.grid
+        let start = if n == 0 { 0.0f32 } else { (ring ?? 0).to_f32() * 0.5 }
+        let width = s.levels[n][0].ring.cell
+        for y in 0..g.height {
+            for x in 0..g.width {
+                let at = start + (if north { y.to_f32() - c.y.to_f32() } else { x.to_f32() - c.x.to_f32() }) * width
+                s.levels[n][0].ring.now.surface[g.row(y) + x] = if at >= 32.0 && at < 64.0 { 0.0 } else { -1.0 }
+            }
+            g.wrap(mut s.levels[n][0].ring.now.surface, g.row(y))
+        }
+    }
+    s.start(6.3)
+    let first = s.volume()
+    let fronts = [0.0f32; 2]
+    for part in 0u64..2 {
+        for _ in 0..60 - 30 * part { s.step() }
+        assert s.volume() == first
+        let r: view Ring = s.levels[0][0].ring
+        for n in 128 * fine..192 * fine {
+            let k = if north { r.grid.row(n) + side / 2 } else { r.grid.row(side / 2) + n }
+            if r.now.surface[k] - r.bed[k] > 0.00001 { fronts[part] = (n + 1 - 128 * fine).to_f32() * cell }
+        }
+    }
+    fronts
+}
+
+test "a wet front keeps its pace where the cells change size" {
+    let (coarse, small) = (crossing_front(0.5, .None, false), crossing_front(0.25, .None, false))
+    for north in [false, true] { for from in [76u64, 140] {
+        let front = crossing_front(0.5, .Some(from), north)
+        for part in 0u64..2 {
+            assert front[part] <= coarse[part].max(small[part]) + 0.5
+            assert front[part] >= coarse[part].min(small[part]) - 0.5
+        }
+    } }
+}
+
+test "long and short swells keep their pace over a deep sea, even over a rolling bed" {
+    let sea = Rings.new(4096, 1, 1, 320.0, 0.0, [0.0; 2], 0.5)
+    let g = sea.levels[0][0].ring.grid
+    let row = g.row(0)
+    let k = TAU / 2048.0
+    let wave = [aion.core.libm.cos((x.to_f64() + 0.5) * 0.5 * k).to_f32() for x in 0..4096]
+    for x in 0..4096 { sea.levels[0][0].ring.now.surface[row + x] = 0.01 * wave[x] }
+    g.wrap(mut sea.levels[0][0].ring.now.surface, row)
+    sea.start()
+    let ticks = (0.25 * TAU / (9.81 * k * aion.core.libm.tanh(k * 320.0)).sqrt() * 30.0).round().to_u64()
+    for _ in 0..ticks { sea.step() }
+    let height = 0.0f32
+    for x in 0..4096 { height += sea.levels[0][0].ring.now.surface[row + x] * wave[x] / 2048.0 }
+    assert height.abs() < 0.0005
+    let humps = Rings.new(256, 1, 1, 64.0, 0.0, [0.0; 2], 0.5)
+    let slope = humps.levels[0][0].ring.grid
+    let across = [aion.core.libm.cos((x.to_f64() + 0.5) * TAU / 256.0).to_f32() for x in 0..256]
+    for x in 0..256 {
+        humps.levels[0][0].ring.bed[slope.row(0) + x] = -19.2 - 44.8 * across[x] * across[x]
+        humps.levels[0][0].ring.now.surface[slope.row(0) + x] = 0.01 * across[x]
+    }
+    slope.wrap(mut humps.levels[0][0].ring.bed, slope.row(0))
+    slope.wrap(mut humps.levels[0][0].ring.now.surface, slope.row(0))
+    humps.start()
+    for _ in 0..238 { humps.step() }
+    let swing = 0.0f32
+    for x in 0..256 { swing += humps.levels[0][0].ring.now.surface[slope.row(0) + x] * across[x] / 128.0 }
+    assert (swing - 0.00234).abs() < 0.001
+    let short = TAU / 8.0
+    let omega = (9.81 * short).sqrt()
+    let quarter = (0.25 * TAU / omega * 30.0).round().to_u64()
+    let level = aion.core.libm.cos(omega * quarter.to_f64() / 30.0).to_f32()
+    for width in [32u64, 128, 256] {
+        let water = Rings.new(width, 1, 1, 40.0, 0.0, [0.0; 2], 0.5)
+        let line = water.levels[0][0].ring.grid
+        let i = line.row(0)
+        for x in 0..width {
+            let at = (x.to_f64() + 0.5) * 0.5
+            water.levels[0][0].ring.bed[i + x] = -26.0 + 14.0 * aion.core.libm.cos(at * short * 0.5).to_f32()
+            water.levels[0][0].ring.now.surface[i + x] = 0.01 * aion.core.libm.cos(at * short).to_f32()
+        }
+        line.wrap(mut water.levels[0][0].ring.bed, i)
+        line.wrap(mut water.levels[0][0].ring.now.surface, i)
+        water.start()
+        for _ in 0..quarter { water.step() }
+        for x in 0..width {
+            let wave = aion.core.libm.cos((x.to_f64() + 0.5) * 0.5 * short).to_f32()
+            assert (water.levels[0][0].ring.now.surface[i + x] - 0.01 * level * wave).abs() < 0.0005
+        }
+    }
+}
+
+priv fn shelf_flow(north: bool, cells: [u64; 2], bed: [f32; 2], level: [f32; 2], shift: u64 = 0) -> Rings {
+    let s = Rings.new(if north { cells[1] } else { cells[0] }, if north { cells[0] } else { cells[1] }, 1, -bed[0], 0.0, [0.0; 2], 0.5)
+    let g = s.levels[0][0].ring.grid
+    for y in 0..g.height {
+        let i = g.row(y)
+        for x in 0..g.width {
+            let at = ((if north { y } else { x }) + shift) % cells[0]
+            let side = if at >= cells[0] / 4 && at < 3 * cells[0] / 4 { 1u64 } else { 0 }
+            s.levels[0][0].ring.bed[i + x] = bed[side]
+            s.levels[0][0].ring.now.surface[i + x] = level[side]
+        }
+        g.wrap(mut s.levels[0][0].ring.bed, i)
+        g.wrap(mut s.levels[0][0].ring.now.surface, i)
+    }
+    s.find_ledges()
+    s
+}
+
+test "a moving fine grid keeps the water above an uneven bed when a bank changes resolution" {
+    let shape = aion.core.WaterShape.Rect([180.0, 180.0])
+    let bed = aion.core.Bed.new(180, { x, z => aion.core.Fx.new((0.25 - (x.to_f64() - 0.5 * z.to_f64() - 0.1).abs()).max(-1.0)) })?
+    let s = aion.core.Water.new(shape.clone(), depth: 1.0)?.layout()
+    s.place([0.0; 3], bed, shape, true)
+    let rate = s.enclose(shape, true)
+    s.find_ledges()
+    s.start_at(rate)
+    let before = s.stock()
+    for (x, y) in [(64u64, 72u64), (72, 72), (72, 64), (64, 64)] {
+        s.follow(1, 0, x, y)
+        assert s.stock() == before
+        for level in s.levels { for p in level {
+            for y in p.cells.y..p.cells.y + p.cells.height { for x in p.cells.x..p.cells.x + p.cells.width {
+                if p.holes.any({ h => h.holds(x, y) }) { continue }
+                let k = p.ring.grid.row(y) + x
+                assert p.ring.now.surface[k] == p.ring.bed[k].max(0.0)
+            } }
+        } }
+        for _ in 0..7 { s.step(); assert s.stock() == before }
+    }
+}
+
+priv fn Rings.stock(s: Rings) -> i64 {
+    let sum = s.volume()
+    for drop in s.flying { sum += drop.units }
+    sum
+}
+
+test "water crosses a step in either direction at the rate set by the upstream head" {
+    let dry = shelf_flow(false, [64, 16], [-3.0, -5.5], [0.0, -5.5])
+    let damp = shelf_flow(false, [64, 16], [-3.0, -5.5], [0.0, -5.5 + 0.000006], 16)
+    let g = dry.levels[0][0].ring.grid
+    for y in 0..g.height { for x in 11u64..15 {
+        dry.levels[0][0].ring.now.u[g.row(y) + x] = (G * 3.0).sqrt()
+        damp.levels[0][0].ring.now.u[g.row(y) + x + 48] = (G * 3.0).sqrt()
+    } }
+    dry.start()
+    damp.start()
+    for _ in 0..30 {
+        dry.step()
+        damp.step()
+        for x in 8u64..28 {
+            assert (dry.levels[0][0].ring.now.surface[g.row(0) + x] - damp.levels[0][0].ring.now.surface[g.row(0) + (x + 48) % 64]).abs() < 0.0001
+        }
+    }
+    for north in [false, true] { for head in [0.01f32, 0.1, 0.5] {
+        let s = shelf_flow(north, [128, 32], [-1.0, 4.0], [0.0, 4.0 + head])
+        let g = s.levels[0][0].ring.grid
+        s.start()
+        let first = s.volume()
+        for _ in 0..30 {
+            s.step()
+            assert s.stock() == first
+            for y in 0..g.height { for k in g.row(y)..g.row(y) + g.width {
+                assert s.levels[0][0].ring.now.surface[k] >= s.levels[0][0].ring.bed[k]
+            } }
+            for drop in s.flying {
+                let jet = drop.flight.jet
+                let speed = jet.velocity[0].abs().max(jet.velocity[2].abs())
+                assert jet.lip[1] - 4.0 + speed * speed / (2.0 * G) <= head
+            }
+        }
+        let lost = 0.0f32
+        for y in 0..g.height { for x in 0..g.width {
+            let at = if north { y } else { x }
+            if at >= 32 && at < 96 { lost += 4.0 + head - s.levels[0][0].ring.now.surface[g.row(y) + x] }
+        } }
+        let free = 8.0 / 27.0 * (G * head).sqrt() * head * 2.0 * 16.0
+        assert (lost * 0.25 / free - 1.0).abs() < 0.25
+    } }
+    for north in [false, true] {
+        let step = shelf_flow(north, [256, 16], [-2.0, -1.0], [0.0, -0.05])
+        step.start()
+        let reference = 0.05 * G.sqrt() / (1.0 + 0.5f32.sqrt())
+        let incoming = 0.0f32
+        for i in 0..120 {
+            step.step()
+            let r: view Ring = step.levels[0][0].ring
+            let k = if north { r.grid.row(63) } else { r.grid.row(0) + 63 }
+            let into = if north { r.now.qy.view()[k] } else { r.now.qx.view()[k] }
+            if i >= 30 { incoming += into }
+        }
+        assert (incoming / (90.0 * reference) - 1.0).abs() < 0.1
+        let head = 0.5f32
+        let kumin = 0.324f32
+        let flow = kumin * head * (2.0 * G * head).sqrt()
+        let approach = flow / (4.0 + head)
+        let wave = (G * (4.0 + head)).sqrt() + approach * 0.5
+        let s = shelf_flow(north, [256, 32], [-4.0, 0.0], [wave * wave / G - 4.0, 0.0])
+        let g = s.levels[0][0].ring.grid
+        s.levels[0][0].roughness = 0.0
+        s.start(wave)
+        let first = s.volume()
+        for _ in 0..72 { s.step() }
+        assert s.volume() == first
+        let wet = 0.0f64
+        for y in 0..g.height { for x in 0..g.width {
+            let at = if north { y } else { x }
+            if at >= 64 && at < 192 { wet += s.levels[0][0].ring.now.surface[g.row(y) + x].to_f64() }
+        } }
+        let width = (if north { g.width } else { g.height }).to_f64() * 0.5
+        assert (wet * 0.25 / (2.0 * width * 2.4 * flow.to_f64()) - 1.0).abs() < 0.10
+    }
+    for north in [false, true] { for pool in [-10.0f32, -6.0] {
+        let s = shelf_flow(north, [256, 32], [-12.0, -8.0], [pool, 0.0])
+        let g = s.levels[0][0].ring.grid
+        s.start()
+        for _ in 0..90 { s.step() }
+        let flow = 0.0f32
+        for n in 0u64..32 {
+            flow += if north { s.levels[0][0].ring.now.qy.view()[g.row(191) + n] - s.levels[0][0].ring.now.qy.view()[g.row(63) + n] }
+                else { s.levels[0][0].ring.now.qx.view()[g.row(n) + 191] - s.levels[0][0].ring.now.qx.view()[g.row(n) + 63] }
+        }
+        assert (flow / 64.0 / (8.0 / 27.0 * (G * 8.0).sqrt() * 8.0) - 1.0).abs() < 0.05
+    } }
+    for edge in [32u64, 160] { for foot in [-4.0f32, -1.0] {
+        let s = Rings.new(128, 256, 2, 4.0, 0.0, [0.0; 2], 0.5)
+        s.refine(0, 0, 32, edge, 128, 128, 4.0)
+        for l in 0u64..2 {
+            let c = s.levels[l][0].cells
+            let g = s.levels[l][0].ring.grid
+            for y in 0..g.height {
+                let at = if l == 0 { y.to_f32() } else { edge.to_f32() + (y.to_f32() - c.y.to_f32()) * 0.5 }
+                let high = at >= 96.0 && at < 160.0
+                for k in g.row(y) - 4..g.row(y) + g.width + 4 {
+                    s.levels[l][0].ring.bed[k] = if high { 0.0 } else { -4.0 }
+                    s.levels[l][0].ring.now.surface[k] = if high { 0.5 } else { foot }
+                }
+            }
+        }
+        s.find_ledges()
+        s.start()
+        let first = s.volume()
+        for _ in 0..60 {
+            s.step()
+            assert s.stock() == first
+            for level in s.levels { for y in level[0].cells.y..level[0].cells.y + level[0].cells.height {
+                let r: view Ring = level[0].ring
+                for k in r.grid.row(y) + level[0].cells.x..r.grid.row(y) + level[0].cells.x + level[0].cells.width {
+                    assert r.now.surface[k] >= r.bed[k]
+                    assert r.now.u[k] * r.now.u[k] + r.now.v[k] * r.now.v[k] < 2.0 * G * 4.5
+                }
+            } }
+        }
+        let lost = 0.0f32
+        for n in 0u64..32 {
+            let y = if edge == 32 { 96 + n } else { 128 + n }
+            lost += 0.5 - s.levels[0][0].ring.now.surface[s.levels[0][0].ring.grid.row(y) + 64]
+        }
+        assert (lost * 0.5 / (8.0 / 27.0 * (G * 0.5).sqrt() * 0.5 * 2.0) - 1.0).abs() < 0.15
+    } }
+}
+
+test "a swell cannot stir a pool above the dry beach" {
+    let s = Rings.new(128, 16, 1, 4.0)
+    s.pour({ x, _ =>
+        if x < 48 || x >= 80 { -4.0f32 } else if x >= 56 && x < 72 { 1.0 } else { 2.0 }
+    }, { x, _ =>
+        if x >= 56 && x < 72 { 1.125f32 } else if x == 44 { 0.2 } else { 0.0 }
+    })
+    s.start()
+    let stock = s.volume()
+    for _ in 0..30 {
+        s.step()
+        let r: view Ring = s.levels[0][0].ring
+        for x in 56u64..72 {
+            let k = r.grid.row(0) + x
+            assert r.now.u[k] == 0.0 && r.now.v[k] == 0.0
+            assert r.now.surface[k] == 1.125
+        }
+        assert s.volume() == stock
+    }
+}
+
+priv fn fast_current(shift: u64) -> Rings {
+    let s = Rings.new(128, 128, 1, 1.0)
+    let g = s.levels[0][0].ring.grid
+    let speed = 1.5 * s.levels[0][0].ring.cell * s.levels[0][0].rate
+    for y in 57..71 {
+        for x in 57..70 {
+            let i = g.row(y) + (x + shift) % g.width
+            s.levels[0][0].ring.now.u[i] = speed
+            if x >= 61 && x < 67 && y >= 61 && y < 67 { s.levels[0][0].ring.now.surface[i] = 1.6 }
+        }
+    }
+    s.start_at(s.rate)
+    move s
+}
+
+test "a fast current crosses the end of a repeating grid without changing its wake" {
+    let centre = fast_current(0)
+    let edge = fast_current(60)
+    let volume = centre.volume()
+    for _ in 0..16 {
+        centre.step()
+        edge.step()
+        assert centre.volume() == volume && edge.volume() == volume
+        for y in 0..128 {
+            for x in 0..128 { assert centre.height(x, y) == edge.height((x + 60) % 128, y) }
+        }
+    }
+}
+
+test "a gap in a bank passes the same water however deep the pool behind it is" {
+    for (turn, low, slant, wide) in [(0.0f64, -2.1f64, 0.0f64, 0.2f64), (0.5, -2.3, 0.1, 0.25)] {
+        let (c, s, shallow) = (aion.core.libm.cos(turn), aion.core.libm.sin(turn), 0.0f64)
+        let around: Vec<[f64; 2]> = [[-6.0, -4.0], [-0.05, -4.0], [-0.05, low - slant], [0.05, low + slant], [0.05, -4.0], [6.0, -4.0], [6.0, 4.0], [0.05, 4.0], [0.05, low + wide + slant], [-0.05, low + wide - slant], [-0.05, 4.0], [-6.0, 4.0]]
+        let shape = aion.core.WaterShape.Outline([[(p[0] * c - p[1] * s).to_f32(), (p[0] * s + p[1] * c).to_f32()] for p in around])
+        for depth in [0.5f64, 3.0, 8.0] {
+            let beds = [aion.core.Bed.new(64, { x, z => aion.core.Fx.new(if x.to_f64() * c + z.to_f64() * s < -2.5 { -depth } else { -0.5 }) })?]
+            let water = beds[0].water(shape.clone())?
+            water.prepare(beds, true)?
+            let pool = water.live[0].clone()
+            let (left, bottom) = pool.corner(0, 0, 0.0, 0.0)
+            let (cells, cell, rate, gained) = (pool.levels[0][0].cells, pool.levels[0][0].ring.cell.to_f64(), pool.rate, 0.0f64)
+            for y in 0..cells.height { for x in 0..cells.width {
+                let k = pool.levels[0][0].ring.grid.row(cells.y + y) + cells.x + x
+                if pool.levels[0][0].within(k) && (left + (x.to_f64() + 0.5) * cell) * c + (bottom + (y.to_f64() + 0.5) * cell) * s < 0.0 { pool.levels[0][0].ring.now.surface[k] = 0.3 }
+            } }
+            pool.start_at(rate)
+            let held = pool.volume()
+            for _ in 0..60 { pool.step() }
+            assert pool.volume() == held
+            for y in 0..cells.height { for x in 0..cells.width {
+                let k = pool.levels[0][0].ring.grid.row(cells.y + y) + cells.x + x
+                if pool.levels[0][0].within(k) && (left + (x.to_f64() + 0.5) * cell) * c + (bottom + (y.to_f64() + 0.5) * cell) * s > 0.0 { gained += pool.levels[0][0].ring.now.surface[k].to_f64() * cell * cell }
+            } }
+            if depth == 0.5 { shallow = gained }
+            assert shallow > 0.2 && (gained / shallow - 1.0).abs() < 0.25
+        }
+    }
+}
+
+test "water thrown from a ledge stays on its own side of a bank" {
+    for north in [true, false] {
+        let (w, h) = if north { (128u64, 32u64) } else { (32u64, 128u64) }
+        let tank = Rings.new(w, h, 1, 1.5, 0.0, [0.0; 2], 0.125)
+        tank.pour({ x, y =>
+            let (i, j) = if north { (x, y) } else { (y, x) }
+            if i >= 24 && i < 30 && j >= 8 && j < 24 { -1.0 } else { -1.5 }
+        }, { x, y => if (if north { x } else { y }) >= 64 { 0.0 } else { -1.5 } })
+        tank.find_ledges()
+        tank.start()
+        let held = tank.stock()
+        for _ in 0..tank.rate * 2 { tank.step() }
+        assert tank.stock() == held
+        assert tank.height(if north { 26 } else { 14 }, if north { 14 } else { 26 }) > -1.0
+    }
+    for (north, thick) in [(false, 0.1f32), (false, 1.5), (true, 0.1)] {
+        let far = 1.0 + thick
+        let end = -3.99f32
+        let around: Vec<[f32; 2]> = [[-8.0, -4.0], [8.0, -4.0], [8.0, 4.0], [far, 4.0], [far, end], [1.0, end], [1.0, 4.0], [-8.0, 4.0]]
+        let shape = aion.core.WaterShape.Outline(if north { [[p[1], p[0]] for p in around] } else { around })
+        let bed = aion.core.Bed.new(64, { x, z => aion.core.Fx.new(if (if north { z } else { x }) < aion.core.Fx.ZERO { 4.0 } else { -1.0 }) })?
+        let pools = aion.core.Water.new(shape.clone(), depth: 1.0)?.lay([])
+        let thrown = false
+        for s in mut pools {
+            s.place([0.0; 3], bed, shape, true)
+            s.rate = s.enclose(shape, true)
+            s.find_ledges()
+            for level in mut s.levels { for p in mut level { for i in 0..p.inside.len() {
+                if p.inside[i] && p.ring.bed[i] > 0.0 { p.ring.now.surface[i] = 4.5 }
+            } } }
+            s.start_at(s.rate)
+            for _ in 0..60 {
+                s.step()
+                thrown = thrown || !s.flying.is_empty()
+            }
+        }
+        assert thrown
+        for s in pools { for n in 0..s.levels.len() { for m in 0..s.levels[n].len() {
+            let p: view Patch = s.levels[n][m]
+            let (left, bottom) = s.corner(n, m, 0.0, 0.0)
+            for y in p.cells.y..p.cells.y + p.cells.height { for x in p.cells.x..p.cells.x + p.cells.width {
+                let i = p.ring.grid.row(y) + x
+                assert p.inside[i] || p.ring.now.surface[i] == p.ring.bed[i]
+                let at = if north { bottom + (y - p.cells.y).to_f64() * p.ring.cell.to_f64() } else { left + (x - p.cells.x).to_f64() * p.ring.cell.to_f64() }
+                if p.inside[i] && at > far.to_f64() { assert (p.ring.now.surface[i] - p.ring.still).abs() < 0.00001 }
+            } }
+        } } }
+    }
+    for north in [false, true] { for foot in [-1.0f32, 0.5] {
+        let shape = aion.core.WaterShape.Rect(if north { [2.0, 6.0] } else { [6.0, 2.0] })
+        let bed = aion.core.Bed.new(64, { x, z => aion.core.Fx.new(if (if north { z } else { x }) > aion.core.Fx.new(-2.0) { 4.0 } else { foot.to_f64() }) })?
+        let s = aion.core.Water.new(shape.clone(), depth: 1.0)?.layout()
+        s.place([0.0; 3], bed, shape, true)
+        let rate = s.enclose(shape, true)
+        s.find_ledges()
+        for level in mut s.levels { for p in mut level { for i in 0..p.inside.len() {
+            if p.inside[i] && p.ring.bed[i] > 1.0 { p.ring.now.surface[i] = 4.5 }
+        } } }
+        s.start_at(rate)
+        let first = s.volume()
+        for _ in 0..30 {
+            s.step()
+            assert s.stock() == first
+        }
+        s.room(3.45e9)
+        assert s.unit > 1 && !s.flying.is_empty() && s.stock() == first
+        let bytes: buf<u8> = std.buf.new()
+        s.checkpoint(mut bytes)
+        let reader = aion.core.engine.sim.reader(bytes.view_of())
+        let restored = aion.core.Water.new(shape.clone(), depth: 1.0)?.layout()
+        assert (try restored.restore(bytes.view_of(), mut reader, true)) is .Ok
+        restored.place([0.0; 3], bed, shape, false)
+        assert restored.enclose(shape, false) == rate
+        restored.find_ledges()
+        assert restored.rebind()
+        for _ in 0..30 {
+            s.step()
+            restored.step()
+            assert s.stock() == first && restored.digest() == s.digest()
+        }
+    } }
+    for (turn, deep) in [(-0.5f64, 4.0f64), (0.5, 4.0), (-0.25, 2.0), (0.375, 2.0)] {
+        let shape = aion.core.WaterShape.Rect([16.0, 16.0])
+        let bed = aion.core.Bed.new(64, { x, z =>
+            let (a, b) = (x.to_f64() + turn * z.to_f64(), z.to_f64() - turn * x.to_f64())
+            aion.core.Fx.new(if a.abs() < 4.0 && b.abs() < 4.0 { 0.0 } else { -deep })
+        })?
+        let s = aion.core.Water.new(shape.clone(), depth: deep.to_f32())?.layout()
+        s.place([0.0; 3], bed, shape, true)
+        let rate = s.enclose(shape, true)
+        s.find_ledges()
+        for level in mut s.levels { for p in mut level { for i in 0..p.inside.len() {
+            if p.inside[i] { p.ring.now.surface[i] = if p.ring.bed[i] < -1.0 { -0.5 } else { 0.5 } }
+        } } }
+        s.start_at(rate)
+        let (first, thrown) = (s.stock(), false)
+        for _ in 0..40 {
+            s.step()
+            thrown = thrown || !s.flying.is_empty()
+            assert s.stock() == first
+            for level in s.levels { for p in level { for i in 0..p.inside.len() {
+                if p.inside[i] {
+                    assert p.ring.now.surface[i] >= p.ring.bed[i]
+                    assert p.ring.now.u[i] * p.ring.now.u[i] + p.ring.now.v[i] * p.ring.now.v[i] < 2.0 * G * (deep.to_f32() + 0.5)
+                }
+            } } }
+        }
+        assert thrown
+    }
+}
+
+test "a hair more water on a shelf changes the pool under its fall by a hair" {
+    for north in [false, true] { for (low, ticks) in [(-4.0f32, 32u64), (-2.0, 24)] {
+        let last: Vec<f32> = []
+        for n in 0u64..60 {
+            let s = shelf_flow(north, [128, 16], [-8.0, 0.0], [low, 1.5 + 0.002 * n.to_f32()])
+            s.start()
+            let (held, now): (i64, Vec<f32>) = (s.stock(), [])
+            for _ in 0..ticks { s.step() }
+            assert s.stock() == held && !s.flying.is_empty()
+            let r: view Ring = s.levels[0][0].ring
+            for y in 0..r.grid.height { for x in 0..r.grid.width { now.push(s.height(x, y)) } }
+            for k in 0..last.len() { assert (now[k] - last[k]).abs() < 0.01 }
+            last = move now
+        }
+    } }
+}
+
+test "water falling off all sides of a block keeps the pool around it the same on opposite sides" {
+    for (wide, deep) in [(6u64, 10u64), (10, 6), (4, 8), (8, 4)] {
+        let pool = Rings.new(64, 64, 1, 1.5, 0.0, [0.0; 2], 0.25)
+        pool.pour({ _, _ => -1.5 }, { x, y =>
+            0.025 * (2 * (if wide < deep { x } else { y }).to_i64() - 63).abs().to_f32() - 0.7
+        })
+        let g = pool.levels[0][0].ring.grid
+        for y in 32 - deep..32 + deep { for x in 32 - wide..32 + wide {
+            let k = g.row(y) + x
+            pool.levels[0][0].ring.bed[k] = -0.5
+            pool.levels[0][0].ring.now.surface[k] = -0.2
+        } }
+        pool.find_ledges()
+        pool.start()
+        let (stock, thrown) = (pool.stock(), false)
+        for _ in 0..120 {
+            pool.step()
+            thrown = thrown || !pool.flying.is_empty()
+            assert pool.stock() == stock
+            for y in 0u64..64 { for x in 0u64..64 {
+                let level = pool.height(x, y)
+                assert (level - pool.height(63 - x, y)).abs() < 0.00001
+                assert (level - pool.height(x, 63 - y)).abs() < 0.00001
+            } }
+        }
+        assert thrown
+    }
+}
+
+test "a flood that breaks over a box and turns back at the wall stays the same on both sides of the tank" {
+    for (size, back, length) in [(4.0f32, false, 16u32), (4.0, true, 16), (16.0, false, 64), (16.0, true, 64)] {
+        let shape = aion.core.WaterShape.Rect([3.22 * size, size])
+        let bed = aion.core.Bed.new(length, { _, _ => aion.core.Fx.ZERO })?
+        let tank = aion.core.Water.new(shape.clone(), at: [0.0, 0.21 * size, 0.0], depth: 0.21 * size)?.layout()
+        tank.place([0.0, 0.21 * size, 0.0], bed, shape, true)
+        let g = tank.levels[0][0].ring.grid
+        let cell = tank.levels[0][0].ring.cell
+        for y in 0..g.height { for x in 0..g.width {
+            let k = g.row(y) + x
+            if !tank.levels[0][0].within(k) { continue }
+            let along = (x.to_f32() + 0.5 - g.width.to_f32() * 0.5) * cell * (if back { -1.0 } else { 1.0 })
+            let aside = (y.to_f32() + 0.5 - g.height.to_f32() * 0.5) * cell
+            let floor = if (along + 0.866 * size).abs() < 0.0805 * size && aside.abs() < 0.2015 * size { 0.161 * size } else { 0.0 }
+            tank.levels[0][0].ring.bed[k] = floor
+            tank.levels[0][0].ring.now.surface[k] = floor.max(0.55 * size * ((along - 0.382 * size) / cell + 0.5).clamp(0.0, 1.0))
+        } }
+        let rate = tank.enclose(shape, true)
+        tank.find_ledges()
+        tank.start_at(rate)
+        let held = tank.stock()
+        for _ in 0..(1.75 * size.sqrt() * rate.to_f32()).to_u64() {
+            tank.step()
+            assert tank.stock() == held
+            for y in 0..g.height / 2 { for x in 0..g.width {
+                assert tank.height(x, y) == tank.height(x, g.height - 1 - y)
+            } }
+        }
+    }
+}
+
+priv fn plateau(north: bool, shift: u64) -> Rings {
+    let pool = Rings.new(if north { 16 } else { 64 }, if north { 64 } else { 16 }, 1, 3.0, 0.0, [0.0; 2], 0.5)
+    pool.pour({ x, y => if ((if north { y } else { x }) + 64 - shift) % 64 < 32 { -3.0 } else { -5.5 } },
+        { x, y => if ((if north { y } else { x }) + 64 - shift) % 64 < 32 { 0.0 } else { -5.5 } })
+    pool.find_ledges()
+    pool.start()
+    pool
+}
+
+test "water that runs away from a dry floor spills back less the faster it runs, along either axis" {
+    for north in [false, true] {
+        let last = std.f32.MAX
+        for swift in [0.5f32, 0.9, 1.0, 1.05, 1.25, 1.5, 2.0] {
+            let pool = if north { Rings.new(4, 128, 1, 2.0, 0.0, [0.0; 2], 0.5) } else { Rings.new(128, 4, 1, 2.0, 0.0, [0.0; 2], 0.5) }
+            let g = pool.levels[0][0].ring.grid
+            for y in 0..g.height { for x in 0..g.width {
+                let n = if north { y } else { x }
+                let pace = if n >= 32 && n < 95 { -swift * G.sqrt() } else { 0.0 }
+                pool.levels[0][0].ring.bed[g.row(y) + x] = 0.5
+                pool.levels[0][0].ring.now.surface[g.row(y) + x] = if n >= 32 && n < 96 { 1.5 } else { 0.5 }
+                if north { pool.levels[0][0].ring.now.v[g.row(y) + x] = pace } else { pool.levels[0][0].ring.now.u[g.row(y) + x] = pace }
+            } }
+            for y in 0..g.height {
+                g.wrap(mut pool.levels[0][0].ring.bed, g.row(y))
+                g.wrap(mut pool.levels[0][0].ring.now.surface, g.row(y))
+                g.wrap(mut pool.levels[0][0].ring.now.u, g.row(y))
+                g.wrap(mut pool.levels[0][0].ring.now.v, g.row(y))
+            }
+            pool.start()
+            for _ in 0..15 { pool.step() }
+            let spilled = 0.0f32
+            for n in 96u64..126 { spilled += ((if north { pool.height(0, n) } else { pool.height(n, 0) }) - 0.5) * 0.5 }
+            let left = 2.0 - swift
+            assert (spilled - left * left * left * G.sqrt() * 0.5 / 27.0).abs() < 0.02
+            assert spilled < last
+            last = spilled
+        }
+    }
+}
+
+priv fn shelf_height(x: u64, y: u64) -> f32 { if (x + y) % 32 < 16 { -5.5 } else { -3.0 } }
+
+priv fn diagonal_pool(turned: bool, lift: f32) -> Rings {
+    let pool = Rings.new(32, 32, 1, 3.0, 0.0, [0.0; 2], 0.5)
+    pool.pour({ x, y => shelf_height(x, y) + (if x % 2 == 1 && y % 2 == 0 { lift } else { 0.0 }) },
+        { x, y => if (if turned { y } else { x }) >= 16 { 0.0 } else { shelf_height(x, y) + 1.5 } })
+    pool.find_ledges()
+    pool.start()
+    pool
+}
+
+test "a pool let go over two drops falls alike wherever the grid lies, along either axis" {
+    let diagonal = diagonal_pool(false, 0.0)
+    let across = diagonal_pool(true, 0.0)
+    let lifted = diagonal_pool(false, 0.00001)
+    for _ in 0..75 {
+        diagonal.step()
+        across.step()
+        lifted.step()
+        for y in 0u64..32 { for x in 0u64..32 {
+            assert (diagonal.height(x, y) - across.height(y, x)).abs() < 0.0001
+            assert (diagonal.height(x, y) - lifted.height(x, y)).abs() < 0.001
+        } }
+    }
+    for north in [false, true] {
+        let plain = plateau(north, 0)
+        let moved = [(1u64, plateau(north, 1)), (3, plateau(north, 3)), (5, plateau(north, 5))]
+        for _ in 0..75 {
+            plain.step()
+            for (shift, pool) in mut moved {
+                pool.step()
+                for k in 0u64..64 {
+                    let to = (k + shift) % 64
+                    let (own, other) = if north { (plain.height(0, k), pool.height(0, to)) } else { (plain.height(k, 0), pool.height(to, 0)) }
+                    assert (own - other).abs() < 0.05
+                }
+            }
+        }
+    }
+}
+
+test "a surge that turns back over a ledge stays slower than a dam break into a dry bed" {
+    let pool = Rings.new(32, 32, 1, 1.35, 0.0, [0.0; 2], 0.25)
+    pool.pour({ x, y =>
+        let d = (x.to_i64() + y.to_i64() - 31).abs()
+        if d < 2 { 0.5 } else if d == 2 { 0.25 } else { -1.0 }
+    }, { x, y => if x + y < 31 { 0.75 } else { 0.0 } })
+    pool.find_ledges()
+    pool.start()
+    let limit = 2.0 * (G * 1.75).sqrt()
+    for _ in 0..120 {
+        pool.step()
+        let r: view Ring = pool.levels[0][0].ring
+        for y in 0..r.grid.height { for k in r.grid.row(y)..r.grid.row(y) + r.grid.width {
+            assert r.now.u[k].abs().max(r.now.v[k].abs()) < limit
+        } }
+    }
+}
+
+test "water released over a slanting ledge gains no energy as it runs into the lower pool" {
+    let shape = aion.core.WaterShape.Rect([16.0, 16.0])
+    let bed = aion.core.Bed.new(64, { x, z =>
+        let (c, s) = (0.9238795325f64, 0.3826834324f64)
+        let (a, b) = (c * x.to_f64() + s * z.to_f64(), c * z.to_f64() - s * x.to_f64())
+        aion.core.Fx.new(if a.abs().max(b.abs()) < 3.58 { 0.0 } else { -2.0 })
+    })?
+    let pool = aion.core.Water.new(shape.clone(), depth: 2.0)?.layout()
+    pool.place([0.0; 3], bed, shape, true)
+    let rate = pool.enclose(shape, true)
+    pool.find_ledges()
+    for p in mut pool.levels[0] { for k in 0..p.inside.len() {
+        if p.inside[k] { p.ring.now.surface[k] = if p.ring.bed[k] >= -1.0 { 0.5 } else { -0.5 } }
+    } }
+    pool.start_at(rate)
+    let (stock, energy) = (pool.stock(), carried_energy(pool.levels[0][0].ring))
+    for _ in 0..rate {
+        pool.finish(4, sequential)
+        assert pool.stock() == stock
+        assert carried_energy(pool.levels[0][0].ring) < 1.02 * energy
+    }
+}
+
+test "a surge crossing low ridges cannot gain energy from a thin sheet downstream" {
+    let shape = aion.core.WaterShape.Rect([16.0, 16.0])
+    let hills = aion.core.Bed.new(16, { x, z =>
+        aion.core.Fx.new(0.5 * aion.core.libm.cos(x.to_f64()) + 0.25 * aion.core.libm.cos(2.4 * z.to_f64()) - 0.37)
+    })?
+    let pool = aion.core.Water.new(shape.clone(), depth: 1.0)?.layout()
+    pool.place([0.0; 3], hills, shape, true)
+    let rate = pool.enclose(shape, true)
+    pool.find_ledges()
+    let g = pool.levels[0][0].ring.grid
+    for y in 0..g.height { for x in 0..g.width / 2 {
+        pool.levels[0][0].ring.now.surface[g.row(y) + x] = 0.75
+    } }
+    pool.start_at(rate)
+    let (stock, energy) = (pool.stock(), carried_energy(pool.levels[0][0].ring))
+    for _ in 0..120 {
+        pool.step()
+        assert pool.stock() == stock
+        assert carried_energy(pool.levels[0][0].ring) < 1.02 * energy
+    }
+}
+
+test "still water stays still on both sides of a ridge that stands above it, thin or wide, gentle or sheer, at any turn, beside a splash on the other side and through a save" {
+    for (top, slope, a, b) in [(0.35f64, 4.0f64, 1.0f64, 0.0f64), (0.35, 4.0, 0.0, 1.0), (0.35, 0.5, 1.0, 0.0), (4.0, 4.0, 0.7071067812, 0.7071067812), (9.0, 4.0, 0.8660254038, 0.5), (9.0, 4.0, 0.3826834324, 0.9238795325)] {
+        let shape = aion.core.WaterShape.Rect([64.0, 32.0])
+        let bed = aion.core.Bed.new(64, { x, z => aion.core.Fx.new((top - (a * x.to_f64() + b * z.to_f64()).abs() * slope).max(-1.0)) })?
+        let s = aion.core.Water.new(shape.clone(), depth: 1.0)?.layout()
+        let fresh = s.clone()
+        s.place([0.0; 3], bed, shape, true)
+        let rate = s.enclose(shape, true)
+        s.find_ledges()
+        let c = s.levels[0][0].cells
+        let cell = s.levels[0][0].ring.cell.to_f64()
+        let (near, far): (Vec<u64>, Vec<u64>) = ([], [])
+        for y in c.y..c.y + c.height { for x in c.x..c.x + c.width {
+            let k = s.levels[0][0].ring.grid.row(y) + x
+            let across = a * (x.to_f64() + 0.5 - c.x.to_f64() - 0.5 * c.width.to_f64()) + b * (y.to_f64() + 0.5 - c.y.to_f64() - 0.5 * c.height.to_f64())
+            if across * cell < 0.0 { s.levels[0][0].ring.now.surface[k] = s.levels[0][0].ring.bed[k].max(0.2) }
+            if across > 0.0 { far.push(k) } else if across * cell > -5.0 && across * cell < -3.0 { near.push(k) }
+        } }
+        s.start_at(rate)
+        let first = s.levels[0][0].ring.now.surface.clone()
+        for _ in 0..60 { s.step() }
+        for k in 0..first.len() { assert (s.levels[0][0].ring.now.surface[k] - first[k]).abs() < 0.00001 }
+        let calm = s.levels[0][0].ring.now.surface.clone()
+        for k in near { s.levels[0][0].ring.now.surface[k] += 0.1 }
+        for _ in 0..60 { s.step() }
+        for k in far { assert s.levels[0][0].ring.now.surface[k] == calm[k] }
+        let bytes: buf<u8> = std.buf.new()
+        s.checkpoint(mut bytes)
+        let reader = aion.core.engine.sim.reader(bytes.view_of())
+        assert (try fresh.restore(bytes.view_of(), mut reader, true)) is .Ok
+        fresh.place([0.0; 3], bed, shape, false)
+        fresh.enclose(shape, false)
+        fresh.find_ledges()
+        assert fresh.rebind()
+        for _ in 0..30 {
+            s.step()
+            fresh.step()
+            assert s.digest() == fresh.digest()
+        }
+    }
+}

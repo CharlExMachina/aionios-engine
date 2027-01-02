@@ -1,0 +1,446 @@
+namespace aion.core.engine.water
+
+priv const FRONT: f32 = 0.364
+priv const START: f32 = 0.9
+priv const WORN: f32 = 0.484
+priv const DRY: f32 = 1.0e-5
+priv const SHUT: f32 = 1.0e-30
+
+priv const WHOLES: f32 = 8_388_608.0
+priv const QUANTA: f32 = 274877906944.0
+
+pub fn resolution(extent: f32) -> (u64, u64, f32) {
+    let count = if extent > 256.0 { 3u64 } else if extent > 128.0 { 2u64 } else { 1u64 }
+    let side = if extent <= 64.0 { 128u64 } else { 256u64 }
+    let spacing = if count == 3 { 2.0f32 } else { count.to_f32() * 0.5 }
+    while spacing * side.to_f32() < extent { spacing *= 2.0 }
+    while spacing > 0.125 && spacing * side.to_f32() * 0.5 >= extent { spacing *= 0.5 }
+    (count, side, spacing)
+}
+
+@derive(Copy)
+struct Grid {
+    priv width: u64
+    priv height: u64
+    priv before: u64 = 0
+}
+
+struct State {
+    priv surface: Vec<f32>
+    priv u: Vec<f32>
+    priv v: Vec<f32>
+    priv qx: Field
+    priv qy: Field
+    priv age: Vec<f32>
+    priv swift: Option<Rectangle>
+}
+
+pub struct Ring {
+    priv grid: Grid
+    priv cell: f32
+    priv bed: Vec<f32>
+    priv still: f32
+    priv area: f32
+    priv now: State
+    priv previous: State
+    priv east: Axis
+    priv north: Axis
+    priv near: Vec<u64> = []
+    priv room: Vec<f32> = []
+    priv ground: Vec<f32> = []
+    priv summary: Summary
+    priv marks: Vec<u8>
+    priv filter: Filter
+    priv incoming: Vec<[f32; 5]> = []
+    priv wind: [f32; 2] = [0.0; 2]
+    priv work: Vec<Motion> = []
+    priv rows: Vec<Span> = []
+    priv pours: Pours = Pours {}
+    priv smooth: Vec<f32>
+}
+
+@inline
+fn Grid.line(g: Grid, y: u64) -> u64 { if y < g.height { y } else { y % g.height } }
+
+@inline
+fn Grid.row(g: Grid, y: u64) -> u64 { g.line(y) * (g.width + 8) + 4 }
+
+priv const BEYOND: u64 = std.u64.MAX
+
+@inline(always)
+@overflow(wrap)
+fn Grid.starts(g: Grid, y: u64, count: u64) -> [u64; 18] {
+    let rows = [0u64; 18]
+    let long = g.width + 8
+    let (end, edge) = (count * long + 4, g.height * long + 4)
+    let at = (if y < count { y } else { y % count }) * long + 4
+    for n in 0u64..18 {
+        rows[n] = if at < edge - g.before * long { at } else if at >= end - g.before * long { at - (end - edge) } else { BEYOND }
+        at += long
+        if at == end { at = 4 }
+    }
+    rows
+}
+
+@derive(Default)
+struct Field {
+    priv cells: Vec<f32> = []
+    priv lead: u64 = 0
+}
+
+fn Grid.offset(g: Grid, place: u64) -> Field {
+    let count = (g.width + 8) * g.height
+    let lead = if count > 5120 { place * 512 } else { 0 }
+    Field { cells: Vec.filled(lead + count, 0.0), lead }
+}
+
+@inline
+fn Field.view(f: Field) -> [f32] { f.cells[f.lead..] }
+
+@inline
+fn Field.edit(mut f: Field) -> [f32] { f.slice_mut(0, f.cells.len() - f.lead) }
+
+@inline
+fn Field.slice_mut(mut f: Field, from: u64, to: u64) -> [f32] { f.cells.slice_mut(f.lead + from, f.lead + to) }
+
+@inline
+fn Field.set(mut f: Field, i: u64, value: f32) { f.cells[f.lead + i] = value }
+
+fn Grid.field(g: Grid) -> Vec<f32> { Vec.filled((g.width + 8) * g.height, 0.0) }
+
+@inline(always)
+priv fn wrapped(mut row: [f32], n: u64) requires row.len() == n + 8 {
+    put(mut row, 0, four(row, n))
+    put(mut row, n + 4, four(row, 4))
+}
+
+@inline(always)
+fn Grid.mark<T: Copy>(g: Grid, mut field: [T], k: u64, value: T) {
+    field[k] = value
+    let x = k % (g.width + 8)
+    if x < 8 { field[k + g.width] = value }
+    if x >= g.width { field[k - g.width] = value }
+}
+
+@inline(always)
+fn Grid.wrap(g: Grid, mut f: [f32], i: u64) { wrapped(mut f[i - 4..i + g.width + 4], g.width) }
+
+priv fn State.new(g: Grid) -> State {
+    State {
+        surface: g.field(), u: g.field(), v: g.field(), qx: g.offset(7), qy: g.offset(4),
+        age: g.field(), swift: .None
+    }
+}
+
+fn Ring.empty(grid: Grid, cell: f32, level: f32, bottom: [f32]) -> Ring {
+    let bed = grid.field()
+    let now = State.new(grid)
+    for y in 0..grid.height {
+        let i = grid.row(y)
+        for x in 0..grid.width {
+            let b = bottom[y * grid.width + x]
+            bed[i + x] = b
+            now.surface[i + x] = b.max(level)
+        }
+        grid.wrap(mut bed, i)
+        grid.wrap(mut now.surface, i)
+    }
+    Ring {
+        grid, cell, bed, still: level, area: QUANTA * cell * cell, previous: State.new(grid), now, east: Axis.new(grid, 1), north: Axis.new(grid, 2), filter: Filter.new(grid),
+        summary: Summary { level, digest: aion.core.replay.Digest.from_bytes([0; 32]) }, marks: Vec.filled(grid.height * 32, 0)
+        smooth: Vec.filled((grid.width + 8) * grid.height / 4, 0.0)
+    }
+}
+
+fn Ring.relief(r: Ring) -> (f32, f32) {
+    let low = wide(r.bed[0])
+    let high = low
+    for k in 0..r.bed.len() / 4 {
+        let v = four(r.bed, k * 4)
+        low = low.min(v)
+        high = high.max(v)
+    }
+    let a = std.simd.f32x4.to_array(low)
+    let b = std.simd.f32x4.to_array(high)
+    (a[0].min(a[1]).min(a[2].min(a[3])), b[0].max(b[1]).max(b[2].max(b[3])))
+}
+
+priv fn precision(bound: f64, stock: f64) -> f32 {
+    let scale = QUANTA
+    while bound * scale.to_f64() >= 1073741824.0 || stock * scale.to_f64() >= 4611686018427387904.0 { scale *= 0.5 }
+    scale
+}
+
+fn Ring.energy(r: Ring) -> (f64, f64, f64) {
+    let energy = 0.0f64
+    let reach = 0.0f64
+    let stock = 0.0f64
+    for y in 0..r.grid.height {
+        let row = r.grid.row(y)
+        let bed = r.bed[row..][..r.grid.width]
+        let level = r.now.surface[row..][..r.grid.width]
+        let east = r.now.u[row..][..r.grid.width]
+        let north = r.now.v[row..][..r.grid.width]
+        for k in 0..r.grid.width {
+            let floor = (bed[k] - r.summary.level).to_f64()
+            let surface = (level[k] - r.summary.level).to_f64()
+            let dry = floor.max(0.0)
+            let u = east[k].to_f64()
+            let v = north[k].to_f64()
+            let (room, across, along) = if r.room.is_empty() { (1.0f64, 1.0f64, 1.0f64) } else { (r.room[row + k].to_f64(), r.east.gates[row + k].to_f64(), r.north.gates[row + k].to_f64()) }
+            energy += room * (surface - dry) * (surface + dry) + (surface - floor) * (across * u * u + along * v * v) / G.to_f64()
+            if dry > reach { reach = dry }
+            stock += room * (surface - floor)
+        }
+    }
+    (energy.max(0.0), reach, stock)
+}
+
+@inline
+priv fn quanta(height: f32, level: f32, area: f32) -> i64 {
+    let n = (height - level) * area
+    if n.abs() >= WHOLES { return n.to_i64() }
+    ((height.to_f64() - level.to_f64()) * area.to_f64()).round().to_i64()
+}
+
+@inline
+priv fn at_least(x: f64) -> f32 {
+    let y = x.to_f32()
+    if y.to_f64() >= x { return y }
+    std.f32.from_bits(if y < 0.0 { y.to_bits() - 1 } else { y.to_bits() + 1 })
+}
+
+@inline
+priv fn floor(terrain: f32, level: f32, area: f32) -> i64 {
+    let n = quanta(terrain, level, area)
+    if level + n.to_f32() / area < terrain {
+        let height = at_least(terrain.to_f64() - level.to_f64())
+        n = at_least((height.to_f64() * area.to_f64()).ceil()).to_i64()
+    }
+    if terrain < level { std.num.min(n, -1) } else { n }
+}
+
+@inline
+fn Ring.extent(r: Ring, k: u64) -> f32 { if r.room.is_empty() { r.area } else { r.area * r.room[k] } }
+
+@inline
+fn Ring.count(r: Ring, k: u64, height: f32) -> i64 { quanta(height, r.still, r.extent(k)) }
+
+@inline
+fn Ring.terrain(r: Ring, k: u64) -> f32 { if r.room.is_empty() || r.room[k] == 1.0 { r.bed[k] } else { r.ground[k] } }
+
+@inline
+fn Ring.elevation(r: Ring, k: u64, amount: i32) -> f32 { r.still + amount.to_f32() / r.extent(k) }
+
+@inline
+fn Ring.floor(r: Ring, k: u64) -> i64 { floor(r.terrain(k), r.still, r.extent(k)) }
+
+@inline
+fn Ring.lay(mut r: Ring, k: u64) { r.bed[k] = r.still + r.floor(k).to_f32() / r.extent(k) }
+
+fn Ring.align_bed(mut r: Ring) { for k in 0..r.bed.len() { r.lay(k) } }
+
+priv fn Ring.claim(mut r: Ring) -> Vec<i32> {
+    r.align_bed()
+    let claimed = Vec.filled(r.bed.len(), 0i32)
+    for y in 0..r.grid.height {
+        let row = r.grid.row(y)
+        for k in row..row + r.grid.width {
+            claimed[k] = std.num.max(r.count(k, r.now.surface[k]), r.floor(k)).to_i32()
+            r.now.surface[k] = r.elevation(k, claimed[k])
+        }
+        r.grid.wrap(mut r.now.surface, row)
+    }
+    claimed
+}
+
+fn Ring.start(mut r: Ring, area: f32) -> (Vec<i32>, bool) {
+    r.area = area
+    let g = r.grid
+    let n = g.width
+    let active = false
+    let volume = r.claim()
+    for y in 0..g.height {
+        let i = g.row(y)
+        let j = g.row(y + 1)
+        let bed = r.bed[i..][..n + 1]
+        let bed_above = r.bed[j..][..n]
+        let surface = r.now.surface[i..][..n + 1]
+        let surface_above = r.now.surface[j..][..n]
+        let east = r.now.u[i..][..n]
+        let north = r.now.v[i..][..n]
+        let qx = r.now.qx.slice_mut(i, i + n)
+        let qy = r.now.qy.slice_mut(i, i + n)
+        for lane in 0..n / 4 {
+            let x = 4 * lane
+            let (s, b) = (four(surface, x), four(bed, x))
+            let (near, right) = (four(surface, x + 1), four(bed, x + 1))
+            let (over, top) = (four(surface_above, x), four(bed_above, x))
+            let (u, v) = (four(east, x), four(north, x))
+            put(mut qx, x, u * std.simd.f32x4.select(u >= wide(0.0), s - b, near - right))
+            put(mut qy, x, v * std.simd.f32x4.select(v >= wide(0.0), s - b, over - top))
+            if active { continue }
+            let (side, end) = (b.max(right), b.max(top))
+            active = (u != wide(0.0)).any() || (v != wide(0.0)).any() || (s.max(side) != near.max(side)).any() || (s.max(end) != over.max(end)).any()
+        }
+        r.now.wrap_motion(g, i)
+    }
+    r.refresh()
+    (move volume, active)
+}
+
+fn Patch.wake(mut p: Patch, y: u64) {
+    let g = p.ring.grid
+    let i = g.row(y)
+    g.wrap(mut p.ring.now.surface, i)
+    p.ring.now.wrap_motion(g, i)
+    p.active = true
+}
+
+fn Ring.refresh(mut r: Ring) { r.previous.repeat(r.now) }
+
+@inline(always)
+priv fn thinned(still: simd<f32, 4>, column: f32) -> simd<f32, 4> {
+    wide(0.5) / still.max(wide(1.0e-9)).min(wide(column))
+}
+
+priv fn slopes(faces: Rectangle, rim: Rectangle, cells: Rectangle, g: Grid, s: State, cell: f32, rest: f32, bed: [f32], still: [Field; 2], column: f32, seconds: f32, swells: [[f32]; 2], near: [u64], mut east: [f32], mut north: [f32], mut smooth: [f32]) {
+    let first = faces.x / 4 * 4
+    let lanes = (faces.x + faces.width + 3) / 4 - faces.x / 4
+    let n = lanes * 4
+    for y in [faces.y + g.height - 1, faces.y + faces.height] {
+        let beyond = (g.row(y) + first) / 4
+        for k in beyond - 1..beyond + lanes + 1 { smooth[k] = 0.0 }
+    }
+    for y in faces.y..faces.y + faces.height {
+        let row = g.row(y)
+        let i = row + first
+        let j = g.row(y + 1) + first
+        let end = i + n - 4
+        let (left, right) = (std.simd.f32x4.to_array(four(east, i)), std.simd.f32x4.to_array(four(east, end)))
+        let (low, high) = (std.simd.f32x4.to_array(four(north, i)), std.simd.f32x4.to_array(four(north, end)))
+        let keep = north[row + faces.x]
+        tilt(y != rim.y || rim.y == cells.y, lanes, cell, rest, column, seconds / cell, s.surface[i..][..n + 1], s.surface[j..][..n], bed[i..][..n + 1], bed[j..][..n], s.age[i..][..n + 1], s.age[j..][..n],
+            still[0].view()[i..][..n], still[1].view()[i..][..n], around(s.u, i, n), around(s.u, j, n), s.v[g.row(y + g.height - 1) + first..][..n + 1], s.v[i..][..n + 1], swells, near, i, mut east[i..i + n], mut north[i..i + n], mut smooth[i / 4..i / 4 + lanes])
+        smooth[i / 4 - 1] = if n == g.width { smooth[i / 4 + lanes - 1] } else { 0.0 }
+        smooth[i / 4 + lanes] = if n == g.width { smooth[i / 4] } else { 0.0 }
+        for k in 0..faces.x - first { east[i + k] = left[k]; north[i + k] = low[k] }
+        for k in 4 - ((first + n) - (faces.x + faces.width))..4 { east[end + k] = right[k]; north[end + k] = high[k] }
+        if faces.x == rim.x && rim.x != cells.x { north[row + faces.x] = keep }
+        g.wrap(mut east, row)
+        g.wrap(mut north, row)
+    }
+}
+
+@inline(always)
+priv fn drops(level: simd<f32, 4>, next: simd<f32, 4>, above: simd<f32, 4>, bed: simd<f32, 4>, bed_next: simd<f32, 4>, bed_above: simd<f32, 4>, dry: f32) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (right, top) = (bed.max(bed_next), bed.max(bed_above))
+    if (level.min(next).min(above) >= right.max(top)).all() { return (next - level, above - level) }
+    let depth = level - bed
+    (drop(level, next, right, depth.min(next - bed_next), dry), drop(level, above, top, depth.min(above - bed_above), dry))
+}
+
+@inline(always)
+priv fn tear(depth: simd<f32, 4>, front: simd<f32, 4>) -> simd<f32, 4> { shorter(front, depth.max(wide(0.0)) * 0.28) }
+
+@inline(always)
+priv fn broken(a: simd<f32, 4>, b: simd<f32, 4>, bed: simd<f32, 4>, bed_next: simd<f32, 4>, rise: simd<f32, 4>, rest: f32, front: f32, limit: simd<f32, 4>, hold: simd<f32, 4>, reach: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (near, far, least) = (a - bed, b - bed_next, wide(1.0e-6))
+    let range = (wide(rest) - bed.max(bed_next)) * 0.28
+    let shallow = near.min(far) * 0.28
+    let crest = (a.max(b) - rest - range) / range.max(limit)
+    let trough = ((wide(rest) - a.min(b) - range) / range.max(limit)).min((rise.abs() - shallow) / shallow.max(least))
+    let tall = std.simd.f32x4.select((bed_next - bed).abs() <= wide(front), crest.max(trough), crest)
+    let steep = ((rise.abs() - limit * hold) / limit).min(tall)
+    let whole = steep.max(wide(0.0)).min(wide(1.0))
+    (whole.min((reach / near.max(far).max(least)).max(wide(0.0))), whole)
+}
+
+@inline(always)
+priv fn roller_time(depth: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.sqrt(depth.max(wide(1.0e-6)) * (1.0 / G)) * 5.0 }
+
+@inline(always)
+priv fn break_slope(age: simd<f32, 4>, depth: simd<f32, 4>) -> simd<f32, 4> {
+    wide(START) - (age / roller_time(depth)).min(wide(1.0)) * (START * (1.0 - WORN))
+}
+
+@inline(never)
+priv fn parted(level: [simd<f32, 4>; 3], bed: [simd<f32, 4>; 3], age: [simd<f32, 4>; 3], rest: f32, cell: f32, reach_x: simd<f32, 4>, reach_y: simd<f32, 4>) -> ((simd<f32, 4>, simd<f32, 4>), (simd<f32, 4>, simd<f32, 4>)) {
+    let (rise_x, rise_y) = drops(level[0], level[1], level[2], bed[0], bed[1], bed[2], cell * DRY)
+    let front = FRONT * cell
+    let depth = level[0] - bed[0]
+    let limit_x = tear(depth.min(level[1] - bed[1]), wide(front)).max(wide(1.0e-6))
+    let limit_y = tear(depth.min(level[2] - bed[2]), wide(front)).max(wide(1.0e-6))
+    let (own, right, top) = (break_slope(age[0], depth), break_slope(age[1], level[1] - bed[1]), break_slope(age[2], level[2] - bed[2]))
+    (broken(level[0], level[1], bed[0], bed[1], rise_x, rest, front, limit_x, own.min(right), reach_x), broken(level[0], level[2], bed[0], bed[2], rise_y, rest, front, limit_y, own.min(top), reach_y))
+}
+
+@inline(always)
+priv fn roomy(ahead: simd<f32, 4>, across: simd<f32, 4>, ratio: f32) -> simd<f32, 4> {
+    let room = (wide(1.0) - (ahead.abs() + across.abs()) * ratio).max(wide(0.0))
+    room * room * (0.4 / (G * ratio * ratio))
+}
+
+@inline(always)
+priv fn linked(level: simd<f32, 4>, next: simd<f32, 4>, sill: simd<f32, 4>) -> simd<f32, 4> {
+    wide(1.0) - ((sill - level.min(next)) / (level.max(next) - sill).max(wide(1.0e-6))).max(wide(0.0)).min(wide(1.0))
+}
+
+@inline(always)
+priv fn tilt(sideways: bool, lanes: u64, cell: f32, rest: f32, column: f32, ratio: f32, surface: [f32], surface_above: [f32], bed: [f32], bed_above: [f32], age: [f32], age_above: [f32],
+        still: [f32], still_above: [f32], u: [f32], u_above: [f32], v_below: [f32], v: [f32], swells: [[f32]; 2], near: [u64], i: u64, mut east: [f32], mut north: [f32], mut smooth: [f32])
+        requires east.len() == lanes * 4 && north.len() == lanes * 4 && smooth.len() == lanes {
+    let limit = wide(FRONT * cell)
+    let marks = if near.is_empty() { near } else { near[i / 4..][..lanes] }
+    for lane in 0..lanes {
+        let k = lane * 4
+        let level = four(surface, k)
+        let next = four(surface, k + 1)
+        let above = four(surface_above, k)
+        let bottom = four(bed, k)
+        let bottom_right = four(bed, k + 1)
+        let bottom_above = four(bed_above, k)
+        let beside = lane < marks.len && marks[lane] != 0
+        if beside {
+            let walls = sides(marks[lane])
+            let (open_x, open_y) = (walls.east, walls.north)
+            next = std.simd.f32x4.select(open_x, next, level)
+            above = std.simd.f32x4.select(open_y, above, level)
+            bottom_right = std.simd.f32x4.select(open_x, bottom_right, bottom)
+            bottom_above = std.simd.f32x4.select(open_y, bottom_above, bottom)
+        }
+        let right = bottom.max(bottom_right)
+        let top = bottom.max(bottom_above)
+        let (calm_x, calm_y) = (four(still, k), four(still_above, k))
+        let (sx, sy) = (next - level, above - level)
+        let least = level.min(next).min(above) - right.max(top)
+        let ages = [four(age, k), four(age, k + 1), four(age_above, k)]
+        let onset = if (ages[0].max(ages[1]).max(ages[2]) > wide(0.0)).any() { START * WORN } else { START }
+        let steepest = tear(least, limit) * onset
+        let torn = (longer(sx.abs(), sy.abs()) > steepest).any()
+        smooth[lane] = if torn && (longer(sx.abs(), sy.abs()) > limit * onset).any() { 0.0 } else if torn || beside || (shorter(shorter(calm_x, calm_y), steepest) <= wide(0.0)).any() { -1.0 } else { std.simd.f32x4.reduce_min(steepest) }
+        if torn || (longer(calm_x, calm_y) > least).any() {
+            let depth = level - bottom
+            let right_depth = next - bottom_right
+            let top_depth = above - bottom_above
+            let (dx, dy) = (next.max(right) - level.max(right), above.max(top) - level.max(top))
+            sx = dx * ((depth + right_depth) * thinned(calm_x, column)).min(wide(1.0)) * linked(level, next, right)
+            sy = dy * ((depth + top_depth) * thinned(calm_y, column)).min(wide(1.0)) * linked(level, above, top)
+            if (longer(dx.abs(), dy.abs()) > steepest).any() {
+                let across = ((four(v, k) + four(v, k + 1)) + (four(v_below, k) + four(v_below, k + 1))) * 0.25
+                let along = ((four(u, k) + four(u, k + 1)) + (four(u_above, k) + four(u_above, k + 1))) * 0.25
+                let ((part_x, _), (part_y, _)) = parted([level, next, above], [bottom, bottom_right, bottom_above], ages, rest, cell, roomy(four(u, k + 1), across, ratio), roomy(four(v, k), along, ratio))
+                sx *= std.simd.f32x4.sqrt(wide(1.0) - part_x)
+                sy *= std.simd.f32x4.sqrt(wide(1.0) - part_y)
+            }
+        }
+        if beside && !swells[0].is_empty() {
+            sx *= four(swells[0], i + k)
+            sy *= four(swells[1], i + k)
+        }
+        sx = std.simd.f32x4.select(bottom.min(bottom_right) >= wide(rest), wide(0.0), sx)
+        sy = std.simd.f32x4.select(bottom.min(bottom_above) >= wide(rest), wide(0.0), sy)
+        if sideways { put(mut east, k, sx) }
+        put(mut north, k, sy)
+    }
+}
