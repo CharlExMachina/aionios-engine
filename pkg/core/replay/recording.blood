@@ -91,7 +91,10 @@ pub fn Recording.digest<S, C>(r: Recording<S, C>, tick: u64) -> Option<Digest> {
 
 pub fn Recording.final_digest<S, C>(r: Recording<S, C>) -> Digest { r.mark(r.tape.ticks) }
 
-pub fn Recording.initial<S: bind.Pack, C>(r: Recording<S, C>) -> S from {} fails { Error } { aion.core.engine.sim.unpack_state(r.points[0].state)? }
+pub fn Recording.initial<S: bind.Pack, C>(r: Recording<S, C>) -> S from {} fails { Error } {
+    let state: aion.core.engine.Snapshot<S> = aion.core.engine.sim.unpack_state(r.points[0].state)?
+    state.data
+}
 
 fn Recording.check_seal<S, C>(r: Recording<S, C>, point: u64, mut sealer: aion.core.engine.sim.Sealer) fails { Error } {
     let offset = r.points[point].offset
@@ -150,13 +153,13 @@ pub fn Recording.seek<G: aion.core.Game<S, C, E>, S: bind.Pack, C: bind.Pack, E:
     let point = next - 1
     let sealer = aion.core.engine.sim.Sealer.new(r.identity)
     r.check_seal(point, mut sealer)?
-    let state: S = aion.core.engine.sim.unpack_state(r.points[point].state)?
+    let state: aion.core.engine.Snapshot<S> = aion.core.engine.sim.unpack_state(r.points[point].state)?
     let from = r.points[point].offset
     let digest = r.mark(from)
     if r.start + from == 0 { expect(0, digest, aion.core.engine.sim.initial_digest(r.identity, state))? }
-    aion.core.engine.check_water<G, S, C, E>(scene.game(), mut state) catch { aion.core.Halt { reason } => fail .BadFile(reason) }
+    let runtime = Runtime.restore<G, S, C, E>(move scene, r.start + from, move state) catch { aion.core.Halt { reason } => fail .BadFile(reason) }
     let p: Playback<G, S, E> = Playback {
-        runtime: Runtime.from_checkpoint(move scene, r.start + from, move state),
+        runtime,
         digest,
         frame: aion.core.engine.sim.Frame.new(),
         sealer,
@@ -177,22 +180,19 @@ pub fn Recording.advance<G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + 
     r: Recording<S, C>,
     mut p: Playback<G, S, E>,
 ) -> bool fails { Error } {
+    if p.runtime.halt is .Some(stop) { fail .Halted { tick: p.runtime.tick + 1, reason: stop.reason.clone() } }
     if p.runtime.tick == r.end() { return false }
-    if aion.core.Game.waters<G>().is_some() {
-        r.run(mut p, p.runtime.tick + 1) catch { problem => {
-            if p.runtime.halt.is_none() { p.runtime.halt = .Some(aion.core.Halt { reason: "$problem" }) }
-            fail problem
-        } }
-        return true
-    }
     let tick = p.runtime.tick + 1
     let offset = tick - r.start
     let batch = p.batch
     let commands = r.tape.next(mut batch, offset)
-    let state = staged(p.runtime, commands, mut p.staged) catch { stop => fail .Halted { tick, reason: stop.reason } }
-    let digest = p.frame.link(p.digest, tick, commands, state, p.staged.view_of(), "")
+    let state = staged(p.runtime, commands, mut p.staged, aion.core.engine.serial_water) catch { stop => fail .Halted { tick, reason: stop.reason } }
+    let brief: buf<u8> = std.buf.new()
+    state.objects.measure(mut brief)
+    let digest = p.frame.link(p.digest, tick, commands, state, p.staged.view_of(), brief.view_of())
     expect(tick, r.mark(offset), digest)?
     if p.point < r.points.len() && r.points[p.point].offset == offset {
+        p.frame.keep(state, brief.view_of())
         if p.sealer.seal(tick, digest, p.frame.state_bytes()) != r.points[p.point].seal {
             fail .BadFile("inconsistent checkpoint")
         }
@@ -201,6 +201,7 @@ pub fn Recording.advance<G: aion.core.Game<S, C, E>, S: bind.Pack + std.Clone + 
     p.batch = batch
     p.digest = digest
     commit(mut p.runtime, move state, mut p.staged)
+    p.runtime.brief = move brief
     true
 }
 

@@ -12,7 +12,7 @@ const BARRIER: [f32; 3] = [2.25, RISE, 4.0]
 const WALL_X: f32 = 3.375
 
 @derive(Copy, Eq, bind.Pack, std.Json)
-pub enum Trial { Pair, Release, Raft, Falls, Barrier, Waves }
+pub enum Trial { Pair, Release, Raft, Falls, Barrier, Waves, Coast }
 
 @derive(Copy, Eq, bind.Pack, std.Json)
 pub enum Choice { Again, Next, Show(Trial) }
@@ -20,12 +20,10 @@ pub enum Choice { Again, Next, Show(Trial) }
 @derive(bind.Pack)
 pub struct Rules { floors: Vec<aion.core.Bed>, all: bool }
 
-@derive(bind.Pack, std.Json, aion.core.SavedGame, aion.core.WaterState)
+@derive(bind.Pack, std.Json, aion.core.SavedGame)
 pub struct Run {
     trial: Trial
     age: u64 = 0
-    water: Vec<aion.core.Water>
-    bodies: Vec<aion.core.Body> = []
     trace: Vec<Reading> = []
 }
 
@@ -37,6 +35,7 @@ fn Trial.ticks(t: Trial) -> u64 {
         .Falls => 390
         .Barrier => 540
         .Waves => 900
+        .Coast => SWATCHES.to_u64() * 3 * HZ
     }
 }
 
@@ -48,6 +47,7 @@ fn Trial.next(t: Trial, all: bool) -> Trial {
         .Falls => .Barrier
         .Barrier => if all { .Waves } else { .Falls }
         .Waves => if all { .Pair } else { .Waves }
+        .Coast => .Coast
     }
 }
 
@@ -85,62 +85,90 @@ priv fn floors() -> Vec<aion.core.Bed> fails { aion.core.Error } {
 
 priv fn channel(depth: f32, z: f32) -> aion.core.Water fails { aion.core.Error } {
     let w = aion.core.Water.new(.Rect(CHANNEL), at: [0.0, depth, z], depth: depth, clarity: 5.5, wind: [4.0, 1.5], silt: -0.35)?
-    w.fill([], { x, _ =>
+    w.fill() { x, _ =>
         let phase = x.to_f64() / CHANNEL[0].to_f64() + 0.5
         aion.core.Fx.new(depth.to_f64() + LIFT.to_f64() * aion.core.libm.cos(std.f64.PI * phase))
-    })?
+    }?
     w
 }
 
-fn Rules.begin(g: Rules, t: Trial) -> Run fails { aion.core.Error } {
-    if t == .Waves { return Run { trial: t, water: [channel(SHALLOW, 3.0)?, channel(DEEP, -3.0)?] } }
+fn Rules.begin(g: Rules, t: Trial) -> aion.core.SceneObjects fails { aion.core.Error } {
+    if t == .Coast { return aion.core.SceneObjects { water: [coast_water(g.floors[0])?] } }
+    if t == .Waves { return aion.core.SceneObjects { water: [channel(SHALLOW, 3.0)?, channel(DEEP, -3.0)?] } }
     if t == .Falls || t == .Barrier {
         let (bed, level) = if t == .Falls { (0u64, 3.0f32) } else { (1u64, 4.0f32) }
         let w = g.floors[bed].water(.Rect([28.0, 10.0]), at: [0.0, level, 0.0], clarity: 2.0, silt: -0.27, wind: [4.0, 1.5])?
-        w.fill(g.floors, { x, _ =>
+        w.fill(beds: g.floors) { x, _ =>
             let start = if t == .Falls { LEDGE } else { -5.5f32 }
             let low = if t == .Falls { 0.005 - DROP.to_f64() } else { 0.0 }
             aion.core.Fx.new(if x.to_f64() < start.to_f64() { level.to_f64() } else { low })
-        })?
-        return Run { trial: t, water: [move w] }
+        }?
+        return aion.core.SceneObjects { water: [move w] }
     }
     let depth = if t == .Pair { 4.5f32 } else { 3.0f32 }
     let w = aion.core.Water.new(.Rect([12.0, 6.0]), depth: depth, clarity: 7.8, wind: [3.2, -0.7], silt: -0.42)?
-    w.fill([], { _, _ => aion.core.Fx.ZERO })?
+    w.fill() { _, _ => aion.core.Fx.ZERO }?
     let bodies: Vec<aion.core.Body> = if t == .Pair { [ball(-2.65, 1.45, 300), ball(2.65, 1.45, 900)] }
         else if t == .Release { [ball(0.0, -1.85, 400)] } else { [raft()] }
-    Run { trial: t, water: [move w], bodies: move bodies }
+    aion.core.SceneObjects { water: [move w], bodies: move bodies }
 }
 
 impl aion.core.Game<Run, Choice, Trial> for Rules {
-    fn rules_version(_g: Self) -> str { "water/2" }
+    fn rules_version(_g: Self) -> str { "water/3" }
     fn hz(_g: Self) -> aion.core.Hertz { aion.core.Hertz(HZ.to_u32()) }
-    fn waters() -> Option<aion.core.Waters<Run>> { .Some(aion.core.WaterState.waters<Run>()) }
     fn beds(g: Self) -> Option<[aion.core.Bed]> { .Some(g.floors.view_of()) }
-    fn step(g: Self, mut r: Run, commands: [Choice], mut events: Vec<Trial>) fails { aion.core.Halt } {
-        if r.age == r.trial.ticks() || !commands.is_empty() {
-            let next = if commands.is_empty() { r.trial.next(g.all) } else {
-                match commands[commands.len() - 1] {
-                    .Again => r.trial
-                    .Next => r.trial.next(true)
-                    .Show(trial) => trial
-                }
-            }
-            r = g.begin(next) catch { e => fail aion.core.Halt { reason: e.reason } }
-            events.push(next)
+    fn step(g: Self, mut state: Run, commands: [Choice], mut events: Vec<Trial>) fails { aion.core.Halt } {
+        let trial = state.trial
+        if trial == .Coast {
+            state.age = (state.age + 1) % trial.ticks()
+            return
         }
-        if r.trial != .Falls { r.trace.push(r.gauges()) }
-        r.age += 1
+        let next: Option<Trial> = if state.age == trial.ticks() { .Some(trial.next(g.all)) } else { .None }
+        if !commands.is_empty() {
+            match commands[commands.len() - 1] {
+                .Again => { next = .Some(trial) }
+                .Next => { next = .Some(trial.next(true)) }
+                .Show(t) => if t != .Coast { next = .Some(t) }
+            }
+        }
+        if next is .Some(t) {
+            state = Run { trial: t }
+            events.push(t)
+        }
+        state.age += 1
+    }
+    fn interact(g: Self, mut state: Run, mut scene: aion.core.SceneObjects, mut events: Vec<Trial>) fails { aion.core.Halt } {
+        if !events.is_empty() { scene = g.begin(state.trial) catch { e => fail aion.core.Halt { reason: e.reason } } }
+        if state.trial != .Coast && state.trial != .Falls {
+            state.trace.push(read_gauges(state.trial, scene.water, scene.bodies))
+        }
     }
 }
 
 pub fn catalog() -> aion.core.Scenes<Rules> fails { aion.core.Error } {
     let scenes = aion.core.Scenes.new("water")?
-    for (id, title, first) in [("surface", "Surface view", Trial.Pair), ("buoyancy", "Buoyancy", Trial.Pair), ("floods", "Drop and flood", Trial.Falls), ("waves", "Wave travel", Trial.Waves)] {
-        let all = id == "surface"
-        let rules = Rules { floors: floors()?, all }
-        let water = rules.begin(first)?
-        scenes.add(id, title, move rules, water)?
+    for (id, title, first) in [
+        ("materials", "Water materials", Trial.Coast),
+        ("inspector", "Water inspector", Trial.Pair),
+        ("surface", "Surface view", Trial.Pair),
+        ("buoyancy", "Buoyancy", Trial.Pair),
+        ("floods", "Drop and flood", Trial.Falls),
+        ("waves", "Wave travel", Trial.Waves)
+    ] {
+        let all = id == "surface" || id == "inspector"
+        let rules = Rules { floors: if first == .Coast { [coast_bed()?] } else { floors()? }, all }
+        let objects = rules.begin(first)?
+        let scene = aion.core.Scene.new("water", id, move rules)?
+        for water in move objects.water { scene.place_water(move water) }
+        for body in move objects.bodies { scene.body(move body) }
+        scenes.add_scene(move scene, title, Run { trial: first })?
+        if id == "inspector" {
+            scenes.add_demo(id, 18 * HZ, [
+                (3 * HZ + 1, Choice.Show(.Falls)), (7 * HZ + 1, Choice.Show(.Barrier)),
+                (12 * HZ + 1, Choice.Show(.Waves)), (15 * HZ + 1, Choice.Show(.Raft))
+            ])?
+            continue
+        }
         let (next, ticks) = (first.next(all), first.ticks())
         while next != first {
             ticks += next.ticks()

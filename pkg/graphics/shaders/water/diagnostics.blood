@@ -1,0 +1,141 @@
+namespace aion.graphics.water
+
+priv fn reticle(p: simd<f32, 2>, basin: Basin, pixel: f32) -> f32 {
+    if basin.inspector.lane(3) == 0.0 { return 0.0 }
+    let d = (p - shade.yz(basin.inspector)) / pixel.max(0.00001)
+    let r = shade.length2(d)
+    let cross = d.lane(0).abs().min(d.lane(1).abs()).max(r - 14.0).max(5.0 - r)
+    1.0 - shade.smoothstep(0.6, 1.6, (r - 10.0).abs().min(cross).min(r - 1.0))
+}
+
+priv fn depth_color(depth: f32) -> simd<f32, 4> {
+    let sand = shade.vec3(1.0, 0.74, 0.27)
+    let aqua = shade.vec3(0.015, 0.76, 0.62)
+    let blue = shade.vec3(0.012, 0.21, 0.76)
+    let deep = shade.vec3(0.042, 0.013, 0.21)
+    if depth < 0.5 { return shade.mix(sand, aqua, depth * 2.0) }
+    if depth < 2.0 { return shade.mix(aqua, blue, (depth - 0.5) / 1.5) }
+    shade.mix(blue, deep, shade.saturate1((depth - 2.0) / 6.0))
+}
+
+priv fn lattice(at: simd<f32, 2>, state: u32, cell_size: f32, pixel: f32) -> simd<f32, 4> {
+    let coarse = shade.saturate1((cell_size.log2() + 3.0) * 0.25)
+    let color = shade.mix(shade.vec3(0.015, 0.77, 0.73), shade.vec3(0.055, 0.11, 0.52), coarse)
+    if state >= aion.core.shaders.water.DRAINED_CELL { color = shade.vec3(0.94, 0.095, 0.07) }
+    else if state >= aion.core.shaders.water.DRY_CELL { color = shade.vec3(0.94, 0.49, 0.065) }
+    let x = at.lane(0)
+    let z = at.lane(1)
+    let edge = 0.5 - (x - x.floor() - 0.5).abs().max((z - z.floor() - 0.5).abs())
+    let line = (1.0 - shade.smoothstep(0.1, 1.2, edge / pixel)) * (1.0 - shade.smoothstep(0.12, 0.34, pixel))
+    color * (1.0 - line * 0.83)
+}
+
+priv fn velocity(heights: [simd<u32, 4>], first: u32, width: u32, at: simd<f32, 2>) -> simd<f32, 2> {
+    let i = first + 2 * (at.lane(1).to_u32() * width + at.lane(0).to_u32())
+    let x = aion.core.shaders.relief.word(heights, i)
+    let z = aion.core.shaders.relief.word(heights, i + 1)
+    shade.xy(shade.from_bits(shade.uvec4(x, z, 0, 0)))
+}
+
+priv fn arrow(d: simd<f32, 2>, v: simd<f32, 2>, pixel: f32) -> f32 {
+    let speed = shade.length2(v)
+    if speed < 0.01 { return 0.0 }
+    let dir = v / speed
+    let x = shade.dot2(d, dir)
+    let z = shade.dot2(d, shade.vec2(-dir.lane(1), dir.lane(0))).abs()
+    let shaft = (x + 0.07).abs() - 0.24
+    let head = (x + z - 0.33).abs() * 0.707
+    let distance = shaft.max(z - 0.04).min((head - 0.045).max(z - 0.19))
+    1.0 - shade.smoothstep(-pixel * 0.5, pixel * 0.5, distance)
+}
+
+priv fn currents(at: simd<f32, 2>, heights: [simd<u32, 4>], first: u32, header: u32, pixel: f32) -> simd<f32, 4> {
+    let size = heights[header + 1]
+    let start = first * 4 + size.lane(3)
+    let speed = shade.length2(velocity(heights, start, size.lane(0), at))
+    let teal = shade.vec3(0.01, 0.54, 0.45)
+    let base = shade.mix(shade.vec3(0.009, 0.029, 0.086), teal, shade.saturate1(speed * 2.0))
+    let color = shade.mix(base, shade.vec3(1.0, 0.29, 0.035), shade.saturate1((speed - 0.5) / 2.5))
+    let step: f32 = if pixel < 0.04 { 1.0 } else if pixel < 0.12 { 3.0 } else if pixel < 0.36 { 9.0 } else { 27.0 }
+    let tile = at / step
+    let center = shade.vec2(tile.lane(0).floor() + 0.5, tile.lane(1).floor() + 0.5)
+    let slot = patch_cell(center * step, size)
+    if slot == 0 || pixel > 1.1 { return color }
+    let state = aion.core.shaders.relief.word(heights, first * 4 + heights[header].lane(3) + slot)
+    if state >= aion.core.shaders.water.DRY_CELL { return color }
+    let v = velocity(heights, start, size.lane(0), center * step)
+    shade.mix(color, shade.vec3(1.0, 1.0, 1.0), arrow(tile - center, v, pixel / step))
+}
+
+@derive(Copy)
+priv struct FieldCell {
+    priv at: simd<f32, 2>
+    priv header: u32
+    priv state: u32
+    priv group: u32
+}
+
+priv fn field_cell(local: simd<f32, 2>, basin: Basin, heights: [simd<u32, 4>]) -> FieldCell {
+    let first = basin.grid.lane(0)
+    let group = 0u32
+    for patch in 0u32..basin.grid.lane(1) {
+        let header = first + 2 * patch
+        let area = shade.from_bits(heights[header])
+        let size = heights[header + 1]
+        let at = (local - shade.xy(area)) / area.lane(2)
+        let slot = patch_cell(at, size)
+        if size.lane(2) != group && slot > 0 {
+            group = size.lane(2)
+            let state = aion.core.shaders.relief.word(heights, first * 4 + heights[header].lane(3) + slot)
+            if state != aion.core.shaders.water.OUTSIDE_CELL {
+                return FieldCell { at, header, state, group }
+            }
+        }
+    }
+    FieldCell { at: shade.vec2(0.0, 0.0), header: 0, state: aion.core.shaders.water.OUTSIDE_CELL, group }
+}
+
+priv fn flow_at(basin: Basin, p: simd<f32, 2>, heights: [simd<u32, 4>]) -> simd<f32, 2> {
+    let still = shade.vec2(0.0, 0.0)
+    if basin.grid.lane(1) == 0 || basin.grid.lane(3) > 0 { return still }
+    let local = p - shade.xy(basin.live)
+    if boundary(local, basin, heights).lane(3) <= 0.0 { return still }
+    let found = field_cell(local, basin, heights)
+    if found.state >= aion.core.shaders.water.DRY_CELL { return still }
+    let size = heights[found.header + 1]
+    if size.lane(3) == 0 { return still }
+    velocity(heights, basin.grid.lane(0) * 4 + size.lane(3), size.lane(0), found.at)
+}
+
+priv fn field(local: simd<f32, 2>, basin: Basin, heights: [simd<u32, 4>], wet: bool, pixel: f32) -> simd<f32, 4> {
+    let found = field_cell(local, basin, heights)
+    let clear = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if found.state == aion.core.shaders.water.OUTSIDE_CELL {
+        if !wet || found.group != 0 { return clear }
+        return shade.vec4(0.095, 0.14, 0.19, 0.76)
+    }
+    let spacing = shade.from_bits(heights[found.header]).lane(2)
+    let footprint = pixel / spacing
+    if basin.inspector.lane(0) == 2.0 { return shade.with_w(lattice(found.at, found.state, spacing, footprint), 0.92) }
+    if found.state >= aion.core.shaders.water.DRY_CELL || heights[found.header + 1].lane(3) == 0 { return clear }
+    shade.with_w(currents(found.at, heights, basin.grid.lane(0), found.header, footprint), 0.95)
+}
+
+priv fn diagnostic(basin: Basin, p: simd<f32, 2>, heights: [simd<u32, 4>], surface: simd<f32, 4>, pixel: f32) -> simd<f32, 4> {
+    let mode = basin.inspector.lane(0)
+    let clear = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if basin.grid.lane(3) > 0 {
+        if mode != 4.0 { return clear }
+        if surface.lane(2) == 0.0 { return shade.vec4(1.0, 0.98, 0.84, 0.94) }
+        return shade.vec4(1.0, 0.56, 0.035, 1.0)
+    }
+    let wet = surface.lane(3) > 0.0
+    if !wet && mode != 2.0 { return clear }
+    let local = p - shade.xy(basin.live)
+    if boundary(local, basin, heights).lane(3) <= 0.0 { return clear }
+    let color = shade.vec4(0.015, 0.065, 0.11, 0.81)
+    if mode == 1.0 { color = shade.with_w(depth_color(surface.lane(2).max(0.0)), 0.95) }
+    else if mode != 4.0 { color = field(local, basin, heights, wet, pixel.max(0.00001)) }
+    if color.lane(3) == 0.0 { return clear }
+    color + (shade.vec4(1.0, 1.0, 1.0, 1.0) - color) * reticle(p, basin, pixel)
+}

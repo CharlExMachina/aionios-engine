@@ -1,6 +1,6 @@
 # Aionios Engine
 
-Write a game in [Blood](https://github.com/anomalyco/blood) for macOS (Metal), Linux (Vulkan and Wayland) and the web (WebGPU). Rules advance in fixed ticks. Replay a run bit for bit or render it as an HDR movie.
+One [Blood](https://github.com/anomalyco/blood) game for macOS (Metal), Linux (Vulkan and Wayland) and the web (WebGPU). Replay fixed ticks bit for bit or render an HDR movie.
 
 ## Start
 
@@ -22,9 +22,9 @@ blood check
 aionios run
 ```
 
-Press Space to jump. In [`pkg/my_game/game.blood`](samples/empty/game.blood), change the jump speed in `step` or the color in `frame`. Look up a name with `blood show aion.graphics.World.draw --sig`.
+Jump with Space. Edit `step` or `frame` in [`pkg/my_game/game.blood`](samples/empty/game.blood). Try `blood show aion.graphics.World.draw --sig`.
 
-Package it with `aionios build` or `aionios build --web`.
+Ship with `aionios build` or `aionios build --web`.
 
 ## Four islands
 
@@ -35,18 +35,18 @@ Package it with `aionios build` or `aionios build --web`.
 | [aion.graphics](pkg/graphics) | Worlds, shaders and UI |
 | [aion.sound](pkg/sound) | Music and effects |
 
-`aionios` brings all four. To omit sound in the first game, edit its `package.blood`. Set the dependency name to `aion.graphics` and path to `pkg/graphics`. Graphics brings core and input. Run `blood pkg lock`.
-
-To upgrade, change `rev` in `package.blood`.
+`aionios` brings all four. For graphics, core and input alone, use `aion.graphics` at `pkg/graphics` in `package.blood`. Change `rev` to upgrade. Run `blood pkg lock` after either edit.
 
 ## Samples
 
-Try `aionios new my-game marble` or replace `marble` with another starter.
+Try `aionios new my-game water`.
 
-- [marble](samples/marble/sample.blood) rolls through grass with sound, sparks and a saved best distance.
+- [marble](samples/marble/sample.blood) rolls through grass and saves your best distance.
 - [sample](samples/sample/sample.blood) switches between sprites and models.
-- [swarm](samples/swarm/sample.blood) animates up to two million birds on the GPU.
-- [water](samples/sample/water/surface.blood) draws buoyancy, floods and waves with `world.draw_water`.
+- [swarm](samples/swarm/sample.blood) animates two million birds on the GPU.
+- [water](samples/sample/water) switches scenes with V. Tune [Aurora](samples/sample/water/shaders/aurora.blood), tap water in the inspector and scrub the graph.
+
+`scenes.add("port", "Port", rules, start) { scene => scene.water() }?` adds water. Only the active scene simulates it. `World.render` draws it. Read settings from `scene.game()`.
 
 [chart](samples/chart/chart.blood) checks HDR with color bars and lights.
 

@@ -5,27 +5,46 @@ priv const QUADS: u32 = 16384
 
 pub struct Art {
     priv assets: aion.graphics.Assets
+    priv aurora: aion.graphics.WaterShader
     priv controls: aion.input.Actions<Choice>
+    priv experiments: aion.input.Actions<Choice>
+    priv materials: aion.input.Actions<Choice>
     priv lettering: Lettering
     priv vertices: Vec<u8>
     priv indices: Vec<u32>
     priv ball: Vec<[f32; 3]>
 }
 
-pub struct View { priv world: Option<aion.graphics.World> = .None }
+pub struct View {
+    priv world: Option<aion.graphics.World> = .None
+    priv inspecting: bool = false
+    priv inspector: aion.graphics.ui.WaterInspector = aion.graphics.ui.WaterInspector.new()
+    priv edit: bool = false
+    priv pigments: Pigments = Pigments {}
+    priv cycle: bool = true
+    priv style: u32 = 0
+    priv locked: bool = false
+    priv shot: u32 = 0
+    priv materials: Vec<aion.graphics.WaterMaterial> = []
+}
+
+priv fn on_surface(id: str) -> bool { id == "surface" || id == "inspector" || id == "materials" }
 
 pub fn stage(mut _files: aion.core.Files) -> Art fails { aion.core.Error } {
-    let controls = buttons()
+    let controls = buttons(true)
     let indices: Vec<u32> = []
     for i in 0u32..QUADS {
         for k in [0u32, 1, 2, 0, 2, 3] { indices.push(4 * i + k) }
     }
     let (lettering, texture) = Lettering.new()?
-    let assets = aion.graphics.Assets.new([aion.graphics.cube(), aion.graphics.sphere(roughness: 0.24), aion.graphics.ground()], textures: [move texture])?
-    Art { assets, controls, lettering, vertices: Vec.zeroed_u8(QUADS.to_u64() * 4 * 32), indices, ball: globe() }
+    let meshes: Vec<aion.graphics.Mesh> = [aion.graphics.cube(), aion.graphics.sphere(roughness: 0.24), aion.graphics.ground()]
+    meshes.push(coast_mesh()?)
+    let assets = aion.graphics.Assets.new(move meshes, textures: [move texture])?
+    let aurora = assets.load_water_shader("aion.samples.sample.water.aurora")?
+    Art { assets, aurora, controls, experiments: buttons(false), materials: menu(), lettering, vertices: Vec.zeroed_u8(QUADS.to_u64() * 4 * 32), indices, ball: globe() }
 }
 
-priv fn paint(fragment: str, glass: bool) -> aion.core.render.Pipeline {
+priv fn tank_pipeline(fragment: str, glass: bool) -> aion.core.render.Pipeline {
     aion.core.render.Pipeline {
         pass: 0, shader_namespace: SHADERS.clone(), vertex: "tank_vertex", fragment: fragment.clone()
         buffers: [aion.core.render.BufferBinding { slot: aion.samples.sample.water.tank.POINTS, buffer: 0 }]
@@ -44,8 +63,8 @@ priv fn Art.cutaway(x: Art, texture: aion.core.Texture, show: (aion.core.RenderA
         ]
         pipelines: [
             aion.core.render.Pipeline { pass: 0, shader_namespace: SHADERS.clone(), vertex: "studio_vertex", fragment: "studio_fragment" },
-            paint("solid_fragment", false),
-            paint("liquid_fragment", true),
+            tank_pipeline("solid_fragment", false),
+            tank_pipeline("liquid_fragment", true),
             aion.core.render.Pipeline {
                 pass: 0, shader_namespace: SHADERS.clone(), vertex: "floor_vertex", fragment: "floor_fragment"
                 buffers: [aion.core.render.BufferBinding { slot: aion.samples.sample.water.tank.POINTS, buffer: 0 }]
@@ -68,16 +87,27 @@ priv fn Art.cutaway(x: Art, texture: aion.core.Texture, show: (aion.core.RenderA
 
 impl aion.core.Stage<Rules, Run, View, aion.input.Actions<Choice>> for Art {
     fn title(_x: Self, _scene: aion.core.Scene<Rules>) -> view str { "Water" }
-    fn bindings(x: Self, _scene: aion.core.Scene<Rules>) -> view aion.input.Actions<Choice> { x.controls }
-    fn visual_id(_x: Self, scene: aion.core.Scene<Rules>) -> [u8] { if scene.id() == "surface" { "surface/1" } else { "cutaway/2" } }
+    fn bindings(x: Self, scene: aion.core.Scene<Rules>) -> view aion.input.Actions<Choice> {
+        if scene.id() == "inspector" { return x.experiments }
+        if scene.id() == "materials" { return x.materials }
+        x.controls
+    }
+    fn visual_id(_x: Self, scene: aion.core.Scene<Rules>) -> [u8] { if on_surface(scene.id()) { "surface/3" } else { "cutaway/2" } }
     fn assets(x: Self, trial: aion.core.Scene<Rules>, show: (aion.core.RenderAssets) -> ()) {
         x.assets.lend { all =>
-            if trial.id() == "surface" { show(all) } else { x.cutaway(all.textures[0], show) }
+            if on_surface(trial.id()) { show(all) } else { x.cutaway(all.textures[0], show) }
         }
     }
     fn free_memory(mut x: Self) { x.assets.free_memory() }
     fn create_presenter(x: Self, scene: aion.core.Scene<Rules>, _state: Run) -> View fails { aion.core.Error } {
-        if scene.id() == "surface" { View { world: .Some(x.assets.create_world()) } } else { View {} }
+        if !on_surface(scene.id()) { return View {} }
+        let inspecting = scene.id() == "inspector"
+        let inspector = aion.graphics.ui.WaterInspector.new()
+        inspector.open = inspecting
+        View {
+            world: .Some(x.assets.create_world()), inspecting, inspector,
+            materials: if scene.id() == "materials" { [paint(i) for i in 0u32..AURORA] } else { [] }
+        }
     }
 }
 
@@ -86,10 +116,14 @@ impl aion.core.Presenter<Art, Run, Trial> for View {
     fn describe(_p: Self, _r: Run, t: Trial) -> aion.core.Event { aion.core.Event { name: t.title().clone() } }
     fn frame(mut p: Self, x: Art, r: Run, tick: u64, view: aion.core.Viewport, mut out: aion.core.Frame) {
         if p.world.take() is .Some(world) {
-            surface(mut world, r, tick, view, mut out)
-            if view.show_hud {
+            if r.trial == .Coast {
+                p.study(mut world, x.aurora, tick, view, mut out)
+            } else {
+                surface(mut world, r, tick, view, p.inspector.open, mut out)
+            }
+            if view.show_hud && !p.inspecting && r.trial != .Coast {
                 bar(mut out, [0.0, 0.0, 1920.0, 169.0], PANEL)
-                let flights = if r.trial == .Falls { r.water[0].flights() } else { [] }
+                let flights = if r.trial == .Falls { view.water[0].flights() } else { [] }
                 instruments(x.lettering, r, flights, view, mut out)
                 out.draw_foreground_sprites(0)
             }
@@ -98,15 +132,15 @@ impl aion.core.Presenter<Art, Run, Trial> for View {
         }
         out.begin(view, tick, [0.0, 0.0, 1.0, 1.0])
         out.draw(0, .Vertices { first: 0, count: 3 })
-        let flights = r.water[0].flights()
-        for n in 0..r.water.len() {
+        let flights = view.water[0].flights()
+        for n in 0..view.water.len {
             let shot = camera(r.trial, n)
-            let lens = shot.focus(if r.trial == .Waves { r.water[n].options().at[1] } else { 0.0 }, view, mut out)
+            let lens = shot.focus(if r.trial == .Waves { view.water[n].options().at[1] } else { 0.0 }, view, mut out)
             let first = mark(out)
-            let w: view aion.core.Water = r.water[n]
+            let w: view aion.core.Water = view.water[n]
             let .Rect(size) = w.shape() else { out.refuse("Use a rectangular tank"); return }
             base(r.trial, w, size, mut out)
-            let props = objects(r, x.ball, mut out)
+            let props = objects(r.trial, view.bodies, x.ball, mut out)
             draw(mut out, 1, lens, props, mut first)
             shadow(r.trial, w, size, mut out)
             let floor = mark(out)
@@ -135,7 +169,7 @@ struct Camera { x: f32, y: f32, scale: f32, yaw: f32, pitch: f32 }
 
 fn camera(t: Trial, n: u64) -> Camera {
     match t {
-        .Pair => Camera { x: 960.0, y: 416.0, scale: 92.0, yaw: 0.122, pitch: 0.158 }
+        .Pair | .Coast => Camera { x: 960.0, y: 416.0, scale: 92.0, yaw: 0.122, pitch: 0.158 }
         .Release => Camera { x: 960.0, y: 470.0, scale: 106.0, yaw: 0.145, pitch: 0.207 }
         .Raft => Camera { x: 960.0, y: 453.0, scale: 109.0, yaw: 0.24, pitch: 0.28 }
         .Falls => Camera { x: 960.0, y: 565.0, scale: 56.0, yaw: 0.245, pitch: 0.415 }
